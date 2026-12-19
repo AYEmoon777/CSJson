@@ -33,7 +33,7 @@ export function TopBar({
           className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded-md"
         >
           <img
-            src="/src/assets/images/app_icon_1797714643274.jpg"
+            src="/app-icon.png"
             alt="云流源工坊"
             width={28}
             height={28}

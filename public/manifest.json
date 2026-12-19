@@ -1,0 +1,27 @@
+{
+  "name": "云流源工坊 · CloudStream JSON 提取器",
+  "short_name": "云流源工坊",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#08142C",
+  "theme_color": "#0E3B95",
+  "icons": [
+    {
+      "src": "/app-icon-full.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/app-icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    }
+  ]
+}

@@ -498,6 +498,8 @@ async function createServer(): Promise<void> {
 
   app.get('/api/app-icon', (req, res) => {
     const candidates = [
+      path.resolve(__dirname, 'public/app-icon.png'),
+      path.resolve(__dirname, 'dist/app-icon.png'),
       path.resolve(__dirname, 'src/assets/images/app_icon_1797714643274.jpg'),
       path.resolve(__dirname, 'dist/src/assets/images/app_icon_1797714643274.jpg'),
     ];
@@ -506,8 +508,9 @@ async function createServer(): Promise<void> {
       res.status(404).json({ error: '应用图标文件不存在' });
       return;
     }
+    const ext = iconFile.endsWith('.png') ? 'png' : 'jpg';
     if (req.query['download'] === '1' || req.query['download'] === 'true') {
-      res.download(iconFile, 'cloudstream-forge-icon.jpg');
+      res.download(iconFile, `cloudstream-forge-icon.${ext}`);
       return;
     }
     res.setHeader('Cache-Control', 'public, max-age=86400');

@@ -307,7 +307,7 @@ export default function App() {
           <div className="flex items-center gap-4">
             <a
               href="/api/app-icon?download=1"
-              download="cloudstream-forge-icon.jpg"
+              download="cloudstream-forge-icon.png"
               className="hover:text-slate-800 transition-colors"
             >
               下载应用图标

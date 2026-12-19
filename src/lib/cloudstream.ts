@@ -683,6 +683,9 @@ jobs:
             npx cap add android
           fi
           npx cap sync android
+          if [ -d "android-assets/res" ]; then
+            cp -r android-assets/res/* android/app/src/main/res/
+          fi
           node -e '
             const fs = require("fs");
             const manifestPath = "android/app/src/main/AndroidManifest.xml";
