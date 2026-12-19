@@ -72,6 +72,10 @@ export interface ExtractedSiteProfile {
   status: 0 | 1 | 2 | 3;
   warnings: string[];
   extractedAt: string;
+  apiEndpoint?: string;
+  extractionStrategy?: string;
+  fallbackTrace?: string[];
+  requiresWebView?: boolean;
 }
 
 export interface RepoConfig {
@@ -118,6 +122,9 @@ export interface CloudStreamSourceRule {
   categories: CategoryEntry[];
   selectors: ExtractedSelectors;
   streamHints: StreamHints;
+  apiEndpoint?: string;
+  requiresWebView?: boolean;
+  extractionStrategy?: string;
 }
 
 export interface CloudStreamSourcesJson {

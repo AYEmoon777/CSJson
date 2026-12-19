@@ -133,6 +133,9 @@ export function buildSourcesJson(
         categories: site.categories,
         selectors: site.selectors,
         streamHints: site.streamHints,
+        ...(site.apiEndpoint ? { apiEndpoint: site.apiEndpoint } : {}),
+        ...(site.requiresWebView ? { requiresWebView: true } : {}),
+        ...(site.extractionStrategy ? { extractionStrategy: site.extractionStrategy } : {}),
       })),
   };
 }
@@ -167,14 +170,19 @@ export function generateKotlinProvider(site: ExtractedSiteProfile, config: RepoC
 
   return `package com.cloudstream.custom.${pkgSlug}
 
+import android.util.Base64
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
+import org.json.JSONObject
 import org.jsoup.nodes.Element
+import java.net.URLDecoder
 
 /**
- * Auto-generated CloudStream 3 MainAPI Provider
+ * Auto-generated CloudStream 3 MainAPI Provider (Multi-Stage Resilient Resolver)
  * Target: ${escapeKt(site.mainUrl)}
  * CMS Fingerprint: ${escapeKt(site.cmsType)}
+ * Strategy: ${escapeKt(site.extractionStrategy || 'HTML DOM + Multi-Tier Fallback')}
  * Author: ${escapeKt(config.author || 'StreamForge')}
  */
 class ${className} : MainAPI() {
@@ -185,13 +193,18 @@ class ${className} : MainAPI() {
     override val hasQuickSearch = false
     override val supportedTypes = setOf(${tvTypeSet})
 
+    private val defaultHeaders = mapOf(
+        "User-Agent" to "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+        "Referer" to "\$mainUrl/"
+    )
+
     override val mainPage = mainPageOf(
 ${mainPageEntries}
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val url = if (page <= 1) "\$mainUrl\${request.data}" else "\$mainUrl\${request.data}?page=\$page"
-        val document = app.get(url).document
+        val document = app.get(url, headers = defaultHeaders).document
         val items = document.select("${escapeKt(site.selectors.listItem)}").mapNotNull { it.toSearchResult() }
         return newHomePageResponse(request.name, items)
     }
@@ -211,12 +224,12 @@ ${mainPageEntries}
 
     override suspend fun search(query: String): List<SearchResponse> {
         val searchUrl = "\$mainUrl${escapeKt(site.searchUrlTemplate)}".replace("{query}", query)
-        val document = app.get(searchUrl).document
+        val document = app.get(searchUrl, headers = defaultHeaders).document
         return document.select("${escapeKt(site.selectors.listItem)}").mapNotNull { it.toSearchResult() }
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        val document = app.get(url).document
+        val document = app.get(url, headers = defaultHeaders).document
         val title = document.selectFirst("h1, .module-info-heading h1, title")?.text()?.trim() ?: return null
         val poster = fixUrlNull(document.selectFirst("meta[property=og:image]")?.attr("content"))
         val plot = document.selectFirst("meta[name=description]")?.attr("content")?.trim()
@@ -241,38 +254,108 @@ ${mainPageEntries}
         }
     }
 
+    private suspend fun emitStream(
+        streamUrl: String,
+        refererUrl: String,
+        label: String,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val cleaned = streamUrl.replace("\\\\/", "/").trim()
+        if (!cleaned.startsWith("http")) return
+        val type = when {
+            cleaned.contains(".m3u8", ignoreCase = true) -> ExtractorLinkType.M3U8
+            cleaned.contains(".mpd", ignoreCase = true) -> ExtractorLinkType.DASH
+            else -> ExtractorLinkType.VIDEO
+        }
+        callback.invoke(
+            newExtractorLink(
+                source = name,
+                name = "\$name \$label",
+                url = cleaned,
+                type = type
+            ) {
+                this.referer = refererUrl
+                this.headers = defaultHeaders
+            }
+        )
+    }
+
+    private fun tryDecodePlayerAaaa(html: String): String? {
+        val match = Regex("""player_aaaa\\s*=\\s*(\\{[^;]+\\})""").find(html) ?: return null
+        return try {
+            val json = JSONObject(match.groupValues[1])
+            val rawUrl = json.optString("url", "")
+            val encrypt = json.optInt("encrypt", 0)
+            when (encrypt) {
+                1 -> URLDecoder.decode(rawUrl, "UTF-8")
+                2 -> String(Base64.decode(rawUrl, Base64.DEFAULT), Charsets.UTF_8)
+                        .let { URLDecoder.decode(it, "UTF-8") }
+                else -> rawUrl
+            }.takeIf { it.startsWith("http") }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val html = app.get(data).text
-        val m3u8Regex = Regex("""https?:\\\\/\\\\/[^"'\\\\s]+\\.m3u8[^"'\\\\s]*|https?://[^"'\\s]+\\.m3u8[^"'\\s]*""")
-        val matched = m3u8Regex.find(html)?.value?.replace("\\\\/", "/")
+        var found = false
+        val response = app.get(data, headers = defaultHeaders)
+        val html = response.text
 
-        if (!matched.isNullOrBlank()) {
-            callback.invoke(
-                newExtractorLink(
-                    source = name,
-                    name = "\$name HLS",
-                    url = matched,
-                    type = ExtractorLinkType.M3U8
-                ) {
-                    this.referer = mainUrl
-                }
+        // Stage 1: MacCMS player_aaaa JSON (auto URL-decode & Base64-decode)
+        tryDecodePlayerAaaa(html)?.let { decoded ->
+            emitStream(decoded, data, "Auto", callback)
+            found = true
+        }
+
+        // Stage 2: Direct HLS (.m3u8) / MP4 URL regex scan
+        if (!found) {
+            val mediaRegex = Regex("""https?:(?:\\/|/){2}[^"'\\s<>]+\\.(?:m3u8|mp4|mpd)(?:\\?[^"'\\s<>]*)?""")
+            mediaRegex.findAll(html).take(3).forEach { m ->
+                emitStream(m.value, data, "Direct", callback)
+                found = true
+            }
+        }
+
+        // Stage 3: Common JSON player config fields (playUrl / streamUrl / hls / file)
+        if (!found) {
+            val keyRegex = Regex("""["'](?:playUrl|streamUrl|hls|file|videoUrl)["']\\s*:\\s*["'](https?:[^"']+)["']""")
+            keyRegex.find(html)?.groupValues?.getOrNull(1)?.let { jsonUrl ->
+                emitStream(jsonUrl, data, "Config", callback)
+                found = true
+            }
+        }
+
+        // Stage 4: Nested iframe + built-in CloudStream extractors
+        if (!found) {
+            val iframeUrl = response.document
+                .selectFirst("${escapeKt(site.selectors.playerIframe)}")
+                ?.attr("src")
+                ?.takeIf { it.isNotBlank() }
+            if (iframeUrl != null) {
+                found = loadExtractor(fixUrl(iframeUrl), data, subtitleCallback, callback) || found
+            }
+        }
+
+        // Stage 5: Headless Android WebView sniffer (handles JS encryption, tokens & SPA players)
+        if (!found) {
+            val webViewResolver = WebViewResolver(
+                interceptUrl = Regex("""https?://.*\\.(?:m3u8|mp4|mpd)(?:\\?.*)?"""),
+                additionalUrls = listOf(Regex("""https?://.*playlist.*"""))
             )
-            return true
+            val resolved = app.get(data, headers = defaultHeaders, interceptor = webViewResolver).url
+            if (resolved != data && resolved.startsWith("http")) {
+                emitStream(resolved, data, "WebView", callback)
+                found = true
+            }
         }
 
-        val document = app.get(data).document
-        val iframeUrl = document.selectFirst("${escapeKt(site.selectors.playerIframe)}")?.attr("src")
-        if (!iframeUrl.isNullOrBlank()) {
-            loadExtractor(fixUrl(iframeUrl), data, subtitleCallback, callback)
-            return true
-        }
-
-        return false
+        return found
     }
 }
 `;

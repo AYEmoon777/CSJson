@@ -186,6 +186,12 @@ export async function extractUrlsLocally(
   return { sites, errors };
 }
 
+export interface OptionalExtractHeaders {
+  customCookie?: string;
+  customReferer?: string;
+  customUserAgent?: string;
+}
+
 /**
  * Smart multi-environment extractor:
  * - Inside native Android APK (without custom API server): fetches & parses directly on-device via CapacitorHttp + Cheerio.
@@ -193,7 +199,8 @@ export async function extractUrlsLocally(
  */
 export async function extractUrlsSmart(
   urls: string[],
-  includeDetailProbe: boolean
+  includeDetailProbe: boolean,
+  requestHeaders?: OptionalExtractHeaders
 ): Promise<BatchExtractResponse> {
   const endpoint = apiUrl('/api/extract');
   const hasExplicitBackend = /^https?:\/\//i.test(endpoint);
@@ -204,10 +211,21 @@ export async function extractUrlsSmart(
   }
 
   try {
+    const payload: Record<string, unknown> = { urls, includeDetailProbe };
+    if (requestHeaders?.customCookie?.trim()) {
+      payload['customCookie'] = requestHeaders.customCookie.trim();
+    }
+    if (requestHeaders?.customReferer?.trim()) {
+      payload['customReferer'] = requestHeaders.customReferer.trim();
+    }
+    if (requestHeaders?.customUserAgent?.trim()) {
+      payload['customUserAgent'] = requestHeaders.customUserAgent.trim();
+    }
+
     const response = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ urls, includeDetailProbe }),
+      body: JSON.stringify(payload),
     });
 
     const contentType = (response.headers.get('content-type') || '').toLowerCase();

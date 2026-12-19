@@ -2,9 +2,12 @@ import { useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronRight,
   ClipboardPaste,
   Code2,
   Copy,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
@@ -13,6 +16,7 @@ import {
   Loader2,
   Plus,
   Search,
+  Shield,
   Trash2,
 } from 'lucide-react';
 import {
@@ -25,6 +29,12 @@ import { apiUrl } from '../lib/api';
 import { parseUrlBatch } from '../lib/extractor';
 import { SAMPLE_SITE_FIXTURES } from '../lib/sampleFixtures';
 import { extractHtmlLocally, extractUrlsSmart } from '../lib/clientExtract';
+import {
+  buildProfileFromJsonPayload,
+  extractEmbeddedStructuredData,
+  isAntiBotChallengeHtml,
+  parseCurlCommand,
+} from '../lib/fallbackExtract';
 
 const COPY_SOURCE_BOOKMARKLET = `javascript:(function(){var h=document.documentElement.outerHTML;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(h).then(function(){alert('已复制当前网页完整源码，请切回云流源工坊粘贴');}).catch(function(){prompt('请全选复制网页源码：',h);});}else{prompt('请全选复制网页源码：',h);}})();`;
 
@@ -39,6 +49,7 @@ interface ExtractorWorkbenchProps {
 }
 
 type InputMode = 'url' | 'html';
+type PreviewMode = 'proxy' | 'direct';
 
 export function ExtractorWorkbench({
   sites,
@@ -56,10 +67,18 @@ export function ExtractorWorkbench({
   const [htmlSiteUrl, setHtmlSiteUrl] = useState('');
   const [htmlSource, setHtmlSource] = useState('');
   const [showSitePreview, setShowSitePreview] = useState(false);
+  const [previewMode, setPreviewMode] = useState<PreviewMode>('proxy');
   const [isFetchingHtml, setIsFetchingHtml] = useState(false);
   const [htmlHint, setHtmlHint] = useState<string | null>(null);
   const [copiedBookmarklet, setCopiedBookmarklet] = useState(false);
 
+  // Ephemeral single-request headers (never saved to localStorage, JSON, or GitHub)
+  const [showAdvancedHeaders, setShowAdvancedHeaders] = useState(false);
+  const [customCookie, setCustomCookie] = useState('');
+  const [customReferer, setCustomReferer] = useState('');
+  const [customUserAgent, setCustomUserAgent] = useState('');
+
+  const [showTrace, setShowTrace] = useState(true);
   const [isExtracting, setIsExtracting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [extractErrors, setExtractErrors] = useState<ExtractionErrorItem[]>([]);
@@ -110,7 +129,11 @@ export function ExtractorWorkbench({
 
     setIsExtracting(true);
     try {
-      const data = await extractUrlsSmart(validUrls, includeDetailProbe);
+      const data = await extractUrlsSmart(validUrls, includeDetailProbe, {
+        customCookie,
+        customReferer,
+        customUserAgent,
+      });
 
       const combinedErrors: ExtractionErrorItem[] = [
         ...invalidLines.map((line) => ({ url: line, error: '网址格式不正确，已跳过' })),
@@ -125,33 +148,170 @@ export function ExtractorWorkbench({
       }
     } catch (err) {
       setFormError(
-        err instanceof Error ? err.message : '自动提取失败，可改用“源码粘贴提取”直接解析网页 HTML。'
+        err instanceof Error ? err.message : '自动提取失败，可改用“源码粘贴提取”直接解析网页 HTML / JSON / cURL。'
       );
     } finally {
       setIsExtracting(false);
     }
   }
 
-  function handleExtractHtml(e: React.FormEvent) {
+  function parseHtmlWithFallback(targetUrl: string, rawHtml: string): ExtractedSiteProfile {
+    const base = extractHtmlLocally(targetUrl, rawHtml);
+    const trace: string[] = ['本地源码解析完成'];
+    if (isAntiBotChallengeHtml(rawHtml)) {
+      trace.push('检测到反爬人机验证特征（Cloudflare / F5 TSPD）');
+    }
+
+    if (base.matchedCardCount === 0) {
+      const embedded = extractEmbeddedStructuredData(rawHtml, base.mainUrl);
+      if (embedded && embedded.sampleItems.length > 0) {
+        trace.push(`HTML 卡片为 0，已通过「${embedded.strategy}」恢复 ${embedded.sampleItems.length} 条`);
+        return {
+          ...base,
+          cmsType: embedded.cmsHint || base.cmsType,
+          apiEndpoint: embedded.apiEndpoint || base.apiEndpoint,
+          extractionStrategy: embedded.strategy,
+          sampleItems: embedded.sampleItems,
+          matchedCardCount: embedded.sampleItems.length,
+          streamHints: {
+            ...base.streamHints,
+            hasM3u8: base.streamHints.hasM3u8 || Boolean(embedded.hasM3u8),
+            hasMp4: base.streamHints.hasMp4 || Boolean(embedded.hasMp4),
+          },
+          requiresWebView: !embedded.hasM3u8 && !embedded.hasMp4,
+          status: 1,
+          fallbackTrace: trace,
+        };
+      }
+      if (embedded?.apiEndpoint) {
+        trace.push(`在脚本中嗅探到潜在接口：${embedded.apiEndpoint}`);
+        return {
+          ...base,
+          cmsType: embedded.cmsHint || base.cmsType,
+          apiEndpoint: embedded.apiEndpoint,
+          extractionStrategy: embedded.strategy,
+          requiresWebView: true,
+          warnings: [
+            ...base.warnings,
+            `检测到站点内置接口 ${embedded.apiEndpoint}，可在浏览器访问该接口复制 JSON 粘贴到这里进一步精准解析。`,
+          ],
+          fallbackTrace: trace,
+        };
+      }
+      trace.push('未发现静态卡片，已自动启用 WebViewResolver 嗅探备用链');
+      return {
+        ...base,
+        extractionStrategy: 'HTML 源码 + WebViewResolver 嗅探兜底',
+        requiresWebView: true,
+        fallbackTrace: trace,
+      };
+    }
+
+    return {
+      ...base,
+      extractionStrategy: 'HTML 源码 DOM 选择器提取',
+      fallbackTrace: trace,
+    };
+  }
+
+  async function handleExtractHtml(e: React.FormEvent) {
     e.preventDefault();
     setFormError(null);
     setExtractErrors([]);
+    setHtmlHint(null);
 
-    if (!htmlSiteUrl.trim()) {
-      setFormError('请输入该 HTML 源码对应的网站首页地址（例如 https://example.com）。');
+    const trimmedSource = htmlSource.trim();
+    if (!trimmedSource) {
+      setFormError('请粘贴网页 HTML 源码、JSON API 响应，或 DevTools 复制的 cURL 命令。');
       return;
     }
-    if (!htmlSource.trim()) {
-      setFormError('请粘贴网页完整 HTML 源码后再点击解析。');
+
+    // 1. Handle pasted DevTools "Copy as cURL" commands automatically
+    const parsedCurl = parseCurlCommand(trimmedSource);
+    if (parsedCurl) {
+      setHtmlSiteUrl(parsedCurl.url);
+      if (parsedCurl.referer) setCustomReferer(parsedCurl.referer);
+      if (parsedCurl.userAgent) setCustomUserAgent(parsedCurl.userAgent);
+      if (parsedCurl.cookie) setCustomCookie(parsedCurl.cookie);
+      if (parsedCurl.referer || parsedCurl.userAgent || parsedCurl.cookie) {
+        setShowAdvancedHeaders(true);
+      }
+
+      setIsExtracting(true);
+      try {
+        const resp = await fetch(apiUrl('/api/fetch-html'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url: parsedCurl.url,
+            customCookie: parsedCurl.cookie || customCookie || undefined,
+            customReferer: parsedCurl.referer || customReferer || undefined,
+            customUserAgent: parsedCurl.userAgent || customUserAgent || undefined,
+          }),
+        });
+        const data = (await resp.json().catch(() => ({}))) as {
+          finalUrl?: string;
+          html?: string;
+          isAntiBotChallenge?: boolean;
+          error?: string;
+        };
+        if (!resp.ok || !data.html) {
+          setFormError(data.error || '使用 cURL 参数拉取目标接口失败，请直接粘贴浏览器返回的 HTML 或 JSON 响应。');
+          return;
+        }
+
+        const effectiveUrl = data.finalUrl || parsedCurl.url;
+        const bodyTrimmed = data.html.trim();
+        setHtmlSource(data.html);
+        if (bodyTrimmed.startsWith('{') || bodyTrimmed.startsWith('[')) {
+          const jsonProfile = buildProfileFromJsonPayload(effectiveUrl, bodyTrimmed);
+          jsonProfile.fallbackTrace = ['已解析 cURL 命令并自动携带请求头抓取 JSON 接口'];
+          onAddSites([jsonProfile]);
+          setHtmlHint(`已通过 cURL 自动抓取并解析 JSON 响应（识别 ${jsonProfile.matchedCardCount} 条影片）。`);
+        } else {
+          const htmlProfile = parseHtmlWithFallback(effectiveUrl, data.html);
+          htmlProfile.fallbackTrace = [
+            '已解析 cURL 命令并携带请求头抓取目标页',
+            ...(htmlProfile.fallbackTrace || []),
+          ];
+          onAddSites([htmlProfile]);
+          setHtmlHint(
+            data.isAntiBotChallenge
+              ? '目标仍返回了反爬验证页，已保留源码供检查；建议在浏览器直接复制完整渲染 HTML 或 API JSON。'
+              : `已通过 cURL 自动抓取并完成解析（匹配 ${htmlProfile.matchedCardCount} 条卡片）。`
+          );
+        }
+      } catch {
+        setFormError('请求解析服务失败，请稍后重试或直接粘贴响应内容。');
+      } finally {
+        setIsExtracting(false);
+      }
+      return;
+    }
+
+    if (!htmlSiteUrl.trim()) {
+      setFormError('请输入对应的网站地址（例如 https://example.com）。');
       return;
     }
 
     setIsExtracting(true);
     try {
-      const site = extractHtmlLocally(htmlSiteUrl.trim(), htmlSource);
+      // 2. Handle pasted raw JSON API responses (MacCMS / WordPress / custom REST APIs)
+      if (trimmedSource.startsWith('{') || trimmedSource.startsWith('[')) {
+        const jsonProfile = buildProfileFromJsonPayload(htmlSiteUrl.trim(), trimmedSource);
+        jsonProfile.fallbackTrace = ['直接粘贴 JSON API 响应并完成字段自动映射'];
+        onAddSites([jsonProfile]);
+        setHtmlHint(`已通过 JSON API 自动提取 ${jsonProfile.matchedCardCount} 条影片记录。`);
+        return;
+      }
+
+      // 3. Handle HTML source with embedded JSON-LD / __NEXT_DATA__ fallback
+      const site = parseHtmlWithFallback(htmlSiteUrl.trim(), htmlSource);
       onAddSites([site]);
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'HTML 源码解析失败，请确认内容完整。');
+      setFormError(
+        err instanceof Error ? err.message : '内容解析失败，请确认粘贴的是完整的 HTML、JSON 或 cURL 命令。'
+      );
     } finally {
       setIsExtracting(false);
     }
@@ -186,7 +346,12 @@ export function ExtractorWorkbench({
       const resp = await fetch(apiUrl('/api/fetch-html'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: target }),
+        body: JSON.stringify({
+          url: target,
+          customCookie: customCookie.trim() || undefined,
+          customReferer: customReferer.trim() || undefined,
+          customUserAgent: customUserAgent.trim() || undefined,
+        }),
       });
       const data = (await resp.json().catch(() => ({}))) as {
         finalUrl?: string;
@@ -202,13 +367,13 @@ export function ExtractorWorkbench({
       setHtmlSource(data.html);
       if (data.isAntiBotChallenge) {
         setHtmlHint(
-          '已拉取到源码，但检测到网站返回了反爬人机验证页（Cloudflare / F5 TSPD）。建议点击“在浏览器打开”完成验证后，使用“一键取源码脚本”复制完整页面再粘贴。'
+          '已拉取到源码，但检测到网站返回了反爬人机验证页（Cloudflare / F5 TSPD）。建议在浏览器打开通过验证后，使用“一键取源码脚本”或 DevTools 的 Copy as cURL 粘贴到这里。'
         );
       } else {
-        setHtmlHint(`已成功拉取网页源码（共 ${data.html.length.toLocaleString()} 字符），点击“解析 HTML 源码”即可提取。`);
+        setHtmlHint(`已成功拉取内容（共 ${data.html.length.toLocaleString()} 字符），点击“智能解析内容”即可提取。`);
       }
     } catch {
-      setFormError('无法连接抓取服务，请改用“在浏览器打开”并复制网页源码后粘贴。');
+      setFormError('无法连接抓取服务，请改用“在浏览器打开该站”并复制网页源码后粘贴。');
     } finally {
       setIsFetchingHtml(false);
     }
@@ -219,11 +384,25 @@ export function ExtractorWorkbench({
     try {
       const text = await navigator.clipboard.readText();
       if (!text.trim()) {
-        setFormError('剪贴板为空，请先复制网页 HTML 源码。');
+        setFormError('剪贴板为空，请先复制网页源码、JSON 响应或 cURL 命令。');
         return;
       }
       setHtmlSource(text);
-      setHtmlHint(`已从剪贴板粘贴 ${text.length.toLocaleString()} 字符，可直接点击“解析 HTML 源码”。`);
+      const parsedCurl = parseCurlCommand(text);
+      if (parsedCurl) {
+        setHtmlSiteUrl(parsedCurl.url);
+        if (parsedCurl.referer) setCustomReferer(parsedCurl.referer);
+        if (parsedCurl.userAgent) setCustomUserAgent(parsedCurl.userAgent);
+        if (parsedCurl.cookie) setCustomCookie(parsedCurl.cookie);
+        if (parsedCurl.referer || parsedCurl.userAgent || parsedCurl.cookie) {
+          setShowAdvancedHeaders(true);
+        }
+        setHtmlHint('已识别到 DevTools cURL 命令并自动填入网址与请求头，点击“智能解析内容”即可执行抓取。');
+      } else if (text.trim().startsWith('{') || text.trim().startsWith('[')) {
+        setHtmlHint(`已粘贴 JSON 响应（${text.length.toLocaleString()} 字符），确认网址后点击“智能解析内容”即可提取。`);
+      } else {
+        setHtmlHint(`已从剪贴板粘贴 ${text.length.toLocaleString()} 字符，可直接点击“智能解析内容”。`);
+      }
     } catch {
       setFormError('当前浏览器不允许网页自动读取剪贴板，请点击输入框后按 Ctrl+V / 长按粘贴。');
     }
@@ -361,6 +540,65 @@ export function ExtractorWorkbench({
                 placeholder={`https://cinehub-demo.example.org\nhttps://anipulse-demo.example.org\nhttps://nordicfilm-demo.example.org`}
                 className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-mono text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
               />
+            </div>
+
+            <div className="border-t border-slate-100 pt-3">
+              <button
+                type="button"
+                onClick={() => setShowAdvancedHeaders((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"
+              >
+                {showAdvancedHeaders ? (
+                  <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span>高级请求头（仅本次抓取使用，不会保存或同步到 GitHub）</span>
+              </button>
+              {showAdvancedHeaders && (
+                <div className="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label htmlFor="adv-cookie-url" className="block text-xs text-slate-600 mb-1">
+                      Cookie（登录态站点可选）
+                    </label>
+                    <input
+                      id="adv-cookie-url"
+                      type="text"
+                      value={customCookie}
+                      onChange={(e) => setCustomCookie(e.target.value)}
+                      placeholder="session=..."
+                      autoComplete="off"
+                      className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="adv-referer-url" className="block text-xs text-slate-600 mb-1">
+                      Referer（防盗链可选）
+                    </label>
+                    <input
+                      id="adv-referer-url"
+                      type="text"
+                      value={customReferer}
+                      onChange={(e) => setCustomReferer(e.target.value)}
+                      placeholder="https://target-site.com/"
+                      className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="adv-ua-url" className="block text-xs text-slate-600 mb-1">
+                      User-Agent（可选）
+                    </label>
+                    <input
+                      id="adv-ua-url"
+                      type="text"
+                      value={customUserAgent}
+                      onChange={(e) => setCustomUserAgent(e.target.value)}
+                      placeholder="留空则自动切换手机/桌面 UA"
+                      className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -511,30 +749,130 @@ export function ExtractorWorkbench({
                 )}
               </div>
 
-              {showSitePreview && getNormalizedPreviewUrl(htmlSiteUrl) && (
-                <div className="rounded-lg border border-slate-200 overflow-hidden bg-white">
-                  <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
-                    <span>
-                      受浏览器同源安全策略限制，无法直接从内嵌窗口自动读取跨域网页源码；若页面空白或被拒绝嵌入，请点击右侧“在浏览器打开该站”后配合“一键取源码脚本”复制。
-                    </span>
-                    <a
-                      href={getNormalizedPreviewUrl(htmlSiteUrl)!}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-blue-600 hover:underline whitespace-nowrap shrink-0"
-                    >
-                      新标签打开
-                    </a>
+              {showSitePreview && getNormalizedPreviewUrl(htmlSiteUrl) && (() => {
+                const previewTarget = getNormalizedPreviewUrl(htmlSiteUrl)!;
+                const iframeSrc =
+                  previewMode === 'proxy'
+                    ? apiUrl(`/api/preview?url=${encodeURIComponent(previewTarget)}`)
+                    : previewTarget;
+                const sandboxPolicy =
+                  previewMode === 'proxy'
+                    ? 'allow-scripts allow-forms'
+                    : 'allow-scripts allow-forms allow-popups allow-same-origin';
+
+                return (
+                  <div className="rounded-lg border border-slate-200 overflow-hidden bg-white">
+                    <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <span className="inline-flex items-center gap-1 font-medium text-slate-800 whitespace-nowrap shrink-0">
+                          <Shield className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                          <span>{previewMode === 'proxy' ? '隔离代理预览' : '直接嵌入预览'}</span>
+                        </span>
+                        <span className="text-slate-500">
+                          {previewMode === 'proxy'
+                            ? '已自动移除禁止嵌入限制并在独立沙箱内打开（隔离主应用登录态）'
+                            : '直连目标站；若提示拒绝连接，请切回隔离代理预览'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPreviewMode((m) => (m === 'proxy' ? 'direct' : 'proxy'))
+                          }
+                          className="px-2 py-1 rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 whitespace-nowrap shrink-0"
+                        >
+                          {previewMode === 'proxy' ? '切为直接嵌入' : '切回代理预览'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleFetchRawHtmlToEditor}
+                          disabled={isFetchingHtml}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0"
+                        >
+                          <Download className="w-3 h-3" aria-hidden="true" />
+                          <span>拉取当前源码</span>
+                        </button>
+                        <a
+                          href={previewTarget}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-blue-600 hover:underline whitespace-nowrap shrink-0"
+                        >
+                          新标签打开
+                        </a>
+                      </div>
+                    </div>
+                    <iframe
+                      key={`${previewMode}-${previewTarget}`}
+                      src={iframeSrc}
+                      title="视频网站内置预览"
+                      sandbox={sandboxPolicy}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-[380px] border-0 bg-white"
+                    />
                   </div>
-                  <iframe
-                    src={getNormalizedPreviewUrl(htmlSiteUrl)!}
-                    title="视频网站内置预览"
-                    sandbox="allow-scripts allow-forms allow-popups allow-same-origin"
-                    referrerPolicy="no-referrer"
-                    className="w-full h-[360px] border-0 bg-white"
-                  />
-                </div>
-              )}
+                );
+              })()}
+
+              <div className="border-t border-slate-100 pt-2.5">
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedHeaders((v) => !v)}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"
+                >
+                  {showAdvancedHeaders ? (
+                    <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  <span>高级请求头（仅本次抓取使用，不会保存或同步到 GitHub）</span>
+                </button>
+                {showAdvancedHeaders && (
+                  <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label htmlFor="adv-cookie-html" className="block text-xs text-slate-600 mb-1">
+                        Cookie（可选，仅用于单次抓取）
+                      </label>
+                      <input
+                        id="adv-cookie-html"
+                        type="text"
+                        value={customCookie}
+                        onChange={(e) => setCustomCookie(e.target.value)}
+                        placeholder="session=..."
+                        autoComplete="off"
+                        className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="adv-referer-html" className="block text-xs text-slate-600 mb-1">
+                        Referer（可选）
+                      </label>
+                      <input
+                        id="adv-referer-html"
+                        type="text"
+                        value={customReferer}
+                        onChange={(e) => setCustomReferer(e.target.value)}
+                        placeholder="https://target-site.com/"
+                        className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="adv-ua-html" className="block text-xs text-slate-600 mb-1">
+                        User-Agent（可选）
+                      </label>
+                      <input
+                        id="adv-ua-html"
+                        type="text"
+                        value={customUserAgent}
+                        onChange={(e) => setCustomUserAgent(e.target.value)}
+                        placeholder="留空则使用默认桌面浏览器 UA"
+                        className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
 
               {htmlHint && (
                 <div className="rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs text-blue-900 leading-relaxed">
@@ -548,14 +886,14 @@ export function ExtractorWorkbench({
                 htmlFor="html-source-input"
                 className="block text-sm font-medium text-slate-800 mb-1.5"
               >
-                网页 HTML 源码
+                网页 HTML 源码 / API JSON 响应 / DevTools cURL 命令
               </label>
               <textarea
                 id="html-source-input"
                 rows={5}
                 value={htmlSource}
                 onChange={(e) => setHtmlSource(e.target.value)}
-                placeholder="点击上方“拉取源码到下方”，或粘贴 <!doctype html>... 网页源代码"
+                placeholder={'支持粘贴 3 种内容：\n1) <!doctype html>... 网页源代码\n2) {"list":[{"vod_name":"..."}]} API JSON 响应\n3) curl \'https://...\' -H \'Cookie: ...\'（DevTools → Network → Copy as cURL）'}
                 className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-mono text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
               />
             </div>
@@ -569,10 +907,10 @@ export function ExtractorWorkbench({
                 {isExtracting ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                    <span>正在解析源码...</span>
+                    <span>正在智能解析...</span>
                   </>
                 ) : (
-                  <span>解析 HTML 源码</span>
+                  <span>智能解析内容</span>
                 )}
               </button>
             </div>
@@ -750,6 +1088,57 @@ export function ExtractorWorkbench({
                   <span>{selectedSite.streamHints.playerPattern}</span>
                 </div>
               </div>
+
+              {(selectedSite.extractionStrategy ||
+                selectedSite.apiEndpoint ||
+                selectedSite.requiresWebView ||
+                (selectedSite.fallbackTrace && selectedSite.fallbackTrace.length > 0)) && (
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-700">
+                      {selectedSite.extractionStrategy && (
+                        <span>
+                          提取策略：
+                          <strong className="font-semibold text-slate-900">
+                            {selectedSite.extractionStrategy}
+                          </strong>
+                        </span>
+                      )}
+                      {selectedSite.apiEndpoint && (
+                        <span className="font-mono text-blue-700">
+                          接口：{selectedSite.apiEndpoint}
+                        </span>
+                      )}
+                      {selectedSite.requiresWebView && (
+                        <span className="text-amber-800">
+                          播放解析：已内置 WebViewResolver 嗅探兜底
+                        </span>
+                      )}
+                    </div>
+                    {selectedSite.fallbackTrace && selectedSite.fallbackTrace.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowTrace((v) => !v)}
+                        className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 whitespace-nowrap shrink-0"
+                      >
+                        {showTrace ? (
+                          <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                        <span>降级轨迹 ({selectedSite.fallbackTrace.length})</span>
+                      </button>
+                    )}
+                  </div>
+                  {showTrace && selectedSite.fallbackTrace && selectedSite.fallbackTrace.length > 0 && (
+                    <ol className="list-decimal list-inside space-y-0.5 text-slate-600 pt-1 border-t border-slate-200/80">
+                      {selectedSite.fallbackTrace.map((step, idx) => (
+                        <li key={idx}>{step}</li>
+                      ))}
+                    </ol>
+                  )}
+                </div>
+              )}
 
               {selectedSite.warnings.length > 0 && (
                 <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 space-y-1">

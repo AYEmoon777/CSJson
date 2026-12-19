@@ -5,7 +5,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cookieParser from 'cookie-parser';
+import * as cheerio from 'cheerio';
 import { analyzeHtmlDocument } from './src/lib/extractor.ts';
+import {
+  extractEmbeddedStructuredData,
+  extractItemsFromGenericJson,
+  extractItemsFromXmlFeed,
+  isAntiBotChallengeHtml,
+  isSpaShellHtml,
+} from './src/lib/fallbackExtract.ts';
 import { isPrivateIp, validatePublicUrl } from './src/lib/ssrf.ts';
 import { SAMPLE_SITE_FIXTURES } from './src/lib/sampleFixtures.ts';
 import { buildCloudStreamDeepLink } from './src/lib/cloudstream.ts';
@@ -76,10 +84,49 @@ async function assertResolvedPublicHost(url: URL): Promise<void> {
   }
 }
 
-async function safeFetchHtml(rawUrl: string, timeoutMs = 10000): Promise<{
+interface SafeFetchOptions {
+  timeoutMs?: number;
+  profile?: 'mobile' | 'desktop';
+  customCookie?: string;
+  customReferer?: string;
+  customUserAgent?: string;
+  acceptJsonOrXml?: boolean;
+}
+
+function buildFetchHeaders(url: URL, options?: SafeFetchOptions): Record<string, string> {
+  const isDesktop = options?.profile === 'desktop';
+  const defaultUa = isDesktop
+    ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+    : 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+  const headers: Record<string, string> = {
+    'User-Agent': (options?.customUserAgent?.trim() || defaultUa).slice(0, 300),
+    Accept: options?.acceptJsonOrXml
+      ? 'application/json, application/xml, text/xml, text/html;q=0.8, */*;q=0.5'
+      : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+    'Sec-Fetch-Dest': 'document',
+    'Sec-Fetch-Mode': 'navigate',
+    'Sec-Fetch-Site': 'same-origin',
+    Referer: options?.customReferer?.trim() || `${url.origin}/`,
+  };
+  if (options?.customCookie?.trim()) {
+    // User-supplied single-request cookie (never logged, stored, or exported)
+    headers['Cookie'] = options.customCookie.trim().slice(0, 4096);
+  }
+  return headers;
+}
+
+async function safeFetchHtml(
+  rawUrl: string,
+  timeoutOrOptions: number | SafeFetchOptions = 10000
+): Promise<{
   finalUrl: string;
   html: string;
+  contentType: string;
 }> {
+  const options: SafeFetchOptions =
+    typeof timeoutOrOptions === 'number' ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions;
+  const timeoutMs = options.timeoutMs ?? 10000;
   let currentUrl = rawUrl;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
@@ -98,12 +145,7 @@ async function safeFetchHtml(rawUrl: string, timeoutMs = 10000): Promise<{
         method: 'GET',
         redirect: 'manual',
         signal: controller.signal,
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        },
+        headers: buildFetchHeaders(validation.url, options),
       });
 
       if (response.status >= 300 && response.status < 400) {
@@ -121,6 +163,7 @@ async function safeFetchHtml(rawUrl: string, timeoutMs = 10000): Promise<{
 
       const contentType = (response.headers.get('content-type') || '').toLowerCase();
       if (
+        !options.acceptJsonOrXml &&
         contentType &&
         !contentType.includes('text/html') &&
         !contentType.includes('application/xhtml') &&
@@ -133,7 +176,11 @@ async function safeFetchHtml(rawUrl: string, timeoutMs = 10000): Promise<{
       const reader = response.body?.getReader();
       if (!reader) {
         const text = await response.text();
-        return { finalUrl: validation.url.toString(), html: text.slice(0, MAX_HTML_BYTES) };
+        return {
+          finalUrl: validation.url.toString(),
+          html: text.slice(0, MAX_HTML_BYTES),
+          contentType,
+        };
       }
 
       const chunks: Uint8Array[] = [];
@@ -152,7 +199,7 @@ async function safeFetchHtml(rawUrl: string, timeoutMs = 10000): Promise<{
       }
 
       const html = Buffer.concat(chunks).toString('utf-8');
-      return { finalUrl: validation.url.toString(), html };
+      return { finalUrl: validation.url.toString(), html, contentType };
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') {
         throw new Error('请求目标网站超时（10秒），可尝试“源码提取”模式');
@@ -164,6 +211,129 @@ async function safeFetchHtml(rawUrl: string, timeoutMs = 10000): Promise<{
   }
 
   throw new Error('重定向次数过多');
+}
+
+function escapeHtmlAttr(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function rewritePreviewHtml(html: string, baseUrl: string): string {
+  const $ = cheerio.load(html);
+  // Remove meta tags that prevent preview framing inside the sandboxed iframe
+  $('meta[http-equiv]').each((_, el) => {
+    const eq = ($(el).attr('http-equiv') || '').toLowerCase();
+    if (eq === 'x-frame-options' || eq === 'content-security-policy') {
+      $(el).remove();
+    }
+  });
+  // Ensure relative assets resolve against the real target site
+  if ($('base').length === 0) {
+    const safeBase = escapeHtmlAttr(`${new URL(baseUrl).origin}/`);
+    if ($('head').length > 0) {
+      $('head').prepend(`<base href="${safeBase}" target="_blank" />`);
+    } else {
+      $.root().prepend(`<head><base href="${safeBase}" target="_blank" /></head>`);
+    }
+  }
+  return $.html();
+}
+
+async function runFallbackProbes(
+  origin: string,
+  profile: ExtractedSiteProfile,
+  trace: string[],
+  fetchOpts: SafeFetchOptions
+): Promise<ExtractedSiteProfile> {
+  // Probe common public CMS JSON APIs and XML feeds on same origin
+  const probes: { path: string; kind: 'json' | 'xml'; label: string }[] = [
+    {
+      path: '/api.php/provide/vod/?ac=videolist&pg=1',
+      kind: 'json',
+      label: 'MacCMS 公开 JSON 接口 (/api.php/provide/vod/)',
+    },
+    {
+      path: '/wp-json/wp/v2/posts?per_page=10',
+      kind: 'json',
+      label: 'WordPress REST 接口 (/wp-json/wp/v2/posts)',
+    },
+    { path: '/rss.xml', kind: 'xml', label: 'RSS 订阅源 (/rss.xml)' },
+    { path: '/sitemap.xml', kind: 'xml', label: 'XML 站点地图 (/sitemap.xml)' },
+  ];
+
+  for (const probe of probes) {
+    try {
+      const target = `${origin}${probe.path}`;
+      const res = await safeFetchHtml(target, {
+        timeoutMs: 4500,
+        profile: 'desktop',
+        acceptJsonOrXml: true,
+        customCookie: fetchOpts.customCookie,
+        customReferer: fetchOpts.customReferer,
+        customUserAgent: fetchOpts.customUserAgent,
+      });
+
+      if (probe.kind === 'json') {
+        const trimmed = res.html.trim();
+        if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) continue;
+        const parsed = JSON.parse(trimmed);
+        const extracted = extractItemsFromGenericJson(parsed, origin);
+        if (extracted.sampleItems.length > 0) {
+          trace.push(`已通过降级探测成功恢复：${probe.label}（${extracted.sampleItems.length} 条）`);
+          return {
+            ...profile,
+            cmsType: extracted.cmsHint || profile.cmsType,
+            apiEndpoint: probe.path,
+            extractionStrategy: extracted.strategy,
+            categories:
+              extracted.categories.length > 0 ? extracted.categories : profile.categories,
+            sampleItems: extracted.sampleItems,
+            matchedCardCount: Math.max(profile.matchedCardCount, extracted.sampleItems.length),
+            streamHints: {
+              ...profile.streamHints,
+              hasM3u8: profile.streamHints.hasM3u8 || Boolean(extracted.hasM3u8),
+              hasMp4: profile.streamHints.hasMp4 || Boolean(extracted.hasMp4),
+              playerPattern: extracted.hasM3u8
+                ? 'JSON API 直连 HLS (.m3u8) 提取'
+                : profile.streamHints.playerPattern,
+            },
+            searchUrlTemplate: probe.path.includes('/api.php/provide/vod')
+              ? '/api.php/provide/vod/?ac=videolist&wd={query}'
+              : profile.searchUrlTemplate,
+            status: 1,
+            requiresWebView: !extracted.hasM3u8 && !extracted.hasMp4,
+            fallbackTrace: trace,
+          };
+        }
+      } else {
+        const xmlItems = extractItemsFromXmlFeed(res.html, origin);
+        if (xmlItems.length > 0) {
+          trace.push(`已通过降级探测成功恢复：${probe.label}（${xmlItems.length} 条详情链接）`);
+          return {
+            ...profile,
+            extractionStrategy: `${probe.label} 降级提取`,
+            sampleItems: xmlItems,
+            matchedCardCount: Math.max(profile.matchedCardCount, xmlItems.length),
+            requiresWebView: true,
+            fallbackTrace: trace,
+            status: 3,
+          };
+        }
+      }
+    } catch {
+      // Silently try next fallback probe
+    }
+  }
+
+  trace.push('常规接口与站点地图均未返回公开列表，已自动开启 WebViewResolver 嗅探模式作为播放兜底');
+  return {
+    ...profile,
+    requiresWebView: true,
+    fallbackTrace: trace,
+  };
 }
 
 function getExternalBaseUrl(req: express.Request): string {
@@ -659,8 +829,85 @@ async function createServer(): Promise<void> {
     }
   });
 
+  // Sandboxed in-app website preview proxy (strips X-Frame-Options / frame-ancestors
+  // so sites no longer display "refused to connect" inside the app preview iframe).
+  app.get('/api/preview', async (req, res) => {
+    const rawUrl = typeof req.query['url'] === 'string' ? req.query['url'].trim() : '';
+    if (!rawUrl) {
+      res.status(400).type('html').send('<p style="font-family:system-ui;padding:16px">缺少目标网址参数</p>');
+      return;
+    }
+
+    const normalized = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+    const sampleMatch = SAMPLE_SITE_FIXTURES.find(
+      (fixture) => fixture.url.replace(/\/+$/, '') === normalized.replace(/\/+$/, '')
+    );
+    if (sampleMatch) {
+      res.removeHeader('X-Frame-Options');
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; frame-ancestors 'self';"
+      );
+      res.type('html').send(rewritePreviewHtml(sampleMatch.html, sampleMatch.url));
+      return;
+    }
+
+    const check = validatePublicUrl(normalized);
+    if (!check.ok || !check.url) {
+      res
+        .status(400)
+        .type('html')
+        .send(
+          `<p style="font-family:system-ui;padding:16px;color:#b91c1c">${escapeHtmlAttr(
+            check.error || '目标网址不允许访问'
+          )}</p>`
+        );
+      return;
+    }
+
+    try {
+      const { finalUrl, html } = await safeFetchHtml(check.url.toString(), {
+        timeoutMs: 10000,
+        profile: 'desktop',
+      });
+      const isChallenge = isAntiBotChallengeHtml(html);
+      const rewritten = rewritePreviewHtml(html, finalUrl);
+      const banner = isChallenge
+        ? `<div style="position:sticky;top:0;z-index:99999;background:#fef3c7;color:#92400e;border-bottom:1px solid #fcd34d;padding:10px 14px;font-family:system-ui;font-size:13px;">检测到目标站返回了反爬虫人机验证页（Cloudflare / F5 TSPD）。代理无法替你过验证，请点外部“在浏览器打开该站”并通过后使用“一键取源码脚本”复制源码。</div>`
+        : '';
+      const output = banner ? rewritten.replace(/(<body[^>]*>)/i, `$1${banner}`) : rewritten;
+
+      res.removeHeader('X-Frame-Options');
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; frame-ancestors 'self';"
+      );
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.type('html').send(output);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '加载预览页面失败';
+      res
+        .status(500)
+        .type('html')
+        .send(
+          `<div style="font-family:system-ui;padding:20px;color:#0f172a;line-height:1.6;">
+            <h3 style="margin:0 0 8px;font-size:15px;">代理预览未能打开该页面</h3>
+            <p style="margin:0;color:#475569;font-size:13px;">${escapeHtmlAttr(message)}</p>
+            <p style="margin:10px 0 0;color:#64748b;font-size:12px;">可点击上方“在浏览器打开该站”，再配合“复制一键取源码脚本”把源码粘贴回来。</p>
+          </div>`
+        );
+    }
+  });
+
   app.post('/api/fetch-html', async (req, res) => {
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const customCookie =
+      typeof req.body?.customCookie === 'string' ? req.body.customCookie : undefined;
+    const customReferer =
+      typeof req.body?.customReferer === 'string' ? req.body.customReferer : undefined;
+    const customUserAgent =
+      typeof req.body?.customUserAgent === 'string' ? req.body.customUserAgent : undefined;
+
     if (!rawUrl) {
       res.status(400).json({ error: '请输入要读取源码的视频网站地址' });
       return;
@@ -686,11 +933,14 @@ async function createServer(): Promise<void> {
     }
 
     try {
-      const { finalUrl, html } = await safeFetchHtml(check.url.toString(), 10000);
-      const isAntiBotChallenge =
-        /cf-browser-verification|just a moment|cloudflare|\/TSPD\/|bobcmn|__cf_chl_|akamai|_abck|incapsula/i.test(
-          html
-        );
+      const { finalUrl, html } = await safeFetchHtml(check.url.toString(), {
+        timeoutMs: 10000,
+        profile: 'desktop',
+        customCookie,
+        customReferer,
+        customUserAgent,
+      });
+      const isAntiBotChallenge = isAntiBotChallengeHtml(html);
       res.json({ finalUrl, html, isAntiBotChallenge });
     } catch (err) {
       const message = err instanceof Error ? err.message : '抓取目标网页源码失败';
@@ -701,6 +951,12 @@ async function createServer(): Promise<void> {
   app.post('/api/extract', async (req, res) => {
     const rawUrls = req.body?.urls;
     const includeDetailProbe = Boolean(req.body?.includeDetailProbe);
+    const customCookie =
+      typeof req.body?.customCookie === 'string' ? req.body.customCookie : undefined;
+    const customReferer =
+      typeof req.body?.customReferer === 'string' ? req.body.customReferer : undefined;
+    const customUserAgent =
+      typeof req.body?.customUserAgent === 'string' ? req.body.customUserAgent : undefined;
 
     if (!Array.isArray(rawUrls) || rawUrls.length === 0) {
       res.status(400).json({ error: '请提供至少一个有效的视频网站地址' });
@@ -724,7 +980,6 @@ async function createServer(): Promise<void> {
     for (const target of targets) {
       const normalized = /^https?:\/\//i.test(target) ? target : `https://${target}`;
 
-      // Check built-in sample fixtures first so demo extraction runs deterministically through the exact same parser
       const sampleMatch = SAMPLE_SITE_FIXTURES.find(
         (fixture) => fixture.url.replace(/\/+$/, '') === normalized.replace(/\/+$/, '')
       );
@@ -733,7 +988,11 @@ async function createServer(): Promise<void> {
           sourceMode: 'sample',
           detailHtml: includeDetailProbe ? sampleMatch.detailHtml : undefined,
         });
-        sites.push(profile);
+        sites.push({
+          ...profile,
+          extractionStrategy: '内置示例 HTML 解析',
+          fallbackTrace: ['Stage 1 常规 HTML 解析成功'],
+        });
         continue;
       }
 
@@ -743,27 +1002,127 @@ async function createServer(): Promise<void> {
         continue;
       }
 
+      const trace: string[] = [];
       try {
-        const { finalUrl, html } = await safeFetchHtml(check.url.toString(), 10000);
-        let detailHtml: string | undefined;
+        // Stage 1: Mobile UA fetch
+        let fetched = await safeFetchHtml(check.url.toString(), {
+          timeoutMs: 10000,
+          profile: 'mobile',
+          customCookie,
+          customReferer,
+          customUserAgent,
+        });
+        trace.push('Stage 1 移动端请求已获取 HTML');
 
-        const initialProfile = analyzeHtmlDocument(html, finalUrl, { sourceMode: 'live' });
+        let initialProfile = analyzeHtmlDocument(fetched.html, fetched.finalUrl, {
+          sourceMode: 'live',
+        });
+
+        // Stage 2: Retry with Desktop Chrome UA + Referer if anti-bot / SPA / 0 cards
+        if (
+          initialProfile.matchedCardCount === 0 ||
+          isAntiBotChallengeHtml(fetched.html) ||
+          isSpaShellHtml(fetched.html)
+        ) {
+          try {
+            const desktopFetched = await safeFetchHtml(check.url.toString(), {
+              timeoutMs: 10000,
+              profile: 'desktop',
+              customCookie,
+              customReferer,
+              customUserAgent,
+            });
+            const desktopProfile = analyzeHtmlDocument(desktopFetched.html, desktopFetched.finalUrl, {
+              sourceMode: 'live',
+            });
+            if (desktopProfile.matchedCardCount > initialProfile.matchedCardCount) {
+              fetched = desktopFetched;
+              initialProfile = desktopProfile;
+              trace.push('Stage 2 切换桌面端浏览器请求头后命中更多视频卡片');
+            } else {
+              trace.push('Stage 2 桌面端请求头重试未获得更多卡片，继续执行结构化降级');
+            }
+          } catch {
+            trace.push('Stage 2 桌面端重试失败，继续执行结构化降级');
+          }
+        }
+
+        // Stage 3: Detail page probe if cards exist
+        let detailHtml: string | undefined;
         if (includeDetailProbe && initialProfile.sampleItems.length > 0) {
           const firstItemUrl = initialProfile.sampleItems[0].url;
           try {
             const parsedItem = new URL(firstItemUrl);
-            if (parsedItem.origin === new URL(finalUrl).origin) {
-              const detailRes = await safeFetchHtml(firstItemUrl, 6000);
+            if (parsedItem.origin === new URL(fetched.finalUrl).origin) {
+              const detailRes = await safeFetchHtml(firstItemUrl, {
+                timeoutMs: 6000,
+                profile: 'desktop',
+                customCookie,
+                customReferer: fetched.finalUrl,
+                customUserAgent,
+              });
               detailHtml = detailRes.html;
             }
           } catch {
-            // Detail probe is best-effort; ignore failures
+            // Detail probe is best-effort
           }
         }
 
-        const finalProfile = detailHtml
-          ? analyzeHtmlDocument(html, finalUrl, { sourceMode: 'live', detailHtml })
+        let finalProfile: ExtractedSiteProfile = detailHtml
+          ? analyzeHtmlDocument(fetched.html, fetched.finalUrl, { sourceMode: 'live', detailHtml })
           : initialProfile;
+
+        // Stage 3b: Embedded JSON-LD / __NEXT_DATA__ / inline API path extraction
+        if (finalProfile.matchedCardCount === 0 || !finalProfile.streamHints.hasM3u8) {
+          const embedded = extractEmbeddedStructuredData(
+            detailHtml ? `${fetched.html}\n${detailHtml}` : fetched.html,
+            fetched.finalUrl
+          );
+          if (embedded) {
+            trace.push(`Stage 3 ${embedded.strategy}`);
+            finalProfile = {
+              ...finalProfile,
+              cmsType: embedded.cmsHint || finalProfile.cmsType,
+              apiEndpoint: embedded.apiEndpoint || finalProfile.apiEndpoint,
+              extractionStrategy: embedded.strategy,
+              sampleItems:
+                finalProfile.sampleItems.length > 0
+                  ? finalProfile.sampleItems
+                  : embedded.sampleItems,
+              matchedCardCount: Math.max(
+                finalProfile.matchedCardCount,
+                embedded.sampleItems.length
+              ),
+              streamHints: {
+                ...finalProfile.streamHints,
+                hasM3u8: finalProfile.streamHints.hasM3u8 || Boolean(embedded.hasM3u8),
+                hasMp4: finalProfile.streamHints.hasMp4 || Boolean(embedded.hasMp4),
+              },
+            };
+          }
+        }
+
+        // Stage 4: Probe public CMS JSON APIs / RSS / XML Sitemap if still empty or challenged
+        if (
+          finalProfile.matchedCardCount === 0 ||
+          isAntiBotChallengeHtml(fetched.html) ||
+          isSpaShellHtml(fetched.html)
+        ) {
+          finalProfile = await runFallbackProbes(
+            new URL(fetched.finalUrl).origin,
+            finalProfile,
+            trace,
+            { customCookie, customReferer, customUserAgent }
+          );
+        } else {
+          finalProfile = {
+            ...finalProfile,
+            extractionStrategy: finalProfile.extractionStrategy || 'HTML DOM 自动解析',
+            requiresWebView:
+              !finalProfile.streamHints.hasM3u8 && !finalProfile.streamHints.hasMp4,
+            fallbackTrace: trace,
+          };
+        }
 
         sites.push(finalProfile);
       } catch (err) {
