@@ -1,0 +1,187 @@
+export type TvType =
+  | 'Movie'
+  | 'TvSeries'
+  | 'Anime'
+  | 'AsianDrama'
+  | 'Documentary'
+  | 'Live'
+  | 'Cartoon'
+  | 'Others';
+
+export const ALL_TV_TYPES: { value: TvType; label: string }[] = [
+  { value: 'Movie', label: '电影 (Movie)' },
+  { value: 'TvSeries', label: '剧集 (TvSeries)' },
+  { value: 'Anime', label: '动漫 (Anime)' },
+  { value: 'AsianDrama', label: '亚洲剧 (AsianDrama)' },
+  { value: 'Documentary', label: '纪录片 (Documentary)' },
+  { value: 'Cartoon', label: '动画 (Cartoon)' },
+  { value: 'Live', label: '直播 (Live)' },
+  { value: 'Others', label: '其他 (Others)' },
+];
+
+export interface ExtractedSelectors {
+  listItem: string;
+  title: string;
+  link: string;
+  poster: string;
+  posterAttr: string;
+  badge: string;
+  episodeItem: string;
+  playerIframe: string;
+}
+
+export interface CategoryEntry {
+  name: string;
+  path: string;
+  tvType: TvType;
+}
+
+export interface SampleVideoItem {
+  title: string;
+  url: string;
+  posterUrl: string;
+  badge: string;
+}
+
+export interface StreamHints {
+  hasM3u8: boolean;
+  hasMp4: boolean;
+  iframeHosts: string[];
+  playerPattern: string;
+}
+
+export interface ExtractedSiteProfile {
+  id: string;
+  enabled: boolean;
+  sourceMode: 'live' | 'html' | 'sample';
+  name: string;
+  internalName: string;
+  mainUrl: string;
+  description: string;
+  language: string;
+  iconUrl: string;
+  tvTypes: TvType[];
+  cmsType: string;
+  searchUrlTemplate: string;
+  selectors: ExtractedSelectors;
+  categories: CategoryEntry[];
+  streamHints: StreamHints;
+  sampleItems: SampleVideoItem[];
+  matchedCardCount: number;
+  version: number;
+  status: 0 | 1 | 2 | 3;
+  warnings: string[];
+  extractedAt: string;
+}
+
+export interface RepoConfig {
+  name: string;
+  description: string;
+  author: string;
+  repositoryUrl: string;
+  baseRawUrl: string;
+  manifestVersion: 1;
+  apiVersion: 1;
+}
+
+export interface CloudStreamRepoJson {
+  name: string;
+  description: string;
+  manifestVersion: number;
+  pluginLists: string[];
+}
+
+export interface CloudStreamPluginEntry {
+  iconUrl: string;
+  apiVersion: number;
+  repositoryUrl: string;
+  fileSize: number;
+  status: number;
+  language: string;
+  authors: string[];
+  tvTypes: TvType[];
+  version: number;
+  internalName: string;
+  description: string;
+  url: string;
+  name: string;
+}
+
+export interface CloudStreamSourceRule {
+  name: string;
+  internalName: string;
+  mainUrl: string;
+  language: string;
+  cmsType: string;
+  tvTypes: TvType[];
+  searchUrlTemplate: string;
+  categories: CategoryEntry[];
+  selectors: ExtractedSelectors;
+  streamHints: StreamHints;
+}
+
+export interface CloudStreamSourcesJson {
+  schemaVersion: 1;
+  generatedAt: string;
+  repository: {
+    name: string;
+    description: string;
+    author: string;
+  };
+  sources: CloudStreamSourceRule[];
+}
+
+export interface ValidationIssue {
+  severity: 'error' | 'warning';
+  field: string;
+  message: string;
+}
+
+export interface HostedRepoResult {
+  id: string;
+  repoJsonUrl: string;
+  pluginsJsonUrl: string;
+  sourcesJsonUrl: string;
+  deepLink: string;
+  createdAt: string;
+}
+
+export interface ExtractionErrorItem {
+  url: string;
+  error: string;
+}
+
+export interface BatchExtractResponse {
+  sites: ExtractedSiteProfile[];
+  errors: ExtractionErrorItem[];
+}
+
+export interface GitHubUserInfo {
+  login: string;
+  name: string | null;
+  avatarUrl: string;
+  htmlUrl: string;
+}
+
+export interface GitHubAuthStatus {
+  configured: boolean;
+  connected: boolean;
+  user?: GitHubUserInfo;
+  callbackUrl: string;
+}
+
+export interface GitHubSyncResult {
+  owner: string;
+  repoName: string;
+  branch: string;
+  createdNewRepo: boolean;
+  repoUrl: string;
+  actionsUrl?: string;
+  repoJsonUrl: string;
+  pluginsJsonUrl: string;
+  sourcesJsonUrl: string;
+  deepLink: string;
+  syncedFiles: string[];
+  syncedAt: string;
+}
+

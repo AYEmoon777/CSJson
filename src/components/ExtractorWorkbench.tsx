@@ -1,0 +1,1000 @@
+import { useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  ClipboardPaste,
+  Code2,
+  Copy,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  Film,
+  Globe,
+  Loader2,
+  Plus,
+  Search,
+  Trash2,
+} from 'lucide-react';
+import {
+  ALL_TV_TYPES,
+  type ExtractedSiteProfile,
+  type ExtractionErrorItem,
+  type TvType,
+} from '../types/cloudstream';
+import { apiUrl } from '../lib/api';
+import { parseUrlBatch } from '../lib/extractor';
+import { SAMPLE_SITE_FIXTURES } from '../lib/sampleFixtures';
+import { extractHtmlLocally, extractUrlsSmart } from '../lib/clientExtract';
+
+const COPY_SOURCE_BOOKMARKLET = `javascript:(function(){var h=document.documentElement.outerHTML;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(h).then(function(){alert('已复制当前网页完整源码，请切回云流源工坊粘贴');}).catch(function(){prompt('请全选复制网页源码：',h);});}else{prompt('请全选复制网页源码：',h);}})();`;
+
+interface ExtractorWorkbenchProps {
+  sites: ExtractedSiteProfile[];
+  selectedSiteId: string | null;
+  onSelectSite: (id: string) => void;
+  onAddSites: (newSites: ExtractedSiteProfile[]) => void;
+  onUpdateSite: (id: string, updater: (site: ExtractedSiteProfile) => ExtractedSiteProfile) => void;
+  onDeleteSite: (id: string) => void;
+  onGoToRepo: () => void;
+}
+
+type InputMode = 'url' | 'html';
+
+export function ExtractorWorkbench({
+  sites,
+  selectedSiteId,
+  onSelectSite,
+  onAddSites,
+  onUpdateSite,
+  onDeleteSite,
+  onGoToRepo,
+}: ExtractorWorkbenchProps) {
+  const [inputMode, setInputMode] = useState<InputMode>('url');
+  const [urlBatchText, setUrlBatchText] = useState('');
+  const [includeDetailProbe, setIncludeDetailProbe] = useState(true);
+
+  const [htmlSiteUrl, setHtmlSiteUrl] = useState('');
+  const [htmlSource, setHtmlSource] = useState('');
+  const [showSitePreview, setShowSitePreview] = useState(false);
+  const [isFetchingHtml, setIsFetchingHtml] = useState(false);
+  const [htmlHint, setHtmlHint] = useState<string | null>(null);
+  const [copiedBookmarklet, setCopiedBookmarklet] = useState(false);
+
+  const [isExtracting, setIsExtracting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [extractErrors, setExtractErrors] = useState<ExtractionErrorItem[]>([]);
+  const [searchFilter, setSearchFilter] = useState('');
+
+  const selectedSite = sites.find((s) => s.id === selectedSiteId) || sites[0] || null;
+
+  const filteredSites = sites.filter((site) => {
+    const q = searchFilter.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      site.name.toLowerCase().includes(q) ||
+      site.mainUrl.toLowerCase().includes(q) ||
+      site.cmsType.toLowerCase().includes(q)
+    );
+  });
+
+  function handleLoadSampleUrls() {
+    setInputMode('url');
+    setFormError(null);
+    setExtractErrors([]);
+    setUrlBatchText(SAMPLE_SITE_FIXTURES.map((f) => f.url).join('\n'));
+  }
+
+  function handleLoadSampleHtml() {
+    setInputMode('html');
+    setFormError(null);
+    setExtractErrors([]);
+    setHtmlSiteUrl(SAMPLE_SITE_FIXTURES[0].url);
+    setHtmlSource(SAMPLE_SITE_FIXTURES[0].html);
+  }
+
+  async function handleExtractUrls(e: React.FormEvent) {
+    e.preventDefault();
+    setFormError(null);
+    setExtractErrors([]);
+
+    if (!urlBatchText.trim()) {
+      setFormError('请先输入至少一个视频网站地址，或点击“载入示例网站”体验自动提取。');
+      return;
+    }
+
+    const { validUrls, invalidLines } = parseUrlBatch(urlBatchText);
+    if (validUrls.length === 0) {
+      setFormError(`未识别到有效域名：${invalidLines.slice(0, 3).join('、')}`);
+      return;
+    }
+
+    setIsExtracting(true);
+    try {
+      const data = await extractUrlsSmart(validUrls, includeDetailProbe);
+
+      const combinedErrors: ExtractionErrorItem[] = [
+        ...invalidLines.map((line) => ({ url: line, error: '网址格式不正确，已跳过' })),
+        ...(data.errors || []),
+      ];
+      setExtractErrors(combinedErrors);
+
+      if (data.sites && data.sites.length > 0) {
+        onAddSites(data.sites);
+      } else if (combinedErrors.length === 0) {
+        setFormError('未提取到任何站点数据，请检查目标网址是否可访问。');
+      }
+    } catch (err) {
+      setFormError(
+        err instanceof Error ? err.message : '自动提取失败，可改用“源码粘贴提取”直接解析网页 HTML。'
+      );
+    } finally {
+      setIsExtracting(false);
+    }
+  }
+
+  function handleExtractHtml(e: React.FormEvent) {
+    e.preventDefault();
+    setFormError(null);
+    setExtractErrors([]);
+
+    if (!htmlSiteUrl.trim()) {
+      setFormError('请输入该 HTML 源码对应的网站首页地址（例如 https://example.com）。');
+      return;
+    }
+    if (!htmlSource.trim()) {
+      setFormError('请粘贴网页完整 HTML 源码后再点击解析。');
+      return;
+    }
+
+    setIsExtracting(true);
+    try {
+      const site = extractHtmlLocally(htmlSiteUrl.trim(), htmlSource);
+      onAddSites([site]);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'HTML 源码解析失败，请确认内容完整。');
+    } finally {
+      setIsExtracting(false);
+    }
+  }
+
+  function getNormalizedPreviewUrl(raw: string): string | null {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.toString();
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function handleFetchRawHtmlToEditor() {
+    setFormError(null);
+    setHtmlHint(null);
+    const target = getNormalizedPreviewUrl(htmlSiteUrl);
+    if (!target) {
+      setFormError('请先输入有效的视频网站地址（例如 https://example.com）。');
+      return;
+    }
+
+    setIsFetchingHtml(true);
+    try {
+      const resp = await fetch(apiUrl('/api/fetch-html'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: target }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        finalUrl?: string;
+        html?: string;
+        isAntiBotChallenge?: boolean;
+        error?: string;
+      };
+      if (!resp.ok || !data.html) {
+        setFormError(data.error || '未能获取网页源码，可点“复制取源码脚本”在浏览器里一键复制。');
+        return;
+      }
+      setHtmlSiteUrl(data.finalUrl || target);
+      setHtmlSource(data.html);
+      if (data.isAntiBotChallenge) {
+        setHtmlHint(
+          '已拉取到源码，但检测到网站返回了反爬人机验证页（Cloudflare / F5 TSPD）。建议点击“在浏览器打开”完成验证后，使用“一键取源码脚本”复制完整页面再粘贴。'
+        );
+      } else {
+        setHtmlHint(`已成功拉取网页源码（共 ${data.html.length.toLocaleString()} 字符），点击“解析 HTML 源码”即可提取。`);
+      }
+    } catch {
+      setFormError('无法连接抓取服务，请改用“在浏览器打开”并复制网页源码后粘贴。');
+    } finally {
+      setIsFetchingHtml(false);
+    }
+  }
+
+  async function handlePasteFromClipboard() {
+    setFormError(null);
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text.trim()) {
+        setFormError('剪贴板为空，请先复制网页 HTML 源码。');
+        return;
+      }
+      setHtmlSource(text);
+      setHtmlHint(`已从剪贴板粘贴 ${text.length.toLocaleString()} 字符，可直接点击“解析 HTML 源码”。`);
+    } catch {
+      setFormError('当前浏览器不允许网页自动读取剪贴板，请点击输入框后按 Ctrl+V / 长按粘贴。');
+    }
+  }
+
+  async function handleCopyBookmarklet() {
+    try {
+      await navigator.clipboard.writeText(COPY_SOURCE_BOOKMARKLET);
+      setCopiedBookmarklet(true);
+      setHtmlHint(
+        '已复制「一键取源码」书签脚本！用法：在浏览器打开目标视频站后，将脚本保存为书签点一下（或在 F12 控制台回车运行），即可自动复制完整渲染后的 HTML。'
+      );
+      setTimeout(() => setCopiedBookmarklet(false), 2000);
+    } catch {
+      setFormError('复制脚本失败，请手动允许剪贴板权限。');
+    }
+  }
+
+  function toggleTvType(site: ExtractedSiteProfile, tvType: TvType) {
+    const exists = site.tvTypes.includes(tvType);
+    const next = exists
+      ? site.tvTypes.filter((t) => t !== tvType)
+      : [...site.tvTypes, tvType];
+    onUpdateSite(site.id, (prev) => ({
+      ...prev,
+      tvTypes: next.length > 0 ? next : [tvType],
+    }));
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Intro Heading Row */}
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+        <div className="max-w-2xl">
+          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 [text-wrap:balance]">
+            视频网站自动提取与规则解析
+          </h1>
+          <p className="mt-1.5 text-sm sm:text-base text-slate-600 leading-relaxed">
+            输入一个或多个视频站点网址，自动识别 CMS 结构、片单选择器、搜索接口与视频流特征，并实时同步至 CloudStream 仓库 JSON。
+          </p>
+        </div>
+        {sites.length > 0 && (
+          <button
+            type="button"
+            onClick={onGoToRepo}
+            className="self-start md:self-auto px-4 py-2 text-sm font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          >
+            查看已生成的 JSON ({sites.filter((s) => s.enabled).length})
+          </button>
+        )}
+      </div>
+
+      {/* Extraction Input Panel */}
+      <section
+        aria-label="站点输入与提取"
+        className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-100">
+          <div
+            role="tablist"
+            aria-label="提取方式"
+            className="inline-flex items-center p-1 bg-slate-100 rounded-lg"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inputMode === 'url'}
+              onClick={() => {
+                setInputMode('url');
+                setFormError(null);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                inputMode === 'url'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Globe className="w-4 h-4" aria-hidden="true" />
+              <span>网址批量提取</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inputMode === 'html'}
+              onClick={() => {
+                setInputMode('html');
+                setFormError(null);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                inputMode === 'html'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Code2 className="w-4 h-4" aria-hidden="true" />
+              <span>源码粘贴提取</span>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {inputMode === 'url' ? (
+              <button
+                type="button"
+                onClick={handleLoadSampleUrls}
+                className="px-3 py-1.5 text-sm font-medium text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                载入示例网站
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleLoadSampleHtml}
+                className="px-3 py-1.5 text-sm font-medium text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                载入示例源码
+              </button>
+            )}
+          </div>
+        </div>
+
+        {inputMode === 'url' ? (
+          <form onSubmit={handleExtractUrls} className="mt-4 space-y-4">
+            <div>
+              <label
+                htmlFor="url-batch-input"
+                className="block text-sm font-medium text-slate-800 mb-1.5"
+              >
+                视频网站地址（支持一次输入多个，每行一个）
+              </label>
+              <textarea
+                id="url-batch-input"
+                rows={4}
+                value={urlBatchText}
+                onChange={(e) => setUrlBatchText(e.target.value)}
+                placeholder={`https://cinehub-demo.example.org\nhttps://anipulse-demo.example.org\nhttps://nordicfilm-demo.example.org`}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-mono text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+              />
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <label className="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeDetailProbe}
+                  onChange={(e) => setIncludeDetailProbe(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                />
+                <span>同时探测详情页结构（自动识别选集列表与播放器规则）</span>
+              </label>
+
+              <div className="flex items-center gap-2.5 w-full sm:w-auto">
+                {urlBatchText.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUrlBatchText('');
+                      setFormError(null);
+                      setExtractErrors([]);
+                    }}
+                    className="px-3.5 py-2 text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    清空
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={isExtracting}
+                  className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-blue-400 transition-colors whitespace-nowrap shrink-0 min-h-[44px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
+                >
+                  {isExtracting ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                      <span>正在自动解析...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Plus className="w-4 h-4" aria-hidden="true" />
+                      <span>开始自动提取</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </form>
+        ) : (
+          <form onSubmit={handleExtractHtml} className="mt-4 space-y-4">
+            <div className="space-y-3">
+              <div>
+                <label
+                  htmlFor="html-site-url"
+                  className="block text-sm font-medium text-slate-800 mb-1.5"
+                >
+                  对应网站首页地址
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    id="html-site-url"
+                    type="text"
+                    value={htmlSiteUrl}
+                    onChange={(e) => setHtmlSiteUrl(e.target.value)}
+                    placeholder="https://example-video.com"
+                    className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-mono text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleFetchRawHtmlToEditor}
+                    disabled={isFetchingHtml}
+                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    {isFetchingHtml ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                        <span>拉取中...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Globe className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>拉取源码到下方</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!getNormalizedPreviewUrl(htmlSiteUrl)) {
+                        setFormError('请先输入有效的网站地址后再打开内置预览窗口。');
+                        return;
+                      }
+                      setFormError(null);
+                      setShowSitePreview((prev) => !prev);
+                    }}
+                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                  >
+                    {showSitePreview ? (
+                      <>
+                        <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>隐藏内置窗口</span>
+                      </>
+                    ) : (
+                      <>
+                        <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>内置窗口打开</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={handleCopyBookmarklet}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 font-medium rounded-md bg-slate-100 text-slate-800 hover:bg-slate-200 transition-colors whitespace-nowrap shrink-0"
+                >
+                  {copiedBookmarklet ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                      <span>已复制取源码脚本</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>复制一键取源码脚本</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={handlePasteFromClipboard}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 font-medium rounded-md bg-slate-100 text-slate-800 hover:bg-slate-200 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <ClipboardPaste className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>从剪贴板粘贴</span>
+                </button>
+                {getNormalizedPreviewUrl(htmlSiteUrl) && (
+                  <a
+                    href={getNormalizedPreviewUrl(htmlSiteUrl)!}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-3 py-1.5 font-medium rounded-md border border-slate-200 text-blue-600 hover:bg-blue-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <span>在浏览器打开该站</span>
+                    <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                  </a>
+                )}
+              </div>
+
+              {showSitePreview && getNormalizedPreviewUrl(htmlSiteUrl) && (
+                <div className="rounded-lg border border-slate-200 overflow-hidden bg-white">
+                  <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                    <span>
+                      受浏览器同源安全策略限制，无法直接从内嵌窗口自动读取跨域网页源码；若页面空白或被拒绝嵌入，请点击右侧“在浏览器打开该站”后配合“一键取源码脚本”复制。
+                    </span>
+                    <a
+                      href={getNormalizedPreviewUrl(htmlSiteUrl)!}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-blue-600 hover:underline whitespace-nowrap shrink-0"
+                    >
+                      新标签打开
+                    </a>
+                  </div>
+                  <iframe
+                    src={getNormalizedPreviewUrl(htmlSiteUrl)!}
+                    title="视频网站内置预览"
+                    sandbox="allow-scripts allow-forms allow-popups allow-same-origin"
+                    referrerPolicy="no-referrer"
+                    className="w-full h-[360px] border-0 bg-white"
+                  />
+                </div>
+              )}
+
+              {htmlHint && (
+                <div className="rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs text-blue-900 leading-relaxed">
+                  {htmlHint}
+                </div>
+              )}
+            </div>
+
+            <div>
+              <label
+                htmlFor="html-source-input"
+                className="block text-sm font-medium text-slate-800 mb-1.5"
+              >
+                网页 HTML 源码
+              </label>
+              <textarea
+                id="html-source-input"
+                rows={5}
+                value={htmlSource}
+                onChange={(e) => setHtmlSource(e.target.value)}
+                placeholder="点击上方“拉取源码到下方”，或粘贴 <!doctype html>... 网页源代码"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-mono text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+              />
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={isExtracting}
+                className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-blue-400 transition-colors whitespace-nowrap shrink-0 min-h-[42px]"
+              >
+                {isExtracting ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                    <span>正在解析源码...</span>
+                  </>
+                ) : (
+                  <span>解析 HTML 源码</span>
+                )}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {formError && (
+          <div
+            role="alert"
+            className="mt-4 flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-800"
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" aria-hidden="true" />
+            <span>{formError}</span>
+          </div>
+        )}
+
+        {extractErrors.length > 0 && (
+          <div
+            role="alert"
+            className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3.5 space-y-1.5"
+          >
+            <div className="flex items-center gap-2 text-sm font-medium text-amber-900">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true" />
+              <span>部分网址未能直接抓取（可改用“源码粘贴提取”）</span>
+            </div>
+            <ul className="text-xs text-amber-800 space-y-1 pl-6 list-disc">
+              {extractErrors.map((err, idx) => (
+                <li key={`${err.url}-${idx}`}>
+                  <span className="font-mono">{err.url}</span>：{err.error}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </section>
+
+      {/* Main Split Workspace: Queue + Rule Inspector */}
+      {isExtracting && sites.length === 0 ? (
+        <section
+          aria-label="加载中"
+          className="bg-white border border-slate-200 rounded-xl p-6 space-y-4"
+        >
+          <div className="h-5 w-48 bg-slate-200 rounded animate-pulse" />
+          <div className="space-y-3">
+            <div className="h-12 bg-slate-100 rounded-lg animate-pulse" />
+            <div className="h-12 bg-slate-100 rounded-lg animate-pulse" />
+            <div className="h-12 bg-slate-100 rounded-lg animate-pulse" />
+          </div>
+        </section>
+      ) : sites.length === 0 ? (
+        <section
+          aria-label="空站点列表"
+          className="bg-white border border-slate-200 rounded-xl px-6 py-12 text-center"
+        >
+          <div className="mx-auto w-11 h-11 rounded-xl bg-slate-100 flex items-center justify-center text-slate-500">
+            <Film className="w-5 h-5" aria-hidden="true" />
+          </div>
+          <h2 className="mt-4 text-base font-semibold text-slate-900">尚未提取任何视频站点</h2>
+          <p className="mt-1.5 text-sm text-slate-600 max-w-md mx-auto">
+            在上方输入视频网站地址并点击“开始自动提取”，或先载入内置的 3 个典型影视/动漫站点示例查看完整提取与 JSON 生成流程。
+          </p>
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={handleLoadSampleUrls}
+              className="px-4 py-2 text-sm font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              载入 3 个示例视频网站
+            </button>
+          </div>
+        </section>
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Left Queue Column */}
+          <section
+            aria-label="已提取站点列表"
+            className="lg:col-span-5 bg-white border border-slate-200 rounded-xl overflow-hidden"
+          >
+            <div className="px-4 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div className="text-sm font-semibold text-slate-900 tabular-nums">
+                已提取站点 ({sites.filter((s) => s.enabled).length}/{sites.length} 已启用)
+              </div>
+              <div className="relative w-40 sm:w-44">
+                <Search
+                  className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  value={searchFilter}
+                  onChange={(e) => setSearchFilter(e.target.value)}
+                  aria-label="筛选已提取站点"
+                  placeholder="筛选站点..."
+                  className="w-full pl-8 pr-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <ul className="divide-y divide-slate-100" data-testid="extracted-site-list">
+              {filteredSites.map((site) => {
+                const isSelected = selectedSite?.id === site.id;
+                return (
+                  <li
+                    key={site.id}
+                    className={`px-4 py-3 flex items-center gap-3 transition-colors ${
+                      isSelected ? 'bg-blue-50/60' : 'hover:bg-slate-50'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={site.enabled}
+                      aria-label={`启用 ${site.name}`}
+                      onChange={() =>
+                        onUpdateSite(site.id, (prev) => ({ ...prev, enabled: !prev.enabled }))
+                      }
+                      className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600 shrink-0"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => onSelectSite(site.id)}
+                      className="flex-1 min-w-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-slate-900 truncate">
+                          {site.name}
+                        </span>
+                        <span className="text-xs font-mono text-slate-500 tabular-nums shrink-0">
+                          {site.matchedCardCount} 项
+                        </span>
+                      </div>
+                      <div className="mt-0.5 text-xs text-slate-500 truncate">
+                        <span>{site.cmsType}</span>
+                        <span aria-hidden="true"> · </span>
+                        <span className="font-mono">{site.language}</span>
+                        <span aria-hidden="true"> · </span>
+                        <span>
+                          {site.sourceMode === 'sample'
+                            ? '示例解析'
+                            : site.sourceMode === 'html'
+                              ? '源码解析'
+                              : '在线抓取'}
+                        </span>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDeleteSite(site.id)}
+                      aria-label={`删除 ${site.name}`}
+                      className="p-2 text-slate-400 hover:text-red-600 rounded-md transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                    >
+                      <Trash2 className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+
+          {/* Right Detail Rule Inspector */}
+          {selectedSite && (
+            <section
+              aria-label="站点规则编辑器"
+              className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-6"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-slate-100">
+                <div className="min-w-0">
+                  <h2 className="text-lg font-bold text-slate-900 truncate">{selectedSite.name}</h2>
+                  <p className="mt-0.5 text-xs font-mono text-slate-500 truncate">
+                    {selectedSite.mainUrl}
+                  </p>
+                </div>
+                <div className="text-xs text-slate-600 tabular-nums">
+                  <span>{selectedSite.cmsType}</span>
+                  <span aria-hidden="true"> · </span>
+                  <span>{selectedSite.streamHints.playerPattern}</span>
+                </div>
+              </div>
+
+              {selectedSite.warnings.length > 0 && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 space-y-1">
+                  {selectedSite.warnings.map((w, i) => (
+                    <div key={i} className="flex items-start gap-2 text-xs text-amber-900">
+                      <AlertTriangle
+                        className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5"
+                        aria-hidden="true"
+                      />
+                      <span>{w}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Basic Plugin Metadata */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label
+                    htmlFor="site-name-input"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    扩展显示名称 (name)
+                  </label>
+                  <input
+                    id="site-name-input"
+                    type="text"
+                    value={selectedSite.name}
+                    onChange={(e) =>
+                      onUpdateSite(selectedSite.id, (prev) => ({ ...prev, name: e.target.value }))
+                    }
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="site-internal-input"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    插件内部标识 (internalName)
+                  </label>
+                  <input
+                    id="site-internal-input"
+                    type="text"
+                    value={selectedSite.internalName}
+                    onChange={(e) =>
+                      onUpdateSite(selectedSite.id, (prev) => ({
+                        ...prev,
+                        internalName: e.target.value,
+                      }))
+                    }
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="site-lang-input"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    语言代码 (language)
+                  </label>
+                  <select
+                    id="site-lang-input"
+                    value={selectedSite.language}
+                    onChange={(e) =>
+                      onUpdateSite(selectedSite.id, (prev) => ({
+                        ...prev,
+                        language: e.target.value,
+                      }))
+                    }
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                  >
+                    <option value="zh">zh (中文)</option>
+                    <option value="en">en (English)</option>
+                    <option value="ja">ja (日本語)</option>
+                    <option value="ko">ko (한국어)</option>
+                    <option value="multi">multi (多语言)</option>
+                  </select>
+                </div>
+                <div>
+                  <label
+                    htmlFor="site-status-input"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    扩展状态 (CloudStream status)
+                  </label>
+                  <select
+                    id="site-status-input"
+                    value={selectedSite.status}
+                    onChange={(e) =>
+                      onUpdateSite(selectedSite.id, (prev) => ({
+                        ...prev,
+                        status: Number(e.target.value) as 0 | 1 | 2 | 3,
+                      }))
+                    }
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                  >
+                    <option value={1}>1 - 正常可用 (Ok)</option>
+                    <option value={3}>3 - 测试版 (Beta)</option>
+                    <option value={2}>2 - 较慢 (Slow)</option>
+                    <option value={0}>0 - 维护中 (Down)</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* TvTypes Interactive Selector */}
+              <div>
+                <span className="block text-xs font-medium text-slate-700 mb-2">
+                  内容分类 (tvTypes)
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  {ALL_TV_TYPES.map((typeItem) => {
+                    const active = selectedSite.tvTypes.includes(typeItem.value);
+                    return (
+                      <button
+                        key={typeItem.value}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => toggleTvType(selectedSite, typeItem.value)}
+                        className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                          active
+                            ? 'bg-blue-600 text-white border-blue-600'
+                            : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
+                        }`}
+                      >
+                        {typeItem.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* CSS Selector Rules */}
+              <div className="pt-4 border-t border-slate-100 space-y-3">
+                <h3 className="text-sm font-semibold text-slate-900">自动识别的页面提取规则</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {(
+                    [
+                      ['listItem', '片单卡片容器 (listItem)'],
+                      ['title', '标题选择器 (title)'],
+                      ['link', '详情页链接 (link)'],
+                      ['poster', '封面图节点 (poster)'],
+                      ['posterAttr', '封面图属性 (posterAttr)'],
+                      ['episodeItem', '选集列表节点 (episodeItem)'],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <div key={key}>
+                      <label
+                        htmlFor={`sel-${key}`}
+                        className="block text-xs text-slate-600 mb-1"
+                      >
+                        {label}
+                      </label>
+                      <input
+                        id={`sel-${key}`}
+                        type="text"
+                        value={selectedSite.selectors[key]}
+                        onChange={(e) =>
+                          onUpdateSite(selectedSite.id, (prev) => ({
+                            ...prev,
+                            selectors: { ...prev.selectors, [key]: e.target.value },
+                          }))
+                        }
+                        className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="site-search-template"
+                    className="block text-xs text-slate-600 mb-1"
+                  >
+                    搜索接口路径模板 (使用 {'{query}'} 作为关键词占位符)
+                  </label>
+                  <input
+                    id="site-search-template"
+                    type="text"
+                    value={selectedSite.searchUrlTemplate}
+                    onChange={(e) =>
+                      onUpdateSite(selectedSite.id, (prev) => ({
+                        ...prev,
+                        searchUrlTemplate: e.target.value,
+                      }))
+                    }
+                    className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              {/* Sample Extracted Items Verification Table */}
+              <div className="pt-4 border-t border-slate-100 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    实时抓取样本校验 ({selectedSite.sampleItems.length} 条)
+                  </h3>
+                  <span className="text-xs text-slate-500">
+                    分类栏目：{selectedSite.categories.map((c) => c.name).join(' / ')}
+                  </span>
+                </div>
+
+                {selectedSite.sampleItems.length === 0 ? (
+                  <p className="text-xs text-slate-500 py-3">
+                    暂无样本条目，建议检查站点是否需要手动调整 listItem 选择器。
+                  </p>
+                ) : (
+                  <div className="border border-slate-200 rounded-lg overflow-hidden">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600">
+                          <th className="py-2 px-3 font-medium">片名</th>
+                          <th className="py-2 px-3 font-medium">标注</th>
+                          <th className="py-2 px-3 font-medium text-right">详情路径</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 text-xs">
+                        {selectedSite.sampleItems.map((item, idx) => (
+                          <tr key={`${item.url}-${idx}`} className="hover:bg-slate-50/70">
+                            <td className="py-2 px-3 font-medium text-slate-900">{item.title}</td>
+                            <td className="py-2 px-3 text-slate-500">{item.badge || '—'}</td>
+                            <td className="py-2 px-3 text-right font-mono text-slate-500">
+                              <a
+                                href={item.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 hover:text-blue-600 max-w-[200px] truncate align-bottom"
+                              >
+                                <span className="truncate">
+                                  {item.url.replace(selectedSite.mainUrl, '') || '/'}
+                                </span>
+                                <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
+                              </a>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

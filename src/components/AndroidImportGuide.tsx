@@ -1,0 +1,943 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import QRCode from 'qrcode';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  CloudUpload,
+  Copy,
+  ExternalLink,
+  GitBranch,
+  Link2,
+  Loader2,
+  LogOut,
+  Package,
+  RefreshCw,
+  Smartphone,
+} from 'lucide-react';
+import type {
+  CloudStreamPluginEntry,
+  CloudStreamRepoJson,
+  CloudStreamSourcesJson,
+  ExtractedSiteProfile,
+  GitHubAuthStatus,
+  GitHubSyncResult,
+  HostedRepoResult,
+  RepoConfig,
+} from '../types/cloudstream';
+import { apiUrl } from '../lib/api';
+import { DEFAULT_GITHUB_REPO_NAME, validateGitHubRepoName } from '../lib/githubSync';
+import { isTrustedOAuthOrigin } from '../lib/oauthOrigin';
+
+const STORAGE_REPO_NAME_KEY = 'cloudstream_forge_github_repo_name_v1';
+
+interface AndroidImportGuideProps {
+  config: RepoConfig;
+  sites: ExtractedSiteProfile[];
+  repoJson: CloudStreamRepoJson;
+  pluginsJson: CloudStreamPluginEntry[];
+  sourcesJson: CloudStreamSourcesJson;
+  githubSyncResult: GitHubSyncResult | null;
+  onGitHubSynced: (result: GitHubSyncResult) => void;
+  hostedResult: HostedRepoResult | null;
+  onHostedCreated: (result: HostedRepoResult) => void;
+  onExportZip: () => void;
+  isExporting: boolean;
+}
+
+function loadSavedRepoName(): string {
+  try {
+    const saved = localStorage.getItem(STORAGE_REPO_NAME_KEY)?.trim();
+    return saved || DEFAULT_GITHUB_REPO_NAME;
+  } catch {
+    return DEFAULT_GITHUB_REPO_NAME;
+  }
+}
+
+export function AndroidImportGuide({
+  config,
+  sites,
+  repoJson,
+  pluginsJson,
+  sourcesJson,
+  githubSyncResult,
+  onGitHubSynced,
+  hostedResult,
+  onHostedCreated,
+  onExportZip,
+  isExporting,
+}: AndroidImportGuideProps) {
+  // GitHub OAuth + Sync state
+  const [authStatus, setAuthStatus] = useState<GitHubAuthStatus | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [connecting, setConnecting] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [repoName, setRepoName] = useState<string>(loadSavedRepoName);
+  const [includeKotlinProviders, setIncludeKotlinProviders] = useState<boolean>(true);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [backendOffline, setBackendOffline] = useState(false);
+
+  // Temporary hosted endpoint state
+  const [isPublishing, setIsPublishing] = useState(false);
+  const [publishError, setPublishError] = useState<string | null>(null);
+
+  // QR + copy state
+  const [qrMode, setQrMode] = useState<'deeplink' | 'http'>('deeplink');
+  const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const [copiedField, setCopiedField] = useState<string | null>(null);
+
+  const popupRef = useRef<Window | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+
+  const stopPolling = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const refreshAuthStatus = useCallback(async () => {
+    setAuthLoading(true);
+    try {
+      const response = await fetch(apiUrl('/api/auth/status'), {
+        credentials: 'include',
+      });
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      if (!response.ok || !contentType.includes('application/json')) {
+        setBackendOffline(true);
+        setAuthStatus(null);
+        return;
+      }
+      const data = (await response.json()) as GitHubAuthStatus;
+      setBackendOffline(false);
+      setAuthStatus(data);
+    } catch {
+      setBackendOffline(true);
+      setAuthStatus(null);
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshAuthStatus();
+  }, [refreshAuthStatus]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_REPO_NAME_KEY, repoName);
+    } catch {
+      // ignore storage errors
+    }
+  }, [repoName]);
+
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      if (!isTrustedOAuthOrigin(event.origin)) return;
+      if (!popupRef.current || event.source !== popupRef.current) return;
+
+      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+        stopPolling();
+        popupRef.current = null;
+        setConnecting(false);
+        setAuthError(null);
+        refreshAuthStatus();
+      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+        stopPolling();
+        popupRef.current = null;
+        setConnecting(false);
+        setAuthError(
+          typeof event.data.error === 'string' && event.data.error
+            ? event.data.error
+            : 'GitHub 授权未完成，请重试'
+        );
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+    return () => {
+      window.removeEventListener('message', handleMessage);
+      stopPolling();
+    };
+  }, [refreshAuthStatus, stopPolling]);
+
+  const activeQrSource = githubSyncResult
+    ? {
+        label: 'GitHub 公开库永久直链',
+        repoJsonUrl: githubSyncResult.repoJsonUrl,
+        deepLink: githubSyncResult.deepLink,
+      }
+    : hostedResult
+      ? {
+          label: '临时在线托管直链',
+          repoJsonUrl: hostedResult.repoJsonUrl,
+          deepLink: hostedResult.deepLink,
+        }
+      : null;
+
+  const qrTargetValue = activeQrSource
+    ? qrMode === 'deeplink'
+      ? activeQrSource.deepLink
+      : activeQrSource.repoJsonUrl
+    : '';
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!qrTargetValue) {
+      setQrDataUrl('');
+      return;
+    }
+    QRCode.toDataURL(qrTargetValue, {
+      width: 220,
+      margin: 2,
+      color: { dark: '#0f172a', light: '#ffffff' },
+    })
+      .then((url) => {
+        if (!cancelled) setQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setQrDataUrl('');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [qrTargetValue]);
+
+  async function handleConnectGitHub() {
+    setAuthError(null);
+    setSyncError(null);
+    setConnecting(true);
+
+    try {
+      const response = await fetch(apiUrl('/api/auth/url'), {
+        credentials: 'include',
+      });
+      const data = (await response.json().catch(() => ({}))) as {
+        url?: string;
+        error?: string;
+      };
+      if (!response.ok || !data.url) {
+        setConnecting(false);
+        setAuthError(data.error || '无法获取 GitHub 授权地址，请检查 OAuth 配置。');
+        return;
+      }
+
+      const popup = window.open(data.url, 'github_oauth_popup', 'width=600,height=720');
+      if (!popup) {
+        setConnecting(false);
+        setAuthError('浏览器拦截了授权弹窗，请允许弹窗后重试。');
+        return;
+      }
+
+      popupRef.current = popup;
+      stopPolling();
+      pollTimerRef.current = window.setInterval(async () => {
+        if (!popup.closed) return;
+        stopPolling();
+        popupRef.current = null;
+        setConnecting(false);
+        await refreshAuthStatus();
+      }, 500);
+    } catch {
+      setConnecting(false);
+      setAuthError('连接 GitHub 授权服务失败，请检查网络连接后重试。');
+    }
+  }
+
+  async function handleDisconnectGitHub() {
+    setAuthError(null);
+    setSyncError(null);
+    try {
+      await fetch(apiUrl('/api/auth/logout'), {
+        method: 'POST',
+        credentials: 'include',
+      });
+    } finally {
+      await refreshAuthStatus();
+    }
+  }
+
+  async function handleSyncToGitHub() {
+    setSyncError(null);
+    if (pluginsJson.length === 0) {
+      setSyncError('请先在“提取工坊”中提取并启用至少一个视频站点后再同步。');
+      return;
+    }
+
+    const nameCheck = validateGitHubRepoName(repoName);
+    if (!nameCheck.ok || !nameCheck.repoName) {
+      setSyncError(nameCheck.error || '公开仓库名称格式不正确');
+      return;
+    }
+
+    setIsSyncing(true);
+    try {
+      const response = await fetch(apiUrl('/api/github/sync'), {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repoName: nameCheck.repoName,
+          config,
+          sites,
+          includeKotlinProviders,
+        }),
+      });
+      const data = (await response.json().catch(() => ({}))) as GitHubSyncResult & {
+        error?: string;
+      };
+      if (!response.ok || !data.repoJsonUrl) {
+        if (response.status === 401) {
+          await refreshAuthStatus();
+        }
+        setSyncError(data.error || '同步到 GitHub 失败，请稍后重试');
+        return;
+      }
+      onGitHubSynced(data);
+    } catch {
+      setSyncError('无法连接 GitHub 同步服务，请检查服务是否正常运行。');
+    } finally {
+      setIsSyncing(false);
+    }
+  }
+
+  async function handlePublishHosted() {
+    setPublishError(null);
+    if (pluginsJson.length === 0) {
+      setPublishError('请先在“提取工坊”中提取并启用至少一个视频网站。');
+      return;
+    }
+
+    setIsPublishing(true);
+    try {
+      const response = await fetch(apiUrl('/api/hosted'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ repoJson, pluginsJson, sourcesJson }),
+      });
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      if (!contentType.includes('application/json')) {
+        setPublishError(
+          '当前以离线安卓 APK 模式运行，未配置远程托管后端。请直接使用上方导出功能或前往“JSON 仓库”下载文件。'
+        );
+        return;
+      }
+      const data = (await response.json()) as HostedRepoResult & { error?: string };
+      if (!response.ok || !data.repoJsonUrl) {
+        setPublishError(data.error || '生成在线托管链接失败');
+        return;
+      }
+      onHostedCreated(data);
+    } catch {
+      setPublishError(
+        '当前未连接在线托管服务，请点击下方“下载完整 GitHub 仓库构建包 (.zip)”或前往“JSON 仓库”导出 JSON 文件。'
+      );
+    } finally {
+      setIsPublishing(false);
+    }
+  }
+
+  async function copyText(key: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedField(key);
+      setTimeout(() => setCopiedField(null), 1800);
+    } catch {
+      // ignore clipboard denial
+    }
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="max-w-2xl">
+        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 [text-wrap:balance]">
+          GitHub 自动同步与安卓导入
+        </h1>
+        <p className="mt-1.5 text-sm sm:text-base text-slate-600 leading-relaxed">
+          连接你的 GitHub 账号后，一键自动创建公开仓库并推送{' '}
+          <span className="font-mono">repo.json</span>、<span className="font-mono">plugins.json</span>{' '}
+          与规则文件，立即获得永久公开直链与安卓扫码二维码。
+        </p>
+      </div>
+
+      {/* Primary Card: 1-Click GitHub Auto-Sync + QR Code */}
+      <section
+        aria-label="一键同步到 GitHub 公开库"
+        className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6"
+      >
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <div className="lg:col-span-8 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+                  <GitBranch className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
+                  <span>自动创建 GitHub 公开库并同步 JSON</span>
+                </h2>
+                <p className="mt-1 text-sm text-slate-600">
+                  无需手动下载再上传。点击同步会自动检查/新建公开仓库、自动修正 JSON 内的 Raw 直链地址并提交最新提取的{' '}
+                  <span className="font-semibold text-slate-900 tabular-nums">{pluginsJson.length}</span>{' '}
+                  个站点。
+                </p>
+              </div>
+
+              {authStatus?.connected && authStatus.user && (
+                <div className="flex items-center gap-2.5 text-xs text-slate-700">
+                  {authStatus.user.avatarUrl && (
+                    <img
+                      src={authStatus.user.avatarUrl}
+                      alt={authStatus.user.login}
+                      width={24}
+                      height={24}
+                      className="w-6 h-6 rounded-full border border-slate-200"
+                    />
+                  )}
+                  <a
+                    href={authStatus.user.htmlUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-mono font-medium text-slate-900 hover:text-blue-600"
+                  >
+                    @{authStatus.user.login}
+                  </a>
+                  <button
+                    type="button"
+                    onClick={handleDisconnectGitHub}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-xs text-slate-500 hover:text-red-600 rounded border border-slate-200 hover:border-red-200 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <LogOut className="w-3 h-3" aria-hidden="true" />
+                    <span>断开</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {authLoading ? (
+              <div className="flex items-center gap-2 text-sm text-slate-500 py-2">
+                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                <span>正在检查 GitHub 连接状态...</span>
+              </div>
+            ) : backendOffline ? (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 space-y-1">
+                <p className="font-medium">当前为离线 APK 模式（未连接到在线后端服务）</p>
+                <p className="text-xs text-amber-800 leading-relaxed">
+                  GitHub OAuth 一键同步需要在线后端服务支持。你可以先点击下方“下载完整 GitHub 仓库构建包 (.zip)”导出到本地，或为 APK 配置 <span className="font-mono">API_BASE_URL</span> 后启用一键同步。
+                </p>
+              </div>
+            ) : !authStatus?.connected ? (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={handleConnectGitHub}
+                    disabled={connecting || !authStatus?.configured}
+                    data-testid="connect-github-btn"
+                    className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap shrink-0 min-h-[42px]"
+                  >
+                    {connecting ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                        <span>等待 GitHub 授权完成...</span>
+                      </>
+                    ) : (
+                      <>
+                        <GitBranch className="w-4 h-4" aria-hidden="true" />
+                        <span>连接 GitHub 账号</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={refreshAuthStatus}
+                    className="inline-flex items-center gap-1.5 px-3 py-2.5 text-xs font-medium rounded-lg border border-slate-200 text-slate-600 hover:text-slate-900 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>刷新状态</span>
+                  </button>
+                </div>
+
+                {authStatus && !authStatus.configured && (
+                  <div
+                    data-testid="github-oauth-setup-hint"
+                    className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-2.5 text-xs text-slate-700"
+                  >
+                    <p className="font-semibold text-slate-900">
+                      首次使用需在环境变量中配置 GitHub OAuth 应用密钥
+                    </p>
+                    <ol className="list-decimal list-inside space-y-1 text-slate-600 leading-relaxed">
+                      <li>
+                        在 GitHub 打开{' '}
+                        <a
+                          href="https://github.com/settings/developers"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-blue-600 underline underline-offset-2"
+                        >
+                          Settings → Developer settings → OAuth Apps → New OAuth App
+                        </a>
+                      </li>
+                      <li>
+                        将下方回调地址填写到 <strong>Authorization callback URL</strong>：
+                      </li>
+                      <li>
+                        将生成的 <span className="font-mono text-slate-900">GITHUB_CLIENT_ID</span>{' '}
+                        和 <span className="font-mono text-slate-900">GITHUB_CLIENT_SECRET</span>{' '}
+                        保存到 AI Studio 的 <strong>Settings → Secrets</strong>，然后刷新状态即可一键连接。
+                      </li>
+                    </ol>
+                    <div className="flex items-center gap-2 pt-1">
+                      <input
+                        type="text"
+                        readOnly
+                        value={authStatus.callbackUrl}
+                        aria-label="GitHub OAuth 回调地址"
+                        className="flex-1 min-w-0 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-800"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => copyText('oauth-callback', authStatus.callbackUrl)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                      >
+                        {copiedField === 'oauth-callback' ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                            <span>已复制</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>复制回调地址</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                  <div className="sm:col-span-7">
+                    <label
+                      htmlFor="github-repo-name"
+                      className="block text-xs font-medium text-slate-700 mb-1"
+                    >
+                      公开仓库名称（不存在时将自动创建 Public 公开库）
+                    </label>
+                    <div className="flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden focus-within:border-blue-600">
+                      <span className="px-2.5 py-2 text-xs font-mono text-slate-500 bg-slate-50 border-r border-slate-200 shrink-0">
+                        {authStatus.user?.login}/
+                      </span>
+                      <input
+                        id="github-repo-name"
+                        type="text"
+                        value={repoName}
+                        onChange={(e) => setRepoName(e.target.value)}
+                        placeholder={DEFAULT_GITHUB_REPO_NAME}
+                        className="flex-1 min-w-0 px-3 py-2 text-sm font-mono text-slate-900 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                  <div className="sm:col-span-5">
+                    <button
+                      type="button"
+                      onClick={handleSyncToGitHub}
+                      disabled={isSyncing || pluginsJson.length === 0}
+                      data-testid="sync-github-btn"
+                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+                    >
+                      {isSyncing ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                          <span>正在创建/同步到 GitHub...</span>
+                        </>
+                      ) : (
+                        <>
+                          <CloudUpload className="w-4 h-4" aria-hidden="true" />
+                          <span>
+                            {githubSyncResult ? '同步更新到 GitHub' : '一键创建公开库并同步'}
+                          </span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={includeKotlinProviders}
+                    onChange={(e) => setIncludeKotlinProviders(e.target.checked)}
+                    className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                  />
+                  <span>
+                    同时推送官方 CloudStream Gradle 模板与 <span className="font-mono">.github/workflows/build.yml</span>（自动编译生成可安装的 <span className="font-mono">.cs3</span> 与 <span className="font-mono">plugins.json</span>）
+                  </span>
+                </label>
+              </div>
+            )}
+
+            {(authError || syncError) && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-800"
+              >
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{syncError || authError}</span>
+              </div>
+            )}
+
+            {githubSyncResult && (
+              <div
+                className="pt-4 border-t border-slate-100 space-y-3"
+                data-testid="github-synced-urls-panel"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-medium text-emerald-800">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
+                    <span>
+                      已{githubSyncResult.createdNewRepo ? '自动创建公开库并' : ''}同步{' '}
+                      {githubSyncResult.syncedFiles.length} 个文件到{' '}
+                      <span className="font-mono">
+                        {githubSyncResult.owner}/{githubSyncResult.repoName}
+                      </span>
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    {githubSyncResult.actionsUrl && (
+                      <a
+                        href={githubSyncResult.actionsUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:text-emerald-800 whitespace-nowrap"
+                      >
+                        <span>查看 .cs3 编译进度</span>
+                        <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                      </a>
+                    )}
+                    <a
+                      href={githubSyncResult.repoUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 whitespace-nowrap"
+                    >
+                      <span>打开 GitHub 仓库</span>
+                      <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                    </a>
+                    <a
+                      href={githubSyncResult.deepLink}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-slate-800 hover:text-blue-600 whitespace-nowrap"
+                    >
+                      <Smartphone className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>唤起 CloudStream</span>
+                    </a>
+                  </div>
+                </div>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  提示：已同步官方 Gradle 模板与自动编译脚本，GitHub Actions 通常会在 1～2 分钟内将编译好的 <span className="font-mono">.cs3</span> 插件和 <span className="font-mono">plugins.json</span> 发布到 <span className="font-mono">builds</span> 分支；等 Actions 变绿后再用下方 <span className="font-mono">repo.json</span> 链接导入 CloudStream 即可直接安装使用。
+                </p>
+
+                {(
+                  [
+                    [
+                      'gh-repo',
+                      'repo.json 永久直链（复制此地址到 CloudStream → 设置 → 扩展 → 添加仓库）',
+                      githubSyncResult.repoJsonUrl,
+                    ],
+                    ['gh-deeplink', 'cloudstreamrepo:// 安卓一键导入深链', githubSyncResult.deepLink],
+                    ['gh-plugins', 'plugins.json 插件索引直链', githubSyncResult.pluginsJsonUrl],
+                    ['gh-sources', 'sources.json 提取规则直链', githubSyncResult.sourcesJsonUrl],
+                  ] as const
+                ).map(([key, label, value]) => (
+                  <div key={key}>
+                    <div className="text-xs font-medium text-slate-600 mb-1">{label}</div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        readOnly
+                        value={value}
+                        aria-label={label}
+                        className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-mono text-slate-800"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => copyText(key, value)}
+                        aria-label={`复制 ${label}`}
+                        className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                      >
+                        {copiedField === key ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                            <span>已复制</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>复制</span>
+                          </>
+                        )}
+                      </button>
+                      {key !== 'gh-deeplink' && (
+                        <a
+                          href={value}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          aria-label={`在新标签查看 ${label}`}
+                          className="p-2 rounded-lg border border-slate-200 text-slate-600 hover:text-blue-600 hover:bg-slate-50 shrink-0"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* QR Code Column */}
+          <div className="lg:col-span-4 pt-5 border-t border-slate-100 lg:pt-0 lg:border-t-0 lg:border-l lg:pl-6 flex flex-col items-center text-center">
+            <div className="inline-flex p-1 bg-slate-100 rounded-lg mb-3">
+              <button
+                type="button"
+                onClick={() => setQrMode('deeplink')}
+                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  qrMode === 'deeplink' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                }`}
+              >
+                深链扫码
+              </button>
+              <button
+                type="button"
+                onClick={() => setQrMode('http')}
+                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  qrMode === 'http' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                }`}
+              >
+                JSON 地址
+              </button>
+            </div>
+
+            {qrDataUrl ? (
+              <img
+                src={qrDataUrl}
+                alt={qrMode === 'deeplink' ? 'CloudStream 深链导入二维码' : 'repo.json 链接二维码'}
+                width={180}
+                height={180}
+                className="rounded-lg border border-slate-200 bg-white p-1.5"
+              />
+            ) : (
+              <div className="w-[180px] h-[180px] rounded-lg border border-dashed border-slate-300 bg-slate-50 flex flex-col items-center justify-center p-4 text-xs text-slate-500">
+                <Smartphone className="w-6 h-6 text-slate-400 mb-2" aria-hidden="true" />
+                <span>同步到 GitHub 或生成临时托管链接后显示扫码二维码</span>
+              </div>
+            )}
+
+            <p className="mt-3 text-xs text-slate-600 leading-relaxed max-w-[220px]">
+              {activeQrSource
+                ? `当前来源：${activeQrSource.label}`
+                : '使用安卓手机扫描二维码，即可直接传递仓库地址给 CloudStream 客户端。'}
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Secondary Card: Temporary Hosted Preview Link */}
+      <section
+        aria-label="临时在线托管预览"
+        className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">
+              临时测试直链（免登录 GitHub）
+            </h2>
+            <p className="mt-0.5 text-sm text-slate-600">
+              适合快速在手机上验证 JSON 结构；服务重启后失效，长期使用请优先使用上方 GitHub 公开库同步。
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={handlePublishHosted}
+              disabled={isPublishing || pluginsJson.length === 0}
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg border border-slate-300 text-slate-800 hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              {isPublishing ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                  <span>正在生成...</span>
+                </>
+              ) : (
+                <>
+                  <Link2 className="w-4 h-4" aria-hidden="true" />
+                  <span>{hostedResult ? '更新临时直链' : '生成临时托管链接'}</span>
+                </>
+              )}
+            </button>
+            {hostedResult && (
+              <a
+                href={hostedResult.deepLink}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Smartphone className="w-4 h-4" aria-hidden="true" />
+                <span>唤起测试</span>
+              </a>
+            )}
+          </div>
+        </div>
+
+        {publishError && (
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-800"
+          >
+            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>{publishError}</span>
+          </div>
+        )}
+
+        {hostedResult && (
+          <div className="pt-2 space-y-3" data-testid="hosted-urls-panel">
+            {(
+              [
+                ['repo', '临时 repo.json 地址', hostedResult.repoJsonUrl],
+                ['deeplink', '临时 cloudstreamrepo:// 深链', hostedResult.deepLink],
+                ['plugins', '临时 plugins.json 地址', hostedResult.pluginsJsonUrl],
+              ] as const
+            ).map(([key, label, value]) => (
+              <div key={key}>
+                <div className="text-xs font-medium text-slate-600 mb-1">{label}</div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={value}
+                    aria-label={label}
+                    className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-mono text-slate-800"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => copyText(key, value)}
+                    aria-label={`复制 ${label}`}
+                    className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                  >
+                    {copiedField === key ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                        <span>已复制</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>复制</span>
+                      </>
+                    )}
+                  </button>
+                  {key !== 'deeplink' && (
+                    <a
+                      href={value}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      aria-label={`在新标签查看 ${label}`}
+                      className="p-2 rounded-lg border border-slate-200 text-slate-600 hover:text-blue-600 hover:bg-slate-50 shrink-0"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                    </a>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Step-by-step Editorial Android Import & .cs3 Guide */}
+      <section
+        aria-label="安卓 CloudStream 完整使用步骤"
+        className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-100">
+          <h2 className="text-base font-semibold text-slate-900">
+            在 CloudStream 安卓版中正常使用的 4 个步骤
+          </h2>
+          <a
+            href="https://cloudstreamrepo.com/download.html"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 text-sm font-medium text-blue-600 hover:text-blue-700 whitespace-nowrap shrink-0"
+          >
+            <span>前往 CloudStream 官方下载页</span>
+            <ExternalLink className="w-4 h-4" aria-hidden="true" />
+          </a>
+        </div>
+
+        <ol className="grid grid-cols-1 md:grid-cols-2 gap-6">
+          <li className="space-y-1.5">
+            <h3 className="text-sm font-semibold text-slate-900">
+              01. 安装安卓版 CloudStream 客户端
+            </h3>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              在安卓手机访问{' '}
+              <a
+                href="https://cloudstreamrepo.com/download.html"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-mono text-blue-600 underline underline-offset-2"
+              >
+                cloudstreamrepo.com/download.html
+              </a>{' '}
+              下载并安装最新版 APK（建议选择 Stable 或 Pre-Release 版本）。
+            </p>
+          </li>
+
+          <li className="space-y-1.5">
+            <h3 className="text-sm font-semibold text-slate-900">
+              02. 一键同步到 GitHub 并复制 repo.json 地址
+            </h3>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              在上方连接 GitHub 并点击同步，系统会自动创建公开库并给出永久可访问的{' '}
+              <span className="font-mono">repo.json</span> Raw 直链，手机扫码或粘贴即可导入。
+            </p>
+          </li>
+
+          <li className="space-y-1.5">
+            <h3 className="text-sm font-semibold text-slate-900">
+              03. 在 CloudStream 添加仓库
+            </h3>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              打开 CloudStream → 底部 <strong>设置 (Settings)</strong> →{' '}
+              <strong>扩展 (Extensions)</strong> → 点击 <strong>添加仓库 (Add Repository)</strong>
+              ，粘贴 GitHub 生成的 <span className="font-mono">repo.json</span> 地址并确认。
+            </p>
+          </li>
+
+          <li className="space-y-1.5">
+            <h3 className="text-sm font-semibold text-slate-900">
+              04. 启用扩展并开始搜片播放
+            </h3>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              如需自编译 <span className="font-mono">.cs3</span> 插件包，可下载下方完整构建 ZIP，启用内置 GitHub Actions 即可自动产出 <span className="font-mono">.cs3</span> 并在客户端内直接安装播放。
+            </p>
+          </li>
+        </ol>
+
+        <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+          <p className="text-xs text-slate-500">
+            提示：如需离线备份或完整的 GitHub Actions (.cs3) 构建脚本，仍可随时导出 ZIP 压缩包。
+          </p>
+          <button
+            type="button"
+            onClick={onExportZip}
+            disabled={isExporting || pluginsJson.length === 0}
+            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Package className="w-4 h-4" aria-hidden="true" />
+            <span>{isExporting ? '正在打包...' : '下载完整 GitHub 仓库构建包 (.zip)'}</span>
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}

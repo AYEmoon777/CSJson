@@ -1,0 +1,767 @@
+import type {
+  CloudStreamPluginEntry,
+  CloudStreamRepoJson,
+  CloudStreamSourcesJson,
+  ExtractedSiteProfile,
+  RepoConfig,
+  ValidationIssue,
+} from '../types/cloudstream';
+
+/**
+ * Converts any display name or domain slug into a valid ASCII PascalCase
+ * identifier suitable for CloudStream `internalName` and Kotlin class names.
+ */
+export function sanitizeInternalName(name: string, fallbackSlug = 'CustomVideo'): string {
+  const ascii = name
+    .replace(/[^a-zA-Z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join('');
+
+  if (ascii && /^[A-Za-z]/.test(ascii)) {
+    return ascii.slice(0, 32);
+  }
+
+  const fb = fallbackSlug
+    .replace(/[^a-zA-Z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join('');
+
+  if (fb && /^[A-Za-z]/.test(fb)) {
+    return fb.slice(0, 32);
+  }
+
+  return 'VideoSource';
+}
+
+function normalizeBaseUrl(url: string): string {
+  return url.trim().replace(/\/+$/, '');
+}
+
+/**
+ * Generates CloudStream's entry `repo.json` manifest imported via
+ * Settings -> Extensions -> Add Repository.
+ */
+export function buildRepoJson(
+  config: RepoConfig,
+  overridePluginsJsonUrl?: string
+): CloudStreamRepoJson {
+  const base = normalizeBaseUrl(config.baseRawUrl);
+  const pluginsUrl = overridePluginsJsonUrl || (base ? `${base}/plugins.json` : '');
+  return {
+    name: config.name.trim() || '自定义视频源仓库',
+    description: config.description.trim() || '由云流源工坊自动提取生成的 CloudStream 扩展仓库',
+    manifestVersion: config.manifestVersion || 1,
+    pluginLists: pluginsUrl ? [pluginsUrl] : [],
+  };
+}
+
+/**
+ * Generates CloudStream's `plugins.json` extension index array matching
+ * CloudStream 3's official `SitePlugin` schema.
+ */
+export function buildPluginsJson(
+  config: RepoConfig,
+  sites: ExtractedSiteProfile[],
+  overrideBaseUrl?: string
+): CloudStreamPluginEntry[] {
+  const activeSites = sites.filter((s) => s.enabled);
+  const base = normalizeBaseUrl(overrideBaseUrl || config.baseRawUrl);
+  const usedInternalNames = new Set<string>();
+
+  return activeSites.map((site, idx) => {
+    let internal = sanitizeInternalName(site.internalName || site.name, `Site${idx + 1}`);
+    if (usedInternalNames.has(internal)) {
+      let suffix = 2;
+      while (usedInternalNames.has(`${internal}${suffix}`)) suffix++;
+      internal = `${internal}${suffix}`;
+    }
+    usedInternalNames.add(internal);
+
+    const estimatedSize = 14800 + site.categories.length * 420 + site.sampleItems.length * 160;
+    const cs3Url = base ? `${base}/${internal}.cs3` : `https://example.com/builds/${internal}.cs3`;
+
+    return {
+      iconUrl: site.iconUrl || `${site.mainUrl}/favicon.ico`,
+      apiVersion: config.apiVersion || 1,
+      repositoryUrl: config.repositoryUrl.trim() || site.mainUrl,
+      fileSize: estimatedSize,
+      status: site.status,
+      language: site.language || 'zh',
+      authors: [config.author.trim() || 'StreamForge'],
+      tvTypes: site.tvTypes.length > 0 ? site.tvTypes : ['Movie', 'TvSeries'],
+      version: Math.max(1, Math.floor(site.version || 1)),
+      internalName: internal,
+      description: site.description || `${site.name} 视频源扩展`,
+      url: cs3Url,
+      name: site.name,
+    };
+  });
+}
+
+/**
+ * Generates a declarative `sources.json` rule bundle containing all extracted
+ * CSS selectors, categories, search templates, and stream hints.
+ */
+export function buildSourcesJson(
+  config: RepoConfig,
+  sites: ExtractedSiteProfile[]
+): CloudStreamSourcesJson {
+  return {
+    schemaVersion: 1,
+    generatedAt: new Date().toISOString(),
+    repository: {
+      name: config.name.trim() || '自定义视频源仓库',
+      description: config.description.trim() || '自动提取生成的视频源规则集',
+      author: config.author.trim() || 'StreamForge',
+    },
+    sources: sites
+      .filter((s) => s.enabled)
+      .map((site) => ({
+        name: site.name,
+        internalName: site.internalName,
+        mainUrl: site.mainUrl,
+        language: site.language,
+        cmsType: site.cmsType,
+        tvTypes: site.tvTypes,
+        searchUrlTemplate: site.searchUrlTemplate,
+        categories: site.categories,
+        selectors: site.selectors,
+        streamHints: site.streamHints,
+      })),
+  };
+}
+
+function escapeKt(str: string): string {
+  return str.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$/g, '\\$');
+}
+
+/**
+ * Generates an idiomatic Kotlin CloudStream 3 `MainAPI` provider file pre-wired
+ * with the extracted CSS selectors, categories, and stream parsing logic.
+ */
+export function generateKotlinProvider(site: ExtractedSiteProfile, config: RepoConfig): string {
+  const className = sanitizeInternalName(site.internalName || site.name, 'CustomProvider');
+  const pkgSlug = className.toLowerCase();
+  const tvTypeSet = (site.tvTypes.length > 0 ? site.tvTypes : ['Movie', 'TvSeries'])
+    .map((t) => `TvType.${t}`)
+    .join(', ');
+
+  const mainPageEntries = (
+    site.categories.length > 0
+      ? site.categories
+      : [{ name: '最新推荐', path: '/', tvType: 'Movie' as const }]
+  )
+    .map((cat) => `        "${escapeKt(cat.path)}" to "${escapeKt(cat.name)}"`)
+    .join(',\n');
+
+  const posterExtractExpr =
+    site.selectors.posterAttr && site.selectors.posterAttr !== 'src'
+      ? `selectFirst("${escapeKt(site.selectors.poster)}")?.attr("${escapeKt(site.selectors.posterAttr)}")?.ifBlank { selectFirst("${escapeKt(site.selectors.poster)}")?.attr("src") }`
+      : `selectFirst("${escapeKt(site.selectors.poster)}")?.attr("src")`;
+
+  return `package com.cloudstream.custom.${pkgSlug}
+
+import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.utils.*
+import org.jsoup.nodes.Element
+
+/**
+ * Auto-generated CloudStream 3 MainAPI Provider
+ * Target: ${escapeKt(site.mainUrl)}
+ * CMS Fingerprint: ${escapeKt(site.cmsType)}
+ * Author: ${escapeKt(config.author || 'StreamForge')}
+ */
+class ${className} : MainAPI() {
+    override var mainUrl = "${escapeKt(site.mainUrl)}"
+    override var name = "${escapeKt(site.name)}"
+    override var lang = "${escapeKt(site.language || 'zh')}"
+    override val hasMainPage = true
+    override val hasQuickSearch = false
+    override val supportedTypes = setOf(${tvTypeSet})
+
+    override val mainPage = mainPageOf(
+${mainPageEntries}
+    )
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val url = if (page <= 1) "\$mainUrl\${request.data}" else "\$mainUrl\${request.data}?page=\$page"
+        val document = app.get(url).document
+        val items = document.select("${escapeKt(site.selectors.listItem)}").mapNotNull { it.toSearchResult() }
+        return newHomePageResponse(request.name, items)
+    }
+
+    private fun Element.toSearchResult(): SearchResponse? {
+        val linkEl = selectFirst("${escapeKt(site.selectors.link)}") ?: return null
+        val href = fixUrl(linkEl.attr("href"))
+        val title = selectFirst("${escapeKt(site.selectors.title)}")?.text()?.trim()
+            ?.ifBlank { linkEl.attr("title").trim() }
+            ?: return null
+        val posterUrl = fixUrlNull(${posterExtractExpr})
+
+        return newMovieSearchResponse(title, href, TvType.${site.tvTypes[0] || 'Movie'}) {
+            this.posterUrl = posterUrl
+        }
+    }
+
+    override suspend fun search(query: String): List<SearchResponse> {
+        val searchUrl = "\$mainUrl${escapeKt(site.searchUrlTemplate)}".replace("{query}", query)
+        val document = app.get(searchUrl).document
+        return document.select("${escapeKt(site.selectors.listItem)}").mapNotNull { it.toSearchResult() }
+    }
+
+    override suspend fun load(url: String): LoadResponse? {
+        val document = app.get(url).document
+        val title = document.selectFirst("h1, .module-info-heading h1, title")?.text()?.trim() ?: return null
+        val poster = fixUrlNull(document.selectFirst("meta[property=og:image]")?.attr("content"))
+        val plot = document.selectFirst("meta[name=description]")?.attr("content")?.trim()
+
+        val episodeElements = document.select("${escapeKt(site.selectors.episodeItem)}")
+        if (episodeElements.isNotEmpty()) {
+            val episodes = episodeElements.mapIndexed { index, el ->
+                newEpisode(fixUrl(el.attr("href"))) {
+                    this.name = el.text().trim().ifBlank { "第 \${index + 1} 集" }
+                    this.episode = index + 1
+                }
+            }
+            return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
+                this.posterUrl = poster
+                this.plot = plot
+            }
+        }
+
+        return newMovieLoadResponse(title, url, TvType.Movie, url) {
+            this.posterUrl = poster
+            this.plot = plot
+        }
+    }
+
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val html = app.get(data).text
+        val m3u8Regex = Regex("""https?:\\\\/\\\\/[^"'\\\\s]+\\.m3u8[^"'\\\\s]*|https?://[^"'\\s]+\\.m3u8[^"'\\s]*""")
+        val matched = m3u8Regex.find(html)?.value?.replace("\\\\/", "/")
+
+        if (!matched.isNullOrBlank()) {
+            callback.invoke(
+                newExtractorLink(
+                    source = name,
+                    name = "\$name HLS",
+                    url = matched,
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.referer = mainUrl
+                }
+            )
+            return true
+        }
+
+        val document = app.get(data).document
+        val iframeUrl = document.selectFirst("${escapeKt(site.selectors.playerIframe)}")?.attr("src")
+        if (!iframeUrl.isNullOrBlank()) {
+            loadExtractor(fixUrl(iframeUrl), data, subtitleCallback, callback)
+            return true
+        }
+
+        return false
+    }
+}
+`;
+}
+
+/**
+ * Generates the mandatory `@CloudstreamPlugin` entrypoint class required for
+ * CloudStream 3 to discover and register the `MainAPI` provider inside `.cs3`.
+ */
+export function generateKotlinPluginEntry(site: ExtractedSiteProfile): string {
+  const className = sanitizeInternalName(site.internalName || site.name, 'CustomProvider');
+  const pkgSlug = className.toLowerCase();
+
+  return `package com.cloudstream.custom.${pkgSlug}
+
+import android.content.Context
+import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
+import com.lagradost.cloudstream3.plugins.Plugin
+
+@CloudstreamPlugin
+class ${className}Plugin : Plugin() {
+    override fun load(context: Context) {
+        registerMainAPI(${className}())
+    }
+}
+`;
+}
+
+/**
+ * Generates the minimal AndroidManifest.xml required inside each CloudStream plugin module.
+ */
+export function generateProviderManifest(): string {
+  return `<?xml version="1.0" encoding="utf-8"?>
+<manifest />
+`;
+}
+
+/**
+ * Generates the official CloudStream `settings.gradle.kts` that auto-discovers
+ * all root-level provider directories containing `build.gradle.kts`.
+ */
+export function generateRootSettingsGradle(): string {
+  return `rootProject.name = "CloudstreamPlugins"
+
+val disabled = listOf<String>()
+
+File(rootDir, ".").eachDir { dir ->
+    if (!disabled.contains(dir.name) && File(dir, "build.gradle.kts").exists()) {
+        include(dir.name)
+    }
+}
+
+fun File.eachDir(block: (File) -> Unit) {
+    listFiles()?.filter { it.isDirectory }?.forEach { block(it) }
+}
+`;
+}
+
+/**
+ * Generates the official CloudStream root `build.gradle.kts` template based on
+ * `recloudstream/TestPlugins` to compile real `.cs3` plugin binaries and `plugins.json`.
+ */
+export function generateRootBuildGradle(): string {
+  return `import com.android.build.gradle.BaseExtension
+import com.lagradost.cloudstream3.gradle.CloudstreamExtension
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
+
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+        maven("https://jitpack.io")
+    }
+
+    dependencies {
+        classpath("com.android.tools.build:gradle:8.7.3")
+        classpath("com.github.recloudstream:gradle:-SNAPSHOT")
+        classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.1.0")
+    }
+}
+
+allprojects {
+    repositories {
+        google()
+        mavenCentral()
+        maven("https://jitpack.io")
+    }
+}
+
+fun Project.cloudstream(configuration: CloudstreamExtension.() -> Unit) =
+    extensions.getByName<CloudstreamExtension>("cloudstream").configuration()
+
+fun Project.android(configuration: BaseExtension.() -> Unit) =
+    extensions.getByName<BaseExtension>("android").configuration()
+
+subprojects {
+    apply(plugin = "com.android.library")
+    apply(plugin = "kotlin-android")
+    apply(plugin = "com.lagradost.cloudstream3.gradle")
+
+    cloudstream {
+        setRepo(System.getenv("GITHUB_REPOSITORY") ?: "user/repo")
+    }
+
+    android {
+        namespace = "com.cloudstream.custom.\${project.name.lowercase()}"
+
+        defaultConfig {
+            minSdk = 21
+            compileSdkVersion(35)
+            targetSdk = 35
+        }
+
+        compileOptions {
+            sourceCompatibility = JavaVersion.VERSION_1_8
+            targetCompatibility = JavaVersion.VERSION_1_8
+        }
+
+        tasks.withType<KotlinJvmCompile> {
+            compilerOptions {
+                jvmTarget.set(JvmTarget.JVM_1_8)
+                freeCompilerArgs.addAll(
+                    "-Xno-call-assertions",
+                    "-Xno-param-assertions",
+                    "-Xno-receiver-assertions"
+                )
+            }
+        }
+    }
+
+    dependencies {
+        val cloudstream by configurations
+        val implementation by configurations
+
+        cloudstream("com.lagradost:cloudstream3:pre-release")
+
+        implementation(kotlin("stdlib"))
+        implementation("com.github.Blatzar:NiceHttp:0.4.11")
+        implementation("org.jsoup:jsoup:1.18.3")
+        implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.13.1")
+    }
+}
+
+task<Delete>("clean") {
+    delete(rootProject.layout.buildDirectory)
+}
+`;
+}
+
+/**
+ * Generates the root `gradle.properties` matching CloudStream's Android plugin template.
+ */
+export function generateGradleProperties(): string {
+  return `org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+android.enableJetifier=true
+`;
+}
+
+/**
+ * Generates a CloudStream Gradle plugin `build.gradle.kts` snippet for the provider.
+ */
+export function generateBuildGradle(site: ExtractedSiteProfile, config: RepoConfig): string {
+  const tvList = (site.tvTypes.length > 0 ? site.tvTypes : ['Movie', 'TvSeries'])
+    .map((t) => `"${t}"`)
+    .join(', ');
+
+  return `version = ${Math.max(1, Math.floor(site.version || 1))}
+
+cloudstream {
+    language = "${escapeKt(site.language || 'zh')}"
+    description = "${escapeKt(site.description || site.name)}"
+    authors = listOf("${escapeKt(config.author || 'StreamForge')}")
+    status = ${site.status}
+    tvTypes = listOf(${tvList})
+    requiresResources = false
+    iconUrl = "${escapeKt(site.iconUrl || `${site.mainUrl}/favicon.ico`)}"
+}
+`;
+}
+
+/**
+ * Generates a GitHub Actions workflow YAML that compiles all Kotlin providers
+ * into real `.cs3` binaries and publishes `plugins.json` + `.cs3` to the `builds` branch.
+ */
+export function generateGitHubWorkflow(): string {
+  return `name: Build CloudStream Extensions
+
+concurrency:
+  group: "build-cs3"
+  cancel-in-progress: true
+
+on:
+  push:
+    branches: [ main, master ]
+    paths-ignore:
+      - '*.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: true
+          packages: ''
+
+      - name: Install Android SDK 35 & Build Tools
+        run: sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Setup Gradle 8.12
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.12'
+
+      - name: Build .cs3 plugins and plugins.json
+        run: |
+          gradle make makePluginsJson --no-daemon --stacktrace
+          mkdir -p ./builds
+          find . -path "*/build/*.cs3" -exec cp -f {} ./builds/ \\;
+          if [ -f "build/plugins.json" ]; then
+            cp -f build/plugins.json ./builds/plugins.json
+          elif [ -f "plugins.json" ]; then
+            cp -f plugins.json ./builds/plugins.json
+          fi
+          cp -f repo.json ./builds/repo.json 2>/dev/null || true
+          echo "Generated build artifacts:"
+          ls -la ./builds
+
+      - name: Publish .cs3 & plugins.json to builds branch
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: \${{ secrets.GITHUB_TOKEN }}
+          publish_branch: builds
+          publish_dir: ./builds
+          force_orphan: true
+`;
+}
+
+/**
+ * Generates a GitHub Actions workflow YAML that packages this web app into
+ * an installable Android APK via Capacitor + Android Gradle.
+ */
+export function generateApkGitHubWorkflow(): string {
+  return `name: Build Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'APK 构建类型 (debug 可直接安装测试；release 需配置签名 Secrets)'
+        required: true
+        default: 'debug'
+        type: choice
+        options:
+          - debug
+          - release
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: true
+          packages: ''
+
+      - name: Install Android SDK 34 & Build Tools
+        run: sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Install project dependencies
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Build web assets (Vite)
+        env:
+          VITE_API_BASE_URL: \${{ vars.API_BASE_URL }}
+        run: npm run build
+
+      - name: Install Capacitor Android toolchain & plugins
+        run: npm install --legacy-peer-deps --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/filesystem@6 @capacitor/share@6
+
+      - name: Generate and sync Android Gradle project
+        env:
+          CI: 'true'
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+          node -e '
+            const fs = require("fs");
+            const manifestPath = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(manifestPath, "utf8");
+            if (!xml.includes("android:usesCleartextTraffic")) {
+              xml = xml.replace("<application", "<application\\n        android:usesCleartextTraffic=\\"true\\"");
+            }
+            if (!xml.includes("android:requestLegacyExternalStorage")) {
+              xml = xml.replace("<application", "<application\\n        android:requestLegacyExternalStorage=\\"true\\"");
+            }
+            const perms = [
+              "    <uses-permission android:name=\\"android.permission.WRITE_EXTERNAL_STORAGE\\" />",
+              "    <uses-permission android:name=\\"android.permission.READ_EXTERNAL_STORAGE\\" />"
+            ];
+            for (const p of perms) {
+              const permName = p.match(/android:name="([^"]+)"/)[1];
+              if (!xml.includes(permName)) {
+                xml = xml.replace("</manifest>", \`\${p}\\n</manifest>\`);
+              }
+            }
+            fs.writeFileSync(manifestPath, xml, "utf8");
+
+            const pluginsPath = "android/app/src/main/assets/capacitor.plugins.json";
+            const pluginsRaw = fs.readFileSync(pluginsPath, "utf8");
+            console.log("Registered Capacitor plugins:\\n" + pluginsRaw);
+            if (!pluginsRaw.includes("Filesystem") || !pluginsRaw.includes("Share")) {
+              console.error("Missing Filesystem or Share plugin in capacitor.plugins.json");
+              process.exit(1);
+            }
+          '
+          chmod +x android/gradlew
+
+      - name: Build Debug APK
+        if: \${{ inputs.build_type != 'release' }}
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: cloudstream-forge-apk
+          path: |
+            android/app/build/outputs/apk/debug/*.apk
+            android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 30
+`;
+}
+
+/**
+ * Validates generated CloudStream `repo.json` and `plugins.json` against
+ * CloudStream 3 repository specifications.
+ */
+export function validateCloudStreamRepo(
+  config: RepoConfig,
+  sites: ExtractedSiteProfile[],
+  repoJson: CloudStreamRepoJson,
+  pluginsJson: CloudStreamPluginEntry[]
+): ValidationIssue[] {
+  const issues: ValidationIssue[] = [];
+
+  if (!repoJson.name.trim()) {
+    issues.push({ severity: 'error', field: 'repo.name', message: '仓库名称不能为空' });
+  }
+  if (repoJson.manifestVersion !== 1) {
+    issues.push({
+      severity: 'error',
+      field: 'repo.manifestVersion',
+      message: 'CloudStream 要求 manifestVersion 必须为 1',
+    });
+  }
+  if (repoJson.pluginLists.length === 0) {
+    issues.push({
+      severity: 'error',
+      field: 'repo.pluginLists',
+      message: 'pluginLists 必须包含至少一个指向 plugins.json 的 HTTPS 链接',
+    });
+  } else {
+    for (const listUrl of repoJson.pluginLists) {
+      if (!/^https?:\/\//i.test(listUrl)) {
+        issues.push({
+          severity: 'error',
+          field: 'repo.pluginLists',
+          message: `无效的 plugins.json 地址：${listUrl}`,
+        });
+      }
+    }
+  }
+
+  const enabledSites = sites.filter((s) => s.enabled);
+  if (enabledSites.length === 0) {
+    issues.push({
+      severity: 'error',
+      field: 'plugins',
+      message: '当前没有已启用的视频站点，请至少提取并启用一个站点',
+    });
+  }
+
+  const seenNames = new Set<string>();
+  for (const plugin of pluginsJson) {
+    if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(plugin.internalName)) {
+      issues.push({
+        severity: 'error',
+        field: `plugins.${plugin.name}.internalName`,
+        message: `internalName "${plugin.internalName}" 必须为英文字母开头的标识符`,
+      });
+    }
+    if (seenNames.has(plugin.internalName)) {
+      issues.push({
+        severity: 'error',
+        field: `plugins.${plugin.name}.internalName`,
+        message: `存在重复的 internalName：${plugin.internalName}`,
+      });
+    }
+    seenNames.add(plugin.internalName);
+
+    if (plugin.tvTypes.length === 0) {
+      issues.push({
+        severity: 'warning',
+        field: `plugins.${plugin.name}.tvTypes`,
+        message: `${plugin.name} 未选择影视分类 (tvTypes)`,
+      });
+    }
+    if (!plugin.url.endsWith('.cs3')) {
+      issues.push({
+        severity: 'warning',
+        field: `plugins.${plugin.name}.url`,
+        message: `${plugin.name} 的插件包地址未以 .cs3 结尾`,
+      });
+    }
+  }
+
+  if (
+    !config.baseRawUrl.trim() ||
+    config.baseRawUrl.includes('example.com') ||
+    config.baseRawUrl.includes('your-username')
+  ) {
+    issues.push({
+      severity: 'error',
+      field: 'config.baseRawUrl',
+      message:
+        '当前 repo.json / plugins.json 仍是示例占位地址 (your-username)，直接导入 CloudStream 必然失效。请先前往“GitHub 同步”一键创建公开库并同步，或手动填入真实的 HTTPS 目录地址。',
+    });
+  }
+
+  if (pluginsJson.length > 0) {
+    issues.push({
+      severity: 'warning',
+      field: 'plugins.cs3',
+      message:
+        'CloudStream 安卓版只能执行已编译的 .cs3 插件包（不能直接解析 sources.json 或 .kt 源码）。同步 repo.json 与 plugins.json 后，还需在基于 CloudStream Gradle 模板的仓库中编译产出对应 .cs3 文件才能在客户端点击安装播放。',
+    });
+  }
+
+  return issues;
+}
+
+/**
+ * Generates CloudStream's Android 1-click deep link URI (`cloudstreamrepo://`).
+ */
+export function buildCloudStreamDeepLink(repoJsonUrl: string): string {
+  const cleaned = repoJsonUrl.trim();
+  if (!cleaned) return '';
+  return `cloudstreamrepo://${cleaned}`;
+}

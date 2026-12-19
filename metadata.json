@@ -1,0 +1,6 @@
+{
+  "name": "云流源工坊 · CloudStream JSON 提取器",
+  "description": "输入一个或多个视频网站，自动解析页面结构与播放规则，一键生成可导入 CloudStream 的 repo.json、plugins.json 仓库包与 Kotlin 扩展模板。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

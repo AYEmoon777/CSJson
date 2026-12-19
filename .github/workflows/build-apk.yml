@@ -1,0 +1,163 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'APK 构建类型 (debug 可直接安装测试；release 需配置签名 Secrets)'
+        required: true
+        default: 'debug'
+        type: choice
+        options:
+          - debug
+          - release
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: true
+          packages: ''
+
+      - name: Install Android SDK 34 & Build Tools
+        run: sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Install project dependencies
+        run: |
+          if [ ! -f package.json ]; then
+            echo "Error: package.json not found. This workflow builds the web app APK and must run in the main app repository."
+            exit 1
+          fi
+          npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Build web assets (Vite)
+        env:
+          VITE_API_BASE_URL: ${{ vars.API_BASE_URL }}
+        run: npm run build
+
+      - name: Install Capacitor Android toolchain & plugins
+        run: npm install --legacy-peer-deps --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/filesystem@6 @capacitor/share@6
+
+      - name: Generate and sync Android Gradle project
+        env:
+          CI: 'true'
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+          node -e '
+            const fs = require("fs");
+            const manifestPath = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(manifestPath, "utf8");
+            if (!xml.includes("android:usesCleartextTraffic")) {
+              xml = xml.replace("<application", "<application\n        android:usesCleartextTraffic=\"true\"");
+            }
+            if (!xml.includes("android:requestLegacyExternalStorage")) {
+              xml = xml.replace("<application", "<application\n        android:requestLegacyExternalStorage=\"true\"");
+            }
+            const perms = [
+              "    <uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" />",
+              "    <uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" />"
+            ];
+            for (const p of perms) {
+              const permName = p.match(/android:name="([^"]+)"/)[1];
+              if (!xml.includes(permName)) {
+                xml = xml.replace("</manifest>", `${p}\n</manifest>`);
+              }
+            }
+            fs.writeFileSync(manifestPath, xml, "utf8");
+
+            const pluginsPath = "android/app/src/main/assets/capacitor.plugins.json";
+            const pluginsRaw = fs.readFileSync(pluginsPath, "utf8");
+            console.log("Registered Capacitor plugins:\n" + pluginsRaw);
+            if (!pluginsRaw.includes("Filesystem") || !pluginsRaw.includes("Share")) {
+              console.error("Missing Filesystem or Share plugin in capacitor.plugins.json");
+              process.exit(1);
+            }
+          '
+          chmod +x android/gradlew
+
+      - name: Build Debug APK
+        if: ${{ inputs.build_type != 'release' }}
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Build & Sign Release APK
+        if: ${{ inputs.build_type == 'release' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        working-directory: android
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "未配置 ANDROID_KEYSTORE_BASE64 Secret，自动回退为 Debug APK 构建"
+            ./gradlew assembleDebug --no-daemon --stacktrace
+            exit 0
+          fi
+
+          ./gradlew assembleRelease --no-daemon --stacktrace
+
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > release-keystore.jks
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME/build-tools"/* | sort -V | tail -n 1)
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED_APK="app/build/outputs/apk/release/app-release-aligned.apk"
+          SIGNED_APK="app/build/outputs/apk/release/cloudstream-forge-release.apk"
+
+          "$BUILD_TOOLS_DIR/zipalign" -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks release-keystore.jks \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --key-pass env:ANDROID_KEY_PASSWORD \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+          rm -f release-keystore.jks "$ALIGNED_APK"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: cloudstream-forge-apk
+          path: |
+            android/app/build/outputs/apk/debug/*.apk
+            android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach APK to GitHub Release (on v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          APK_FILES=$(find android/app/build/outputs/apk -name "*.apk" -type f)
+          gh release create "$TAG" $APK_FILES --title "$TAG" --generate-notes || \
+            gh release upload "$TAG" $APK_FILES --clobber
