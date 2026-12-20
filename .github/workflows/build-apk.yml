@@ -75,6 +75,10 @@ jobs:
             cp -r android-assets/res/* android/app/src/main/res/
             echo "Applied custom app launcher icons to android/app/src/main/res/"
           fi
+          if [ -d "android-assets/java" ]; then
+            cp -r android-assets/java/* android/app/src/main/java/
+            echo "Copied native Android InAppBrowserActivity & NativeBrowserPlugin"
+          fi
           node -e '
             const fs = require("fs");
             const manifestPath = "android/app/src/main/AndroidManifest.xml";
@@ -84,6 +88,10 @@ jobs:
             }
             if (!xml.includes("android:requestLegacyExternalStorage")) {
               xml = xml.replace("<application", "<application\n        android:requestLegacyExternalStorage=\"true\"");
+            }
+            if (!xml.includes(".InAppBrowserActivity")) {
+              const activityTag = "        <activity android:name=\".InAppBrowserActivity\" android:configChanges=\"orientation|screenSize|keyboardHidden\" android:exported=\"false\" android:theme=\"@android:style/Theme.Material.Light.NoActionBar\" />\n";
+              xml = xml.replace("</application>", `${activityTag}    </application>`);
             }
             const perms = [
               "    <uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" />",
@@ -96,6 +104,30 @@ jobs:
               }
             }
             fs.writeFileSync(manifestPath, xml, "utf8");
+
+            const mainActivityPath = "android/app/src/main/java/com/streamforge/cloudstream/MainActivity.java";
+            if (fs.existsSync(mainActivityPath)) {
+              const ma = fs.readFileSync(mainActivityPath, "utf8");
+              if (!ma.includes("NativeBrowserPlugin.class")) {
+                const updatedMa = [
+                  "package com.streamforge.cloudstream;",
+                  "",
+                  "import android.os.Bundle;",
+                  "import com.getcapacitor.BridgeActivity;",
+                  "",
+                  "public class MainActivity extends BridgeActivity {",
+                  "    @Override",
+                  "    public void onCreate(Bundle savedInstanceState) {",
+                  "        registerPlugin(NativeBrowserPlugin.class);",
+                  "        super.onCreate(savedInstanceState);",
+                  "    }",
+                  "}",
+                  ""
+                ].join("\n");
+                fs.writeFileSync(mainActivityPath, updatedMa, "utf8");
+                console.log("Registered NativeBrowserPlugin in MainActivity.java");
+              }
+            }
 
             const pluginsPath = "android/app/src/main/assets/capacitor.plugins.json";
             const pluginsRaw = fs.readFileSync(pluginsPath, "utf8");

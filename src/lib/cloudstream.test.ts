@@ -8,7 +8,11 @@ import {
   buildRepoJson,
   buildSourcesJson,
   generateApkGitHubWorkflow,
+  generateBuildGradle,
+  generateGitHubWorkflow,
+  generateGradleProperties,
   generateKotlinProvider,
+  generateRootBuildGradle,
   sanitizeInternalName,
   validateCloudStreamRepo,
 } from './cloudstream';
@@ -88,6 +92,9 @@ test('APK GitHub Actions workflow exists and contains Capacitor + Gradle APK bui
   assert.ok(fileYaml.includes('requestLegacyExternalStorage'));
   assert.ok(fileYaml.includes('WRITE_EXTERNAL_STORAGE'));
   assert.ok(fileYaml.includes('capacitor.plugins.json'));
+  assert.ok(fileYaml.includes('android-assets/java'));
+  assert.ok(fileYaml.includes('InAppBrowserActivity'));
+  assert.ok(fileYaml.includes('NativeBrowserPlugin.class'));
   assert.equal(fileYaml.includes("cache: 'npm'"), false);
 
   const generatedYaml = generateApkGitHubWorkflow();
@@ -97,6 +104,9 @@ test('APK GitHub Actions workflow exists and contains Capacitor + Gradle APK bui
   assert.ok(generatedYaml.includes('@capacitor/share@6'));
   assert.equal(generatedYaml.includes('--no-save'), false);
   assert.ok(generatedYaml.includes('capacitor.plugins.json'));
+  assert.ok(generatedYaml.includes('android-assets/java'));
+  assert.ok(generatedYaml.includes('InAppBrowserActivity'));
+  assert.ok(generatedYaml.includes('NativeBrowserPlugin.class'));
   assert.ok(generatedYaml.includes('assembleDebug'));
   assert.ok(generatedYaml.includes('npx cap sync android'));
   assert.equal(generatedYaml.includes("cache: 'npm'"), false);
@@ -115,5 +125,43 @@ test('validateCloudStreamRepo flags placeholder your-username URL as an error', 
   assert.ok(
     issues.some((i) => i.severity === 'error' && i.field === 'config.baseRawUrl')
   );
+});
+
+test('Gradle build template matches live CloudStream pre-release toolchain and sanitizes multiline Kotlin strings', () => {
+  const rootGradle = generateRootBuildGradle();
+  assert.ok(rootGradle.includes('kotlin-gradle-plugin:2.4.0'));
+  assert.ok(rootGradle.includes('JvmTarget.JVM_11'));
+  assert.ok(rootGradle.includes('JavaVersion.VERSION_11'));
+  assert.ok(rootGradle.includes('minSdk = 23'));
+  assert.ok(rootGradle.includes('NiceHttp:0.4.18'));
+  assert.ok(rootGradle.includes('jsoup:1.22.1'));
+  assert.ok(rootGradle.includes('jackson-module-kotlin:2.13.1'));
+  assert.ok(rootGradle.includes('tasks.register<Delete>("clean")'));
+
+  const props = generateGradleProperties();
+  assert.ok(props.includes('android.suppressUnsupportedCompileSdk=35'));
+
+  const wf = generateGitHubWorkflow();
+  assert.ok(wf.includes('set -euo pipefail'));
+  assert.ok(wf.includes('No .cs3 plugin binaries were generated'));
+
+  const s1 = analyzeHtmlDocument(SAMPLE_SITE_FIXTURES[0].html, SAMPLE_SITE_FIXTURES[0].url);
+  const dirtySite = {
+    ...s1,
+    name: '测试影院\n"高清"\t$vip',
+    description: '第一行简介\r\n第二行包含 "引号" 和 $符号',
+    mainUrl: 'https://example-video.com///',
+  };
+
+  const pluginGradle = generateBuildGradle(dirtySite, baseConfig);
+  const descLine = pluginGradle.split('\n').find((line) => line.trim().startsWith('description = '));
+  assert.ok(descLine);
+  assert.ok(descLine.includes('第一行简介 第二行包含 \\"引号\\" 和 \\$符号'));
+
+  const kt = generateKotlinProvider(dirtySite, baseConfig);
+  const mainUrlLine = kt.split('\n').find((line) => line.includes('override var mainUrl = '));
+  assert.equal(mainUrlLine?.trim(), 'override var mainUrl = "https://example-video.com"');
+  const nameLine = kt.split('\n').find((line) => line.includes('override var name = '));
+  assert.ok(nameLine?.includes('测试影院 \\"高清\\" \\$vip'));
 });
 

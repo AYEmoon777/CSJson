@@ -5,8 +5,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cookieParser from 'cookie-parser';
-import * as cheerio from 'cheerio';
 import { analyzeHtmlDocument } from './src/lib/extractor.ts';
+import {
+  buildRetryHeaders,
+  formatHttpBlockError,
+  getHeaderProfileOrder,
+  isWafOrBotBlock,
+} from './src/lib/fetchProfiles.ts';
+import { rewritePreviewHtml } from './src/lib/previewHtml.ts';
 import {
   extractEmbeddedStructuredData,
   extractItemsFromGenericJson,
@@ -93,27 +99,15 @@ interface SafeFetchOptions {
   acceptJsonOrXml?: boolean;
 }
 
-function buildFetchHeaders(url: URL, options?: SafeFetchOptions): Record<string, string> {
-  const isDesktop = options?.profile === 'desktop';
-  const defaultUa = isDesktop
-    ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-    : 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
-  const headers: Record<string, string> = {
-    'User-Agent': (options?.customUserAgent?.trim() || defaultUa).slice(0, 300),
-    Accept: options?.acceptJsonOrXml
-      ? 'application/json, application/xml, text/xml, text/html;q=0.8, */*;q=0.5'
-      : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-    'Sec-Fetch-Dest': 'document',
-    'Sec-Fetch-Mode': 'navigate',
-    'Sec-Fetch-Site': 'same-origin',
-    Referer: options?.customReferer?.trim() || `${url.origin}/`,
-  };
-  if (options?.customCookie?.trim()) {
-    // User-supplied single-request cookie (never logged, stored, or exported)
-    headers['Cookie'] = options.customCookie.trim().slice(0, 4096);
+class HttpStatusError extends Error {
+  readonly status: number;
+  readonly isWaf: boolean;
+  constructor(message: string, status: number, isWaf = false) {
+    super(message);
+    this.name = 'HttpStatusError';
+    this.status = status;
+    this.isWaf = isWaf;
   }
-  return headers;
 }
 
 async function safeFetchHtml(
@@ -128,6 +122,7 @@ async function safeFetchHtml(
     typeof timeoutOrOptions === 'number' ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions;
   const timeoutMs = options.timeoutMs ?? 10000;
   let currentUrl = rawUrl;
+  const retryOrder = getHeaderProfileOrder(options.profile || 'desktop');
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const validation = validatePublicUrl(currentUrl);
@@ -137,76 +132,116 @@ async function safeFetchHtml(
 
     await assertResolvedPublicHost(validation.url);
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let lastStatusError: HttpStatusError | null = null;
+    let redirected = false;
 
-    try {
-      const response = await fetch(validation.url.toString(), {
-        method: 'GET',
-        redirect: 'manual',
-        signal: controller.signal,
-        headers: buildFetchHeaders(validation.url, options),
-      });
+    for (let attempt = 0; attempt < retryOrder.length; attempt++) {
+      const strategy = retryOrder[attempt];
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-      if (response.status >= 300 && response.status < 400) {
-        const location = response.headers.get('location');
-        if (!location) {
-          throw new Error(`HTTP ${response.status} 重定向缺少 Location 响应头`);
-        }
-        currentUrl = new URL(location, validation.url).toString();
-        continue;
-      }
+      try {
+        const response = await fetch(validation.url.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: buildRetryHeaders(validation.url, strategy, options),
+        });
 
-      if (!response.ok) {
-        throw new Error(`目标网站返回状态码 HTTP ${response.status}`);
-      }
-
-      const contentType = (response.headers.get('content-type') || '').toLowerCase();
-      if (
-        !options.acceptJsonOrXml &&
-        contentType &&
-        !contentType.includes('text/html') &&
-        !contentType.includes('application/xhtml') &&
-        !contentType.includes('text/plain') &&
-        !contentType.includes('application/xml')
-      ) {
-        throw new Error(`响应类型非 HTML 网页 (${contentType.split(';')[0]})`);
-      }
-
-      const reader = response.body?.getReader();
-      if (!reader) {
-        const text = await response.text();
-        return {
-          finalUrl: validation.url.toString(),
-          html: text.slice(0, MAX_HTML_BYTES),
-          contentType,
-        };
-      }
-
-      const chunks: Uint8Array[] = [];
-      let received = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          received += value.byteLength;
-          if (received > MAX_HTML_BYTES) {
-            await reader.cancel();
-            break;
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers.get('location');
+          if (!location) {
+            throw new Error(`HTTP ${response.status} 重定向缺少 Location 响应头`);
           }
-          chunks.push(value);
+          currentUrl = new URL(location, validation.url).toString();
+          redirected = true;
+          break;
         }
-      }
 
-      const html = Buffer.concat(chunks).toString('utf-8');
-      return { finalUrl: validation.url.toString(), html, contentType };
-    } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        throw new Error('请求目标网站超时（10秒），可尝试“源码提取”模式');
+        if (!response.ok) {
+          const retryableBlock =
+            response.status === 403 ||
+            response.status === 406 ||
+            response.status === 412 ||
+            response.status === 503;
+
+          let bodySnippet = '';
+          try {
+            bodySnippet = (await response.text()).slice(0, 4096);
+          } catch {
+            // ignore read errors on error status body
+          }
+          const waf = isWafOrBotBlock(response.status, bodySnippet, response.headers);
+          lastStatusError = new HttpStatusError(
+            formatHttpBlockError(response.status, waf),
+            response.status,
+            waf
+          );
+
+          // Automatically rotate header profile on strict 403/406/412/503 responses
+          if (retryableBlock && attempt < retryOrder.length - 1) {
+            continue;
+          }
+          throw lastStatusError;
+        }
+
+        const contentType = (response.headers.get('content-type') || '').toLowerCase();
+        if (
+          !options.acceptJsonOrXml &&
+          contentType &&
+          !contentType.includes('text/html') &&
+          !contentType.includes('application/xhtml') &&
+          !contentType.includes('text/plain') &&
+          !contentType.includes('application/xml')
+        ) {
+          throw new Error(`响应类型非 HTML 网页 (${contentType.split(';')[0]})`);
+        }
+
+        const reader = response.body?.getReader();
+        if (!reader) {
+          const text = await response.text();
+          return {
+            finalUrl: validation.url.toString(),
+            html: text.slice(0, MAX_HTML_BYTES),
+            contentType,
+          };
+        }
+
+        const chunks: Uint8Array[] = [];
+        let received = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            received += value.byteLength;
+            if (received > MAX_HTML_BYTES) {
+              await reader.cancel();
+              break;
+            }
+            chunks.push(value);
+          }
+        }
+
+        const html = Buffer.concat(chunks).toString('utf-8');
+        return { finalUrl: validation.url.toString(), html, contentType };
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          throw new Error('请求目标网站超时（10秒），可尝试“源码提取”模式');
+        }
+        if (err instanceof HttpStatusError) {
+          throw err;
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
       }
-      throw err;
-    } finally {
-      clearTimeout(timer);
+    }
+
+    if (redirected) {
+      continue;
+    }
+    if (lastStatusError) {
+      throw lastStatusError;
     }
   }
 
@@ -219,27 +254,6 @@ function escapeHtmlAttr(str: string): string {
     .replace(/"/g, '&quot;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
-}
-
-function rewritePreviewHtml(html: string, baseUrl: string): string {
-  const $ = cheerio.load(html);
-  // Remove meta tags that prevent preview framing inside the sandboxed iframe
-  $('meta[http-equiv]').each((_, el) => {
-    const eq = ($(el).attr('http-equiv') || '').toLowerCase();
-    if (eq === 'x-frame-options' || eq === 'content-security-policy') {
-      $(el).remove();
-    }
-  });
-  // Ensure relative assets resolve against the real target site
-  if ($('base').length === 0) {
-    const safeBase = escapeHtmlAttr(`${new URL(baseUrl).origin}/`);
-    if ($('head').length > 0) {
-      $('head').prepend(`<base href="${safeBase}" target="_blank" />`);
-    } else {
-      $.root().prepend(`<head><base href="${safeBase}" target="_blank" /></head>`);
-    }
-  }
-  return $.html();
 }
 
 async function runFallbackProbes(
@@ -832,10 +846,12 @@ async function createServer(): Promise<void> {
     }
   });
 
-  // Sandboxed in-app website preview proxy (strips X-Frame-Options / frame-ancestors
-  // so sites no longer display "refused to connect" inside the app preview iframe).
+  // Sandboxed in-app website preview proxy (strips X-Frame-Options / frame-ancestors,
+  // injects adaptive mobile viewport + safe postMessage navigation/DOM-extraction bridge).
   app.get('/api/preview', async (req, res) => {
     const rawUrl = typeof req.query['url'] === 'string' ? req.query['url'].trim() : '';
+    const profile: 'mobile' | 'desktop' =
+      req.query['ua'] === 'desktop' ? 'desktop' : 'mobile';
     if (!rawUrl) {
       res.status(400).type('html').send('<p style="font-family:system-ui;padding:16px">缺少目标网址参数</p>');
       return;
@@ -851,7 +867,7 @@ async function createServer(): Promise<void> {
         'Content-Security-Policy',
         "default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; frame-ancestors 'self';"
       );
-      res.type('html').send(rewritePreviewHtml(sampleMatch.html, sampleMatch.url));
+      res.type('html').send(rewritePreviewHtml(sampleMatch.html, sampleMatch.url, { profile }));
       return;
     }
 
@@ -869,16 +885,30 @@ async function createServer(): Promise<void> {
     }
 
     try {
-      const { finalUrl, html } = await safeFetchHtml(check.url.toString(), {
-        timeoutMs: 10000,
-        profile: 'desktop',
+      let { finalUrl, html } = await safeFetchHtml(check.url.toString(), {
+        timeoutMs: 12000,
+        profile,
       });
+      // If mobile UA returned an anti-bot challenge or empty response, retry once with alternate UA
+      if (isAntiBotChallengeHtml(html)) {
+        try {
+          const alt = await safeFetchHtml(check.url.toString(), {
+            timeoutMs: 10000,
+            profile: profile === 'mobile' ? 'desktop' : 'mobile',
+          });
+          if (!isAntiBotChallengeHtml(alt.html) && alt.html.length > 200) {
+            finalUrl = alt.finalUrl;
+            html = alt.html;
+          }
+        } catch {
+          // keep original response
+        }
+      }
       const isChallenge = isAntiBotChallengeHtml(html);
-      const rewritten = rewritePreviewHtml(html, finalUrl);
-      const banner = isChallenge
-        ? `<div style="position:sticky;top:0;z-index:99999;background:#fef3c7;color:#92400e;border-bottom:1px solid #fcd34d;padding:10px 14px;font-family:system-ui;font-size:13px;">检测到目标站返回了反爬虫人机验证页（Cloudflare / F5 TSPD）。代理无法替你过验证，请点外部“在浏览器打开该站”并通过后使用“一键取源码脚本”复制源码。</div>`
-        : '';
-      const output = banner ? rewritten.replace(/(<body[^>]*>)/i, `$1${banner}`) : rewritten;
+      const output = rewritePreviewHtml(html, finalUrl, {
+        profile,
+        antiBotBanner: isChallenge,
+      });
 
       res.removeHeader('X-Frame-Options');
       res.setHeader(
@@ -889,21 +919,35 @@ async function createServer(): Promise<void> {
       res.type('html').send(output);
     } catch (err) {
       const message = err instanceof Error ? err.message : '加载预览页面失败';
+      const is403 = err instanceof HttpStatusError && err.status === 403;
+      res.removeHeader('X-Frame-Options');
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'self';"
+      );
       res
-        .status(500)
+        .status(is403 ? 403 : 500)
         .type('html')
         .send(
-          `<div style="font-family:system-ui;padding:20px;color:#0f172a;line-height:1.6;">
-            <h3 style="margin:0 0 8px;font-size:15px;">代理预览未能打开该页面</h3>
-            <p style="margin:0;color:#475569;font-size:13px;">${escapeHtmlAttr(message)}</p>
-            <p style="margin:10px 0 0;color:#64748b;font-size:12px;">可点击上方“在浏览器打开该站”，再配合“复制一键取源码脚本”把源码粘贴回来。</p>
-          </div>`
+          `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /></head>
+          <body style="margin:0;background:#f8fafc;font-family:system-ui,-apple-system,sans-serif;color:#0f172a;">
+            <div style="max-width:520px;margin:48px auto;padding:24px;background:#fff;border:1px solid #e2e8f0;border-radius:12px;box-sizing:border-box;">
+              <h3 style="margin:0 0 10px;font-size:16px;font-weight:700;">${is403 ? '目标网站拦截了代理访问（HTTP 403）' : '代理预览未能打开该页面'}</h3>
+              <p style="margin:0;color:#475569;font-size:13px;line-height:1.6;">${escapeHtmlAttr(message)}</p>
+              <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:16px;">
+                <button type="button" onclick="window.parent.postMessage({type:'INAPP_BROWSER_SWITCH_DIRECT'},'*')" style="padding:9px 14px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-size:13px;font-weight:600;cursor:pointer;">改用直接嵌入打开</button>
+              </div>
+              <p style="margin:14px 0 0;color:#64748b;font-size:12px;line-height:1.5;">提示：已自动轮换 4 组浏览器请求头（Chrome 桌面/手机/兼容/Safari）。若仍为 403，说明对方防火墙拦截了服务器 IP；请点击上方<strong>「改用直接嵌入打开」</strong>或右上角<strong>「外部打开」</strong>（配合“一键取源码脚本”复制源码），或使用新版安卓 APK 原生浏览器（走手机本地网络）。</p>
+            </div>
+          </body></html>`
         );
     }
   });
 
   app.post('/api/fetch-html', async (req, res) => {
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const profile: 'mobile' | 'desktop' =
+      req.body?.profile === 'mobile' ? 'mobile' : 'desktop';
     const customCookie =
       typeof req.body?.customCookie === 'string' ? req.body.customCookie : undefined;
     const customReferer =
@@ -937,8 +981,8 @@ async function createServer(): Promise<void> {
 
     try {
       const { finalUrl, html } = await safeFetchHtml(check.url.toString(), {
-        timeoutMs: 10000,
-        profile: 'desktop',
+        timeoutMs: 12000,
+        profile,
         customCookie,
         customReferer,
         customUserAgent,
@@ -1129,6 +1173,62 @@ async function createServer(): Promise<void> {
 
         sites.push(finalProfile);
       } catch (err) {
+        // When homepage returns HTTP 403/503, still probe public CMS APIs/RSS/sitemap
+        // because many MacCMS & WordPress sites protect "/" while leaving APIs open.
+        if (err instanceof HttpStatusError && (err.status === 403 || err.status === 503)) {
+          const origin = check.url.origin;
+          const emptyProfile: ExtractedSiteProfile = {
+            id: `site_${crypto.randomBytes(4).toString('hex')}`,
+            enabled: true,
+            sourceMode: 'live',
+            name: check.url.hostname,
+            internalName: check.url.hostname.replace(/[^a-zA-Z0-9]/g, '') || 'CustomSource',
+            mainUrl: origin,
+            description: `${check.url.hostname} 视频源`,
+            language: 'zh',
+            iconUrl: `${origin}/favicon.ico`,
+            tvTypes: ['Movie', 'TvSeries'],
+            cmsType: 'Generic',
+            searchUrlTemplate: '/index.php/vod/search.html?wd={query}',
+            selectors: {
+              listItem: '.module-item',
+              title: '.module-poster-item-title, a',
+              link: 'a',
+              poster: 'img',
+              posterAttr: 'data-original',
+              badge: '.module-item-note',
+              episodeItem: '.module-play-list-link',
+              playerIframe: 'iframe',
+            },
+            categories: [],
+            streamHints: {
+              hasM3u8: false,
+              hasMp4: false,
+              iframeHosts: [],
+              playerPattern: 'WebViewResolver 嗅探兜底',
+            },
+            sampleItems: [],
+            matchedCardCount: 0,
+            version: 1,
+            status: 1,
+            warnings: ['首页返回 HTTP 403，已尝试公开 CMS API/RSS/站点地图降级探测'],
+            extractedAt: new Date().toISOString(),
+          };
+          const probeTrace = [
+            `首页请求返回 HTTP ${err.status}（已自动轮换 4 组请求头）`,
+            '正在探测同域公开 CMS JSON 接口 / RSS / Sitemap...',
+          ];
+          const recovered = await runFallbackProbes(origin, emptyProfile, probeTrace, {
+            customCookie,
+            customReferer,
+            customUserAgent,
+          });
+          if (recovered.matchedCardCount > 0) {
+            sites.push(recovered);
+            continue;
+          }
+        }
+
         const message = err instanceof Error ? err.message : '抓取目标网页失败';
         errors.push({ url: target, error: message });
       }

@@ -1,5 +1,5 @@
 const STORAGE_API_BASE_KEY = 'cloudstream_forge_api_base_url_v1';
-const ENV_API_BASE = (import.meta.env?.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+const RAW_ENV_API_BASE = (import.meta.env?.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
 
 export function normalizeApiBaseUrl(raw: string): { ok: boolean; url: string; error?: string } {
   const trimmed = raw.trim().replace(/\/+$/, '');
@@ -21,6 +21,14 @@ export function normalizeApiBaseUrl(raw: string): { ok: boolean; url: string; er
   }
 }
 
+function getSafeEnvApiBase(): string {
+  if (!/^https?:\/\//i.test(RAW_ENV_API_BASE)) {
+    return '';
+  }
+  const normalized = normalizeApiBaseUrl(RAW_ENV_API_BASE);
+  return normalized.ok ? normalized.url : '';
+}
+
 export function getApiBaseUrl(): string {
   try {
     const saved = localStorage.getItem(STORAGE_API_BASE_KEY)?.trim();
@@ -31,7 +39,7 @@ export function getApiBaseUrl(): string {
   } catch {
     // ignore storage errors
   }
-  return ENV_API_BASE;
+  return getSafeEnvApiBase();
 }
 
 export function setApiBaseUrl(raw: string): { ok: boolean; url: string; error?: string } {

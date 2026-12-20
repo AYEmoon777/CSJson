@@ -141,7 +141,13 @@ export function buildSourcesJson(
 }
 
 function escapeKt(str: string): string {
-  return str.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$/g, '\\$');
+  return str
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\$/g, '\\$')
+    .trim();
 }
 
 /**
@@ -186,7 +192,7 @@ import java.net.URLDecoder
  * Author: ${escapeKt(config.author || 'StreamForge')}
  */
 class ${className} : MainAPI() {
-    override var mainUrl = "${escapeKt(site.mainUrl)}"
+    override var mainUrl = "${escapeKt(normalizeBaseUrl(site.mainUrl))}"
     override var name = "${escapeKt(site.name)}"
     override var lang = "${escapeKt(site.language || 'zh')}"
     override val hasMainPage = true
@@ -434,7 +440,7 @@ buildscript {
     dependencies {
         classpath("com.android.tools.build:gradle:8.7.3")
         classpath("com.github.recloudstream:gradle:-SNAPSHOT")
-        classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.1.0")
+        classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.0")
     }
 }
 
@@ -465,19 +471,19 @@ subprojects {
         namespace = "com.cloudstream.custom.\${project.name.lowercase()}"
 
         defaultConfig {
-            minSdk = 21
+            minSdk = 23
             compileSdkVersion(35)
             targetSdk = 35
         }
 
         compileOptions {
-            sourceCompatibility = JavaVersion.VERSION_1_8
-            targetCompatibility = JavaVersion.VERSION_1_8
+            sourceCompatibility = JavaVersion.VERSION_11
+            targetCompatibility = JavaVersion.VERSION_11
         }
 
         tasks.withType<KotlinJvmCompile> {
             compilerOptions {
-                jvmTarget.set(JvmTarget.JVM_1_8)
+                jvmTarget.set(JvmTarget.JVM_11)
                 freeCompilerArgs.addAll(
                     "-Xno-call-assertions",
                     "-Xno-param-assertions",
@@ -494,13 +500,13 @@ subprojects {
         cloudstream("com.lagradost:cloudstream3:pre-release")
 
         implementation(kotlin("stdlib"))
-        implementation("com.github.Blatzar:NiceHttp:0.4.11")
-        implementation("org.jsoup:jsoup:1.18.3")
+        implementation("com.github.Blatzar:NiceHttp:0.4.18")
+        implementation("org.jsoup:jsoup:1.22.1")
         implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.13.1")
     }
 }
 
-task<Delete>("clean") {
+tasks.register<Delete>("clean") {
     delete(rootProject.layout.buildDirectory)
 }
 `;
@@ -513,6 +519,7 @@ export function generateGradleProperties(): string {
   return `org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
 android.useAndroidX=true
 android.enableJetifier=true
+android.suppressUnsupportedCompileSdk=35
 `;
 }
 
@@ -588,6 +595,7 @@ jobs:
 
       - name: Build .cs3 plugins and plugins.json
         run: |
+          set -euo pipefail
           gradle make makePluginsJson --no-daemon --stacktrace
           mkdir -p ./builds
           find . -path "*/build/*.cs3" -exec cp -f {} ./builds/ \\;
@@ -599,6 +607,15 @@ jobs:
           cp -f repo.json ./builds/repo.json 2>/dev/null || true
           echo "Generated build artifacts:"
           ls -la ./builds
+          CS3_COUNT=\$(find ./builds -maxdepth 1 -name "*.cs3" | wc -l)
+          if [ "\$CS3_COUNT" -eq 0 ]; then
+            echo "ERROR: No .cs3 plugin binaries were generated."
+            exit 1
+          fi
+          if [ ! -f "./builds/plugins.json" ]; then
+            echo "ERROR: plugins.json was not generated."
+            exit 1
+          fi
 
       - name: Publish .cs3 & plugins.json to builds branch
         uses: peaceiris/actions-gh-pages@v4
@@ -686,6 +703,9 @@ jobs:
           if [ -d "android-assets/res" ]; then
             cp -r android-assets/res/* android/app/src/main/res/
           fi
+          if [ -d "android-assets/java" ]; then
+            cp -r android-assets/java/* android/app/src/main/java/
+          fi
           node -e '
             const fs = require("fs");
             const manifestPath = "android/app/src/main/AndroidManifest.xml";
@@ -695,6 +715,10 @@ jobs:
             }
             if (!xml.includes("android:requestLegacyExternalStorage")) {
               xml = xml.replace("<application", "<application\\n        android:requestLegacyExternalStorage=\\"true\\"");
+            }
+            if (!xml.includes(".InAppBrowserActivity")) {
+              const activityTag = "        <activity android:name=\\".InAppBrowserActivity\\" android:configChanges=\\"orientation|screenSize|keyboardHidden\\" android:exported=\\"false\\" android:theme=\\"@android:style/Theme.Material.Light.NoActionBar\\" />\\n";
+              xml = xml.replace("</application>", \`\${activityTag}    </application>\`);
             }
             const perms = [
               "    <uses-permission android:name=\\"android.permission.WRITE_EXTERNAL_STORAGE\\" />",
@@ -707,6 +731,29 @@ jobs:
               }
             }
             fs.writeFileSync(manifestPath, xml, "utf8");
+
+            const mainActivityPath = "android/app/src/main/java/com/streamforge/cloudstream/MainActivity.java";
+            if (fs.existsSync(mainActivityPath)) {
+              const ma = fs.readFileSync(mainActivityPath, "utf8");
+              if (!ma.includes("NativeBrowserPlugin.class")) {
+                const updatedMa = [
+                  "package com.streamforge.cloudstream;",
+                  "",
+                  "import android.os.Bundle;",
+                  "import com.getcapacitor.BridgeActivity;",
+                  "",
+                  "public class MainActivity extends BridgeActivity {",
+                  "    @Override",
+                  "    public void onCreate(Bundle savedInstanceState) {",
+                  "        registerPlugin(NativeBrowserPlugin.class);",
+                  "        super.onCreate(savedInstanceState);",
+                  "    }",
+                  "}",
+                  ""
+                ].join("\\n");
+                fs.writeFileSync(mainActivityPath, updatedMa, "utf8");
+              }
+            }
 
             const pluginsPath = "android/app/src/main/assets/capacitor.plugins.json";
             const pluginsRaw = fs.readFileSync(pluginsPath, "utf8");

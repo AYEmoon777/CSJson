@@ -6,17 +6,15 @@ import {
   ChevronRight,
   ClipboardPaste,
   Code2,
+  Compass,
   Copy,
-  Download,
   ExternalLink,
-  Eye,
-  EyeOff,
   Film,
   Globe,
+  Info,
   Loader2,
   Plus,
   Search,
-  Shield,
   Trash2,
 } from 'lucide-react';
 import {
@@ -35,6 +33,8 @@ import {
   isAntiBotChallengeHtml,
   parseCurlCommand,
 } from '../lib/fallbackExtract';
+import { isNativeBrowserAvailable, openNativeBrowser } from '../lib/nativeBrowser';
+import { InAppBrowser, type InAppBrowserCapture } from './InAppBrowser';
 
 const COPY_SOURCE_BOOKMARKLET = `javascript:(function(){var h=document.documentElement.outerHTML;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(h).then(function(){alert('已复制当前网页完整源码，请切回云流源工坊粘贴');}).catch(function(){prompt('请全选复制网页源码：',h);});}else{prompt('请全选复制网页源码：',h);}})();`;
 
@@ -49,7 +49,6 @@ interface ExtractorWorkbenchProps {
 }
 
 type InputMode = 'url' | 'html';
-type PreviewMode = 'proxy' | 'direct';
 
 export function ExtractorWorkbench({
   sites,
@@ -66,8 +65,7 @@ export function ExtractorWorkbench({
 
   const [htmlSiteUrl, setHtmlSiteUrl] = useState('');
   const [htmlSource, setHtmlSource] = useState('');
-  const [showSitePreview, setShowSitePreview] = useState(false);
-  const [previewMode, setPreviewMode] = useState<PreviewMode>('proxy');
+  const [browserUrl, setBrowserUrl] = useState<string | null>(null);
   const [isFetchingHtml, setIsFetchingHtml] = useState(false);
   const [htmlHint, setHtmlHint] = useState<string | null>(null);
   const [copiedBookmarklet, setCopiedBookmarklet] = useState(false);
@@ -79,6 +77,7 @@ export function ExtractorWorkbench({
   const [customUserAgent, setCustomUserAgent] = useState('');
 
   const [showTrace, setShowTrace] = useState(true);
+  const [showExtractGuide, setShowExtractGuide] = useState(false);
   const [isExtracting, setIsExtracting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [extractErrors, setExtractErrors] = useState<ExtractionErrorItem[]>([]);
@@ -421,6 +420,75 @@ export function ExtractorWorkbench({
     }
   }
 
+  function handleApplyBrowserFill(capture: InAppBrowserCapture) {
+    setInputMode('html');
+    setHtmlSiteUrl(capture.url);
+    setHtmlSource(capture.html);
+    setHtmlHint(
+      `已从内置浏览器捕获源码（${capture.html.length.toLocaleString()} 字符 · ${
+        capture.source === 'dom' ? '实时渲染 DOM' : '服务端抓取'
+      }），点击“智能解析内容”即可生成规则。`
+    );
+  }
+
+  function handleApplyBrowserExtract(capture: InAppBrowserCapture) {
+    setFormError(null);
+    setExtractErrors([]);
+    setHtmlSiteUrl(capture.url);
+    setHtmlSource(capture.html);
+    const site = parseHtmlWithFallback(capture.url, capture.html);
+    site.fallbackTrace = [
+      capture.source === 'dom'
+        ? '内置浏览器实时渲染 DOM 一键提取'
+        : '内置浏览器当前页面源码抓取提取',
+      ...(site.fallbackTrace || []),
+    ];
+    onAddSites([site]);
+    setHtmlHint(
+      `已从内置浏览器一键提取「${site.name}」（匹配 ${site.matchedCardCount} 条影片卡片）。`
+    );
+  }
+
+  async function handleOpenInAppBrowser(rawCandidate?: string) {
+    setFormError(null);
+    const firstUrlLine = (urlBatchText || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean);
+    const targetRaw = rawCandidate ?? (inputMode === 'url' ? firstUrlLine || htmlSiteUrl : htmlSiteUrl);
+    const target = getNormalizedPreviewUrl(targetRaw || '');
+    if (!target) {
+      setFormError('请先输入一个有效的视频网站地址（例如 https://example.com）再打开内置浏览器。');
+      return;
+    }
+
+    // In standalone Android APK, open the real native Chromium WebView browser directly
+    if (isNativeBrowserAvailable()) {
+      try {
+        const res = await openNativeBrowser({ url: target, ua: 'mobile' });
+        if (res && res.html) {
+          const capture: InAppBrowserCapture = {
+            url: res.url,
+            html: res.html,
+            title: res.title,
+            source: 'dom',
+          };
+          if (res.action === 'fill') {
+            handleApplyBrowserFill(capture);
+          } else if (res.action === 'extract') {
+            handleApplyBrowserExtract(capture);
+          }
+        }
+        return;
+      } catch {
+        // Fallback smoothly to full-screen web browser modal if native call throws
+      }
+    }
+
+    setHtmlSiteUrl(target);
+    setBrowserUrl(target);
+  }
+
   function toggleTvType(site: ExtractedSiteProfile, tvType: TvType) {
     const exists = site.tvTypes.includes(tvType);
     const next = exists
@@ -452,6 +520,49 @@ export function ExtractorWorkbench({
           >
             查看已生成的 JSON ({sites.filter((s) => s.enabled).length})
           </button>
+        )}
+      </div>
+
+      {/* Extraction Principle Callout */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setShowExtractGuide((v) => !v)}
+          aria-expanded={showExtractGuide}
+          data-testid="toggle-extract-guide-btn"
+          className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-50 transition-colors"
+        >
+          <span className="inline-flex items-center gap-2 text-sm font-medium text-slate-800 min-w-0">
+            <Info className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
+            <span>提取原理：只需提取网站首页 1 次（无需逐个点分类）</span>
+          </span>
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 whitespace-nowrap shrink-0">
+            <span>{showExtractGuide ? '收起说明' : '查看常见失败原因'}</span>
+            {showExtractGuide ? (
+              <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+            )}
+          </span>
+        </button>
+
+        {showExtractGuide && (
+          <div className="px-4 pb-4 pt-2 border-t border-slate-100 grid grid-cols-1 md:grid-cols-2 gap-4 text-xs text-slate-600 leading-relaxed">
+            <div className="space-y-1.5">
+              <div className="font-semibold text-slate-900">1. 是提取主页一次，还是点每个分类？</div>
+              <p>
+                只需提交<strong>网站首页 1 次</strong>。工具提取的是网站的<strong>结构模板</strong>（片单卡片选择器、导航分类链接、搜索 URL 模板、详情页选集规则与播放器解析链）。编译成 <span className="font-mono">.cs3</span> 插件后，CloudStream 会在手机上自动翻页、切换分类、搜索和播放。
+              </p>
+            </div>
+            <div className="space-y-1.5">
+              <div className="font-semibold text-slate-900">2. 为什么部分网站提取失败？</div>
+              <ul className="list-disc list-inside space-y-1">
+                <li><strong>纯前端渲染（JS/SPA）</strong>：原始 HTML 是空壳，需用浏览器“一键取源码脚本”复制渲染后 HTML，或抓接口 JSON 粘贴。</li>
+                <li><strong>反爬/人机验证</strong>：Cloudflare 等拦截自动请求，请先在浏览器过验证后粘贴源码或 <span className="font-mono">Copy as cURL</span>。</li>
+                <li><strong>需登录/强加密播放器</strong>：列表规则提取后，可在“规则微调”里核对选择器，播放阶段已内置 5 级嗅探兜底（含 WebViewResolver）。</li>
+              </ul>
+            </div>
+          </div>
         )}
       </div>
 
@@ -612,7 +723,7 @@ export function ExtractorWorkbench({
                 <span>同时探测详情页结构（自动识别选集列表与播放器规则）</span>
               </label>
 
-              <div className="flex items-center gap-2.5 w-full sm:w-auto">
+              <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
                 {urlBatchText.trim() && (
                   <button
                     type="button"
@@ -626,6 +737,15 @@ export function ExtractorWorkbench({
                     清空
                   </button>
                 )}
+                <button
+                  type="button"
+                  onClick={() => handleOpenInAppBrowser()}
+                  data-testid="open-inapp-browser-url-tab"
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-sm font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 min-h-[44px]"
+                >
+                  <Compass className="w-4 h-4 text-blue-600" aria-hidden="true" />
+                  <span>内置浏览器打开</span>
+                </button>
                 <button
                   type="submit"
                   disabled={isExtracting}
@@ -685,27 +805,12 @@ export function ExtractorWorkbench({
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      if (!getNormalizedPreviewUrl(htmlSiteUrl)) {
-                        setFormError('请先输入有效的网站地址后再打开内置预览窗口。');
-                        return;
-                      }
-                      setFormError(null);
-                      setShowSitePreview((prev) => !prev);
-                    }}
-                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                    onClick={() => handleOpenInAppBrowser(htmlSiteUrl)}
+                    data-testid="open-inapp-browser-html-tab"
+                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
                   >
-                    {showSitePreview ? (
-                      <>
-                        <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>隐藏内置窗口</span>
-                      </>
-                    ) : (
-                      <>
-                        <Eye className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>内置窗口打开</span>
-                      </>
-                    )}
+                    <Compass className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>内置浏览器打开</span>
                   </button>
                 </div>
               </div>
@@ -748,72 +853,6 @@ export function ExtractorWorkbench({
                   </a>
                 )}
               </div>
-
-              {showSitePreview && getNormalizedPreviewUrl(htmlSiteUrl) && (() => {
-                const previewTarget = getNormalizedPreviewUrl(htmlSiteUrl)!;
-                const iframeSrc =
-                  previewMode === 'proxy'
-                    ? apiUrl(`/api/preview?url=${encodeURIComponent(previewTarget)}`)
-                    : previewTarget;
-                const sandboxPolicy =
-                  previewMode === 'proxy'
-                    ? 'allow-scripts allow-forms'
-                    : 'allow-scripts allow-forms allow-popups allow-same-origin';
-
-                return (
-                  <div className="rounded-lg border border-slate-200 overflow-hidden bg-white">
-                    <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
-                      <div className="flex flex-wrap items-center gap-2 min-w-0">
-                        <span className="inline-flex items-center gap-1 font-medium text-slate-800 whitespace-nowrap shrink-0">
-                          <Shield className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
-                          <span>{previewMode === 'proxy' ? '隔离代理预览' : '直接嵌入预览'}</span>
-                        </span>
-                        <span className="text-slate-500">
-                          {previewMode === 'proxy'
-                            ? '已自动移除禁止嵌入限制并在独立沙箱内打开（隔离主应用登录态）'
-                            : '直连目标站；若提示拒绝连接，请切回隔离代理预览'}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setPreviewMode((m) => (m === 'proxy' ? 'direct' : 'proxy'))
-                          }
-                          className="px-2 py-1 rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 whitespace-nowrap shrink-0"
-                        >
-                          {previewMode === 'proxy' ? '切为直接嵌入' : '切回代理预览'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleFetchRawHtmlToEditor}
-                          disabled={isFetchingHtml}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0"
-                        >
-                          <Download className="w-3 h-3" aria-hidden="true" />
-                          <span>拉取当前源码</span>
-                        </button>
-                        <a
-                          href={previewTarget}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-blue-600 hover:underline whitespace-nowrap shrink-0"
-                        >
-                          新标签打开
-                        </a>
-                      </div>
-                    </div>
-                    <iframe
-                      key={`${previewMode}-${previewTarget}`}
-                      src={iframeSrc}
-                      title="视频网站内置预览"
-                      sandbox={sandboxPolicy}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-[380px] border-0 bg-white"
-                    />
-                  </div>
-                );
-              })()}
 
               <div className="border-t border-slate-100 pt-2.5">
                 <button
@@ -1383,6 +1422,18 @@ export function ExtractorWorkbench({
             </section>
           )}
         </div>
+      )}
+
+      {browserUrl && (
+        <InAppBrowser
+          initialUrl={browserUrl}
+          customCookie={customCookie}
+          customReferer={customReferer}
+          customUserAgent={customUserAgent}
+          onClose={() => setBrowserUrl(null)}
+          onFillSource={handleApplyBrowserFill}
+          onExtractNow={handleApplyBrowserExtract}
+        />
       )}
     </div>
   );

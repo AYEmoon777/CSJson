@@ -33,6 +33,7 @@ import type {
 import { apiUrl, clearApiBaseUrl, getApiBaseUrl, setApiBaseUrl } from '../lib/api';
 import {
   GITHUB_CREATE_TOKEN_URL,
+  GitHubAuthError,
   syncToGitHubDirect,
   verifyGitHubToken,
 } from '../lib/githubDirectSync';
@@ -40,6 +41,25 @@ import { DEFAULT_GITHUB_REPO_NAME, validateGitHubRepoName } from '../lib/githubS
 import { isTrustedOAuthOrigin } from '../lib/oauthOrigin';
 
 const STORAGE_REPO_NAME_KEY = 'cloudstream_forge_github_repo_name_v1';
+const STORAGE_DIRECT_TOKEN_KEY = 'cloudstream_forge_gh_token_v1';
+const STORAGE_REMEMBER_TOKEN_KEY = 'cloudstream_forge_remember_gh_token_v1';
+
+function loadSavedDirectToken(): string {
+  try {
+    return localStorage.getItem(STORAGE_DIRECT_TOKEN_KEY)?.trim() || '';
+  } catch {
+    return '';
+  }
+}
+
+function loadRememberTokenPref(): boolean {
+  try {
+    const raw = localStorage.getItem(STORAGE_REMEMBER_TOKEN_KEY);
+    return raw === null ? true : raw === '1';
+  } catch {
+    return true;
+  }
+}
 
 interface AndroidImportGuideProps {
   config: RepoConfig;
@@ -89,11 +109,13 @@ export function AndroidImportGuide({
   const [syncProgress, setSyncProgress] = useState<string | null>(null);
   const [backendOffline, setBackendOffline] = useState(false);
 
-  // Direct APK GitHub token sync state (kept strictly in memory, never saved or exported)
+  // Direct APK GitHub token sync state (optionally remembered in device localStorage, never exported or committed)
   const [directTokenInput, setDirectTokenInput] = useState('');
-  const [directToken, setDirectToken] = useState('');
+  const [directToken, setDirectToken] = useState<string>(loadSavedDirectToken);
   const [directUser, setDirectUser] = useState<GitHubUserInfo | null>(null);
+  const [rememberToken, setRememberToken] = useState<boolean>(loadRememberTokenPref);
   const [verifyingToken, setVerifyingToken] = useState(false);
+  const autoVerifiedRef = useRef(false);
 
   // Optional runtime backend URL override (eliminates rebuilding APK just to change API_BASE_URL)
   const [showBackendConfig, setShowBackendConfig] = useState(false);
@@ -153,6 +175,58 @@ export function AndroidImportGuide({
       // ignore storage errors
     }
   }, [repoName]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_REMEMBER_TOKEN_KEY, rememberToken ? '1' : '0');
+      if (!rememberToken) {
+        localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
+      } else if (directToken) {
+        localStorage.setItem(STORAGE_DIRECT_TOKEN_KEY, directToken);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [rememberToken, directToken]);
+
+  // Silently re-verify a remembered token when running in offline APK mode
+  useEffect(() => {
+    if (!backendOffline || authLoading || autoVerifiedRef.current) return;
+    if (directUser) return;
+    const savedToken = loadSavedDirectToken();
+    if (!savedToken) return;
+
+    autoVerifiedRef.current = true;
+    let cancelled = false;
+    setVerifyingToken(true);
+    verifyGitHubToken(savedToken)
+      .then((user) => {
+        if (cancelled) return;
+        setDirectToken(savedToken);
+        setDirectUser(user);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        // Only wipe the saved token when GitHub explicitly rejects it (401 invalid/expired)
+        if (err instanceof GitHubAuthError && err.status === 401) {
+          try {
+            localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
+          } catch {
+            // ignore
+          }
+          setDirectToken('');
+          setDirectUser(null);
+          setAuthError('本机保存的 GitHub 令牌已失效或过期，请重新生成并粘贴（建议有效期选 90 天或不过期）。');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setVerifyingToken(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [backendOffline, authLoading, directUser]);
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
@@ -271,12 +345,22 @@ export function AndroidImportGuide({
   async function handleConnectDirectToken() {
     setAuthError(null);
     setSyncError(null);
+    const trimmed = directTokenInput.trim();
     setVerifyingToken(true);
     try {
-      const user = await verifyGitHubToken(directTokenInput);
-      setDirectToken(directTokenInput.trim());
+      const user = await verifyGitHubToken(trimmed);
+      setDirectToken(trimmed);
       setDirectUser(user);
       setDirectTokenInput('');
+      try {
+        if (rememberToken) {
+          localStorage.setItem(STORAGE_DIRECT_TOKEN_KEY, trimmed);
+        } else {
+          localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
+        }
+      } catch {
+        // ignore storage errors
+      }
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'GitHub 令牌验证失败，请检查权限与网络');
     } finally {
@@ -292,6 +376,11 @@ export function AndroidImportGuide({
       setDirectToken('');
       setDirectUser(null);
       setDirectTokenInput('');
+      try {
+        localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
+      } catch {
+        // ignore storage errors
+      }
       return;
     }
     try {
@@ -379,6 +468,15 @@ export function AndroidImportGuide({
       }
       onGitHubSynced(data);
     } catch (err) {
+      if (err instanceof GitHubAuthError && err.status === 401 && backendOffline) {
+        try {
+          localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
+        } catch {
+          // ignore
+        }
+        setDirectToken('');
+        setDirectUser(null);
+      }
       setSyncError(
         err instanceof Error ? err.message : '无法连接 GitHub 同步服务，请检查网络后重试。'
       );
@@ -518,21 +616,26 @@ export function AndroidImportGuide({
                       </p>
                       <p>
                         未检测到在线后端时，手机端可直接通过 GitHub 访问令牌直连创建公开仓库并推送{' '}
-                        <span className="font-mono">repo.json</span>、Gradle 模板与 <span className="font-mono">.cs3</span> 编译流程。令牌仅保存在本次会话内存中，关闭或断开后即清除，不会上传到任何第三方服务器。
+                        <span className="font-mono">repo.json</span>、Gradle 模板与 <span className="font-mono">.cs3</span> 编译流程。令牌仅保存在本机浏览器存储中，绝不会上传到任何第三方服务器或写入仓库文件。
                       </p>
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <a
-                      href={GITHUB_CREATE_TOKEN_URL}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-white border border-blue-200 text-blue-700 font-medium hover:bg-blue-50 whitespace-nowrap"
-                    >
-                      <span>去 GitHub 生成令牌（已预选 public_repo + workflow）</span>
-                      <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                    </a>
+                  <div className="space-y-1.5 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <a
+                        href={GITHUB_CREATE_TOKEN_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-white border border-blue-200 text-blue-700 font-medium hover:bg-blue-50 whitespace-nowrap"
+                      >
+                        <span>去 GitHub 生成令牌（已预选 public_repo + workflow）</span>
+                        <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                      </a>
+                    </div>
+                    <p className="text-slate-600">
+                      提示：在 GitHub 创建令牌时，建议将 <strong>Expiration（有效期）</strong>选为 <strong>90 days</strong> 或 <strong>No expiration</strong>，避免 GitHub 默认到期导致失效。
+                    </p>
                   </div>
 
                   <div className="flex flex-col sm:flex-row gap-2">
@@ -565,6 +668,17 @@ export function AndroidImportGuide({
                       )}
                     </button>
                   </div>
+
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={rememberToken}
+                      onChange={(e) => setRememberToken(e.target.checked)}
+                      data-testid="remember-github-token-checkbox"
+                      className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                    />
+                    <span>记住令牌在本机（下次打开免重填，仅保存在本手机，点击“断开”即清除）</span>
+                  </label>
                 </div>
 
                 <div className="border-t border-slate-100 pt-2.5">

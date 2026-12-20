@@ -120,6 +120,15 @@ async function upsertFileDirect(params: {
   }
 }
 
+export class GitHubAuthError extends Error {
+  readonly status: number;
+  constructor(message: string, status = 401) {
+    super(message);
+    this.name = 'GitHubAuthError';
+    this.status = status;
+  }
+}
+
 export async function verifyGitHubToken(
   rawToken: string,
   fetchImpl: typeof fetch = fetch
@@ -133,7 +142,7 @@ export async function verifyGitHubToken(
     headers: directGitHubHeaders(token),
   });
   if (resp.status === 401) {
-    throw new Error('GitHub 令牌无效或已过期，请重新生成后粘贴');
+    throw new GitHubAuthError('GitHub 令牌无效或已过期，请重新生成后粘贴', 401);
   }
   if (!resp.ok) {
     const errData = (await resp.json().catch(() => ({}))) as { message?: string };
@@ -211,7 +220,7 @@ export async function syncToGitHubDirect(params: {
   );
 
   if (repoCheckResp.status === 401) {
-    throw new Error('GitHub 令牌已失效，请重新验证');
+    throw new GitHubAuthError('GitHub 令牌已失效，请重新验证', 401);
   }
 
   if (repoCheckResp.ok) {
