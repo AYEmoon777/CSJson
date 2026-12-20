@@ -134,12 +134,50 @@ export class GitHubAuthError extends Error {
   }
 }
 
-function normalizeGitHubToken(raw: string): string {
+export const GITHUB_DEVICE_CODE_URL = 'https://github.com/login/device/code';
+export const GITHUB_OAUTH_TOKEN_URL = 'https://github.com/login/oauth/access_token';
+export const GITHUB_DEVICE_VERIFY_URL = 'https://github.com/login/device';
+
+export interface GitHubDeviceStartResult {
+  deviceCode: string;
+  userCode: string;
+  verificationUri: string;
+  expiresIn: number;
+  interval: number;
+}
+
+export type GitHubDevicePollResult =
+  | { status: 'pending' }
+  | { status: 'slow_down'; interval?: number }
+  | { status: 'authorized'; accessToken?: string; user: GitHubUserInfo }
+  | { status: 'expired'; error: string }
+  | { status: 'denied'; error: string };
+
+export function normalizeGitHubToken(raw: string): string {
   return raw
     .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .trim()
     .replace(/^(?:Bearer|token)\s+/i, '')
     .trim();
+}
+
+/**
+ * Detects common copy-paste mistakes before hitting GitHub API
+ * (e.g. pasting an OAuth App Client ID or Client Secret into the PAT box).
+ */
+export function getTokenFormatHint(raw: string): string | null {
+  const token = normalizeGitHubToken(raw);
+  if (!token) return null;
+  if (/^(?:Ov23|Iv1\.)[A-Za-z0-9]{10,}$/.test(token)) {
+    return '检测到这像是 GitHub OAuth App 的 Client ID，不是访问令牌（PAT）。请点击上方「8 位授权码快捷登录」，或生成以 ghp_ / github_pat_ 开头的个人访问令牌。';
+  }
+  if (/^[a-f0-9]{40}$/i.test(token) && !/^gh[pousr]_/i.test(token)) {
+    return '检测到 40 位十六进制字符串：这很可能是 OAuth App 的 Client Secret（客户端密钥），不能当作访问令牌填入。请改用「8 位授权码快捷登录」，或去生成 ghp_ / github_pat_ 开头的个人访问令牌。';
+  }
+  if (token.length < 16) {
+    return '令牌长度过短，请完整复制 GitHub 生成的 ghp_... 或 github_pat_... 访问令牌。';
+  }
+  return null;
 }
 
 export async function verifyGitHubToken(
@@ -150,12 +188,19 @@ export async function verifyGitHubToken(
   if (!token) {
     throw new Error('请粘贴 GitHub Personal Access Token（访问令牌）');
   }
+  const formatHint = getTokenFormatHint(token);
+  if (formatHint && (/^(?:Ov23|Iv1\.)/.test(token) || /^[a-f0-9]{40}$/i.test(token))) {
+    throw new GitHubAuthError(formatHint, 400);
+  }
 
   const resp = await fetchImpl(`${GITHUB_API_BASE}/user`, {
     headers: directGitHubHeaders(token),
   });
   if (resp.status === 401) {
-    throw new GitHubAuthError('GitHub 令牌无效或已过期，请重新生成后粘贴', 401);
+    throw new GitHubAuthError(
+      'GitHub 令牌无效或已过期（HTTP 401）。请确认填入的是 Personal Access Token（ghp_ / github_pat_ 开头），而不是 OAuth App 的 Client Secret 或已失效旧令牌。',
+      401
+    );
   }
   if (!resp.ok) {
     const errData = (await resp.json().catch(() => ({}))) as { message?: string };
@@ -180,6 +225,114 @@ export async function verifyGitHubToken(
     avatarUrl: rawUser.avatar_url || '',
     htmlUrl: rawUser.html_url || `https://github.com/${encodeURIComponent(rawUser.login)}`,
   };
+}
+
+/**
+ * Starts GitHub OAuth 2.0 Device Flow (8-character user code).
+ * Works with zero Client Secret and zero Callback URL in both Web (via proxy)
+ * and native Android APK (direct request via CapacitorHttp).
+ */
+export async function startGitHubDeviceFlow(params: {
+  clientId: string;
+  fetchImpl?: typeof fetch;
+}): Promise<GitHubDeviceStartResult> {
+  const { clientId: rawId, fetchImpl = fetch } = params;
+  const clientId = rawId.trim();
+  if (!clientId) {
+    throw new Error('请输入 GitHub OAuth App 的 Client ID（例如 Ov23...）');
+  }
+
+  const resp = await fetchImpl(GITHUB_DEVICE_CODE_URL, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: new URLSearchParams({
+      client_id: clientId,
+      scope: 'public_repo workflow',
+    }),
+  });
+
+  const data = (await resp.json().catch(() => ({}))) as {
+    device_code?: string;
+    user_code?: string;
+    verification_uri?: string;
+    expires_in?: number;
+    interval?: number;
+    error?: string;
+    error_description?: string;
+  };
+
+  if (data.error === 'device_flow_disabled') {
+    throw new Error(
+      '该 GitHub OAuth App 尚未开启 Device Flow。请打开 Settings → Developer settings → OAuth Apps → 点开你的应用，勾选「Enable Device Flow」并保存即可立即使用。'
+    );
+  }
+  if (!resp.ok || !data.device_code || !data.user_code) {
+    throw new Error(
+      data.error_description || data.error || `启动 GitHub 快捷授权失败 (HTTP ${resp.status})`
+    );
+  }
+
+  return {
+    deviceCode: data.device_code,
+    userCode: data.user_code,
+    verificationUri: data.verification_uri || GITHUB_DEVICE_VERIFY_URL,
+    expiresIn: data.expires_in || 900,
+    interval: data.interval || 5,
+  };
+}
+
+/**
+ * Polls GitHub OAuth 2.0 Device Flow once for direct Android APK usage.
+ */
+export async function pollGitHubDeviceFlowDirect(params: {
+  clientId: string;
+  deviceCode: string;
+  fetchImpl?: typeof fetch;
+}): Promise<GitHubDevicePollResult> {
+  const { clientId, deviceCode, fetchImpl = fetch } = params;
+  const resp = await fetchImpl(GITHUB_OAUTH_TOKEN_URL, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: new URLSearchParams({
+      client_id: clientId.trim(),
+      device_code: deviceCode,
+      grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+    }),
+  });
+
+  const data = (await resp.json().catch(() => ({}))) as {
+    access_token?: string;
+    error?: string;
+    error_description?: string;
+    interval?: number;
+  };
+
+  if (data.access_token) {
+    const user = await verifyGitHubToken(data.access_token, fetchImpl);
+    return { status: 'authorized', accessToken: data.access_token, user };
+  }
+  if (data.error === 'authorization_pending') {
+    return { status: 'pending' };
+  }
+  if (data.error === 'slow_down') {
+    return { status: 'slow_down', interval: data.interval };
+  }
+  if (data.error === 'expired_token') {
+    return { status: 'expired', error: '授权码已过期，请重新点击获取新的 8 位授权码。' };
+  }
+  if (data.error === 'access_denied') {
+    return { status: 'denied', error: '你在 GitHub 取消了本次授权。' };
+  }
+
+  throw new Error(
+    data.error_description || data.error || `等待 GitHub 授权返回异常 (HTTP ${resp.status})`
+  );
 }
 
 /**

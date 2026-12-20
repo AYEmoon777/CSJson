@@ -175,6 +175,7 @@ export interface GitHubAuthStatus {
   connected: boolean;
   user?: GitHubUserInfo;
   callbackUrl: string;
+  clientId?: string;
 }
 
 export interface GitHubSyncResult {

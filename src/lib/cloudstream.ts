@@ -885,6 +885,7 @@ jobs:
       - name: Build web assets (Vite)
         env:
           VITE_API_BASE_URL: \${{ vars.API_BASE_URL }}
+          VITE_GITHUB_CLIENT_ID: \${{ vars.GITHUB_CLIENT_ID }}
         run: npm run build
 
       - name: Install Capacitor Android toolchain & plugins

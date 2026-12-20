@@ -29,6 +29,13 @@ import {
   validateGitHubRepoName,
 } from './src/lib/githubSync.ts';
 import {
+  GitHubAuthError,
+  getTokenFormatHint,
+  normalizeGitHubToken,
+  startGitHubDeviceFlow,
+  verifyGitHubToken,
+} from './src/lib/githubDirectSync.ts';
+import {
   SESSION_COOKIE_NAME,
   STATE_COOKIE_NAME,
   consumeOAuthState,
@@ -533,9 +540,8 @@ async function createServer(): Promise<void> {
 
   // --- GitHub OAuth 2.0 & Auto-Sync Routes ---
   app.get('/api/auth/status', (req, res) => {
-    const configured = Boolean(
-      process.env['GITHUB_CLIENT_ID']?.trim() && process.env['GITHUB_CLIENT_SECRET']?.trim()
-    );
+    const clientId = process.env['GITHUB_CLIENT_ID']?.trim() || '';
+    const configured = Boolean(clientId && process.env['GITHUB_CLIENT_SECRET']?.trim());
     const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
     const session = getSession(sid);
     res.json({
@@ -543,6 +549,7 @@ async function createServer(): Promise<void> {
       connected: Boolean(session),
       user: session?.user,
       callbackUrl: getRedirectUri('/auth/callback'),
+      ...(clientId ? { clientId } : {}),
     });
   });
 
@@ -658,6 +665,136 @@ async function createServer(): Promise<void> {
         .status(500)
         .type('html')
         .send(renderOAuthCallbackHtml(false, 'GitHub 授权回调处理失败，请稍后重试'));
+    }
+  });
+
+  app.post('/api/auth/device/start', async (req, res) => {
+    if (!isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ error: '非法请求来源' });
+      return;
+    }
+    const bodyClientId =
+      typeof req.body?.clientId === 'string' ? req.body.clientId.trim() : '';
+    const clientId = bodyClientId || process.env['GITHUB_CLIENT_ID']?.trim() || '';
+    if (!clientId) {
+      res.status(400).json({
+        error: '未找到 GitHub OAuth Client ID，请先填写你的 OAuth App Client ID（无需 Client Secret）。',
+      });
+      return;
+    }
+    try {
+      const started = await startGitHubDeviceFlow({ clientId });
+      res.json({ ...started, clientId });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '无法启动 GitHub 快捷授权';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/auth/device/poll', async (req, res) => {
+    if (!isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ error: '非法请求来源' });
+      return;
+    }
+    const bodyClientId =
+      typeof req.body?.clientId === 'string' ? req.body.clientId.trim() : '';
+    const clientId = bodyClientId || process.env['GITHUB_CLIENT_ID']?.trim() || '';
+    const deviceCode =
+      typeof req.body?.deviceCode === 'string' ? req.body.deviceCode.trim() : '';
+    if (!clientId || !deviceCode) {
+      res.status(400).json({ error: '缺少 clientId 或 deviceCode' });
+      return;
+    }
+
+    try {
+      const tokenResp = await fetch(GITHUB_TOKEN_URL, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({
+          client_id: clientId,
+          device_code: deviceCode,
+          grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+        }),
+      });
+      const tokenData = (await tokenResp.json().catch(() => ({}))) as {
+        access_token?: string;
+        error?: string;
+        error_description?: string;
+        interval?: number;
+      };
+
+      if (tokenData.access_token) {
+        const userInfo = await verifyGitHubToken(tokenData.access_token);
+        const sessionId = crypto.randomBytes(32).toString('hex');
+        saveSession(sessionId, tokenData.access_token, userInfo);
+        res.cookie(SESSION_COOKIE_NAME, sessionId, {
+          ...BASE_COOKIE_OPTIONS,
+          maxAge: 7 * 24 * 60 * 60 * 1000,
+        });
+        res.json({ status: 'authorized', user: userInfo });
+        return;
+      }
+      if (tokenData.error === 'authorization_pending') {
+        res.json({ status: 'pending' });
+        return;
+      }
+      if (tokenData.error === 'slow_down') {
+        res.json({ status: 'slow_down', interval: tokenData.interval });
+        return;
+      }
+      if (tokenData.error === 'expired_token') {
+        res.json({ status: 'expired', error: '授权码已过期，请重新获取新的 8 位授权码。' });
+        return;
+      }
+      if (tokenData.error === 'access_denied') {
+        res.json({ status: 'denied', error: '你在 GitHub 取消了本次授权。' });
+        return;
+      }
+
+      res.status(400).json({
+        error: tokenData.error_description || tokenData.error || '轮询 GitHub 授权失败',
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'GitHub 授权状态检查失败',
+      });
+    }
+  });
+
+  app.post('/api/auth/token', async (req, res) => {
+    if (!isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ error: '非法请求来源' });
+      return;
+    }
+    const rawToken = typeof req.body?.token === 'string' ? req.body.token : '';
+    const token = normalizeGitHubToken(rawToken);
+    if (!token) {
+      res.status(400).json({ error: '请粘贴 GitHub Personal Access Token（访问令牌）' });
+      return;
+    }
+    const formatHint = getTokenFormatHint(token);
+    if (formatHint && (/^(?:Ov23|Iv1\.)/.test(token) || /^[a-f0-9]{40}$/i.test(token))) {
+      res.status(400).json({ error: formatHint });
+      return;
+    }
+
+    try {
+      const userInfo = await verifyGitHubToken(token);
+      const sessionId = crypto.randomBytes(32).toString('hex');
+      saveSession(sessionId, token, userInfo);
+      res.cookie(SESSION_COOKIE_NAME, sessionId, {
+        ...BASE_COOKIE_OPTIONS,
+        maxAge: 7 * 24 * 60 * 60 * 1000,
+      });
+      res.json({ ok: true, user: userInfo });
+    } catch (err) {
+      const status = err instanceof GitHubAuthError ? err.status : 400;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'GitHub 令牌验证失败',
+      });
     }
   });
 

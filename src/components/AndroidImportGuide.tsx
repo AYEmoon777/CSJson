@@ -33,16 +33,35 @@ import type {
 import { apiUrl, clearApiBaseUrl, getApiBaseUrl, setApiBaseUrl } from '../lib/api';
 import {
   GITHUB_CREATE_TOKEN_URL,
+  GITHUB_DEVICE_VERIFY_URL,
   GitHubAuthError,
+  getTokenFormatHint,
+  normalizeGitHubToken,
+  pollGitHubDeviceFlowDirect,
+  startGitHubDeviceFlow,
   syncToGitHubDirect,
   verifyGitHubToken,
 } from '../lib/githubDirectSync';
+import type { GitHubDeviceStartResult } from '../lib/githubDirectSync';
 import { DEFAULT_GITHUB_REPO_NAME, validateGitHubRepoName } from '../lib/githubSync';
 import { isTrustedOAuthOrigin } from '../lib/oauthOrigin';
 
 const STORAGE_REPO_NAME_KEY = 'cloudstream_forge_github_repo_name_v1';
 const STORAGE_DIRECT_TOKEN_KEY = 'cloudstream_forge_gh_token_v1';
 const STORAGE_REMEMBER_TOKEN_KEY = 'cloudstream_forge_remember_gh_token_v1';
+const STORAGE_CLIENT_ID_KEY = 'cloudstream_forge_gh_client_id_v1';
+
+const ENV_GITHUB_CLIENT_ID = (
+  (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_GITHUB_CLIENT_ID || ''
+).trim();
+
+function loadSavedClientId(): string {
+  try {
+    return localStorage.getItem(STORAGE_CLIENT_ID_KEY)?.trim() || ENV_GITHUB_CLIENT_ID;
+  } catch {
+    return ENV_GITHUB_CLIENT_ID;
+  }
+}
 
 function loadSavedDirectToken(): string {
   try {
@@ -117,6 +136,20 @@ export function AndroidImportGuide({
   const [verifyingToken, setVerifyingToken] = useState(false);
   const autoVerifiedRef = useRef(false);
 
+  // Quick Device Flow (8-character code login) state — works in both Web and APK
+  const [deviceClientIdInput, setDeviceClientIdInput] = useState<string>(loadSavedClientId);
+  const [showDeviceClientIdInput, setShowDeviceClientIdInput] = useState<boolean>(
+    () => !loadSavedClientId()
+  );
+  const [deviceFlow, setDeviceFlow] = useState<
+    (GitHubDeviceStartResult & { clientId: string; mode: 'web' | 'direct' }) | null
+  >(null);
+  const [deviceStarting, setDeviceStarting] = useState(false);
+  const [deviceStatusText, setDeviceStatusText] = useState<string | null>(null);
+  const [showWebPatBox, setShowWebPatBox] = useState(false);
+  const [showApkPatBox, setShowApkPatBox] = useState(false);
+  const devicePollTimerRef = useRef<number | null>(null);
+
   // Optional runtime backend URL override (eliminates rebuilding APK just to change API_BASE_URL)
   const [showBackendConfig, setShowBackendConfig] = useState(false);
   const [showOAuthUrls, setShowOAuthUrls] = useState(false);
@@ -134,6 +167,13 @@ export function AndroidImportGuide({
 
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+
+  const stopDevicePolling = useCallback(() => {
+    if (devicePollTimerRef.current !== null) {
+      window.clearTimeout(devicePollTimerRef.current);
+      devicePollTimerRef.current = null;
+    }
+  }, []);
 
   const stopPolling = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -256,8 +296,9 @@ export function AndroidImportGuide({
     return () => {
       window.removeEventListener('message', handleMessage);
       stopPolling();
+      stopDevicePolling();
     };
-  }, [refreshAuthStatus, stopPolling]);
+  }, [refreshAuthStatus, stopPolling, stopDevicePolling]);
 
   const activeQrSource = githubSyncResult
     ? {
@@ -343,12 +384,182 @@ export function AndroidImportGuide({
     }
   }
 
+  const cancelDeviceFlow = useCallback(() => {
+    stopDevicePolling();
+    setDeviceFlow(null);
+    setDeviceStatusText(null);
+  }, [stopDevicePolling]);
+
+  async function handleStartDeviceFlow(mode: 'web' | 'direct') {
+    setAuthError(null);
+    setSyncError(null);
+    stopDevicePolling();
+    setDeviceStatusText(null);
+    const resolvedClientId =
+      mode === 'web'
+        ? deviceClientIdInput.trim() || authStatus?.clientId || ''
+        : deviceClientIdInput.trim();
+
+    if (!resolvedClientId) {
+      setShowDeviceClientIdInput(true);
+      setAuthError('请先填写 GitHub OAuth App 的 Client ID（例如 Ov23...，无需填写 Client Secret）。');
+      return;
+    }
+
+    setDeviceStarting(true);
+    try {
+      let started: GitHubDeviceStartResult & { clientId: string };
+      if (mode === 'web') {
+        const resp = await fetch(apiUrl('/api/auth/device/start'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({ clientId: resolvedClientId }),
+        });
+        const data = (await resp.json().catch(() => ({}))) as Partial<GitHubDeviceStartResult> & {
+          clientId?: string;
+          error?: string;
+        };
+        if (!resp.ok || !data.deviceCode || !data.userCode) {
+          throw new Error(data.error || '无法启动 GitHub 快捷授权');
+        }
+        started = {
+          deviceCode: data.deviceCode,
+          userCode: data.userCode,
+          verificationUri: data.verificationUri || GITHUB_DEVICE_VERIFY_URL,
+          expiresIn: data.expiresIn || 900,
+          interval: data.interval || 5,
+          clientId: data.clientId || resolvedClientId,
+        };
+      } else {
+        const res = await startGitHubDeviceFlow({ clientId: resolvedClientId });
+        started = { ...res, clientId: resolvedClientId };
+        try {
+          localStorage.setItem(STORAGE_CLIENT_ID_KEY, resolvedClientId);
+        } catch {
+          // ignore
+        }
+      }
+
+      setDeviceFlow({ ...started, mode });
+      setDeviceStatusText('正在等待你在 GitHub 页面点击 Authorize 授权...');
+      try {
+        await navigator.clipboard.writeText(started.userCode);
+      } catch {
+        // clipboard may require direct user gesture on some mobile browsers
+      }
+
+      let currentDelayMs = Math.max(5, started.interval) * 1000;
+      const pollOnce = async () => {
+        try {
+          if (mode === 'web') {
+            const resp = await fetch(apiUrl('/api/auth/device/poll'), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              credentials: 'include',
+              body: JSON.stringify({
+                clientId: started.clientId,
+                deviceCode: started.deviceCode,
+              }),
+            });
+            const data = (await resp.json().catch(() => ({}))) as {
+              status?: string;
+              interval?: number;
+              error?: string;
+            };
+            if (data.status === 'authorized') {
+              stopDevicePolling();
+              setDeviceFlow(null);
+              setDeviceStatusText(null);
+              await refreshAuthStatus();
+              return;
+            }
+            if (data.status === 'slow_down') {
+              currentDelayMs = Math.max(currentDelayMs + 5000, (data.interval || 10) * 1000);
+            } else if (data.status === 'expired' || data.status === 'denied') {
+              stopDevicePolling();
+              setDeviceFlow(null);
+              setDeviceStatusText(null);
+              setAuthError(data.error || '授权已取消或过期，请重试。');
+              return;
+            } else if (!resp.ok) {
+              stopDevicePolling();
+              setDeviceFlow(null);
+              setDeviceStatusText(null);
+              setAuthError(data.error || '快捷授权轮询失败，请重试。');
+              return;
+            }
+          } else {
+            const res = await pollGitHubDeviceFlowDirect({
+              clientId: started.clientId,
+              deviceCode: started.deviceCode,
+            });
+            if (res.status === 'authorized' && res.accessToken) {
+              stopDevicePolling();
+              setDeviceFlow(null);
+              setDeviceStatusText(null);
+              setDirectToken(res.accessToken);
+              setDirectUser(res.user);
+              try {
+                if (rememberToken) {
+                  localStorage.setItem(STORAGE_DIRECT_TOKEN_KEY, res.accessToken);
+                } else {
+                  localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
+                }
+              } catch {
+                // ignore
+              }
+              return;
+            }
+            if (res.status === 'slow_down') {
+              currentDelayMs = Math.max(currentDelayMs + 5000, (res.interval || 10) * 1000);
+            } else if (res.status === 'expired' || res.status === 'denied') {
+              stopDevicePolling();
+              setDeviceFlow(null);
+              setDeviceStatusText(null);
+              setAuthError(res.error);
+              return;
+            }
+          }
+          devicePollTimerRef.current = window.setTimeout(pollOnce, currentDelayMs);
+        } catch (err) {
+          stopDevicePolling();
+          setDeviceFlow(null);
+          setDeviceStatusText(null);
+          setAuthError(err instanceof Error ? err.message : '等待 GitHub 授权时网络异常，请重试。');
+        }
+      };
+
+      devicePollTimerRef.current = window.setTimeout(pollOnce, currentDelayMs);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : '启动 GitHub 快捷授权失败');
+    } finally {
+      setDeviceStarting(false);
+    }
+  }
+
   async function handleConnectDirectToken() {
     setAuthError(null);
     setSyncError(null);
-    const trimmed = directTokenInput.trim();
+    const trimmed = normalizeGitHubToken(directTokenInput);
     setVerifyingToken(true);
     try {
+      if (!backendOffline) {
+        const resp = await fetch(apiUrl('/api/auth/token'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({ token: trimmed }),
+        });
+        const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+        if (!resp.ok || !data.ok) {
+          throw new Error(data.error || 'GitHub 令牌验证失败');
+        }
+        setDirectTokenInput('');
+        await refreshAuthStatus();
+        return;
+      }
+
       const user = await verifyGitHubToken(trimmed);
       setDirectToken(trimmed);
       setDirectUser(user);
@@ -373,6 +584,7 @@ export function AndroidImportGuide({
     setAuthError(null);
     setSyncError(null);
     setSyncProgress(null);
+    cancelDeviceFlow();
     if (backendOffline) {
       setDirectToken('');
       setDirectUser(null);
@@ -608,67 +820,121 @@ export function AndroidImportGuide({
               </div>
             ) : backendOffline && !directUser ? (
               <div className="space-y-4">
+                {/* Recommended: 8-char Device Flow (no Client Secret / no Callback URL / no PAT expiry) */}
                 <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-4 space-y-3">
                   <div className="flex items-start gap-2.5">
-                    <KeyRound className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" aria-hidden="true" />
+                    <GitBranch className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" aria-hidden="true" />
                     <div className="space-y-1 text-xs text-slate-700 leading-relaxed">
                       <p className="text-sm font-semibold text-slate-900">
-                        APK 本地直连 GitHub 同步（无需配置后端服务器）
+                        快捷授权：8 位授权码一键登录（免 Secret / 免回调 / 默认不过期）
                       </p>
                       <p>
-                        未检测到在线后端时，手机端可直接通过 GitHub 访问令牌直连创建公开仓库并推送{' '}
-                        <span className="font-mono">repo.json</span>、Gradle 模板与 <span className="font-mono">.cs3</span> 编译流程。令牌仅保存在本机浏览器存储中，绝不会上传到任何第三方服务器或写入仓库文件。
+                        只需填入公开的 OAuth App <strong>Client ID</strong>（确保在 GitHub 勾选了 <strong>Enable Device Flow</strong>），点击获取 8 位授权码后在 GitHub 点一下确认即可自动连接。
                       </p>
                     </div>
                   </div>
 
-                  <div className="space-y-1.5 text-xs">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <a
-                        href={GITHUB_CREATE_TOKEN_URL}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-white border border-blue-200 text-blue-700 font-medium hover:bg-blue-50 whitespace-nowrap"
-                      >
-                        <span>去 GitHub 生成令牌（已预选 public_repo + workflow）</span>
-                        <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                      </a>
-                    </div>
-                    <p className="text-slate-600">
-                      提示：在 GitHub 创建令牌时，建议将 <strong>Expiration（有效期）</strong>选为 <strong>90 days</strong> 或 <strong>No expiration</strong>，避免 GitHub 默认到期导致失效。
-                    </p>
-                  </div>
-
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <input
-                      type="password"
-                      value={directTokenInput}
-                      onChange={(e) => setDirectTokenInput(e.target.value)}
-                      placeholder="粘贴 ghp_... 或 github_pat_... 访问令牌"
-                      autoComplete="off"
-                      aria-label="GitHub 访问令牌"
-                      className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
-                    />
-                    <button
-                      type="button"
-                      onClick={handleConnectDirectToken}
-                      disabled={verifyingToken || !directTokenInput.trim()}
-                      data-testid="connect-github-token-btn"
-                      className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+                  {deviceFlow && deviceFlow.mode === 'direct' ? (
+                    <div
+                      data-testid="device-flow-card"
+                      className="rounded-lg border border-blue-300 bg-white p-4 space-y-3"
                     >
-                      {verifyingToken ? (
-                        <>
-                          <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                          <span>验证中...</span>
-                        </>
-                      ) : (
-                        <>
-                          <GitBranch className="w-4 h-4" aria-hidden="true" />
-                          <span>验证并连接</span>
-                        </>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-slate-600">
+                          打开 GitHub 输入下方 8 位授权码并点击 Authorize：
+                        </span>
+                        <button
+                          type="button"
+                          onClick={cancelDeviceFlow}
+                          className="text-xs text-slate-500 hover:text-slate-800"
+                        >
+                          取消
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <div className="px-4 py-2 rounded-lg bg-slate-900 text-white font-mono text-2xl font-bold tracking-widest select-all">
+                          {deviceFlow.userCode}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => copyText('device-code', deviceFlow.userCode)}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50"
+                        >
+                          {copiedField === 'device-code' ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                              <span>已复制</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>复制授权码</span>
+                            </>
+                          )}
+                        </button>
+                        <a
+                          href={deviceFlow.verificationUri}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700"
+                        >
+                          <span>打开 GitHub 输入授权码</span>
+                          <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                        </a>
+                      </div>
+                      {deviceStatusText && (
+                        <div className="flex items-center gap-2 text-xs text-blue-700">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+                          <span>{deviceStatusText}</span>
+                        </div>
                       )}
-                    </button>
-                  </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {(showDeviceClientIdInput || !deviceClientIdInput.trim()) && (
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            type="text"
+                            value={deviceClientIdInput}
+                            onChange={(e) => setDeviceClientIdInput(e.target.value)}
+                            placeholder="输入 OAuth App Client ID（例如 Ov23...，非 Secret）"
+                            aria-label="GitHub OAuth Client ID"
+                            className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                          />
+                        </div>
+                      )}
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => handleStartDeviceFlow('direct')}
+                          disabled={deviceStarting}
+                          data-testid="start-device-flow-btn"
+                          className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+                        >
+                          {deviceStarting ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                              <span>获取授权码中...</span>
+                            </>
+                          ) : (
+                            <>
+                              <KeyRound className="w-4 h-4" aria-hidden="true" />
+                              <span>获取 8 位授权码登录</span>
+                            </>
+                          )}
+                        </button>
+                        {!showDeviceClientIdInput && deviceClientIdInput.trim() && (
+                          <button
+                            type="button"
+                            onClick={() => setShowDeviceClientIdInput(true)}
+                            className="text-xs text-slate-600 underline underline-offset-2 hover:text-slate-900"
+                          >
+                            更换 Client ID
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
                     <input
@@ -678,8 +944,80 @@ export function AndroidImportGuide({
                       data-testid="remember-github-token-checkbox"
                       className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
                     />
-                    <span>记住令牌在本机（下次打开免重填，仅保存在本手机，点击“断开”即清除）</span>
+                    <span>记住授权在本机（下次打开免重填，仅保存在本手机，点击“断开”即清除）</span>
                   </label>
+                </div>
+
+                {/* Alternative: PAT paste (expanded by default only if user toggles) */}
+                <div className="border-t border-slate-100 pt-2.5 space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowApkPatBox((v) => !v)}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"
+                  >
+                    {showApkPatBox ? (
+                      <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>备用方式：粘贴个人访问令牌 PAT（ghp_... / github_pat_...）</span>
+                  </button>
+                  {showApkPatBox && (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-2.5 text-xs">
+                      <p className="text-slate-600 leading-relaxed">
+                        注意：此处<strong>仅支持 Personal Access Token</strong>（以 <span className="font-mono">ghp_</span> 或 <span className="font-mono">github_pat_</span> 开头），<strong>切勿填入 OAuth App 的 Client Secret</strong>。
+                      </p>
+                      <a
+                        href={GITHUB_CREATE_TOKEN_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-white border border-slate-200 text-blue-700 font-medium hover:bg-blue-50 whitespace-nowrap"
+                      >
+                        <span>去 GitHub 生成令牌（已预选 public_repo + workflow）</span>
+                        <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                      </a>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="password"
+                          value={directTokenInput}
+                          onChange={(e) => setDirectTokenInput(e.target.value)}
+                          placeholder="粘贴 ghp_... 或 github_pat_... 访问令牌"
+                          autoComplete="off"
+                          aria-label="GitHub 访问令牌"
+                          className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleConnectDirectToken}
+                          disabled={verifyingToken || !directTokenInput.trim()}
+                          data-testid="connect-github-token-btn"
+                          className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+                        >
+                          {verifyingToken ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                              <span>验证中...</span>
+                            </>
+                          ) : (
+                            <>
+                              <GitBranch className="w-4 h-4" aria-hidden="true" />
+                              <span>验证并连接</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      {(() => {
+                        const hint = getTokenFormatHint(directTokenInput);
+                        if (!hint) return null;
+                        return (
+                          <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5 leading-relaxed">
+                            {hint}
+                          </p>
+                        );
+                      })()}
+                    </div>
+                  )}
                 </div>
 
                 <div className="border-t border-slate-100 pt-2.5">
@@ -734,7 +1072,26 @@ export function AndroidImportGuide({
               </div>
             ) : !backendOffline && !authStatus?.connected ? (
               <div className="space-y-4">
-                <div className="flex flex-wrap items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => handleStartDeviceFlow('web')}
+                    disabled={deviceStarting || (!authStatus?.clientId && !deviceClientIdInput.trim())}
+                    data-testid="web-device-flow-btn"
+                    className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap shrink-0 min-h-[42px]"
+                  >
+                    {deviceStarting ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                        <span>获取授权码...</span>
+                      </>
+                    ) : (
+                      <>
+                        <KeyRound className="w-4 h-4" aria-hidden="true" />
+                        <span>8 位授权码快捷登录</span>
+                      </>
+                    )}
+                  </button>
                   <button
                     type="button"
                     onClick={handleConnectGitHub}
@@ -750,7 +1107,7 @@ export function AndroidImportGuide({
                     ) : (
                       <>
                         <GitBranch className="w-4 h-4" aria-hidden="true" />
-                        <span>连接 GitHub 账号</span>
+                        <span>网页弹窗登录</span>
                       </>
                     )}
                   </button>
@@ -762,6 +1119,129 @@ export function AndroidImportGuide({
                     <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
                     <span>刷新状态</span>
                   </button>
+                </div>
+
+                {deviceFlow && deviceFlow.mode === 'web' && (
+                  <div
+                    data-testid="device-flow-card"
+                    className="rounded-lg border border-blue-300 bg-blue-50/70 p-4 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-slate-700">
+                        打开 GitHub 输入下方 8 位授权码并点击 Authorize（免回调 URL / 免 Client Secret）：
+                      </span>
+                      <button
+                        type="button"
+                        onClick={cancelDeviceFlow}
+                        className="text-xs text-slate-500 hover:text-slate-800"
+                      >
+                        取消
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <div className="px-4 py-2 rounded-lg bg-slate-900 text-white font-mono text-2xl font-bold tracking-widest select-all">
+                        {deviceFlow.userCode}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => copyText('device-code', deviceFlow.userCode)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50"
+                      >
+                        {copiedField === 'device-code' ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                            <span>已复制</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>复制授权码</span>
+                          </>
+                        )}
+                      </button>
+                      <a
+                        href={deviceFlow.verificationUri}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700"
+                      >
+                        <span>打开 GitHub 输入授权码</span>
+                        <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                      </a>
+                    </div>
+                    {deviceStatusText && (
+                      <div className="flex items-center gap-2 text-xs text-blue-700">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+                        <span>{deviceStatusText}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="border-t border-slate-100 pt-2.5 space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowWebPatBox((v) => !v)}
+                    data-testid="toggle-web-pat-btn"
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"
+                  >
+                    {showWebPatBox ? (
+                      <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>备用方式：粘贴个人访问令牌 PAT（仅限 ghp_... / github_pat_...，勿填 Client Secret）</span>
+                  </button>
+                  {showWebPatBox && (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-2.5 text-xs">
+                      <a
+                        href={GITHUB_CREATE_TOKEN_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-white border border-slate-200 text-blue-700 font-medium hover:bg-blue-50 whitespace-nowrap"
+                      >
+                        <span>去 GitHub 生成令牌（已预选 public_repo + workflow）</span>
+                        <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                      </a>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="password"
+                          value={directTokenInput}
+                          onChange={(e) => setDirectTokenInput(e.target.value)}
+                          placeholder="粘贴 ghp_... 或 github_pat_... 访问令牌"
+                          autoComplete="off"
+                          aria-label="GitHub 个人访问令牌"
+                          className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleConnectDirectToken}
+                          disabled={verifyingToken || !directTokenInput.trim()}
+                          data-testid="connect-web-pat-btn"
+                          className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+                        >
+                          {verifyingToken ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                              <span>验证中...</span>
+                            </>
+                          ) : (
+                            <span>验证并登录</span>
+                          )}
+                        </button>
+                      </div>
+                      {(() => {
+                        const hint = getTokenFormatHint(directTokenInput);
+                        if (!hint) return null;
+                        return (
+                          <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5 leading-relaxed">
+                            {hint}
+                          </p>
+                        );
+                      })()}
+                    </div>
+                  )}
                 </div>
 
                 {authStatus && authStatus.configured && (() => {
