@@ -4,15 +4,19 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   CloudUpload,
   Copy,
   ExternalLink,
   GitBranch,
+  KeyRound,
   Link2,
   Loader2,
   LogOut,
   Package,
   RefreshCw,
+  Server,
   Smartphone,
 } from 'lucide-react';
 import type {
@@ -22,10 +26,16 @@ import type {
   ExtractedSiteProfile,
   GitHubAuthStatus,
   GitHubSyncResult,
+  GitHubUserInfo,
   HostedRepoResult,
   RepoConfig,
 } from '../types/cloudstream';
-import { apiUrl } from '../lib/api';
+import { apiUrl, clearApiBaseUrl, getApiBaseUrl, setApiBaseUrl } from '../lib/api';
+import {
+  GITHUB_CREATE_TOKEN_URL,
+  syncToGitHubDirect,
+  verifyGitHubToken,
+} from '../lib/githubDirectSync';
 import { DEFAULT_GITHUB_REPO_NAME, validateGitHubRepoName } from '../lib/githubSync';
 import { isTrustedOAuthOrigin } from '../lib/oauthOrigin';
 
@@ -76,7 +86,19 @@ export function AndroidImportGuide({
   const [includeKotlinProviders, setIncludeKotlinProviders] = useState<boolean>(true);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncProgress, setSyncProgress] = useState<string | null>(null);
   const [backendOffline, setBackendOffline] = useState(false);
+
+  // Direct APK GitHub token sync state (kept strictly in memory, never saved or exported)
+  const [directTokenInput, setDirectTokenInput] = useState('');
+  const [directToken, setDirectToken] = useState('');
+  const [directUser, setDirectUser] = useState<GitHubUserInfo | null>(null);
+  const [verifyingToken, setVerifyingToken] = useState(false);
+
+  // Optional runtime backend URL override (eliminates rebuilding APK just to change API_BASE_URL)
+  const [showBackendConfig, setShowBackendConfig] = useState(false);
+  const [backendUrlInput, setBackendUrlInput] = useState<string>(() => getApiBaseUrl());
+  const [backendUrlError, setBackendUrlError] = useState<string | null>(null);
 
   // Temporary hosted endpoint state
   const [isPublishing, setIsPublishing] = useState(false);
@@ -246,9 +268,32 @@ export function AndroidImportGuide({
     }
   }
 
+  async function handleConnectDirectToken() {
+    setAuthError(null);
+    setSyncError(null);
+    setVerifyingToken(true);
+    try {
+      const user = await verifyGitHubToken(directTokenInput);
+      setDirectToken(directTokenInput.trim());
+      setDirectUser(user);
+      setDirectTokenInput('');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'GitHub 令牌验证失败，请检查权限与网络');
+    } finally {
+      setVerifyingToken(false);
+    }
+  }
+
   async function handleDisconnectGitHub() {
     setAuthError(null);
     setSyncError(null);
+    setSyncProgress(null);
+    if (backendOffline) {
+      setDirectToken('');
+      setDirectUser(null);
+      setDirectTokenInput('');
+      return;
+    }
     try {
       await fetch(apiUrl('/api/auth/logout'), {
         method: 'POST',
@@ -259,8 +304,27 @@ export function AndroidImportGuide({
     }
   }
 
+  async function handleSaveBackendUrl() {
+    setBackendUrlError(null);
+    const saved = setApiBaseUrl(backendUrlInput);
+    if (!saved.ok) {
+      setBackendUrlError(saved.error || '后端地址格式不正确');
+      return;
+    }
+    setBackendUrlInput(saved.url);
+    await refreshAuthStatus();
+  }
+
+  async function handleClearBackendUrl() {
+    setBackendUrlError(null);
+    clearApiBaseUrl();
+    setBackendUrlInput('');
+    await refreshAuthStatus();
+  }
+
   async function handleSyncToGitHub() {
     setSyncError(null);
+    setSyncProgress(null);
     if (pluginsJson.length === 0) {
       setSyncError('请先在“提取工坊”中提取并启用至少一个视频站点后再同步。');
       return;
@@ -274,6 +338,24 @@ export function AndroidImportGuide({
 
     setIsSyncing(true);
     try {
+      // Standalone APK / offline direct mode: commit straight to api.github.com (no API_BASE_URL needed)
+      if (backendOffline && directToken && directUser) {
+        const result = await syncToGitHubDirect({
+          token: directToken,
+          owner: directUser.login,
+          repoName: nameCheck.repoName,
+          config,
+          sites,
+          includeKotlinProviders,
+          onProgress: (current, total, filePath) => {
+            setSyncProgress(`正在同步 ${current}/${total}：${filePath}`);
+          },
+        });
+        setSyncProgress(null);
+        onGitHubSynced(result);
+        return;
+      }
+
       const response = await fetch(apiUrl('/api/github/sync'), {
         method: 'POST',
         credentials: 'include',
@@ -296,9 +378,12 @@ export function AndroidImportGuide({
         return;
       }
       onGitHubSynced(data);
-    } catch {
-      setSyncError('无法连接 GitHub 同步服务，请检查服务是否正常运行。');
+    } catch (err) {
+      setSyncError(
+        err instanceof Error ? err.message : '无法连接 GitHub 同步服务，请检查网络后重试。'
+      );
     } finally {
+      setSyncProgress(null);
       setIsSyncing(false);
     }
   }
@@ -320,7 +405,7 @@ export function AndroidImportGuide({
       const contentType = (response.headers.get('content-type') || '').toLowerCase();
       if (!contentType.includes('application/json')) {
         setPublishError(
-          '当前以离线安卓 APK 模式运行，未配置远程托管后端。请直接使用上方导出功能或前往“JSON 仓库”下载文件。'
+          '临时测试直链需要在线后端服务支持。当前在手机本地运行，请直接使用上方“APK 直连 GitHub 同步”获取永久公开地址，或点击下方下载导出包。'
         );
         return;
       }
@@ -332,7 +417,7 @@ export function AndroidImportGuide({
       onHostedCreated(data);
     } catch {
       setPublishError(
-        '当前未连接在线托管服务，请点击下方“下载完整 GitHub 仓库构建包 (.zip)”或前往“JSON 仓库”导出 JSON 文件。'
+        '当前未连接在线托管后端，请直接使用上方“APK 直连 GitHub 同步”获取永久链接，或点击下方下载导出包。'
       );
     } finally {
       setIsPublishing(false);
@@ -382,35 +467,39 @@ export function AndroidImportGuide({
                 </p>
               </div>
 
-              {authStatus?.connected && authStatus.user && (
-                <div className="flex items-center gap-2.5 text-xs text-slate-700">
-                  {authStatus.user.avatarUrl && (
-                    <img
-                      src={authStatus.user.avatarUrl}
-                      alt={authStatus.user.login}
-                      width={24}
-                      height={24}
-                      className="w-6 h-6 rounded-full border border-slate-200"
-                    />
-                  )}
-                  <a
-                    href={authStatus.user.htmlUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="font-mono font-medium text-slate-900 hover:text-blue-600"
-                  >
-                    @{authStatus.user.login}
-                  </a>
-                  <button
-                    type="button"
-                    onClick={handleDisconnectGitHub}
-                    className="inline-flex items-center gap-1 px-2 py-1 text-xs text-slate-500 hover:text-red-600 rounded border border-slate-200 hover:border-red-200 transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <LogOut className="w-3 h-3" aria-hidden="true" />
-                    <span>断开</span>
-                  </button>
-                </div>
-              )}
+              {(() => {
+                const activeUser = backendOffline ? directUser : authStatus?.connected ? authStatus.user : null;
+                if (!activeUser) return null;
+                return (
+                  <div className="flex items-center gap-2.5 text-xs text-slate-700">
+                    {activeUser.avatarUrl && (
+                      <img
+                        src={activeUser.avatarUrl}
+                        alt={activeUser.login}
+                        width={24}
+                        height={24}
+                        className="w-6 h-6 rounded-full border border-slate-200"
+                      />
+                    )}
+                    <a
+                      href={activeUser.htmlUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-mono font-medium text-slate-900 hover:text-blue-600"
+                    >
+                      @{activeUser.login}
+                    </a>
+                    <button
+                      type="button"
+                      onClick={handleDisconnectGitHub}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-xs text-slate-500 hover:text-red-600 rounded border border-slate-200 hover:border-red-200 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <LogOut className="w-3 h-3" aria-hidden="true" />
+                      <span>断开</span>
+                    </button>
+                  </div>
+                );
+              })()}
             </div>
 
             {authLoading ? (
@@ -418,14 +507,117 @@ export function AndroidImportGuide({
                 <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
                 <span>正在检查 GitHub 连接状态...</span>
               </div>
-            ) : backendOffline ? (
-              <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 space-y-1">
-                <p className="font-medium">当前为离线 APK 模式（未连接到在线后端服务）</p>
-                <p className="text-xs text-amber-800 leading-relaxed">
-                  GitHub OAuth 一键同步需要在线后端服务支持。你可以先点击下方“下载完整 GitHub 仓库构建包 (.zip)”导出到本地，或为 APK 配置 <span className="font-mono">API_BASE_URL</span> 后启用一键同步。
-                </p>
+            ) : backendOffline && !directUser ? (
+              <div className="space-y-4">
+                <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-4 space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <KeyRound className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" aria-hidden="true" />
+                    <div className="space-y-1 text-xs text-slate-700 leading-relaxed">
+                      <p className="text-sm font-semibold text-slate-900">
+                        APK 本地直连 GitHub 同步（无需配置后端服务器）
+                      </p>
+                      <p>
+                        未检测到在线后端时，手机端可直接通过 GitHub 访问令牌直连创建公开仓库并推送{' '}
+                        <span className="font-mono">repo.json</span>、Gradle 模板与 <span className="font-mono">.cs3</span> 编译流程。令牌仅保存在本次会话内存中，关闭或断开后即清除，不会上传到任何第三方服务器。
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <a
+                      href={GITHUB_CREATE_TOKEN_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-white border border-blue-200 text-blue-700 font-medium hover:bg-blue-50 whitespace-nowrap"
+                    >
+                      <span>去 GitHub 生成令牌（已预选 public_repo + workflow）</span>
+                      <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                    </a>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="password"
+                      value={directTokenInput}
+                      onChange={(e) => setDirectTokenInput(e.target.value)}
+                      placeholder="粘贴 ghp_... 或 github_pat_... 访问令牌"
+                      autoComplete="off"
+                      aria-label="GitHub 访问令牌"
+                      className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleConnectDirectToken}
+                      disabled={verifyingToken || !directTokenInput.trim()}
+                      data-testid="connect-github-token-btn"
+                      className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+                    >
+                      {verifyingToken ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                          <span>验证中...</span>
+                        </>
+                      ) : (
+                        <>
+                          <GitBranch className="w-4 h-4" aria-hidden="true" />
+                          <span>验证并连接</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="border-t border-slate-100 pt-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowBackendConfig((v) => !v)}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"
+                  >
+                    {showBackendConfig ? (
+                      <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <Server className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>可选：手动绑定在线后端地址（用于网页 OAuth / 临时托管链接）</span>
+                  </button>
+                  {showBackendConfig && (
+                    <div className="mt-2.5 space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
+                      <p className="text-slate-600 leading-relaxed">
+                        如果你部署了云流源工坊在线版，可将网页地址填在下方保存（无需重新打包 APK）。
+                      </p>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="text"
+                          value={backendUrlInput}
+                          onChange={(e) => setBackendUrlInput(e.target.value)}
+                          placeholder="https://your-app.run.app"
+                          aria-label="在线后端服务地址"
+                          className="flex-1 min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleSaveBackendUrl}
+                          className="px-3 py-1.5 rounded-md bg-blue-600 text-white font-medium hover:bg-blue-700 whitespace-nowrap shrink-0"
+                        >
+                          保存并连接
+                        </button>
+                        {backendUrlInput && (
+                          <button
+                            type="button"
+                            onClick={handleClearBackendUrl}
+                            className="px-2.5 py-1.5 rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 whitespace-nowrap shrink-0"
+                          >
+                            清除
+                          </button>
+                        )}
+                      </div>
+                      {backendUrlError && <p className="text-red-700">{backendUrlError}</p>}
+                    </div>
+                  )}
+                </div>
               </div>
-            ) : !authStatus?.connected ? (
+            ) : !backendOffline && !authStatus?.connected ? (
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center gap-3">
                   <button
@@ -527,7 +719,7 @@ export function AndroidImportGuide({
                     </label>
                     <div className="flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden focus-within:border-blue-600">
                       <span className="px-2.5 py-2 text-xs font-mono text-slate-500 bg-slate-50 border-r border-slate-200 shrink-0">
-                        {authStatus.user?.login}/
+                        {(backendOffline ? directUser?.login : authStatus?.user?.login) || ''}/
                       </span>
                       <input
                         id="github-repo-name"
@@ -550,7 +742,7 @@ export function AndroidImportGuide({
                       {isSyncing ? (
                         <>
                           <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                          <span>正在创建/同步到 GitHub...</span>
+                          <span>{syncProgress ? '同步中...' : '正在创建/同步到 GitHub...'}</span>
                         </>
                       ) : (
                         <>
@@ -563,6 +755,10 @@ export function AndroidImportGuide({
                     </button>
                   </div>
                 </div>
+
+                {syncProgress && (
+                  <p className="text-xs font-mono text-blue-700">{syncProgress}</p>
+                )}
 
                 <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer select-none">
                   <input
