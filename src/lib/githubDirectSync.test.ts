@@ -202,3 +202,16 @@ test('startGitHubDeviceFlow and pollGitHubDeviceFlowDirect handle disabled, pend
   }
 });
 
+test('normalizeDeviceUserCode strips hyphens for pasting and buildDeviceVerificationUrl appends user_code', async () => {
+  const { normalizeDeviceUserCode, buildDeviceVerificationUrl } = await import('./githubDirectSync');
+  const norm = normalizeDeviceUserCode(' wxyz-1234 \n');
+  assert.equal(norm.clean, 'WXYZ1234');
+  assert.equal(norm.formatted, 'WXYZ-1234');
+  assert.equal(norm.firstHalf, 'WXYZ');
+  assert.equal(norm.secondHalf, '1234');
+
+  const url = buildDeviceVerificationUrl('https://github.com/login/device', 'wxyz-1234');
+  assert.equal(url, 'https://github.com/login/device?user_code=WXYZ-1234');
+});
+
+

@@ -161,6 +161,62 @@ export function normalizeGitHubToken(raw: string): string {
     .trim();
 }
 
+export interface NormalizedDeviceUserCode {
+  /** Pure 8-character alphanumeric code without hyphens or spaces (best for pasting into GitHub split boxes) */
+  clean: string;
+  /** Standard XXXX-XXXX format */
+  formatted: string;
+  firstHalf: string;
+  secondHalf: string;
+}
+
+/**
+ * Normalizes a GitHub Device Flow 8-character user code into clean alphanumeric
+ * (no hyphen/whitespace) and 4+4 display groups.
+ */
+export function normalizeDeviceUserCode(raw: string): NormalizedDeviceUserCode {
+  const clean = (raw || '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/[^A-Za-z0-9]/g, '')
+    .toUpperCase();
+  if (clean.length === 8) {
+    const firstHalf = clean.slice(0, 4);
+    const secondHalf = clean.slice(4);
+    return {
+      clean,
+      formatted: `${firstHalf}-${secondHalf}`,
+      firstHalf,
+      secondHalf,
+    };
+  }
+  const fallback = (raw || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().toUpperCase();
+  const mid = Math.ceil(clean.length / 2);
+  return {
+    clean: clean || fallback,
+    formatted: fallback,
+    firstHalf: clean.slice(0, mid),
+    secondHalf: clean.slice(mid),
+  };
+}
+
+/**
+ * Appends `?user_code=XXXX-YYYY` to GitHub's device verification URL so supported
+ * GitHub login flows pre-fill the 8-character code automatically.
+ */
+export function buildDeviceVerificationUrl(verificationUri: string, userCode: string): string {
+  const base = (verificationUri || GITHUB_DEVICE_VERIFY_URL).trim() || GITHUB_DEVICE_VERIFY_URL;
+  const { formatted } = normalizeDeviceUserCode(userCode);
+  if (!formatted) return base;
+  try {
+    const u = new URL(base);
+    u.searchParams.set('user_code', formatted);
+    return u.toString();
+  } catch {
+    const sep = base.includes('?') ? '&' : '?';
+    return `${base}${sep}user_code=${encodeURIComponent(formatted)}`;
+  }
+}
+
 /**
  * Detects common copy-paste mistakes before hitting GitHub API
  * (e.g. pasting an OAuth App Client ID or Client Secret into the PAT box).

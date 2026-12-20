@@ -35,7 +35,9 @@ import {
   GITHUB_CREATE_TOKEN_URL,
   GITHUB_DEVICE_VERIFY_URL,
   GitHubAuthError,
+  buildDeviceVerificationUrl,
   getTokenFormatHint,
+  normalizeDeviceUserCode,
   normalizeGitHubToken,
   pollGitHubDeviceFlowDirect,
   startGitHubDeviceFlow,
@@ -498,11 +500,8 @@ export function AndroidImportGuide({
 
       setDeviceFlow({ ...started, mode });
       setDeviceStatusText('正在等待你在 GitHub 页面点击 Authorize 授权...');
-      try {
-        await navigator.clipboard.writeText(started.userCode);
-      } catch {
-        // clipboard may require direct user gesture on some mobile browsers
-      }
+      const normalizedStartCode = normalizeDeviceUserCode(started.userCode);
+      void writeToClipboard(normalizedStartCode.clean);
 
       let currentDelayMs = Math.max(5, started.interval) * 1000;
       const pollOnce = async () => {
@@ -796,13 +795,40 @@ export function AndroidImportGuide({
     }
   }
 
-  async function copyText(key: string, text: string) {
+  async function writeToClipboard(text: string): Promise<boolean> {
     try {
-      await navigator.clipboard.writeText(text);
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fallback below for Android WebView / restricted iframe contexts
+    }
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.top = '-9999px';
+      textarea.style.left = '-9999px';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      textarea.setSelectionRange(0, text.length);
+      const ok = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async function copyText(key: string, text: string) {
+    const ok = await writeToClipboard(text);
+    if (ok) {
       setCopiedField(key);
       setTimeout(() => setCopiedField(null), 1800);
-    } catch {
-      // ignore clipboard denial
     }
   }
 
@@ -895,62 +921,94 @@ export function AndroidImportGuide({
                     </div>
                   </div>
 
-                  {deviceFlow && deviceFlow.mode === 'direct' ? (
-                    <div
-                      data-testid="device-flow-card"
-                      className="rounded-lg border border-blue-300 bg-white p-4 space-y-3"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-slate-600">
-                          打开 GitHub 输入下方 8 位授权码并点击 Authorize：
-                        </span>
-                        <button
-                          type="button"
-                          onClick={cancelDeviceFlow}
-                          className="text-xs text-slate-500 hover:text-slate-800"
-                        >
-                          取消
-                        </button>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-3">
-                        <div className="px-4 py-2 rounded-lg bg-slate-900 text-white font-mono text-2xl font-bold tracking-widest select-all">
-                          {deviceFlow.userCode}
+                  {deviceFlow && deviceFlow.mode === 'direct' ? (() => {
+                    const codeParts = normalizeDeviceUserCode(deviceFlow.userCode);
+                    const verifyUrl = buildDeviceVerificationUrl(
+                      deviceFlow.verificationUri,
+                      deviceFlow.userCode
+                    );
+                    return (
+                      <div
+                        data-testid="device-flow-card"
+                        className="rounded-lg border border-blue-300 bg-white p-4 space-y-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-slate-600">
+                            打开 GitHub 核对/填入下方 8 位授权码并点击 Authorize：
+                          </span>
+                          <button
+                            type="button"
+                            onClick={cancelDeviceFlow}
+                            className="text-xs text-slate-500 hover:text-slate-800"
+                          >
+                            取消
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => copyText('device-code', deviceFlow.userCode)}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50"
-                        >
-                          {copiedField === 'device-code' ? (
-                            <>
-                              <Check className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
-                              <span>已复制</span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                              <span>复制授权码</span>
-                            </>
-                          )}
-                        </button>
-                        <a
-                          href={deviceFlow.verificationUri}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700"
-                        >
-                          <span>打开 GitHub 输入授权码</span>
-                          <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                        </a>
-                      </div>
-                      {deviceStatusText && (
-                        <div className="flex items-center gap-2 text-xs text-blue-700">
-                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
-                          <span>{deviceStatusText}</span>
+                        <div className="flex flex-wrap items-center gap-3">
+                          <div
+                            aria-label={codeParts.formatted}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 text-white font-mono text-xl font-bold select-none"
+                          >
+                            {codeParts.firstHalf.split('').map((ch, idx) => (
+                              <span
+                                key={`d1-${idx}`}
+                                className="inline-flex items-center justify-center w-7 h-8 rounded bg-slate-800 border border-slate-700"
+                              >
+                                {ch}
+                              </span>
+                            ))}
+                            <span className="text-slate-400 px-0.5">-</span>
+                            {codeParts.secondHalf.split('').map((ch, idx) => (
+                              <span
+                                key={`d2-${idx}`}
+                                className="inline-flex items-center justify-center w-7 h-8 rounded bg-slate-800 border border-slate-700"
+                              >
+                                {ch}
+                              </span>
+                            ))}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => copyText('device-code', codeParts.clean)}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50"
+                          >
+                            {copiedField === 'device-code' ? (
+                              <>
+                                <Check className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                                <span>已复制 ({codeParts.clean})</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span>复制纯 8 位码</span>
+                              </>
+                            )}
+                          </button>
+                          <a
+                            href={verifyUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={() => {
+                              void writeToClipboard(codeParts.clean);
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700"
+                          >
+                            <span>打开 GitHub 自动填码</span>
+                            <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                          </a>
                         </div>
-                      )}
-                    </div>
-                  ) : (
+                        <p className="text-[11px] leading-relaxed text-slate-500">
+                          已按无横线纯 8 位格式（<span className="font-mono font-semibold text-slate-700">{codeParts.clean}</span>）复制，点击蓝色按钮会尽量自动带入。若 GitHub 需要手动粘贴，请<strong className="text-slate-700">长按第 1 个方框 → 点浏览器弹出的「粘贴」</strong>（勿点手机输入法剪贴板条，输入法条会被单格限制截断为 1 位）。
+                        </p>
+                        {deviceStatusText && (
+                          <div className="flex items-center gap-2 text-xs text-blue-700">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+                            <span>{deviceStatusText}</span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })() : (
                     <div className="space-y-2.5">
                       {(showDeviceClientIdInput || !deviceClientIdInput.trim()) && (
                         <div className="flex flex-col sm:flex-row gap-2">
@@ -1182,62 +1240,94 @@ export function AndroidImportGuide({
                   </button>
                 </div>
 
-                {deviceFlow && deviceFlow.mode === 'web' && (
-                  <div
-                    data-testid="device-flow-card"
-                    className="rounded-lg border border-blue-300 bg-blue-50/70 p-4 space-y-3"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-slate-700">
-                        打开 GitHub 输入下方 8 位授权码并点击 Authorize（免回调 URL / 免 Client Secret）：
-                      </span>
-                      <button
-                        type="button"
-                        onClick={cancelDeviceFlow}
-                        className="text-xs text-slate-500 hover:text-slate-800"
-                      >
-                        取消
-                      </button>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-3">
-                      <div className="px-4 py-2 rounded-lg bg-slate-900 text-white font-mono text-2xl font-bold tracking-widest select-all">
-                        {deviceFlow.userCode}
+                {deviceFlow && deviceFlow.mode === 'web' && (() => {
+                  const codeParts = normalizeDeviceUserCode(deviceFlow.userCode);
+                  const verifyUrl = buildDeviceVerificationUrl(
+                    deviceFlow.verificationUri,
+                    deviceFlow.userCode
+                  );
+                  return (
+                    <div
+                      data-testid="device-flow-card"
+                      className="rounded-lg border border-blue-300 bg-blue-50/70 p-4 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-slate-700">
+                          打开 GitHub 核对/填入下方 8 位授权码并点击 Authorize（免回调 URL / 免 Client Secret）：
+                        </span>
+                        <button
+                          type="button"
+                          onClick={cancelDeviceFlow}
+                          className="text-xs text-slate-500 hover:text-slate-800"
+                        >
+                          取消
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => copyText('device-code', deviceFlow.userCode)}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50"
-                      >
-                        {copiedField === 'device-code' ? (
-                          <>
-                            <Check className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
-                            <span>已复制</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                            <span>复制授权码</span>
-                          </>
-                        )}
-                      </button>
-                      <a
-                        href={deviceFlow.verificationUri}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700"
-                      >
-                        <span>打开 GitHub 输入授权码</span>
-                        <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                      </a>
-                    </div>
-                    {deviceStatusText && (
-                      <div className="flex items-center gap-2 text-xs text-blue-700">
-                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
-                        <span>{deviceStatusText}</span>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <div
+                          aria-label={codeParts.formatted}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 text-white font-mono text-xl font-bold select-none"
+                        >
+                          {codeParts.firstHalf.split('').map((ch, idx) => (
+                            <span
+                              key={`w1-${idx}`}
+                              className="inline-flex items-center justify-center w-7 h-8 rounded bg-slate-800 border border-slate-700"
+                            >
+                              {ch}
+                            </span>
+                          ))}
+                          <span className="text-slate-400 px-0.5">-</span>
+                          {codeParts.secondHalf.split('').map((ch, idx) => (
+                            <span
+                              key={`w2-${idx}`}
+                              className="inline-flex items-center justify-center w-7 h-8 rounded bg-slate-800 border border-slate-700"
+                            >
+                              {ch}
+                            </span>
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => copyText('device-code', codeParts.clean)}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50"
+                        >
+                          {copiedField === 'device-code' ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                              <span>已复制 ({codeParts.clean})</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>复制纯 8 位码</span>
+                            </>
+                          )}
+                        </button>
+                        <a
+                          href={verifyUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => {
+                            void writeToClipboard(codeParts.clean);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700"
+                        >
+                          <span>打开 GitHub 自动填码</span>
+                          <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                        </a>
                       </div>
-                    )}
-                  </div>
-                )}
+                      <p className="text-[11px] leading-relaxed text-slate-600">
+                        已按无横线纯 8 位格式（<span className="font-mono font-semibold text-slate-800">{codeParts.clean}</span>）复制，点击蓝色按钮会尽量自动带入。若 GitHub 需要手动粘贴，请<strong className="text-slate-800">长按第 1 个方框 → 点浏览器弹出的「粘贴」</strong>（勿点手机输入法剪贴板条，输入法条会被单格限制截断为 1 位）。
+                      </p>
+                      {deviceStatusText && (
+                        <div className="flex items-center gap-2 text-xs text-blue-700">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+                          <span>{deviceStatusText}</span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 <div className="border-t border-slate-100 pt-2.5 space-y-2">
                   <button
