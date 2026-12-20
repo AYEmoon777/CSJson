@@ -7,12 +7,21 @@ import type {
   SearchRuleConfig,
 } from '../types/cloudstream.ts';
 
+export type SearchCandidateSource =
+  | 'current'
+  | 'html-form'
+  | 'html-link'
+  | 'script'
+  | 'cms-preset'
+  | 'universal';
+
 export interface SearchCandidate {
   template: string;
   method: 'GET' | 'POST';
   paramName?: string;
   kind: 'html' | 'json';
   label: string;
+  source?: SearchCandidateSource;
 }
 
 export interface SearchFetchOptions {
@@ -53,6 +62,37 @@ export interface LiveSearchTestResult {
   directMatchCount: number;
   discoveredConfig?: SearchRuleConfig;
   discoveredApiEndpoint?: string;
+  trace: string[];
+}
+
+export interface SearchDirectoryProbeAttempt {
+  template: string;
+  method: 'GET' | 'POST';
+  paramName?: string;
+  kind: 'html' | 'json';
+  source: SearchCandidateSource;
+  label: string;
+  status: 'verified' | 'partial' | 'empty' | 'failed';
+  directMatchCount: number;
+  totalCount: number;
+  matchedSelector?: string;
+  detailUrlPattern?: string;
+  responseType: 'html' | 'json';
+  sampleItems: SampleVideoItem[];
+  discoveredConfig?: SearchRuleConfig;
+  discoveredApiEndpoint?: string;
+  reason?: string;
+  durationMs: number;
+}
+
+export interface SniffSearchDirectoriesResult {
+  query: string;
+  queryAutoPicked: boolean;
+  sniffedCount: number;
+  testedCount: number;
+  verifiedCount: number;
+  bestAttempt?: SearchDirectoryProbeAttempt;
+  attempts: SearchDirectoryProbeAttempt[];
   trace: string[];
 }
 
@@ -216,24 +256,36 @@ export function extractInlineSearchTemplates(html: string): string[] {
     if (clean && !found.includes(clean)) found.push(clean);
   };
 
-  // MacCMS rewrite search URLs in scripts or templates
-  const vodSearchPathRe = /['"](\/(?:vodsearch|vsearch|search)\/)['"]\s*\+\s*[^+;\n]+\+\s*['"](-+[^'"]*\.html)['"]/gi;
+  // MacCMS / Conch / MXPro rewrite search URLs in scripts or templates:
+  // e.g. `'/vodsearch/' + wd + '-------------.html'`, `'/so/' + kw + '.html'`
+  const vodSearchPathRe =
+    /['"](\/(?:vodsearch|vsearch|vod\/search|search|so|s)\/)['"]\s*\+\s*[^+;\n]{1,60}\+\s*['"]([-a-z0-9_]*\.html?)['"]/gi;
   let m: RegExpExecArray | null;
   while ((m = vodSearchPathRe.exec(html)) !== null) {
     add(`${m[1]}{query}${m[2]}`);
   }
 
-  // Direct `/vodsearch/-------------.html` reference
-  const dashRe = /(\/(?:vodsearch|vsearch)\/(-{5,}\.html))/i;
-  const dashMatch = html.match(dashRe);
-  if (dashMatch?.[1]) {
-    add(`/${dashMatch[1].replace(/^\/+/, '').replace(/^([^/]+\/)/, '$1{query}')}`);
-    add(`${dashMatch[1]}?wd={query}`);
+  // FeiFeiCMS / custom hyphen search routes: `'/vod-search-wd-' + wd + '.html'`
+  const hyphenSearchRe =
+    /['"](\/[a-z0-9/_-]*search[-_]?(?:wd|kw|q|key|name)[-_])['"]\s*\+\s*[^+;\n]{1,60}(?:\+\s*['"](\.html?)['"])?/gi;
+  while ((m = hyphenSearchRe.exec(html)) !== null) {
+    add(`${m[1]}{query}${m[2] || '.html'}`);
+  }
+
+  // Direct `/vodsearch/-------------.html` or `/vsearch/-------------.html` reference
+  const dashRe = /(\/(?:vodsearch|vsearch|so)\/(-{5,}\.html))/gi;
+  while ((m = dashRe.exec(html)) !== null) {
+    if (m[1]) {
+      add(`/${m[1].replace(/^\/+/, '').replace(/^([^/]+\/)/, '$1{query}')}`);
+      add(`${m[1]}?wd={query}`);
+    }
   }
 
   // Ajax suggest endpoint
-  if (/\/index\.php\/ajax\/suggest/i.test(html)) {
-    add('/index.php/ajax/suggest?mid=1&wd={query}&limit=20');
+  if (/\/index\.php\/ajax\/suggest|\/ajax\/suggest/i.test(html)) {
+    const suggestMatch = html.match(/(\/(?:index\.php\/)?ajax\/suggest)/i);
+    const suggestBase = suggestMatch?.[1] || '/index.php/ajax/suggest';
+    add(`${suggestBase}?mid=1&wd={query}&limit=20`);
   }
 
   // MacCMS API endpoint
@@ -244,32 +296,302 @@ export function extractInlineSearchTemplates(html: string): string[] {
     add(`${base}?ac=videolist&wd={query}`);
   }
 
-  // Generic JS search routes like `"/search?keyword=" + ...` or `"/api/search?q=" + ...`
-  const jsSearchQueryRe = /['"](\/(?:api\/(?:v\d+\/)?)?(?:vod\/)?search(?:\.php|\.html)?\?(?:wd|q|s|kw|key|keyword|keywords|searchword|query)=)['"]/gi;
+  // Generic JS search routes like `"/search?keyword=" + ...`, `"/api/v1/search?q=" + ...`, `"/so.html?wd=" + ...`
+  const jsSearchQueryRe =
+    /['"](\/(?:api\/(?:v\d+\/)?)?(?:index\.php\/)?(?:vod\/|movie\/|video\/)?(?:vodsearch|vsearch|search|so|s|find|query)(?:\.php|\.html)?\?(?:[^'"&\s]*&)?(?:wd|q|s|kw|key|keyword|keywords|searchword|query|title|name|k)=)['"]/gi;
   while ((m = jsSearchQueryRe.exec(html)) !== null) {
     add(`${m[1]}{query}`);
+  }
+
+  // Template literal search routes like `` `/search/${query}` `` or `` `/vodsearch/${wd}-------------.html` ``
+  const tplLiteralRe =
+    /`(\/(?:api\/(?:v\d+\/)?)?(?:vod\/)?(?:vodsearch|vsearch|search|so|s)\/)\$\{[^}]+\}([-a-z0-9_.]*)`/gi;
+  while ((m = tplLiteralRe.exec(html)) !== null) {
+    add(`${m[1]}{query}${m[2] || ''}`);
   }
 
   return found;
 }
 
 /**
- * Generates an ordered, CMS-aware list of search candidates to try during live probing
- * or runtime fallback.
+ * Inspects a live HTML document to sniff real search directories from:
+ * 1) `<form>` elements (action + method + input parameter name + data attributes)
+ * 2) `<a href="...">` links pointing to search/so/vodsearch directories
+ * 3) Inline `<script>` code referencing search routes or JSON APIs
+ * Also returns up to 2 same-origin external JS URLs likely to contain client-side search routing.
+ */
+export function sniffSearchCandidatesFromHtml(
+  html: string,
+  baseUrl: string
+): {
+  candidates: SearchCandidate[];
+  scriptUrls: string[];
+} {
+  const candidates: SearchCandidate[] = [];
+  const seen = new Set<string>();
+  const scriptUrls: string[] = [];
+
+  let origin = '';
+  try {
+    origin = new URL(baseUrl).origin;
+  } catch {
+    return { candidates, scriptUrls };
+  }
+
+  const push = (c: SearchCandidate) => {
+    const key = `${c.method}:${c.template}`;
+    if (!c.template || seen.has(key)) return;
+    seen.add(key);
+    candidates.push(c);
+  };
+
+  const toRelativePath = (raw: string): string | null => {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('#') || /^javascript:/i.test(trimmed)) return null;
+    try {
+      const resolved = new URL(trimmed, baseUrl);
+      if (resolved.origin !== origin) return null;
+      return `${resolved.pathname}${resolved.search}`;
+    } catch {
+      return null;
+    }
+  };
+
+  const $ = cheerio.load(html);
+
+  // 1. Inspect every <form> on the page for search forms
+  $('form').each((_, formEl) => {
+    const form = $(formEl);
+    const rawAction =
+      form.attr('action') || form.attr('data-action') || form.attr('data-url') || '';
+    const formClassId = `${form.attr('class') || ''} ${form.attr('id') || ''} ${form.attr('name') || ''}`;
+    const methodAttr = (form.attr('method') || 'GET').toUpperCase();
+    const method: 'GET' | 'POST' = methodAttr === 'POST' ? 'POST' : 'GET';
+
+    const inputEl = form
+      .find(
+        'input[type="search"], input[name*="wd" i], input[name*="search" i], input[name*="key" i], input[name*="kw" i], input[name="q"], input[name="s"], input[type="text"], input:not([type])'
+      )
+      .first();
+    const paramName = (inputEl.attr('name') || '').trim();
+    const placeholder = (inputEl.attr('placeholder') || '').trim();
+    const looksLikeSearch =
+      /search|vodsearch|vsearch|so|find|query|搜索|搜片|片名|关键词/i.test(
+        `${rawAction} ${formClassId} ${paramName} ${placeholder}`
+      ) || Boolean(inputEl.length && /^(wd|q|s|kw|key|keyword|searchword)$/i.test(paramName));
+
+    if (!looksLikeSearch) return;
+
+    const relAction = rawAction ? toRelativePath(rawAction) : '/';
+    if (!relAction) return;
+    const effectiveParam = paramName || 'wd';
+
+    // If action is MacCMS rewrite like `/vodsearch/-------------.html`
+    const dashMatch = relAction.match(/^(\/(?:vodsearch|vsearch|so)\/)(-{5,}\.html)/i);
+    if (dashMatch) {
+      push({
+        template: `${dashMatch[1]}{query}${dashMatch[2]}`,
+        method: 'GET',
+        kind: 'html',
+        label: '页面表单嗅探 (伪静态路径)',
+        source: 'html-form',
+      });
+    }
+
+    const baseAction = relAction.split('?')[0] || '/';
+    if (method === 'POST') {
+      push({
+        template: baseAction,
+        method: 'POST',
+        paramName: effectiveParam,
+        kind: 'html',
+        label: `页面表单嗅探 (POST ${baseAction})`,
+        source: 'html-form',
+      });
+      // Many sites accept GET on the same form action too
+      const sep = relAction.includes('?') ? '&' : '?';
+      push({
+        template: `${relAction}${sep}${effectiveParam}={query}`,
+        method: 'GET',
+        paramName: effectiveParam,
+        kind: 'html',
+        label: `页面表单嗅探 (GET ${baseAction})`,
+        source: 'html-form',
+      });
+    } else {
+      const sep = relAction.includes('?') ? '&' : '?';
+      push({
+        template: `${relAction}${sep}${effectiveParam}={query}`,
+        method: 'GET',
+        paramName: effectiveParam,
+        kind: 'html',
+        label: `页面表单嗅探 (${baseAction})`,
+        source: 'html-form',
+      });
+    }
+  });
+
+  // 2. Inspect <a href="..."> links that point to search directories (e.g. /so.html, /search.html, /vodsearch/...)
+  $('a[href]').each((_, aEl) => {
+    const href = $(aEl).attr('href') || '';
+    const rel = toRelativePath(href);
+    if (!rel || rel === '/') return;
+    const pathOnly = rel.split('?')[0];
+    if (
+      !/^\/(?:index\.php\/)?(?:vod\/|movie\/|video\/)?(?:vodsearch|vsearch|search|so|s)(?:\/|\.html?|\.php|$)/i.test(
+        pathOnly
+      )
+    ) {
+      return;
+    }
+
+    // Already has a query parameter like `/search?wd=xxx`
+    const queryParamMatch = rel.match(/[?&](wd|q|s|kw|key|keyword|searchword|query)=/i);
+    if (queryParamMatch) {
+      const param = queryParamMatch[1];
+      const tpl = rel.replace(new RegExp(`([?&]${param}=)[^&]*`, 'i'), `$1{query}`);
+      push({
+        template: tpl,
+        method: 'GET',
+        paramName: param,
+        kind: 'html',
+        label: `页面链接嗅探 (${pathOnly})`,
+        source: 'html-link',
+      });
+      return;
+    }
+
+    // Dash rewrite link like `/vodsearch/-------------.html` or `/vodsearch/热播-------------.html`
+    const dashLink = pathOnly.match(/^(\/(?:vodsearch|vsearch|so)\/)[^/]*(-{5,}\.html)$/i);
+    if (dashLink) {
+      push({
+        template: `${dashLink[1]}{query}${dashLink[2]}`,
+        method: 'GET',
+        kind: 'html',
+        label: `页面链接嗅探 (${dashLink[1]}伪静态)`,
+        source: 'html-link',
+      });
+      return;
+    }
+
+    // Bare search entry page like `/so.html`, `/search.html`, `/vod/search.html`, `/search`
+    const normalizedBase = pathOnly.replace(/\/+$/, '');
+    if (/\.php$/i.test(normalizedBase)) {
+      push({
+        template: `${normalizedBase}?searchword={query}`,
+        method: 'GET',
+        paramName: 'searchword',
+        kind: 'html',
+        label: `页面链接嗅探 (${normalizedBase})`,
+        source: 'html-link',
+      });
+      push({
+        template: `${normalizedBase}?wd={query}`,
+        method: 'GET',
+        paramName: 'wd',
+        kind: 'html',
+        label: `页面链接嗅探 (${normalizedBase})`,
+        source: 'html-link',
+      });
+    } else if (/\.html?$/i.test(normalizedBase)) {
+      push({
+        template: `${normalizedBase}?wd={query}`,
+        method: 'GET',
+        paramName: 'wd',
+        kind: 'html',
+        label: `页面链接嗅探 (${normalizedBase})`,
+        source: 'html-link',
+      });
+      const dirPrefix = normalizedBase.replace(/\.html?$/i, '');
+      push({
+        template: `${dirPrefix}/{query}.html`,
+        method: 'GET',
+        kind: 'html',
+        label: `页面链接目录派生 (${dirPrefix}/)`,
+        source: 'html-link',
+      });
+    } else {
+      push({
+        template: `${normalizedBase}?wd={query}`,
+        method: 'GET',
+        paramName: 'wd',
+        kind: 'html',
+        label: `页面链接嗅探 (${normalizedBase}?wd=)`,
+        source: 'html-link',
+      });
+      push({
+        template: `${normalizedBase}?q={query}`,
+        method: 'GET',
+        paramName: 'q',
+        kind: 'html',
+        label: `页面链接嗅探 (${normalizedBase}?q=)`,
+        source: 'html-link',
+      });
+      push({
+        template: `${normalizedBase}/{query}`,
+        method: 'GET',
+        kind: 'html',
+        label: `页面链接目录派生 (${normalizedBase}/{query})`,
+        source: 'html-link',
+      });
+    }
+  });
+
+  // 3. Inline JS sniffed routes
+  for (const tpl of extractInlineSearchTemplates(html)) {
+    const isJsonTpl = /api\.php\/provide\/vod|ajax\/suggest|\/api\//i.test(tpl);
+    push({
+      template: tpl,
+      method: 'GET',
+      kind: isJsonTpl ? 'json' : 'html',
+      label: '页面脚本嗅探搜索目录',
+      source: 'script',
+    });
+  }
+
+  // 4. Collect up to 2 same-origin external JS files that look like site/theme/search scripts
+  const likelyScriptRe =
+    /(?:search|common|stui|mxpro|conch|hlhtml|mytheme|fed|mac|vod|site|app|main|custom|script|home)/i;
+  const ignoreScriptRe =
+    /(?:jquery|bootstrap|swiper|lazyload|analytics|hm\.js|gtag|cnzz|baidu|cloudflare|polyfill|chunk-vendors|(?:^|[/_.-])(?:ads|ad|stat|stats|tongji)(?:[/_.-]|$))/i;
+
+  $('script[src]').each((_, sEl) => {
+    if (scriptUrls.length >= 2) return;
+    const src = ($(sEl).attr('src') || '').trim();
+    if (!src || ignoreScriptRe.test(src)) return;
+    if (!likelyScriptRe.test(src)) return;
+    try {
+      const resolved = new URL(src, baseUrl);
+      if (resolved.origin !== origin) return;
+      if (!scriptUrls.includes(resolved.toString())) {
+        scriptUrls.push(resolved.toString());
+      }
+    } catch {
+      // Ignore malformed script URL
+    }
+  });
+
+  return { candidates, scriptUrls };
+}
+
+/**
+ * Generates an ordered, CMS-aware list of search candidates to try during live probing,
+ * directory sniffing, or runtime fallback.
  */
 export function buildSearchCandidates(
   profile: Pick<
     ExtractedSiteProfile,
     'cmsType' | 'searchUrlTemplate' | 'apiEndpoint' | 'searchConfig' | 'language'
-  >,
-  html?: string
+  > & { mainUrl?: string },
+  html?: string,
+  extraCandidates?: SearchCandidate[]
 ): SearchCandidate[] {
   const candidates: SearchCandidate[] = [];
   const seen = new Set<string>();
 
   const push = (c: SearchCandidate) => {
     const key = `${c.method}:${c.template}`;
-    if (seen.has(key)) return;
+    if (!c.template || seen.has(key)) return;
     seen.add(key);
     candidates.push(c);
   };
@@ -290,7 +612,8 @@ export function buildSearchCandidates(
       method: profile.searchConfig.method,
       paramName: profile.searchConfig.paramName,
       kind: profile.searchConfig.responseType,
-      label: '已验证搜索规则',
+      label: '当前已验证目录',
+      source: 'current',
     });
   }
 
@@ -303,32 +626,43 @@ export function buildSearchCandidates(
       method: profile.searchConfig?.method || 'GET',
       paramName: profile.searchConfig?.paramName,
       kind: isJsonTpl ? 'json' : 'html',
-      label: '表单/提取模板',
+      label: '当前配置的搜索目录',
+      source: 'current',
     });
 
     // If template is `/vodsearch/-------------.html?wd={query}`, also try path injection `/vodsearch/{query}-------------.html`
-    const dashQueryMatch = tpl.match(/^(\/(?:vodsearch|vsearch)\/)(-{5,}\.html)\?/i);
+    const dashQueryMatch = tpl.match(/^(\/(?:vodsearch|vsearch|so)\/)(-{5,}\.html)\?/i);
     if (dashQueryMatch) {
       push({
         template: `${dashQueryMatch[1]}{query}${dashQueryMatch[2]}`,
         method: 'GET',
         kind: 'html',
         label: 'MacCMS 伪静态路径搜索',
+        source: 'cms-preset',
       });
     }
   }
 
-  // 3. Inline JS sniffed routes
-  if (html) {
+  // 3. Dynamically sniffed candidates from live HTML (forms + search links + inline JS)
+  if (html && profile.mainUrl) {
+    const sniffed = sniffSearchCandidatesFromHtml(html, profile.mainUrl);
+    for (const c of sniffed.candidates) push(c);
+  } else if (html) {
     for (const tpl of extractInlineSearchTemplates(html)) {
       const isJsonTpl = /api\.php\/provide\/vod|ajax\/suggest|\/api\//i.test(tpl);
       push({
         template: tpl,
         method: 'GET',
         kind: isJsonTpl ? 'json' : 'html',
-        label: '页面脚本嗅探搜索接口',
+        label: '页面脚本嗅探搜索目录',
+        source: 'script',
       });
     }
+  }
+
+  // 3b. Extra sniffed candidates (e.g. from external theme JS scripts)
+  if (extraCandidates?.length) {
+    for (const c of extraCandidates) push(c);
   }
 
   // 4. Configured MacCMS API endpoint
@@ -338,53 +672,82 @@ export function buildSearchCandidates(
       template: `${apiBase}?ac=detail&wd={query}`,
       method: 'GET',
       kind: 'json',
-      label: 'MacCMS 详情 JSON 搜索',
+      label: 'MacCMS 详情 JSON 接口',
+      source: 'cms-preset',
     });
     push({
       template: `${apiBase}?ac=videolist&wd={query}`,
       method: 'GET',
       kind: 'json',
-      label: 'MacCMS 列表 JSON 搜索',
+      label: 'MacCMS 列表 JSON 接口',
+      source: 'cms-preset',
     });
   }
 
-  // 5. CMS-prioritized standard routes
+  // 5. CMS-prioritized standard directories
   if (isMacCms) {
     push({
       template: '/index.php/ajax/suggest?mid=1&wd={query}&limit=20',
       method: 'GET',
       kind: 'json',
-      label: 'MacCMS 联想搜索 JSON',
+      label: 'MacCMS 联想接口 JSON',
+      source: 'cms-preset',
     });
     push({
       template: '/api.php/provide/vod/?ac=detail&wd={query}',
       method: 'GET',
       kind: 'json',
-      label: 'MacCMS 公开 JSON 接口 (detail)',
+      label: 'MacCMS 公开 JSON 接口',
+      source: 'cms-preset',
     });
     push({
       template: '/vodsearch/{query}-------------.html',
       method: 'GET',
       kind: 'html',
-      label: 'MacCMS 伪静态搜索页',
+      label: 'MacCMS 13杠伪静态目录',
+      source: 'cms-preset',
+    });
+    push({
+      template: '/vodsearch/{query}------------.html',
+      method: 'GET',
+      kind: 'html',
+      label: 'MacCMS 12杠伪静态目录',
+      source: 'cms-preset',
     });
     push({
       template: '/index.php/vod/search.html?wd={query}',
       method: 'GET',
       kind: 'html',
-      label: 'MacCMS 标准搜索页',
+      label: 'MacCMS 标准搜索目录',
+      source: 'cms-preset',
     });
     push({
       template: '/index.php/vod/search/wd/{query}.html',
       method: 'GET',
       kind: 'html',
-      label: 'MacCMS 路径参数搜索页',
+      label: 'MacCMS /vod/search/wd 目录',
+      source: 'cms-preset',
+    });
+    push({
+      template: '/vod/search.html?wd={query}',
+      method: 'GET',
+      kind: 'html',
+      label: 'MacCMS /vod/search.html 目录',
+      source: 'cms-preset',
     });
     push({
       template: '/vodsearch/-------------.html?wd={query}',
       method: 'GET',
       kind: 'html',
-      label: 'MacCMS 伪静态查询搜索页',
+      label: 'MacCMS 伪静态查询参数目录',
+      source: 'cms-preset',
+    });
+    push({
+      template: '/so/{query}.html',
+      method: 'GET',
+      kind: 'html',
+      label: '海螺/短路径 /so/ 搜索目录',
+      source: 'cms-preset',
     });
     push({
       template: '/index.php/vod/search.html',
@@ -392,6 +755,7 @@ export function buildSearchCandidates(
       paramName: 'wd',
       kind: 'html',
       label: 'MacCMS POST 搜索表单',
+      source: 'cms-preset',
     });
   }
 
@@ -401,12 +765,14 @@ export function buildSearchCandidates(
       method: 'GET',
       kind: 'html',
       label: 'WordPress 标准搜索',
+      source: 'cms-preset',
     });
     push({
       template: '/wp-json/wp/v2/posts?search={query}&per_page=20&_embed=1',
       method: 'GET',
       kind: 'json',
       label: 'WordPress REST JSON 搜索',
+      source: 'cms-preset',
     });
   }
 
@@ -415,7 +781,8 @@ export function buildSearchCandidates(
       template: '/search.php?searchword={query}',
       method: 'GET',
       kind: 'html',
-      label: '海洋 CMS 搜索页',
+      label: '海洋 CMS 搜索目录',
+      source: 'cms-preset',
     });
     push({
       template: '/search.php',
@@ -423,23 +790,32 @@ export function buildSearchCandidates(
       paramName: 'searchword',
       kind: 'html',
       label: '海洋 CMS POST 搜索',
+      source: 'cms-preset',
     });
   }
 
-  // 6. Universal Chinese & English fallbacks
+  // 6. Universal Chinese & English video-site search directories
   const universal: SearchCandidate[] = [
-    { template: '/search?q={query}', method: 'GET', kind: 'html', label: '通用 /search?q= 搜索' },
-    { template: '/search?keyword={query}', method: 'GET', kind: 'html', label: '通用 /search?keyword= 搜索' },
-    { template: '/search?wd={query}', method: 'GET', kind: 'html', label: '通用 /search?wd= 搜索' },
-    { template: '/search/{query}', method: 'GET', kind: 'html', label: '通用路径 /search/{query}' },
-    { template: '/?s={query}', method: 'GET', kind: 'html', label: '通用 /?s= 搜索' },
-    { template: '/index.php/ajax/suggest?mid=1&wd={query}&limit=20', method: 'GET', kind: 'json', label: 'MacCMS 联想接口探测' },
-    { template: '/api.php/provide/vod/?ac=detail&wd={query}', method: 'GET', kind: 'json', label: 'MacCMS JSON 接口探测' },
-    { template: '/vodsearch/{query}-------------.html', method: 'GET', kind: 'html', label: 'MacCMS 伪静态探测' },
-    { template: '/index.php/vod/search.html?wd={query}', method: 'GET', kind: 'html', label: 'MacCMS 搜索页探测' },
-    { template: '/search.php?searchword={query}', method: 'GET', kind: 'html', label: '海洋 CMS 搜索探测' },
-    { template: '/wp-json/wp/v2/posts?search={query}&per_page=20&_embed=1', method: 'GET', kind: 'json', label: 'WordPress JSON 探测' },
-    { template: '/search.php', method: 'POST', paramName: 'searchword', kind: 'html', label: 'POST 搜索探测' },
+    { template: '/search?q={query}', method: 'GET', kind: 'html', label: '通用 /search?q= 目录', source: 'universal' },
+    { template: '/search?wd={query}', method: 'GET', kind: 'html', label: '通用 /search?wd= 目录', source: 'universal' },
+    { template: '/search?keyword={query}', method: 'GET', kind: 'html', label: '通用 /search?keyword= 目录', source: 'universal' },
+    { template: '/search/{query}', method: 'GET', kind: 'html', label: '通用 /search/{query} 目录', source: 'universal' },
+    { template: '/search/{query}.html', method: 'GET', kind: 'html', label: '静态 /search/{query}.html 目录', source: 'universal' },
+    { template: '/search.html?wd={query}', method: 'GET', kind: 'html', label: '静态 /search.html?wd= 目录', source: 'universal' },
+    { template: '/?s={query}', method: 'GET', kind: 'html', label: '通用 /?s= 目录', source: 'universal' },
+    { template: '/index.php/ajax/suggest?mid=1&wd={query}&limit=20', method: 'GET', kind: 'json', label: 'MacCMS 联想接口探测', source: 'universal' },
+    { template: '/api.php/provide/vod/?ac=detail&wd={query}', method: 'GET', kind: 'json', label: 'MacCMS JSON 接口探测', source: 'universal' },
+    { template: '/vodsearch/{query}-------------.html', method: 'GET', kind: 'html', label: 'MacCMS 伪静态目录探测', source: 'universal' },
+    { template: '/index.php/vod/search.html?wd={query}', method: 'GET', kind: 'html', label: 'MacCMS 标准目录探测', source: 'universal' },
+    { template: '/vod/search.html?wd={query}', method: 'GET', kind: 'html', label: '/vod/search.html 目录探测', source: 'universal' },
+    { template: '/so/{query}.html', method: 'GET', kind: 'html', label: '/so/{query}.html 目录探测', source: 'universal' },
+    { template: '/s/{query}.html', method: 'GET', kind: 'html', label: '/s/{query}.html 目录探测', source: 'universal' },
+    { template: '/vod-search-wd-{query}.html', method: 'GET', kind: 'html', label: '飞飞 CMS 搜索目录探测', source: 'universal' },
+    { template: '/search.php?searchword={query}', method: 'GET', kind: 'html', label: '海洋 CMS 目录探测', source: 'universal' },
+    { template: '/api/search?keyword={query}', method: 'GET', kind: 'json', label: '通用 /api/search JSON 探测', source: 'universal' },
+    { template: '/wp-json/wp/v2/posts?search={query}&per_page=20&_embed=1', method: 'GET', kind: 'json', label: 'WordPress JSON 探测', source: 'universal' },
+    { template: '/search.php', method: 'POST', paramName: 'searchword', kind: 'html', label: 'POST /search.php 探测', source: 'universal' },
+    { template: '/index.php/vod/search.html', method: 'POST', paramName: 'wd', kind: 'html', label: 'POST /vod/search 探测', source: 'universal' },
   ];
 
   for (const u of universal) push(u);
@@ -1176,3 +1552,296 @@ export async function liveSearchSite(
     trace,
   };
 }
+
+/**
+ * Deeply sniffs candidate search directories from the live site (homepage HTML forms,
+ * navigation search links, inline & external theme scripts, plus CMS/universal presets)
+ * and verifies them in concurrent batches against a real movie/TV title so the user can
+ * inspect and switch to a working search directory in one click.
+ */
+export async function sniffAndVerifySearchDirectories(
+  profile: ExtractedSiteProfile,
+  rawQuery: string | undefined,
+  fetcher: GenericSearchFetcher,
+  options?: {
+    html?: string;
+    maxCandidates?: number;
+    concurrency?: number;
+    timeoutMs?: number;
+    stopAfterVerifiedCount?: number;
+  }
+): Promise<SniffSearchDirectoriesResult> {
+  const trace: string[] = [];
+  const trimmedInput = (rawQuery || '').trim();
+  const autoKeywords = pickProbeKeywords(profile);
+  const query = trimmedInput || autoKeywords[0] || (profile.language === 'en' ? 'Love' : '爱');
+  const queryAutoPicked = !trimmedInput;
+
+  if (queryAutoPicked) {
+    trace.push(`未手动输入片名，已自动选取本站关键词「${query}」进行搜索目录验证`);
+  }
+
+  let liveHtml = options?.html || '';
+  const extraScriptCandidates: SearchCandidate[] = [];
+
+  // Step 1: Fetch homepage HTML (if not provided) so we can sniff real <form>, <a>, and <script> search directories
+  if (!liveHtml) {
+    try {
+      const homeRes = await fetcher(profile.mainUrl, {
+        method: 'GET',
+        timeoutMs: Math.min(options?.timeoutMs ?? 5500, 5500),
+        referer: `${profile.mainUrl}/`,
+      });
+      if (homeRes.body && homeRes.body.length > 100) {
+        liveHtml = homeRes.body;
+        trace.push('已抓取首页源码用于嗅探搜索表单、链接和脚本目录');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '首页抓取失败';
+      trace.push(`首页嗅探跳过（${msg.slice(0, 48)}），将直接使用已知搜索目录队列探测`);
+    }
+  }
+
+  // Step 2: Inspect external same-origin theme/search JS bundles (up to 2) for hidden JS search routes
+  if (liveHtml) {
+    const htmlSniff = sniffSearchCandidatesFromHtml(liveHtml, profile.mainUrl);
+    if (htmlSniff.candidates.length > 0) {
+      trace.push(`从页面表单/链接/脚本中嗅探到 ${htmlSniff.candidates.length} 个候选搜索目录`);
+    }
+    if (htmlSniff.scriptUrls.length > 0) {
+      const scriptResults = await Promise.allSettled(
+        htmlSniff.scriptUrls.map((scriptUrl) =>
+          fetcher(scriptUrl, {
+            method: 'GET',
+            timeoutMs: 3500,
+            referer: `${profile.mainUrl}/`,
+          })
+        )
+      );
+      for (const settled of scriptResults) {
+        if (settled.status !== 'fulfilled' || !settled.value.body) continue;
+        const jsTemplates = extractInlineSearchTemplates(settled.value.body);
+        for (const tpl of jsTemplates) {
+          const isJsonTpl = /api\.php\/provide\/vod|ajax\/suggest|\/api\//i.test(tpl);
+          extraScriptCandidates.push({
+            template: tpl,
+            method: 'GET',
+            kind: isJsonTpl ? 'json' : 'html',
+            label: '外链 JS 脚本嗅探目录',
+            source: 'script',
+          });
+        }
+      }
+      if (extraScriptCandidates.length > 0) {
+        trace.push(`从外链 JS 脚本中额外嗅探到 ${extraScriptCandidates.length} 个搜索目录`);
+      }
+    }
+  }
+
+  const maxCandidates = Math.max(4, Math.min(options?.maxCandidates ?? 15, 24));
+  const concurrency = Math.max(1, Math.min(options?.concurrency ?? 3, 5));
+  const timeoutMs = options?.timeoutMs ?? 5000;
+  const stopAfterVerifiedCount = Math.max(1, options?.stopAfterVerifiedCount ?? 3);
+
+  const allCandidates = buildSearchCandidates(profile, liveHtml || undefined, extraScriptCandidates);
+  const queue = allCandidates.slice(0, maxCandidates);
+  const samplePattern =
+    profile.searchConfig?.detailUrlPattern ||
+    inferDetailUrlPatternFromSamples(profile.sampleItems, profile.mainUrl);
+
+  const attempts: SearchDirectoryProbeAttempt[] = [];
+  let verifiedCount = 0;
+
+  const probeOne = async (candidate: SearchCandidate): Promise<SearchDirectoryProbeAttempt> => {
+    const start = Date.now();
+    const targetUrl =
+      candidate.method === 'POST'
+        ? buildEncodedSearchUrl(candidate.template, '', profile.mainUrl).split('?')[0]
+        : buildEncodedSearchUrl(candidate.template, query, profile.mainUrl);
+
+    try {
+      const res = await fetcher(targetUrl, {
+        method: candidate.method,
+        body:
+          candidate.method === 'POST'
+            ? {
+                [candidate.paramName || 'wd']: query,
+                wd: query,
+                searchword: query,
+                keyword: query,
+                q: query,
+              }
+            : undefined,
+        timeoutMs,
+        acceptJson: candidate.kind === 'json',
+        referer: `${profile.mainUrl}/`,
+      });
+
+      const parsed = parseSearchResponse(
+        res.body,
+        res.finalUrl || targetUrl,
+        profile.mainUrl,
+        query,
+        profile.selectors,
+        samplePattern
+      );
+      const durationMs = Date.now() - start;
+      const redirectedToRoot = isRootOnlyUrl(res.finalUrl || targetUrl) && !isRootOnlyUrl(targetUrl);
+      const detailUrlPattern = parsed.detailUrlPattern || samplePattern;
+      const discoveredApiEndpoint = candidate.template.includes('api.php/provide/vod')
+        ? candidate.template.split('?')[0]
+        : undefined;
+
+      if (parsed.directMatchCount > 0) {
+        const discoveredConfig: SearchRuleConfig = {
+          method: candidate.method,
+          paramName: candidate.paramName,
+          listItemSelector: parsed.matchedSelector,
+          responseType: parsed.responseType,
+          verified: true,
+          verifiedQuery: query,
+          verifiedCount: parsed.directMatchCount,
+          detailUrlPattern,
+          fallbackTemplates: queue
+            .map((c) => c.template)
+            .filter((t) => t !== candidate.template)
+            .slice(0, 6),
+        };
+        return {
+          template: candidate.template,
+          method: candidate.method,
+          paramName: candidate.paramName,
+          kind: candidate.kind,
+          source: candidate.source || 'universal',
+          label: candidate.label,
+          status: 'verified',
+          directMatchCount: parsed.directMatchCount,
+          totalCount: parsed.items.length,
+          matchedSelector: parsed.matchedSelector,
+          detailUrlPattern,
+          responseType: parsed.responseType,
+          sampleItems: parsed.items.slice(0, 5),
+          discoveredConfig,
+          discoveredApiEndpoint,
+          durationMs,
+        };
+      }
+
+      if (parsed.items.length > 0 && !redirectedToRoot && !isRootOnlyUrl(res.finalUrl || targetUrl)) {
+        const discoveredConfig: SearchRuleConfig = {
+          method: candidate.method,
+          paramName: candidate.paramName,
+          listItemSelector: parsed.matchedSelector,
+          responseType: parsed.responseType,
+          verified: false,
+          verifiedQuery: query,
+          verifiedCount: 0,
+          detailUrlPattern,
+          fallbackTemplates: queue
+            .map((c) => c.template)
+            .filter((t) => t !== candidate.template)
+            .slice(0, 6),
+        };
+        return {
+          template: candidate.template,
+          method: candidate.method,
+          paramName: candidate.paramName,
+          kind: candidate.kind,
+          source: candidate.source || 'universal',
+          label: candidate.label,
+          status: 'partial',
+          directMatchCount: 0,
+          totalCount: parsed.items.length,
+          matchedSelector: parsed.matchedSelector,
+          detailUrlPattern,
+          responseType: parsed.responseType,
+          sampleItems: parsed.items.slice(0, 4),
+          discoveredConfig,
+          discoveredApiEndpoint,
+          reason: `返回 ${parsed.items.length} 条影片但标题未直接命中「${query}」`,
+          durationMs,
+        };
+      }
+
+      return {
+        template: candidate.template,
+        method: candidate.method,
+        paramName: candidate.paramName,
+        kind: candidate.kind,
+        source: candidate.source || 'universal',
+        label: candidate.label,
+        status: 'empty',
+        directMatchCount: 0,
+        totalCount: 0,
+        responseType: parsed.responseType,
+        sampleItems: [],
+        reason: redirectedToRoot ? '被重定向回首页，目录无效' : '页面可访问但未解析到影片结果',
+        durationMs,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '请求失败';
+      return {
+        template: candidate.template,
+        method: candidate.method,
+        paramName: candidate.paramName,
+        kind: candidate.kind,
+        source: candidate.source || 'universal',
+        label: candidate.label,
+        status: 'failed',
+        directMatchCount: 0,
+        totalCount: 0,
+        responseType: candidate.kind,
+        sampleItems: [],
+        reason: msg.slice(0, 60),
+        durationMs: Date.now() - start,
+      };
+    }
+  };
+
+  for (let i = 0; i < queue.length; i += concurrency) {
+    if (verifiedCount >= stopAfterVerifiedCount) break;
+    const batch = queue.slice(i, i + concurrency);
+    const batchResults = await Promise.all(batch.map((c) => probeOne(c)));
+    for (const attempt of batchResults) {
+      attempts.push(attempt);
+      if (attempt.status === 'verified') {
+        verifiedCount += 1;
+        trace.push(
+          `验证通过：${attempt.template} (${attempt.method}/${attempt.responseType.toUpperCase()}) 命中 ${attempt.directMatchCount}/${attempt.totalCount} 条`
+        );
+      }
+    }
+  }
+
+  const statusRank: Record<SearchDirectoryProbeAttempt['status'], number> = {
+    verified: 0,
+    partial: 1,
+    empty: 2,
+    failed: 3,
+  };
+
+  attempts.sort((a, b) => {
+    const rankDiff = statusRank[a.status] - statusRank[b.status];
+    if (rankDiff !== 0) return rankDiff;
+    if (b.directMatchCount !== a.directMatchCount) return b.directMatchCount - a.directMatchCount;
+    if (b.totalCount !== a.totalCount) return b.totalCount - a.totalCount;
+    return a.durationMs - b.durationMs;
+  });
+
+  const bestAttempt = attempts.find((a) => a.status === 'verified') || attempts.find((a) => a.status === 'partial');
+  if (!bestAttempt) {
+    trace.push(`已逐个验证 ${attempts.length} 个候选目录，暂未命中「${query}」，可换一部本站确定存在的片名再试`);
+  }
+
+  return {
+    query,
+    queryAutoPicked,
+    sniffedCount: allCandidates.length,
+    testedCount: attempts.length,
+    verifiedCount,
+    bestAttempt,
+    attempts,
+    trace,
+  };
+}
+

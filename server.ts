@@ -24,7 +24,9 @@ import {
 } from './src/lib/extractPipeline.ts';
 import {
   liveSearchSite,
+  matchesSearchQuery,
   probeWorkingSearchRule,
+  sniffAndVerifySearchDirectories,
   type GenericSearchFetcher,
 } from './src/lib/searchEngine.ts';
 import { isPrivateIp, validatePublicUrl } from './src/lib/ssrf.ts';
@@ -1328,6 +1330,103 @@ async function createServer(): Promise<void> {
       res.json(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '实测搜索请求失败';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/sniff-search', async (req, res) => {
+    const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+    const site = req.body?.site as ExtractedSiteProfile | undefined;
+    const customCookie =
+      typeof req.body?.customCookie === 'string' ? req.body.customCookie : undefined;
+    const customReferer =
+      typeof req.body?.customReferer === 'string' ? req.body.customReferer : undefined;
+    const customUserAgent =
+      typeof req.body?.customUserAgent === 'string' ? req.body.customUserAgent : undefined;
+
+    if (!site || typeof site.mainUrl !== 'string') {
+      res.status(400).json({ error: '缺少站点配置信息' });
+      return;
+    }
+
+    // Built-in sample fixtures respond offline without external network calls
+    const sampleMatch = SAMPLE_SITE_FIXTURES.find(
+      (f) => f.url.replace(/\/+$/, '') === site.mainUrl.replace(/\/+$/, '')
+    );
+    if (sampleMatch) {
+      const parsed = analyzeHtmlDocument(sampleMatch.html, sampleMatch.url, { sourceMode: 'sample' });
+      const query = rawQuery || parsed.sampleItems[0]?.title || '电影';
+      const hits = parsed.sampleItems.filter((item) => matchesSearchQuery(item.title, query));
+      const verifiedAttempt = {
+        template: site.searchUrlTemplate || parsed.searchUrlTemplate,
+        method: (site.searchConfig?.method || 'GET') as 'GET' | 'POST',
+        paramName: site.searchConfig?.paramName || 'wd',
+        kind: 'html' as const,
+        source: 'html-form' as const,
+        label: '示例站点内置搜索目录',
+        status: (hits.length > 0 ? 'verified' : 'partial') as 'verified' | 'partial',
+        directMatchCount: hits.length,
+        totalCount: parsed.sampleItems.length,
+        matchedSelector: parsed.selectors.listItem,
+        responseType: 'html' as const,
+        sampleItems: (hits.length > 0 ? hits : parsed.sampleItems).slice(0, 5),
+        discoveredConfig: {
+          method: (site.searchConfig?.method || 'GET') as 'GET' | 'POST',
+          paramName: site.searchConfig?.paramName || 'wd',
+          listItemSelector: parsed.selectors.listItem,
+          responseType: 'html' as const,
+          verified: hits.length > 0,
+          verifiedQuery: query,
+          verifiedCount: hits.length,
+        },
+        durationMs: 12,
+      };
+      res.json({
+        query,
+        queryAutoPicked: !rawQuery,
+        sniffedCount: 1,
+        testedCount: 1,
+        verifiedCount: hits.length > 0 ? 1 : 0,
+        bestAttempt: verifiedAttempt,
+        attempts: [verifiedAttempt],
+        trace: ['示例站点本地嗅探与验证完成'],
+      });
+      return;
+    }
+
+    const check = validatePublicUrl(site.mainUrl);
+    if (!check.ok || !check.url) {
+      res.status(400).json({ error: check.error || '目标站点网址校验未通过' });
+      return;
+    }
+
+    try {
+      const fetcher = createServerPipelineFetcher({
+        customCookie,
+        customReferer,
+        customUserAgent,
+      });
+      const searchFetcher: GenericSearchFetcher = async (url, opts) => {
+        const r = await fetcher(url, {
+          method: opts?.method || 'GET',
+          body: opts?.body,
+          timeoutMs: opts?.timeoutMs ?? 5000,
+          profile: 'desktop',
+          acceptJson: opts?.acceptJson,
+          acceptJsonOrXml: opts?.acceptJson,
+          referer: opts?.referer || `${site.mainUrl}/`,
+        });
+        return { finalUrl: r.finalUrl, body: r.body };
+      };
+      const result = await sniffAndVerifySearchDirectories(site, rawQuery, searchFetcher, {
+        maxCandidates: 15,
+        concurrency: 3,
+        timeoutMs: 5000,
+        stopAfterVerifiedCount: 3,
+      });
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '自动嗅探搜索目录失败';
       res.status(500).json({ error: msg });
     }
   });

@@ -30,8 +30,18 @@ import {
 import { apiUrl } from '../lib/api';
 import { classifyTvType, parseUrlBatch, proofreadCategories } from '../lib/extractor';
 import { SAMPLE_SITE_FIXTURES } from '../lib/sampleFixtures';
-import { extractHtmlLocally, extractUrlsSmart, testSiteSearchSmart } from '../lib/clientExtract';
-import { matchesSearchQuery, type LiveSearchTestResult } from '../lib/searchEngine';
+import {
+  extractHtmlLocally,
+  extractUrlsSmart,
+  sniffSearchDirectoriesSmart,
+  testSiteSearchSmart,
+} from '../lib/clientExtract';
+import {
+  matchesSearchQuery,
+  type LiveSearchTestResult,
+  type SearchDirectoryProbeAttempt,
+  type SniffSearchDirectoriesResult,
+} from '../lib/searchEngine';
 import {
   buildProfileFromJsonPayload,
   extractEmbeddedStructuredData,
@@ -96,13 +106,76 @@ export function ExtractorWorkbench({
   const [searchTestError, setSearchTestError] = useState<string | null>(null);
   const [searchRuleApplied, setSearchRuleApplied] = useState(false);
 
+  const [isSniffingSearch, setIsSniffingSearch] = useState(false);
+  const [sniffResult, setSniffResult] = useState<SniffSearchDirectoriesResult | null>(null);
+  const [sniffAutoSwitched, setSniffAutoSwitched] = useState<string | null>(null);
+  const [showFailedSniffAttempts, setShowFailedSniffAttempts] = useState(false);
+
   const selectedSite = sites.find((s) => s.id === selectedSiteId) || sites[0] || null;
 
   useEffect(() => {
     setSearchTestResult(null);
     setSearchTestError(null);
     setSearchRuleApplied(false);
+    setSniffResult(null);
+    setSniffAutoSwitched(null);
+    setShowFailedSniffAttempts(false);
   }, [selectedSite?.id]);
+
+  function applySearchAttemptToSite(attempt: SearchDirectoryProbeAttempt, queryUsed: string) {
+    if (!selectedSite) return;
+    onUpdateSite(selectedSite.id, (prev) => ({
+      ...prev,
+      searchUrlTemplate: attempt.template,
+      apiEndpoint: attempt.discoveredApiEndpoint || prev.apiEndpoint,
+      searchConfig: {
+        ...prev.searchConfig,
+        ...(attempt.discoveredConfig || {}),
+        method: attempt.method,
+        paramName: attempt.paramName,
+        listItemSelector: attempt.matchedSelector || prev.searchConfig?.listItemSelector,
+        responseType: attempt.responseType,
+        verified: attempt.status === 'verified',
+        verifiedQuery: queryUsed,
+        verifiedCount: attempt.directMatchCount,
+        detailUrlPattern: attempt.detailUrlPattern || prev.searchConfig?.detailUrlPattern,
+      },
+    }));
+  }
+
+  async function handleSniffSearchDirectories(overrideQuery?: string) {
+    if (!selectedSite) return;
+    const query = (overrideQuery ?? searchTestQuery).trim();
+    if (overrideQuery !== undefined) {
+      setSearchTestQuery(overrideQuery);
+    }
+    setIsSniffingSearch(true);
+    setSearchTestError(null);
+    setSniffAutoSwitched(null);
+    setShowFailedSniffAttempts(false);
+    try {
+      const result = await sniffSearchDirectoriesSmart(selectedSite, query, {
+        customCookie,
+        customReferer,
+        customUserAgent,
+      });
+      setSniffResult(result);
+      if (!query && result.query) {
+        setSearchTestQuery(result.query);
+      }
+      if (result.bestAttempt && result.bestAttempt.status === 'verified') {
+        applySearchAttemptToSite(result.bestAttempt, result.query);
+        setSniffAutoSwitched(result.bestAttempt.template);
+      }
+    } catch (err) {
+      setSniffResult(null);
+      setSearchTestError(
+        err instanceof Error ? err.message : '自动嗅探搜索目录失败，请检查网络连接或目标站状态'
+      );
+    } finally {
+      setIsSniffingSearch(false);
+    }
+  }
 
   async function handleTestSiteSearch(overrideQuery?: string) {
     if (!selectedSite) return;
@@ -1533,22 +1606,25 @@ export function ExtractorWorkbench({
                     }
                     className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
                   />
+                  <p className="text-[11px] text-slate-500">
+                    改法说明：把目标站搜索页网址中的片名换成 <code className="font-mono text-slate-700">{'{query}'}</code>（如 <code className="font-mono text-slate-700">/vodsearch/{'{query}'}-------------.html</code>），或直接点击下方「自动嗅探目录」逐个更换验证。
+                  </p>
 
-                  {/* Live Chinese / English Search Verification Tool */}
+                  {/* Live Chinese / English Search Verification & Auto-Sniff Tool */}
                   <div className="rounded-md border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-xs font-medium text-slate-700 flex items-center gap-1.5">
                         <Search className="h-3.5 w-3.5 text-blue-600" />
-                        中英文片名实测搜索（验证导入 CloudStream 后能否精准搜片）
+                        搜索目录自动嗅探与中英文片名实测
                       </span>
                       {selectedSite.sampleItems[0]?.title && (
                         <button
                           type="button"
-                          onClick={() => handleTestSiteSearch(selectedSite.sampleItems[0].title)}
-                          disabled={isTestingSearch}
+                          onClick={() => handleSniffSearchDirectories(selectedSite.sampleItems[0].title)}
+                          disabled={isTestingSearch || isSniffingSearch}
                           className="text-[11px] text-blue-700 hover:underline disabled:opacity-50"
                         >
-                          用本站片名「{selectedSite.sampleItems[0].title.slice(0, 14)}」实测
+                          用本站片名「{selectedSite.sampleItems[0].title.slice(0, 14)}」嗅探验证
                         </button>
                       )}
                     </div>
@@ -1564,32 +1640,172 @@ export function ExtractorWorkbench({
                             void handleTestSiteSearch();
                           }
                         }}
-                        placeholder="输入中文或英文片名实测，例如：流浪地球 / Avatar / Spider-Man"
+                        placeholder="输入中文或英文片名（留空点击“自动嗅探”将自动取本站片名）"
                         className="flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
                       />
-                      <button
-                        type="button"
-                        onClick={() => void handleTestSiteSearch()}
-                        disabled={isTestingSearch}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50 shrink-0"
-                      >
-                        {isTestingSearch ? (
-                          <>
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            实测中...
-                          </>
-                        ) : (
-                          <>
-                            <Search className="h-3.5 w-3.5" />
-                            实测搜索
-                          </>
-                        )}
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          data-testid="sniff-search-dirs-btn"
+                          onClick={() => void handleSniffSearchDirectories()}
+                          disabled={isSniffingSearch || isTestingSearch}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+                        >
+                          {isSniffingSearch ? (
+                            <>
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              嗅探验证中...
+                            </>
+                          ) : (
+                            <>
+                              <Compass className="h-3.5 w-3.5" />
+                              自动嗅探目录
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleTestSiteSearch()}
+                          disabled={isTestingSearch || isSniffingSearch}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                        >
+                          {isTestingSearch ? (
+                            <>
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              实测中...
+                            </>
+                          ) : (
+                            <>
+                              <Search className="h-3.5 w-3.5" />
+                              实测当前目录
+                            </>
+                          )}
+                        </button>
+                      </div>
                     </div>
 
                     {searchTestError && (
                       <div className="rounded border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs text-red-700">
                         {searchTestError}
+                      </div>
+                    )}
+
+                    {/* Auto-Sniffed Candidate Directories & One-Click Switch List */}
+                    {sniffResult && (
+                      <div className="rounded border border-slate-200 bg-white p-2.5 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={
+                                sniffResult.verifiedCount > 0
+                                  ? 'font-semibold text-emerald-700'
+                                  : 'font-semibold text-amber-700'
+                              }
+                            >
+                              {sniffResult.verifiedCount > 0
+                                ? `嗅探完成：逐个验证 ${sniffResult.testedCount} 个目录，找到 ${sniffResult.verifiedCount} 个可用（验证片名：${sniffResult.query}）`
+                                : `已逐个验证 ${sniffResult.testedCount} 个目录，暂未直接命中「${sniffResult.query}」，可换一部本站片名重试`}
+                            </span>
+                          </div>
+                          {sniffResult.attempts.some((a) => a.status === 'empty' || a.status === 'failed') && (
+                            <button
+                              type="button"
+                              onClick={() => setShowFailedSniffAttempts((v) => !v)}
+                              className="text-[11px] text-slate-500 hover:text-slate-800 underline"
+                            >
+                              {showFailedSniffAttempts
+                                ? '收起不可用目录'
+                                : `查看未命中目录 (${sniffResult.attempts.filter((a) => a.status === 'empty' || a.status === 'failed').length})`}
+                            </button>
+                          )}
+                        </div>
+
+                        {sniffAutoSwitched && (
+                          <div className="rounded bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-[11px] text-emerald-800 flex items-center gap-1.5">
+                            <Check className="h-3.5 w-3.5 shrink-0" />
+                            <span>
+                              已自动切换为最佳可用搜索目录：<code className="font-mono font-semibold">{sniffAutoSwitched}</code>（下方也可手动切换其他可用目录）
+                            </span>
+                          </div>
+                        )}
+
+                        <div className="divide-y divide-slate-100 max-h-60 overflow-y-auto">
+                          {sniffResult.attempts
+                            .filter(
+                              (attempt) =>
+                                showFailedSniffAttempts ||
+                                attempt.status === 'verified' ||
+                                attempt.status === 'partial'
+                            )
+                            .map((attempt, idx) => {
+                              const isActive =
+                                selectedSite.searchUrlTemplate.trim() === attempt.template.trim() &&
+                                (selectedSite.searchConfig?.method || 'GET') === attempt.method;
+                              return (
+                                <div
+                                  key={`${attempt.method}-${attempt.template}-${idx}`}
+                                  className="py-2 space-y-1 text-xs"
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="min-w-0 flex flex-wrap items-center gap-1.5">
+                                      <span
+                                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                          attempt.status === 'verified'
+                                            ? 'bg-emerald-100 text-emerald-800'
+                                            : attempt.status === 'partial'
+                                              ? 'bg-amber-100 text-amber-800'
+                                              : 'bg-slate-100 text-slate-600'
+                                        }`}
+                                      >
+                                        {attempt.status === 'verified'
+                                          ? `可用 · 命中 ${attempt.directMatchCount}/${attempt.totalCount}`
+                                          : attempt.status === 'partial'
+                                            ? `候选 · 返回 ${attempt.totalCount} 条`
+                                            : attempt.status === 'empty'
+                                              ? '无结果'
+                                              : '不可用'}
+                                      </span>
+                                      <code className="font-mono text-[11px] text-slate-900 break-all">
+                                        {attempt.template}
+                                      </code>
+                                      <span className="text-[10px] text-slate-400">
+                                        {attempt.method} · {attempt.responseType.toUpperCase()} · {attempt.label}
+                                      </span>
+                                    </div>
+
+                                    {(attempt.status === 'verified' || attempt.status === 'partial') && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          applySearchAttemptToSite(attempt, sniffResult.query);
+                                          setSniffAutoSwitched(attempt.template);
+                                        }}
+                                        disabled={isActive}
+                                        className={`shrink-0 inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors ${
+                                          isActive
+                                            ? 'bg-emerald-50 border border-emerald-200 text-emerald-700 cursor-default'
+                                            : 'bg-slate-900 text-white hover:bg-slate-800'
+                                        }`}
+                                      >
+                                        <Check className="h-3 w-3" />
+                                        {isActive ? '当前使用' : '切换使用'}
+                                      </button>
+                                    )}
+                                  </div>
+
+                                  {attempt.sampleItems.length > 0 ? (
+                                    <div className="text-[11px] text-slate-600 truncate pl-1">
+                                      搜到影片：{attempt.sampleItems.map((it) => it.title).join(' / ')}
+                                    </div>
+                                  ) : attempt.reason ? (
+                                    <div className="text-[11px] text-slate-400 pl-1">
+                                      原因：{attempt.reason}
+                                    </div>
+                                  ) : null}
+                                </div>
+                              );
+                            })}
+                        </div>
                       </div>
                     )}
 
@@ -1610,7 +1826,7 @@ export function ExtractorWorkbench({
                                 ? `实测通过：命中 ${searchTestResult.directMatchCount} 条匹配结果（共 ${searchTestResult.items.length} 条）`
                                 : searchTestResult.items.length > 0
                                   ? `返回 ${searchTestResult.items.length} 条候选，但未包含关键词「${searchTestResult.query}」`
-                                  : `未搜到「${searchTestResult.query}」相关影片，请换片名或手动修正搜索路径模板`}
+                                  : `未搜到「${searchTestResult.query}」相关影片，请点击“自动嗅探目录”逐个切换验证`}
                             </span>
                             <span className="font-mono text-[11px] text-slate-500">
                               {searchTestResult.usedMethod} · {searchTestResult.responseType.toUpperCase()} ·{' '}

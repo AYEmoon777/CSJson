@@ -6,6 +6,8 @@ import {
   matchesSearchQuery,
   parseSearchResponse,
   probeWorkingSearchRule,
+  sniffAndVerifySearchDirectories,
+  sniffSearchCandidatesFromHtml,
   type GenericSearchFetcher,
 } from './searchEngine';
 import { runUnifiedSiteExtraction, type PipelineFetcher } from './extractPipeline';
@@ -263,3 +265,122 @@ test('runUnifiedSiteExtraction probes detail, play page m3u8, and verifies live 
   assert.equal(cnResult.directMatchCount, 1);
   assert.equal(cnResult.items[0].title, '流浪地球2');
 });
+
+test('sniffSearchCandidatesFromHtml extracts form, search links, inline JS, and same-origin theme scripts', () => {
+  const html = `
+    <html>
+      <head>
+        <script src="/static/js/jquery.min.js"></script>
+        <script src="https://cdn.other.com/search.js"></script>
+        <script src="/static/js/search-app.js"></script>
+      </head>
+      <body>
+        <header>
+          <a href="/so.html">搜片</a>
+          <a href="/vodsearch/-------------.html">站内搜索</a>
+          <form action="/custom/find" method="post">
+            <input name="keyword" placeholder="搜索片名" />
+          </form>
+        </header>
+        <script>
+          const api = '/api/v1/search?q=' + encodeURIComponent(q);
+        </script>
+      </body>
+    </html>
+  `;
+
+  const res = sniffSearchCandidatesFromHtml(html, 'https://demo.example.org');
+  const templates = res.candidates.map((c) => `${c.method}:${c.template}`);
+  assert.ok(templates.includes('POST:/custom/find'));
+  assert.ok(templates.includes('GET:/so.html?wd={query}'));
+  assert.ok(templates.includes('GET:/so/{query}.html'));
+  assert.ok(templates.includes('GET:/vodsearch/{query}-------------.html'));
+  assert.ok(templates.includes('GET:/api/v1/search?q={query}'));
+  assert.deepEqual(res.scriptUrls, ['https://demo.example.org/static/js/search-app.js']);
+});
+
+test('sniffAndVerifySearchDirectories sniffs homepage & external JS and batch-verifies working directories', async () => {
+  const homeHtml = `
+    <html>
+      <head>
+        <title>极光影院</title>
+        <script src="/assets/js/common-search.js"></script>
+      </head>
+      <body>
+        <nav>
+          <a href="/vodtype/1.html">电影</a>
+          <a href="/vodtype/2.html">电视剧</a>
+        </nav>
+        <div class="module-item">
+          <a href="/voddetail/301.html" title="哪吒之魔童闹海"><img data-original="/301.jpg" /></a>
+        </div>
+        <div class="module-item">
+          <a href="/voddetail/302.html" title="流浪地球2"><img data-original="/302.jpg" /></a>
+        </div>
+      </body>
+    </html>
+  `;
+  const externalJs = `
+    function submitSearch(kw) {
+      window.location.href = '/so/' + kw + '.html';
+    }
+  `;
+
+  const brokenProfile = {
+    ...analyzeHtmlDocument(homeHtml, 'https://aurora.example.org'),
+    searchUrlTemplate: '/broken-search?q={query}',
+  };
+
+  const mockFetcher: GenericSearchFetcher = async (url) => {
+    if (url === 'https://aurora.example.org' || url === 'https://aurora.example.org/') {
+      return { finalUrl: 'https://aurora.example.org/', body: homeHtml, status: 200 };
+    }
+    if (url.endsWith('/assets/js/common-search.js')) {
+      return { finalUrl: url, body: externalJs, status: 200 };
+    }
+    if (url.includes('/so/') && url.endsWith('.html')) {
+      return {
+        finalUrl: url,
+        status: 200,
+        body: `
+          <html><body>
+            <div class="module-search-item">
+              <a href="/voddetail/301.html" title="哪吒之魔童闹海">哪吒之魔童闹海</a>
+            </div>
+          </body></html>
+        `,
+      };
+    }
+    if (url.includes('/index.php/ajax/suggest')) {
+      return {
+        finalUrl: url,
+        status: 200,
+        body: JSON.stringify({
+          code: 1,
+          url: '/voddetail/id.html',
+          list: [{ id: 301, name: '哪吒之魔童闹海', pic: '/301.jpg' }],
+        }),
+      };
+    }
+    throw new Error('HTTP 404');
+  };
+
+  const result = await sniffAndVerifySearchDirectories(brokenProfile, '', mockFetcher, {
+    maxCandidates: 12,
+    concurrency: 3,
+    stopAfterVerifiedCount: 3,
+  });
+
+  assert.equal(result.queryAutoPicked, true);
+  assert.ok(result.query.length > 0);
+  assert.ok(result.verifiedCount >= 2);
+  assert.equal(result.bestAttempt?.status, 'verified');
+  assert.equal(result.bestAttempt?.discoveredConfig?.verified, true);
+  assert.ok(result.attempts.some((a) => a.template === '/so/{query}.html' && a.status === 'verified'));
+  assert.ok(
+    result.attempts.some(
+      (a) => a.template.includes('/index.php/ajax/suggest') && a.status === 'verified'
+    )
+  );
+});
+

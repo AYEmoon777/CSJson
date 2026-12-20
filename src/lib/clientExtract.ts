@@ -7,8 +7,11 @@ import {
 } from './extractPipeline';
 import {
   liveSearchSite,
+  matchesSearchQuery,
+  sniffAndVerifySearchDirectories,
   type GenericSearchFetcher,
   type LiveSearchTestResult,
+  type SniffSearchDirectoriesResult,
 } from './searchEngine';
 import { SAMPLE_SITE_FIXTURES } from './sampleFixtures';
 import { apiUrl } from './api';
@@ -380,6 +383,118 @@ export async function testSiteSearchSmart(
     const data = (await resp.json()) as LiveSearchTestResult & { error?: string };
     if (!resp.ok) {
       throw new Error(data.error || `搜索实测失败 (HTTP ${resp.status})`);
+    }
+    return data;
+  } catch (err) {
+    if (err instanceof Error && !/failed to fetch|networkerror|load failed|json/i.test(err.message)) {
+      throw err;
+    }
+    return runOnDevice();
+  }
+}
+
+/**
+ * Sniffs multiple candidate search directories from the target site's HTML/forms/links/scripts
+ * plus CMS presets and verifies them one-by-one (in fast concurrent batches) on both Web and Android APK.
+ */
+export async function sniffSearchDirectoriesSmart(
+  site: ExtractedSiteProfile,
+  query?: string,
+  requestHeaders?: OptionalExtractHeaders
+): Promise<SniffSearchDirectoriesResult> {
+  const trimmed = (query || '').trim();
+  const sampleMatch = SAMPLE_SITE_FIXTURES.find(
+    (f) => f.url.replace(/\/+$/, '') === site.mainUrl.replace(/\/+$/, '')
+  );
+  if (sampleMatch) {
+    const parsed = analyzeHtmlDocument(sampleMatch.html, sampleMatch.url, { sourceMode: 'sample' });
+    const effectiveQuery = trimmed || parsed.sampleItems[0]?.title || '电影';
+    const hits = parsed.sampleItems.filter((item) => matchesSearchQuery(item.title, effectiveQuery));
+    const attempt = {
+      template: site.searchUrlTemplate || parsed.searchUrlTemplate,
+      method: (site.searchConfig?.method || 'GET') as 'GET' | 'POST',
+      paramName: site.searchConfig?.paramName || 'wd',
+      kind: 'html' as const,
+      source: 'html-form' as const,
+      label: '示例站点内置搜索目录',
+      status: (hits.length > 0 ? 'verified' : 'partial') as 'verified' | 'partial',
+      directMatchCount: hits.length,
+      totalCount: parsed.sampleItems.length,
+      matchedSelector: parsed.selectors.listItem,
+      responseType: 'html' as const,
+      sampleItems: (hits.length > 0 ? hits : parsed.sampleItems).slice(0, 5),
+      discoveredConfig: {
+        method: (site.searchConfig?.method || 'GET') as 'GET' | 'POST',
+        paramName: site.searchConfig?.paramName || 'wd',
+        listItemSelector: parsed.selectors.listItem,
+        responseType: 'html' as const,
+        verified: hits.length > 0,
+        verifiedQuery: effectiveQuery,
+        verifiedCount: hits.length,
+      },
+      durationMs: 10,
+    };
+    return {
+      query: effectiveQuery,
+      queryAutoPicked: !trimmed,
+      sniffedCount: 1,
+      testedCount: 1,
+      verifiedCount: hits.length > 0 ? 1 : 0,
+      bestAttempt: attempt,
+      attempts: [attempt],
+      trace: ['示例站点本地嗅探与验证完成'],
+    };
+  }
+
+  const endpoint = apiUrl('/api/sniff-search');
+  const hasExplicitBackend = /^https?:\/\//i.test(endpoint);
+
+  const runOnDevice = async (): Promise<SniffSearchDirectoriesResult> => {
+    const searchFetcher: GenericSearchFetcher = async (url, opts) => {
+      const res = await fetchDirectly(
+        url,
+        {
+          method: opts?.method || 'GET',
+          body: opts?.body,
+          timeoutMs: opts?.timeoutMs ?? 5000,
+          profile: 'desktop',
+          acceptJson: opts?.acceptJson,
+          referer: opts?.referer || `${site.mainUrl}/`,
+        },
+        requestHeaders
+      );
+      return { finalUrl: res.finalUrl, body: res.body, status: res.status };
+    };
+    return sniffAndVerifySearchDirectories(site, trimmed, searchFetcher, {
+      maxCandidates: 15,
+      concurrency: 3,
+      timeoutMs: 5000,
+      stopAfterVerifiedCount: 3,
+    });
+  };
+
+  if (isNativeAndroidApp() && !hasExplicitBackend) {
+    return runOnDevice();
+  }
+
+  try {
+    const payload: Record<string, unknown> = { site, query: trimmed };
+    if (requestHeaders?.customCookie?.trim()) payload['customCookie'] = requestHeaders.customCookie.trim();
+    if (requestHeaders?.customReferer?.trim()) payload['customReferer'] = requestHeaders.customReferer.trim();
+    if (requestHeaders?.customUserAgent?.trim()) payload['customUserAgent'] = requestHeaders.customUserAgent.trim();
+
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('application/json')) {
+      return runOnDevice();
+    }
+    const data = (await resp.json()) as SniffSearchDirectoriesResult & { error?: string };
+    if (!resp.ok) {
+      throw new Error(data.error || `自动嗅探搜索目录失败 (HTTP ${resp.status})`);
     }
     return data;
   } catch (err) {
