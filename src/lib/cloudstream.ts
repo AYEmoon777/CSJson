@@ -2875,7 +2875,21 @@ jobs:
           fi
           npx cap sync android
           if [ -d "android-assets/res" ]; then
-            cp -r android-assets/res/* android/app/src/main/res/
+            cp -rf android-assets/res/* android/app/src/main/res/
+            if [ -f "android-assets/res/drawable/splash.png" ]; then
+              rm -f android/app/src/main/res/drawable*/splash.xml
+            fi
+            mkdir -p android/app/src/main/res/values-v31
+            printf '%s\\n' \\
+              '<?xml version="1.0" encoding="utf-8"?>' \\
+              '<resources>' \\
+              '    <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">' \\
+              '        <item name="android:windowSplashScreenBackground">#F8FAFC</item>' \\
+              '        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher_foreground</item>' \\
+              '        <item name="android:windowSplashScreenIconBackgroundColor">#0B2F7D</item>' \\
+              '        <item name="postSplashScreenTheme">@style/AppTheme.NoActionBar</item>' \\
+              '    </style>' \\
+              '</resources>' > android/app/src/main/res/values-v31/styles.xml
           fi
           if [ -d "android-assets/java" ]; then
             cp -r android-assets/java/* android/app/src/main/java/

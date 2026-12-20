@@ -206,7 +206,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
-      {showSplash && <SplashScreen onFinish={() => setShowSplash(false)} />}
+      {showSplash && <SplashScreen durationMs={850} onFinish={() => setShowSplash(false)} />}
       <TopBar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
