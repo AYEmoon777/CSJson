@@ -787,7 +787,15 @@ function detectSearchInfo($: cheerio.CheerioAPI, baseUrl: string): DetectedSearc
       const resolved = normalizeSafeUrl(actionRaw, baseUrl);
       if (resolved) {
         const parsed = new URL(resolved);
-        // Handle MacCMS rewrite forms such as action="/vodsearch/-------------.html"
+        // Handle MacCMS rewrite forms such as action="/search/-------------.html" or action="/vodsearch/-------------.html"
+        const dashActionMatch = parsed.pathname.match(/^(\/(?:vodsearch|vsearch|search|so)\/)(-{5,}\.html)$/i);
+        if (dashActionMatch && method === 'GET') {
+          return {
+            template: `${dashActionMatch[1]}{query}${dashActionMatch[2]}`,
+            method: 'GET',
+            paramName,
+          };
+        }
         const sep = parsed.search ? '&' : '?';
         return {
           template: `${parsed.pathname}${parsed.search}${sep}${paramName}={query}`,
@@ -801,14 +809,17 @@ function detectSearchInfo($: cheerio.CheerioAPI, baseUrl: string): DetectedSearc
 
   // Fallback heuristics for common CMS search patterns in HTML / scripts / links
   const html = $.html();
-  const vodSearchJsRe = /['"](\/(?:vodsearch|vsearch)\/)['"]\s*\+\s*[^+;\n]+\+\s*['"](-+[^'"]*\.html)['"]/i;
+  const vodSearchJsRe = /['"](\/(?:vodsearch|vsearch|search|so)\/)['"]\s*\+\s*[^+;\n]+\+\s*['"](-+[^'"]*\.html)['"]/i;
   const jsMatch = html.match(vodSearchJsRe);
   if (jsMatch?.[1] && jsMatch?.[2]) {
     return { template: `${jsMatch[1]}{query}${jsMatch[2]}`, method: 'GET', paramName: 'wd' };
   }
-  if (/\/vodsearch\/-+\.html/i.test(html)) {
-    const m = html.match(/(\/vodsearch\/(-+\.html))/i);
-    if (m?.[2]) return { template: `/vodsearch/{query}${m[2]}`, method: 'GET', paramName: 'wd' };
+  if (/\/(?:vodsearch|vsearch|search)\/-{5,}\.html/i.test(html)) {
+    const m = html.match(/(\/(?:vodsearch|vsearch|search)\/(-{5,}\.html))/i);
+    if (m?.[1] && m?.[2]) {
+      const prefix = m[1].slice(0, m[1].length - m[2].length);
+      return { template: `${prefix}{query}${m[2]}`, method: 'GET', paramName: 'wd' };
+    }
   }
   if (/\/index\.php\/vod\/search\/wd\//i.test(html)) {
     return { template: '/index.php/vod/search/wd/{query}.html', method: 'GET', paramName: 'wd' };

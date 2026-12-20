@@ -384,3 +384,78 @@ test('sniffAndVerifySearchDirectories sniffs homepage & external JS and batch-ve
   );
 });
 
+test('handles /search/-------------.html with search CAPTCHA by flagging captcha and bypassing via ajax/suggest', async () => {
+  const { isSearchCaptchaPage } = await import('./searchEngine');
+  const { generateKotlinProvider } = await import('./cloudstream');
+
+  const homeHtml = `
+    <html>
+      <head><title>低端演示站</title></head>
+      <body>
+        <form action="/search/-------------.html" method="post">
+          <input name="wd" placeholder="搜索电影" />
+        </form>
+        <div class="module-item">
+          <a href="/voddetail/801.html" title="奥本海默 Oppenheimer"><img src="/801.jpg" /></a>
+        </div>
+        <div class="module-item">
+          <a href="/voddetail/802.html" title="沙丘2 Dune"><img src="/802.jpg" /></a>
+        </div>
+      </body>
+    </html>
+  `;
+
+  const captchaHtml = `
+    <html><body>
+      <form><img src="/index.php/verify/index.html" class="mac_verify" /><p>请输入验证码后继续搜索</p></form>
+    </body></html>
+  `;
+  assert.equal(isSearchCaptchaPage(captchaHtml), true);
+
+  const profile = analyzeHtmlDocument(homeHtml, 'https://ddys-demo.example.org');
+  const mockFetcher: GenericSearchFetcher = async (url) => {
+    if (url === 'https://ddys-demo.example.org' || url === 'https://ddys-demo.example.org/') {
+      return { finalUrl: 'https://ddys-demo.example.org/', body: homeHtml, status: 200 };
+    }
+    if (url.includes('/search/')) {
+      return { finalUrl: url, body: captchaHtml, status: 200 };
+    }
+    if (url.includes('/index.php/ajax/suggest')) {
+      return {
+        finalUrl: url,
+        status: 200,
+        body: JSON.stringify({
+          code: 1,
+          url: '/voddetail/id.html',
+          list: [{ id: 801, name: '奥本海默 Oppenheimer', pic: '/801.jpg' }],
+        }),
+      };
+    }
+    throw new Error('HTTP 404');
+  };
+
+  const sniff = await sniffAndVerifySearchDirectories(profile, '奥本海默', mockFetcher, {
+    maxCandidates: 10,
+    concurrency: 3,
+  });
+
+  assert.equal(sniff.captchaDetected, true);
+  assert.ok(sniff.attempts.some((a) => a.captchaBlocked === true));
+  assert.equal(sniff.bestAttempt?.status, 'verified');
+  assert.ok(sniff.bestAttempt?.template.includes('/index.php/ajax/suggest'));
+
+  const kt = generateKotlinProvider(profile, {
+    name: 'Test',
+    description: 'Desc',
+    author: 'Tester',
+    repositoryUrl: 'https://github.com/a/b',
+    baseRawUrl: 'https://raw.githubusercontent.com/a/b/builds',
+    manifestVersion: 1,
+    apiVersion: 1,
+  });
+  assert.ok(kt.includes('isSearchCaptchaHtml'));
+  assert.ok(kt.includes('tryCatalogFilterSearch'));
+  assert.ok(kt.includes('/search/{query}-------------.html'));
+});
+
+

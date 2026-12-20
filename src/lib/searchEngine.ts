@@ -81,6 +81,7 @@ export interface SearchDirectoryProbeAttempt {
   sampleItems: SampleVideoItem[];
   discoveredConfig?: SearchRuleConfig;
   discoveredApiEndpoint?: string;
+  captchaBlocked?: boolean;
   reason?: string;
   durationMs: number;
 }
@@ -91,6 +92,7 @@ export interface SniffSearchDirectoriesResult {
   sniffedCount: number;
   testedCount: number;
   verifiedCount: number;
+  captchaDetected?: boolean;
   bestAttempt?: SearchDirectoryProbeAttempt;
   attempts: SearchDirectoryProbeAttempt[];
   trace: string[];
@@ -154,6 +156,28 @@ export function normalizeSearchText(text: string): string {
     .toLowerCase()
     .normalize('NFKC')
     .replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+/**
+ * Detects whether a search response page is blocked by a site search CAPTCHA
+ * (e.g. MacCMS `verify/index.html` / `mac_verify`, slider/Turnstile/reCAPTCHA).
+ */
+export function isSearchCaptchaPage(rawText: string): boolean {
+  const trimmed = (rawText || '').trim();
+  if (!trimmed || trimmed.startsWith('{') || trimmed.startsWith('[')) return false;
+  const hasMacVerify =
+    /\/(?:index\.php\/)?verify\/index\.html|mac_verify|verify_img|search_verify|name=["']verify["']/i.test(
+      trimmed
+    );
+  const hasCaptchaPrompt =
+    /(?:请输入验证码|搜索验证码|输入验证码|图形验证码|安全验证|人机验证|滑块验证|验证后继续|系统安全验证)/i.test(
+      trimmed
+    );
+  const hasThirdPartyCaptcha =
+    /(?:cf-turnstile|challenges\.cloudflare\.com\/turnstile|g-recaptcha|h-captcha|geetest|captcha-box|id=["']captcha["'])/i.test(
+      trimmed
+    );
+  return hasMacVerify || hasCaptchaPrompt || hasThirdPartyCaptcha;
 }
 
 export function matchesSearchQuery(title: string, rawQuery: string): boolean {
@@ -272,8 +296,8 @@ export function extractInlineSearchTemplates(html: string): string[] {
     add(`${m[1]}{query}${m[2] || '.html'}`);
   }
 
-  // Direct `/vodsearch/-------------.html` or `/vsearch/-------------.html` reference
-  const dashRe = /(\/(?:vodsearch|vsearch|so)\/(-{5,}\.html))/gi;
+  // Direct `/vodsearch/-------------.html`, `/search/-------------.html`, or `/vsearch/-------------.html` reference
+  const dashRe = /(\/(?:vodsearch|vsearch|search|so)\/(-{5,}\.html))/gi;
   while ((m = dashRe.exec(html)) !== null) {
     if (m[1]) {
       add(`/${m[1].replace(/^\/+/, '').replace(/^([^/]+\/)/, '$1{query}')}`);
@@ -386,8 +410,8 @@ export function sniffSearchCandidatesFromHtml(
     if (!relAction) return;
     const effectiveParam = paramName || 'wd';
 
-    // If action is MacCMS rewrite like `/vodsearch/-------------.html`
-    const dashMatch = relAction.match(/^(\/(?:vodsearch|vsearch|so)\/)(-{5,}\.html)/i);
+    // If action is MacCMS rewrite like `/search/-------------.html` or `/vodsearch/-------------.html`
+    const dashMatch = relAction.match(/^(\/(?:vodsearch|vsearch|search|so)\/)(-{5,}\.html)/i);
     if (dashMatch) {
       push({
         template: `${dashMatch[1]}{query}${dashMatch[2]}`,
@@ -461,8 +485,8 @@ export function sniffSearchCandidatesFromHtml(
       return;
     }
 
-    // Dash rewrite link like `/vodsearch/-------------.html` or `/vodsearch/热播-------------.html`
-    const dashLink = pathOnly.match(/^(\/(?:vodsearch|vsearch|so)\/)[^/]*(-{5,}\.html)$/i);
+    // Dash rewrite link like `/search/-------------.html` or `/vodsearch/热播-------------.html`
+    const dashLink = pathOnly.match(/^(\/(?:vodsearch|vsearch|search|so)\/)[^/]*(-{5,}\.html)$/i);
     if (dashLink) {
       push({
         template: `${dashLink[1]}{query}${dashLink[2]}`,
@@ -599,7 +623,13 @@ export function buildSearchCandidates(
   const isMacCms =
     /maccms|苹果/i.test(profile.cmsType || '') ||
     Boolean(profile.apiEndpoint?.includes('api.php/provide/vod')) ||
-    Boolean(html && /maccms|player_aaaa|mac_url|stui-vodlist|module-item|voddetail|vodsearch/i.test(html));
+    /\/(?:vodsearch|search)\/[^?]*-{5,}\.html/i.test(profile.searchUrlTemplate || '') ||
+    Boolean(
+      html &&
+        /maccms|player_aaaa|mac_url|stui-vodlist|module-item|voddetail|vodsearch|\/search\/-{5,}\.html/i.test(
+          html
+        )
+    );
   const isWordPress =
     /wordpress|dooplay/i.test(profile.cmsType || '') ||
     Boolean(html && /wp-content|dooplay|wp-json/i.test(html));
@@ -630,14 +660,22 @@ export function buildSearchCandidates(
       source: 'current',
     });
 
-    // If template is `/vodsearch/-------------.html?wd={query}`, also try path injection `/vodsearch/{query}-------------.html`
-    const dashQueryMatch = tpl.match(/^(\/(?:vodsearch|vsearch|so)\/)(-{5,}\.html)\?/i);
+    // Handle `/search/-------------.html`, `/search/-------------.html?wd={query}`, or `/vodsearch/-------------.html?wd={query}`
+    const dashQueryMatch = tpl.match(/^(\/(?:vodsearch|vsearch|search|so)\/)(-{5,}\.html)(?:\?.*)?$/i);
     if (dashQueryMatch) {
       push({
         template: `${dashQueryMatch[1]}{query}${dashQueryMatch[2]}`,
         method: 'GET',
         kind: 'html',
         label: 'MacCMS 伪静态路径搜索',
+        source: 'cms-preset',
+      });
+      push({
+        template: `${dashQueryMatch[1]}${dashQueryMatch[2]}`,
+        method: 'POST',
+        paramName: 'wd',
+        kind: 'html',
+        label: 'MacCMS 伪静态 POST 搜索',
         source: 'cms-preset',
       });
     }
@@ -705,6 +743,13 @@ export function buildSearchCandidates(
       method: 'GET',
       kind: 'html',
       label: 'MacCMS 13杠伪静态目录',
+      source: 'cms-preset',
+    });
+    push({
+      template: '/search/{query}-------------.html',
+      method: 'GET',
+      kind: 'html',
+      label: 'MacCMS /search/ 13杠伪静态目录',
       source: 'cms-preset',
     });
     push({
@@ -1677,6 +1722,26 @@ export async function sniffAndVerifySearchDirectories(
         referer: `${profile.mainUrl}/`,
       });
 
+      const captchaBlocked = isSearchCaptchaPage(res.body);
+      if (captchaBlocked) {
+        return {
+          template: candidate.template,
+          method: candidate.method,
+          paramName: candidate.paramName,
+          kind: candidate.kind,
+          source: candidate.source || 'universal',
+          label: candidate.label,
+          status: 'failed',
+          directMatchCount: 0,
+          totalCount: 0,
+          responseType: 'html',
+          sampleItems: [],
+          captchaBlocked: true,
+          reason: '该网页目录触发搜索验证码，无法免验证直搜（已自动尝试免验证码接口）',
+          durationMs: Date.now() - start,
+        };
+      }
+
       const parsed = parseSearchResponse(
         res.body,
         res.finalUrl || targetUrl,
@@ -1809,6 +1874,8 @@ export async function sniffAndVerifySearchDirectories(
         trace.push(
           `验证通过：${attempt.template} (${attempt.method}/${attempt.responseType.toUpperCase()}) 命中 ${attempt.directMatchCount}/${attempt.totalCount} 条`
         );
+      } else if (attempt.captchaBlocked) {
+        trace.push(`检测到搜索验证码：${attempt.template}，已跳过并继续探测免验证码接口`);
       }
     }
   }
@@ -1828,9 +1895,14 @@ export async function sniffAndVerifySearchDirectories(
     return a.durationMs - b.durationMs;
   });
 
+  const captchaDetected = attempts.some((a) => a.captchaBlocked);
   const bestAttempt = attempts.find((a) => a.status === 'verified') || attempts.find((a) => a.status === 'partial');
   if (!bestAttempt) {
-    trace.push(`已逐个验证 ${attempts.length} 个候选目录，暂未命中「${query}」，可换一部本站确定存在的片名再试`);
+    trace.push(
+      captchaDetected
+        ? '该站网页搜索已开启验证码且免验证接口未开放；生成的 CloudStream 插件已内置联想接口、JSON API 与分类列表兜底搜片'
+        : `已逐个验证 ${attempts.length} 个候选目录，暂未命中「${query}」，可换一部本站确定存在的片名再试`
+    );
   }
 
   return {
@@ -1839,6 +1911,7 @@ export async function sniffAndVerifySearchDirectories(
     sniffedCount: allCandidates.length,
     testedCount: attempts.length,
     verifiedCount,
+    captchaDetected,
     bestAttempt,
     attempts,
     trace,

@@ -1720,6 +1720,23 @@ export function ExtractorWorkbench({
                           )}
                         </div>
 
+                        {sniffResult.captchaDetected && (
+                          <div
+                            className={`rounded border px-2.5 py-1.5 text-[11px] flex items-start gap-1.5 ${
+                              sniffResult.verifiedCount > 0
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                : 'bg-amber-50 border-amber-200 text-amber-800'
+                            }`}
+                          >
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                            <span>
+                              {sniffResult.verifiedCount > 0
+                                ? '检测到该站网页搜索开启了验证码，已自动切换为免验证码接口（联想/JSON/直搜目录），无需手动输验证码。'
+                                : '检测到该站网页搜索强制开启了验证码，且未开放免验证码 JSON/联想接口；生成的 CloudStream 插件已内置免验证接口探测与首页分类本地筛选兜底，但全站深度搜片仍受目标站验证码限制。'}
+                            </span>
+                          </div>
+                        )}
+
                         {sniffAutoSwitched && (
                           <div className="rounded bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-[11px] text-emerald-800 flex items-center gap-1.5">
                             <Check className="h-3.5 w-3.5 shrink-0" />
@@ -1754,16 +1771,20 @@ export function ExtractorWorkbench({
                                             ? 'bg-emerald-100 text-emerald-800'
                                             : attempt.status === 'partial'
                                               ? 'bg-amber-100 text-amber-800'
-                                              : 'bg-slate-100 text-slate-600'
+                                              : attempt.captchaBlocked
+                                                ? 'bg-rose-100 text-rose-800'
+                                                : 'bg-slate-100 text-slate-600'
                                         }`}
                                       >
                                         {attempt.status === 'verified'
                                           ? `可用 · 命中 ${attempt.directMatchCount}/${attempt.totalCount}`
                                           : attempt.status === 'partial'
                                             ? `候选 · 返回 ${attempt.totalCount} 条`
-                                            : attempt.status === 'empty'
-                                              ? '无结果'
-                                              : '不可用'}
+                                            : attempt.captchaBlocked
+                                              ? '触发验证码'
+                                              : attempt.status === 'empty'
+                                                ? '无结果'
+                                                : '不可用'}
                                       </span>
                                       <code className="font-mono text-[11px] text-slate-900 break-all">
                                         {attempt.template}

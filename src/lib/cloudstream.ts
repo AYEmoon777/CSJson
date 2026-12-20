@@ -189,7 +189,9 @@ export function generateKotlinProvider(site: ExtractedSiteProfile, config: RepoC
   const isMacCms =
     /maccms|苹果/i.test(site.cmsType) ||
     apiEndpointKt.includes('api.php/provide/vod') ||
-    /\/vod(?:search|detail|type)|index\.php\/vod/i.test(site.searchUrlTemplate || '');
+    /\/(?:vod(?:search|detail|type)|search\/[^?]*-{5,}\.html|index\.php\/vod)/i.test(
+      site.searchUrlTemplate || ''
+    );
   const isWordPress = /wordpress|dooplay/i.test(site.cmsType);
   const escapedSearchTemplate = escapeKt(site.searchUrlTemplate || '/search?q={query}');
   const searchMethodKt = site.searchConfig?.method === 'POST' ? 'POST' : 'GET';
@@ -226,13 +228,16 @@ export function generateKotlinProvider(site: ExtractedSiteProfile, config: RepoC
     site.searchUrlTemplate || '/search?q={query}',
     ...(site.searchConfig?.fallbackTemplates || []),
   ];
-  const dashMatch = (site.searchUrlTemplate || '').match(/^(\/(?:vodsearch|vsearch)\/)(-{5,}\.html)\?/i);
+  const dashMatch = (site.searchUrlTemplate || '').match(
+    /^(\/(?:vodsearch|vsearch|search|so)\/)(-{5,}\.html)(?:\?.*)?$/i
+  );
   if (dashMatch) {
     rawTemplates.splice(1, 0, `${dashMatch[1]}{query}${dashMatch[2]}`);
   }
   if (isMacCms) {
     rawTemplates.push(
       '/vodsearch/{query}-------------.html',
+      '/search/{query}-------------.html',
       '/index.php/vod/search.html?wd={query}',
       '/index.php/vod/search/wd/{query}.html',
       '/vodsearch/-------------.html?wd={query}',
@@ -248,6 +253,7 @@ export function generateKotlinProvider(site: ExtractedSiteProfile, config: RepoC
       '/?s={query}',
       '/index.php/vod/search.html?wd={query}',
       '/vodsearch/{query}-------------.html',
+      '/search/{query}-------------.html',
       '/search.php?searchword={query}'
     );
   }
@@ -852,9 +858,18 @@ ${mainPageEntries}
         return emptyList()
     }
 
+    private fun isSearchCaptchaHtml(rawText: String): Boolean {
+        if (rawText.startsWith("{") || rawText.startsWith("[")) return false
+        return Regex(
+            """(?:/(?:index\\.php/)?verify/index\\.html|mac_verify|verify_img|search_verify|请输入验证码|搜索验证码|输入验证码|图形验证码|安全验证|人机验证|滑块验证|cf-turnstile|g-recaptcha|h-captcha|geetest)""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(rawText)
+    }
+
     private suspend fun tryPostSearch(rawQuery: String, customEndpoint: String? = null): List<SearchResponse> {
         val postEndpoints = listOfNotNull(
             customEndpoint?.takeIf { it.isNotBlank() }?.let { fixUrl(it.substringBefore("?")) },
+            "\$mainUrl/search/-------------.html",
             "\$mainUrl/index.php/vod/search.html",
             "\$mainUrl/search.php",
             "\$mainUrl/search"
@@ -874,6 +889,7 @@ ${mainPageEntries}
                     )
                 )
                 val rawText = response.text.trim()
+                if (isSearchCaptchaHtml(rawText)) continue
                 val items = if (rawText.startsWith("{") || rawText.startsWith("[")) {
                     parseJsonSearchResults(rawText)
                 } else {
@@ -889,6 +905,29 @@ ${mainPageEntries}
         return emptyList()
     }
 
+    private suspend fun tryCatalogFilterSearch(rawQuery: String): List<SearchResponse> {
+        val matched = mutableListOf<SearchResponse>()
+        val seen = mutableSetOf<String>()
+        for (entry in mainPage.take(3)) {
+            val url = if (entry.data.startsWith("http")) entry.data else "\$mainUrl\${entry.data}"
+            try {
+                val response = app.get(url, headers = defaultHeaders, timeout = 6L)
+                val cards = extractCardsFromDocument(response.document, false)
+                    .ifEmpty { extractEmbeddedJsonSearchResults(response.document) }
+                for (item in cards) {
+                    val key = item.url.trimEnd('/')
+                    if (key !in seen && matchesQuery(item.name, rawQuery)) {
+                        seen.add(key)
+                        matched.add(item)
+                    }
+                }
+            } catch (_: Throwable) {
+                // continue scanning next category
+            }
+        }
+        return matched
+    }
+
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
 
     override suspend fun search(query: String): List<SearchResponse> {
@@ -897,18 +936,7 @@ ${mainPageEntries}
         val encoded = URLEncoder.encode(trimmed, "UTF-8")
         var fallbackResults: List<SearchResponse> = emptyList()
 
-        ${
-          searchMethodKt === 'POST'
-            ? `// Priority 0: Extraction detected a POST search form
-        val primaryPostHits = tryPostSearch(trimmed, "${escapedSearchTemplate}")
-        if (primaryPostHits.isNotEmpty()) {
-            if (primaryPostHits.any { matchesQuery(it.name, trimmed) }) return primaryPostHits
-            fallbackResults = primaryPostHits
-        }`
-            : ''
-        }
-
-        // Stage 0: Fast structured JSON search first for MacCMS / JSON-verified sites
+        // Stage 0: Fast CAPTCHA-free JSON APIs first for MacCMS / JSON-verified sites
         ${
           isMacCms || (searchVerified && site.searchConfig?.responseType === 'json')
             ? `val primarySuggestHits = trySearchMacCmsSuggest(encoded)
@@ -926,6 +954,17 @@ ${mainPageEntries}
             : `// HTML-first site; JSON APIs run as fallback below.`
         }
 
+        ${
+          searchMethodKt === 'POST'
+            ? `// Priority 0b: Extraction detected a POST search form
+        val primaryPostHits = tryPostSearch(trimmed, "${escapedSearchTemplate}")
+        if (primaryPostHits.isNotEmpty()) {
+            if (primaryPostHits.any { matchesQuery(it.name, trimmed) }) return primaryPostHits
+            if (fallbackResults.isEmpty()) fallbackResults = primaryPostHits
+        }`
+            : ''
+        }
+
         // Stage 1: Compact, CMS-prioritized GET HTML/JSON search endpoints (strict 8s timeout)
         val candidateTemplates = listOf(
 ${getTemplatesKt}
@@ -936,6 +975,7 @@ ${getTemplatesKt}
             try {
                 val response = app.get(searchUrl, headers = defaultHeaders, timeout = 8L)
                 val rawText = response.text.trim()
+                if (isSearchCaptchaHtml(rawText)) continue
                 val items = if (rawText.startsWith("{") || rawText.startsWith("[")) {
                     parseJsonSearchResults(rawText)
                 } else {
@@ -989,12 +1029,18 @@ ${getTemplatesKt}
         // Stage 4: POST form search fallback
         ${
           searchMethodKt === 'POST'
-            ? `// POST search already attempted in Priority 0.`
+            ? `// POST search already attempted in Priority 0b.`
             : `val postHits = tryPostSearch(trimmed)
         if (postHits.isNotEmpty()) {
             if (postHits.any { matchesQuery(it.name, trimmed) }) return postHits
             if (fallbackResults.isEmpty()) fallbackResults = postHits
         }`
+        }
+
+        // Stage 5: Catalog-scan fallback when site enforces server-side search CAPTCHA
+        if (fallbackResults.isEmpty()) {
+            val catalogHits = tryCatalogFilterSearch(trimmed)
+            if (catalogHits.isNotEmpty()) return catalogHits
         }
 
         return fallbackResults
