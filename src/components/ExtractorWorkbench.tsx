@@ -13,7 +13,6 @@ import {
   Film,
   Globe,
   Info,
-  Layers,
   Loader2,
   Plus,
   Search,
@@ -50,6 +49,7 @@ import {
 } from '../lib/fallbackExtract';
 import { isNativeBrowserAvailable, openNativeBrowser } from '../lib/nativeBrowser';
 import { InAppBrowser, type InAppBrowserCapture } from './InAppBrowser';
+import heroPrismArtwork from '../assets/images/studio_optical_prism_1797802232618.jpg';
 
 const COPY_SOURCE_BOOKMARKLET = `javascript:(function(){var h=document.documentElement.outerHTML;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(h).then(function(){alert('已复制当前网页完整源码，请切回云流源工坊粘贴');}).catch(function(){prompt('请全选复制网页源码：',h);});}else{prompt('请全选复制网页源码：',h);}})();`;
 
@@ -96,6 +96,7 @@ export function ExtractorWorkbench({
 
   const [showTrace, setShowTrace] = useState(true);
   const [showExtractGuide, setShowExtractGuide] = useState(false);
+  const [heroImageError, setHeroImageError] = useState(false);
   const [isExtracting, setIsExtracting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [extractErrors, setExtractErrors] = useState<ExtractionErrorItem[]>([]);
@@ -642,87 +643,169 @@ export function ExtractorWorkbench({
 
   return (
     <div className="space-y-6">
-      {/* Redesigned Opening Hero (full studio welcome when empty, compact header once sites exist) */}
+      {/* Opening Studio Hero (full editorial welcome when empty, cohesive compact header once sites exist) */}
       {sites.length === 0 ? (
         <section
-          aria-label="云流源工坊欢迎引导"
-          className="rounded-2xl bg-gradient-to-br from-slate-950 via-slate-900 to-slate-800 text-white p-6 sm:p-8 shadow-sm border border-slate-800"
+          aria-label="云流源工坊开屏引导"
+          className="bg-white border border-slate-200 rounded-2xl overflow-hidden"
         >
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-            <div className="max-w-2xl space-y-3">
-              <div className="text-xs font-medium tracking-wider uppercase text-sky-300">
-                CloudStream v3 规则提取工作台
+          <div className="grid grid-cols-1 lg:grid-cols-12 items-stretch">
+            {/* Left Editorial Column */}
+            <div className="lg:col-span-7 p-6 sm:p-9 lg:p-10 flex flex-col justify-between gap-7">
+              <div className="space-y-4 max-w-xl">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                  <span className="font-medium text-slate-800">云流源工坊</span>
+                  <span aria-hidden="true">·</span>
+                  <span>CloudStream v3 规则提取与扩展构建</span>
+                </div>
+
+                <h1 className="text-[clamp(1.75rem,3.1vw,2.5rem)] font-bold tracking-tight text-slate-950 [text-wrap:balance] leading-[1.18]">
+                  从任意影视站点，直达可搜可播的 CloudStream 插件
+                </h1>
+
+                <p className="text-sm sm:text-[15px] text-slate-600 leading-relaxed">
+                  输入首页网址或粘贴页面源码一次，自动识别多级纯净分类、实测中英文片名搜索接口并过滤干扰导航，直接同步到 GitHub 自动编译 <span className="font-mono text-slate-800">.cs3</span> 扩展。
+                </p>
+
+                <div className="pt-2 flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInputMode('url');
+                      const el = document.getElementById('url-batch-input');
+                      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                      el?.focus();
+                    }}
+                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 min-h-[44px] text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
+                  >
+                    <span>立即输入网址</span>
+                    <ArrowRight className="w-4 h-4" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenInAppBrowser()}
+                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] text-sm font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
+                  >
+                    <Compass className="w-4 h-4 text-blue-600" aria-hidden="true" />
+                    <span>内置浏览器抓源码</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleLoadSampleUrls}
+                    className="px-3.5 py-2.5 min-h-[44px] text-sm font-medium text-slate-600 hover:text-slate-950 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded-lg"
+                  >
+                    载入示例站点
+                  </button>
+                </div>
               </div>
-              <h1 className="text-2xl sm:text-4xl font-bold tracking-tight text-white [text-wrap:balance] leading-tight">
-                一站式解析影视站点，自动生成纯净分类与扩展源码
-              </h1>
-              <p className="text-sm sm:text-base text-slate-300 leading-relaxed">
-                只需提供网站首页或源码一次，自动识别片单卡片、搜索模板与多级分类栏目，并自动剔除「观看历史」「下载」及网站名等干扰标签。
-              </p>
-              <div className="pt-2 flex flex-wrap items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setInputMode('url');
-                    document.getElementById('url-batch-input')?.focus();
-                  }}
-                  className="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-500 transition-colors whitespace-nowrap shrink-0"
-                >
-                  <span>开始输入网址</span>
-                  <ArrowRight className="w-4 h-4" aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleOpenInAppBrowser()}
-                  className="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-medium rounded-lg bg-white/10 text-white hover:bg-white/15 border border-white/15 transition-colors whitespace-nowrap shrink-0"
-                >
-                  <Compass className="w-4 h-4 text-sky-300" aria-hidden="true" />
-                  <span>内置浏览器抓源码</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleLoadSampleUrls}
-                  className="px-4 py-2.5 text-sm font-medium rounded-lg text-slate-200 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap shrink-0"
-                >
-                  载入 3 个示例站点
-                </button>
+
+              {/* Clean Hairline 3-Step Workflow Strip */}
+              <div className="border-t border-slate-200 pt-5 grid grid-cols-1 sm:grid-cols-3 gap-4 sm:gap-6 text-xs">
+                <div className="space-y-1">
+                  <div className="font-mono text-slate-400 tabular-nums">01</div>
+                  <div className="font-semibold text-slate-900">提交站点首页</div>
+                  <div className="text-slate-500">支持网址、HTML、JSON 与 cURL</div>
+                </div>
+                <div className="space-y-1">
+                  <div className="font-mono text-slate-400 tabular-nums">02</div>
+                  <div className="font-semibold text-slate-900">分类与搜片实测</div>
+                  <div className="text-slate-500">自动去噪校对并验证中英文搜索</div>
+                </div>
+                <div className="space-y-1">
+                  <div className="font-mono text-slate-400 tabular-nums">03</div>
+                  <div className="font-semibold text-slate-900">同步生成仓库</div>
+                  <div className="text-slate-500">GitHub 自动构建 .cs3 与直链</div>
+                </div>
               </div>
             </div>
 
-            <div className="grid grid-cols-3 lg:grid-cols-1 gap-2.5 lg:w-64 shrink-0 text-xs">
-              <div className="rounded-xl bg-white/5 border border-white/10 p-3 space-y-0.5">
-                <div className="font-mono text-sky-300">01 · 提取</div>
-                <div className="text-slate-200 font-medium">网址 / HTML / JSON / cURL</div>
-              </div>
-              <div className="rounded-xl bg-white/5 border border-white/10 p-3 space-y-0.5">
-                <div className="font-mono text-sky-300">02 · 校对</div>
-                <div className="text-slate-200 font-medium">五层分类识别与自动除错</div>
-              </div>
-              <div className="rounded-xl bg-white/5 border border-white/10 p-3 space-y-0.5">
-                <div className="font-mono text-sky-300">03 · 发布</div>
-                <div className="text-slate-200 font-medium">生成 JSON 并同步至 GitHub</div>
+            {/* Right Bespoke Optical Prism Visual Anchor */}
+            <div className="lg:col-span-5 relative min-h-[240px] sm:min-h-[280px] lg:min-h-full bg-slate-100 border-t lg:border-t-0 lg:border-l border-slate-200 overflow-hidden">
+              {!heroImageError ? (
+                <img
+                  src={heroPrismArtwork}
+                  alt="精密金属电影镜头与光学棱镜折射深蓝光束的极简工业摄影"
+                  referrerPolicy="no-referrer"
+                  onError={() => setHeroImageError(true)}
+                  className="w-full h-full object-cover object-center"
+                />
+              ) : (
+                <div className="w-full h-full min-h-[240px] bg-gradient-to-br from-slate-100 via-slate-200 to-blue-100 flex items-center justify-center p-8">
+                  <div className="text-center space-y-1.5">
+                    <Film className="w-8 h-8 text-blue-700 mx-auto" aria-hidden="true" />
+                    <div className="text-sm font-semibold text-slate-800">云流源工坊</div>
+                    <div className="text-xs text-slate-500">CloudStream v3 规则提取工作台</div>
+                  </div>
+                </div>
+              )}
+              <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-slate-950/80 via-slate-950/35 to-transparent p-5 sm:p-6 text-white">
+                <div className="text-xs sm:text-sm font-medium tracking-wide text-white">
+                  兼容 MacCMS · SPA 聚合接口 · 验证码绕过
+                </div>
+                <div className="mt-0.5 text-xs text-slate-200/90">
+                  自动嗅探可用搜索目录并优先匹配直连高清播放线路
+                </div>
               </div>
             </div>
           </div>
         </section>
       ) : (
-        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
-          <div className="max-w-2xl">
-            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 [text-wrap:balance]">
-              视频网站自动提取与规则解析
-            </h1>
-            <p className="mt-1.5 text-sm sm:text-base text-slate-600 leading-relaxed">
-              输入一个或多个视频站点网址，自动识别 CMS 结构、片单选择器、搜索接口与多级纯净分类，并实时同步至 CloudStream 仓库 JSON。
-            </p>
+        <section
+          aria-label="提取工作台概览"
+          className="bg-white border border-slate-200 rounded-2xl overflow-hidden"
+        >
+          <div className="grid grid-cols-1 md:grid-cols-12 items-stretch">
+            <div className="md:col-span-8 p-5 sm:p-6 flex flex-col justify-between gap-4">
+              <div className="space-y-1.5 max-w-2xl">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 tabular-nums">
+                  <span className="font-medium text-slate-800">提取工坊</span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    已启用 {sites.filter((s) => s.enabled).length} / 共 {sites.length} 个视频站点
+                  </span>
+                </div>
+                <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-950 [text-wrap:balance]">
+                  视频网站自动提取与规则解析
+                </h1>
+                <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                  继续添加新站点或点击下方站点微调分类、实测中英文搜片目录，所有更改实时同步到仓库 JSON。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={onGoToRepo}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 min-h-[40px] text-xs sm:text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
+                >
+                  <span>查看已生成的 JSON ({sites.filter((s) => s.enabled).length})</span>
+                  <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenInAppBrowser()}
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[40px] text-xs sm:text-sm font-medium text-slate-700 border border-slate-300 bg-white hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Compass className="w-3.5 h-3.5 text-blue-600" aria-hidden="true" />
+                  <span>内置浏览器抓源码</span>
+                </button>
+              </div>
+            </div>
+            <div className="hidden md:block md:col-span-4 relative bg-slate-100 border-l border-slate-200 overflow-hidden">
+              {!heroImageError ? (
+                <img
+                  src={heroPrismArtwork}
+                  alt="精密金属电影镜头与光学棱镜折射深蓝光束"
+                  referrerPolicy="no-referrer"
+                  onError={() => setHeroImageError(true)}
+                  className="w-full h-full object-cover object-center"
+                />
+              ) : (
+                <div className="w-full h-full bg-gradient-to-br from-slate-100 to-blue-100" />
+              )}
+              <div className="absolute inset-0 bg-gradient-to-r from-white/25 via-transparent to-transparent pointer-events-none" />
+            </div>
           </div>
-          <button
-            type="button"
-            onClick={onGoToRepo}
-            className="self-start md:self-auto px-4 py-2 text-sm font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-          >
-            查看已生成的 JSON ({sites.filter((s) => s.enabled).length})
-          </button>
-        </div>
+        </section>
       )}
 
       {/* Extraction Principle Callout */}
@@ -1203,43 +1286,41 @@ export function ExtractorWorkbench({
         </section>
       ) : sites.length === 0 ? (
         <section
-          aria-label="功能概览与快速开始"
-          className="grid grid-cols-1 md:grid-cols-3 gap-4"
+          aria-label="核心能力概览"
+          className="bg-white border border-slate-200 rounded-2xl grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-slate-200 overflow-hidden"
         >
-          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2.5">
-            <div className="w-9 h-9 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center">
-              <Layers className="w-4 h-4" aria-hidden="true" />
-            </div>
-            <h2 className="text-sm font-semibold text-slate-900">五层智能分类识别</h2>
+          <div className="p-6 space-y-2">
+            <div className="text-xs font-mono text-slate-400 tabular-nums">01</div>
+            <h2 className="text-sm font-semibold text-slate-950">五层纯净分类与自动除错</h2>
             <p className="text-xs text-slate-600 leading-relaxed">
-              同时扫描主导航、子筛选栏、首页分区「更多」链接、拼音/CMS 路径及内嵌 JSON，自动区分国产剧、美剧、韩剧、动漫、短剧、综艺与电影类型。
+              多维度识别导航栏、筛选栏、分区入口与聚合接口分类，自动剔除「观看历史」「下载」「APP」及网站品牌名等无效标签。
             </p>
           </div>
-          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2.5">
-            <div className="w-9 h-9 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
-              <ShieldCheck className="w-4 h-4" aria-hidden="true" />
-            </div>
-            <h2 className="text-sm font-semibold text-slate-900">自动除错与品牌去噪</h2>
+          <div className="p-6 space-y-2">
+            <div className="text-xs font-mono text-slate-400 tabular-nums">02</div>
+            <h2 className="text-sm font-semibold text-slate-950">中英文搜片实测与目录嗅探</h2>
             <p className="text-xs text-slate-600 leading-relaxed">
-              内置黑名单与站点品牌指纹校验，自动过滤「观看历史」「下载」「APP」「个人中心」与网站名等误识别标签，支持一键复核校对。
+              一键批量嗅探可用搜索接口并自动适配算力验证、算术验证码与拼音直达兜底，确保导入 CloudStream 后中英文片名均可搜可播。
             </p>
           </div>
-          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2.5">
-            <div className="w-9 h-9 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center">
-              <Code2 className="w-4 h-4" aria-hidden="true" />
+          <div className="p-6 space-y-2 flex flex-col justify-between">
+            <div className="space-y-2">
+              <div className="text-xs font-mono text-slate-400 tabular-nums">03</div>
+              <h2 className="text-sm font-semibold text-slate-950">多形态抓源与源码兜底</h2>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                遇到反爬拦截或动态渲染站，可随时切换「源码粘贴提取」或用内置浏览器直接抓取完整 HTML、API JSON 与 cURL。
+              </p>
             </div>
-            <h2 className="text-sm font-semibold text-slate-900">多种抓源兜底方案</h2>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              遇到反爬验证或动态渲染站，可切换「源码粘贴提取」或用「内置浏览器」直接抓取完整渲染 HTML、JSON 接口或 cURL 请求。
-            </p>
-            <button
-              type="button"
-              onClick={handleLoadSampleHtml}
-              className="pt-1 inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700"
-            >
-              <span>试试示例源码解析</span>
-              <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
+            <div className="pt-2">
+              <button
+                type="button"
+                onClick={handleLoadSampleHtml}
+                className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 transition-colors"
+              >
+                <span>试试示例源码解析</span>
+                <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
           </div>
         </section>
       ) : (
