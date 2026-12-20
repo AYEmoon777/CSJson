@@ -327,8 +327,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.security.MessageDigest
 
 /**
  * Auto-generated CloudStream 3 MainAPI Provider (Zero-CAPTCHA Search + 7-Stage Playback Resolver)
@@ -366,6 +371,9 @@ class ${className} : MainAPI() {
     @Volatile
     private var cachedProxyDirectSources: List<String>? = null
 
+    @Volatile
+    private var proxyHumanGateAtMs: Long = 0L
+
     private val defaultHeaders = mapOf(
         "User-Agent" to "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
         "Accept-Language" to "zh-CN,zh;q=0.9,en;q=0.8",
@@ -377,13 +385,38 @@ class ${className} : MainAPI() {
         "Accept" to "application/json, text/javascript, */*; q=0.01"
     )
 
+    private fun mergeCookiePairs(existing: String, incoming: Iterable<String>): String {
+        val map = LinkedHashMap<String, String>()
+        fun addPart(raw: String) {
+            for (seg in raw.split(";")) {
+                val trimmed = seg.trim()
+                val eq = trimmed.indexOf('=')
+                if (eq > 0) {
+                    val k = trimmed.substring(0, eq).trim()
+                    val v = trimmed.substring(eq + 1).trim()
+                    if (k.isNotBlank() && !k.equals("path", true) && !k.equals("expires", true) &&
+                        !k.equals("max-age", true) && !k.equals("domain", true) && !k.equals("samesite", true)
+                    ) {
+                        map[k] = v
+                    }
+                }
+            }
+        }
+        if (existing.isNotBlank()) addPart(existing)
+        for (item in incoming) {
+            val firstSeg = item.substringBefore(";").trim()
+            if (firstSeg.contains("=")) addPart(firstSeg)
+        }
+        return map.entries.joinToString("; ") { "\${it.key}=\${it.value}" }
+    }
+
     private fun buildRequestHeaders(extra: Map<String, String> = emptyMap()): Map<String, String> {
         val merged = LinkedHashMap<String, String>(defaultHeaders)
+        merged.putAll(extra)
         val cookie = gateCookie.trim()
         if (cookie.isNotBlank()) {
-            merged["Cookie"] = cookie
+            merged["Cookie"] = if (merged["Cookie"].isNullOrBlank()) cookie else mergeCookiePairs(merged["Cookie"] ?: "", listOf(cookie))
         }
-        merged.putAll(extra)
         return merged
     }
 
@@ -404,20 +437,163 @@ class ${className} : MainAPI() {
         return null
     }
 
+    private suspend fun safeGetText(
+        url: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+        timeout: Long = 10L
+    ): String {
+        var resp = app.get(url, headers = buildRequestHeaders(extraHeaders), timeout = timeout)
+        if (resp.cookies.isNotEmpty()) {
+            gateCookie = mergeCookiePairs(gateCookie, resp.cookies.entries.map { "\${it.key}=\${it.value}" })
+        }
+        var txt = resp.text
+        val discovered = extractJsCookieGate(txt)
+        if (discovered != null && !gateCookie.contains(discovered)) {
+            gateCookie = mergeCookiePairs(gateCookie, listOf(discovered))
+            resp = app.get(url, headers = buildRequestHeaders(extraHeaders), timeout = timeout)
+            txt = resp.text
+        }
+        return txt
+    }
+
     private suspend fun safeGet(
         url: String,
         extraHeaders: Map<String, String> = emptyMap(),
         timeout: Long = 10L
     ): PageResult {
         var resp = app.get(url, headers = buildRequestHeaders(extraHeaders), timeout = timeout)
+        if (resp.cookies.isNotEmpty()) {
+            gateCookie = mergeCookiePairs(gateCookie, resp.cookies.entries.map { "\${it.key}=\${it.value}" })
+        }
         var txt = resp.text
         val discovered = extractJsCookieGate(txt)
         if (discovered != null && !gateCookie.contains(discovered)) {
-            gateCookie = discovered
+            gateCookie = mergeCookiePairs(gateCookie, listOf(discovered))
             resp = app.get(url, headers = buildRequestHeaders(extraHeaders), timeout = timeout)
             txt = resp.text
         }
         return PageResult(resp.url, txt, resp.document)
+    }
+
+    private fun solveSimpleMathCaptcha(question: String): Int? {
+        val clean = question.replace("（", "(").replace("）", ")").trim()
+        val m = Regex("""(-?\\d+)\\s*([+\\-×xX*÷/])\\s*(-?\\d+)""").find(clean) ?: return null
+        val a = m.groupValues[1].toIntOrNull() ?: return null
+        val op = m.groupValues[2]
+        val b = m.groupValues[3].toIntOrNull() ?: return null
+        return when (op) {
+            "+" -> a + b
+            "-" -> a - b
+            "*", "×", "x", "X" -> a * b
+            "/", "÷" -> if (b != 0) a / b else null
+            else -> null
+        }
+    }
+
+    /**
+     * Solves LocalHumanGate v2 SHA-256 PoW at /turnstile_gate.php (used by tv.lxyy.club and similar
+     * SPA aggregator sites) to acquire mv_res_human & mv_search_pass cookies in <100ms.
+     */
+    private suspend fun ensureProxyHumanGateCookie(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && proxyHumanGateAtMs > 0L && (now - proxyHumanGateAtMs) < 240_000L && gateCookie.contains("mv_search_pass=")) {
+            return
+        }
+        withContext(Dispatchers.IO) {
+            try {
+                val gateUrl = fixUrl("/turnstile_gate.php")
+                val getConn = (URL(gateUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 6000
+                    readTimeout = 6000
+                    for ((k, v) in buildRequestHeaders(mapOf("Accept" to "application/json", "Accept-Encoding" to "identity"))) {
+                        setRequestProperty(k, v)
+                    }
+                }
+                val getCode = getConn.responseCode
+                val getCookies = getConn.headerFields
+                    .filterKeys { it != null && it.equals("set-cookie", ignoreCase = true) }
+                    .values.flatten()
+                if (getCookies.isNotEmpty()) {
+                    gateCookie = mergeCookiePairs(gateCookie, getCookies)
+                }
+                val body = (if (getCode in 200..299) getConn.inputStream else getConn.errorStream)
+                    ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }?.trim().orEmpty()
+                getConn.disconnect()
+                if (!body.startsWith("{")) return@withContext
+                val root = JSONObject(body)
+                if (root.optBoolean("verified", false)) {
+                    proxyHumanGateAtMs = System.currentTimeMillis()
+                    return@withContext
+                }
+                if (root.optString("mode", "") != "pow") return@withContext
+                val ch = root.optJSONObject("challenge") ?: return@withContext
+                val salt = ch.optString("salt", "").trim()
+                val chId = ch.optString("id", "").trim()
+                val sig = ch.optString("sig", "").trim()
+                if (salt.isBlank() || chId.isBlank() || sig.isBlank()) return@withContext
+                val bits = ch.optInt("bits", 14).coerceIn(12, 22)
+                val shift = 32 - bits
+                val digest = MessageDigest.getInstance("SHA-256")
+                val started = System.currentTimeMillis()
+                var nonce = 0
+                var solved = false
+                while (nonce < 350_000) {
+                    val hash = digest.digest("\$salt:\$nonce".toByteArray(Charsets.UTF_8))
+                    val w0 = ((hash[0].toInt() and 0xFF) shl 24) or
+                        ((hash[1].toInt() and 0xFF) shl 16) or
+                        ((hash[2].toInt() and 0xFF) shl 8) or
+                        (hash[3].toInt() and 0xFF)
+                    if ((w0 ushr shift) == 0) {
+                        solved = true
+                        break
+                    }
+                    nonce++
+                }
+                if (!solved) return@withContext
+                val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+                val payload = JSONObject()
+                    .put("mode", "pow")
+                    .put("id", chId)
+                    .put("sig", sig)
+                    .put("nonce", nonce)
+                    .put("elapsed_ms", elapsed)
+                    .toString()
+                    .toByteArray(Charsets.UTF_8)
+
+                val postConn = (URL(gateUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 6000
+                    readTimeout = 6000
+                    for ((k, v) in buildRequestHeaders(
+                        mapOf(
+                            "Accept" to "application/json",
+                            "Accept-Encoding" to "identity",
+                            "Content-Type" to "application/json"
+                        )
+                    )) {
+                        setRequestProperty(k, v)
+                    }
+                    outputStream.use { it.write(payload) }
+                }
+                val postCode = postConn.responseCode
+                val postCookies = postConn.headerFields
+                    .filterKeys { it != null && it.equals("set-cookie", ignoreCase = true) }
+                    .values.flatten()
+                if (postCookies.isNotEmpty()) {
+                    gateCookie = mergeCookiePairs(gateCookie, postCookies)
+                }
+                val postBody = (if (postCode in 200..299) postConn.inputStream else postConn.errorStream)
+                    ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }?.trim().orEmpty()
+                postConn.disconnect()
+                if (postBody.startsWith("{") && JSONObject(postBody).optBoolean("verified", false)) {
+                    proxyHumanGateAtMs = System.currentTimeMillis()
+                }
+            } catch (_: Throwable) {
+                // Site may not use LocalHumanGate; continue normally
+            }
+        }
     }
 
     private val cardFallbackSelectors = listOf(
@@ -846,7 +1022,7 @@ ${mainPageEntries}
         val directPairs = mutableListOf<Pair<Int, String>>()
         try {
             val cfgUrl = fixUrl("${proxyApiPathKt}?action=config")
-            val text = safeGet(cfgUrl, extraHeaders = ajaxHeaders, timeout = 8L).text.trim()
+            val text = safeGetText(cfgUrl, extraHeaders = ajaxHeaders, timeout = 8L).trim()
             if (text.startsWith("{")) {
                 val root = JSONObject(text)
                 root.optString("official_source", "").trim().takeIf { it.isNotBlank() }?.let { official.add(it) }
@@ -945,7 +1121,7 @@ ${mainPageEntries}
             val homeSource = extractQueryParam(baseUrl, "source")?.ifBlank { "qilin" } ?: "qilin"
             val catName = extractQueryParam(baseUrl, "cat")?.ifBlank { request.name } ?: request.name
             val rawJson = cachedProxyHomeJson ?: try {
-                val fetched = safeGet(baseUrl, extraHeaders = ajaxHeaders, timeout = 12L).text.trim()
+                val fetched = safeGetText(baseUrl, extraHeaders = ajaxHeaders, timeout = 15L).trim()
                 if (fetched.startsWith("{")) {
                     cachedProxyHomeJson = fetched
                 }
@@ -1327,6 +1503,22 @@ ${mainPageEntries}
         }).distinct()
         for (url in scanUrls) {
             try {
+                if (url.contains("proxy.php", ignoreCase = true) && url.contains("action=home", ignoreCase = true)) {
+                    val rawJson = cachedProxyHomeJson ?: safeGetText(url, extraHeaders = ajaxHeaders, timeout = 12L).trim()
+                    if (rawJson.startsWith("{")) {
+                        cachedProxyHomeJson = rawJson
+                        val homeSource = extractQueryParam(url, "source")?.ifBlank { "qilin" } ?: "qilin"
+                        val allHomeItems = parseProxyHomeCategory(rawJson, "", homeSource)
+                        for (item in allHomeItems) {
+                            val key = item.url.trimEnd('/')
+                            if (key !in seen && matchesQuery(item.name, rawQuery)) {
+                                seen.add(key)
+                                matched.add(item)
+                            }
+                        }
+                    }
+                    continue
+                }
                 val page = safeGet(url, timeout = 6L)
                 if (isSearchCaptchaHtml(page.text)) continue
                 val cards = extractCardsFromDocument(page.document, false)
@@ -1345,15 +1537,67 @@ ${mainPageEntries}
         return matched
     }
 
+    private suspend fun fetchProxySearchJson(encodedQuery: String, cachedOnly: Boolean = false): JSONObject? {
+        val basePath = "${proxyApiPathKt}?action=search&wd=\$encodedQuery&page=1" + if (cachedOnly) "&cached_only=1" else ""
+        val searchUrl = fixUrl(basePath)
+        val timeoutSec = if (cachedOnly) 10L else 22L
+        var text = try {
+            safeGetText(searchUrl, extraHeaders = ajaxHeaders, timeout = timeoutSec).trim()
+        } catch (_: Throwable) {
+            ""
+        }
+        if (!text.startsWith("{")) {
+            // Re-run LocalHumanGate PoW once if non-JSON / challenge HTML returned
+            ensureProxyHumanGateCookie(force = true)
+            text = try {
+                safeGetText(searchUrl, extraHeaders = ajaxHeaders, timeout = timeoutSec).trim()
+            } catch (_: Throwable) {
+                ""
+            }
+        }
+        if (!text.startsWith("{")) return null
+        val root = try {
+            JSONObject(text)
+        } catch (_: Throwable) {
+            return null
+        }
+        if (root.optBoolean("need_captcha", false)) {
+            try {
+                val capUrl = fixUrl("${proxyApiPathKt}?action=captcha")
+                val capText = safeGetText(capUrl, extraHeaders = ajaxHeaders, timeout = 8L).trim()
+                if (capText.startsWith("{")) {
+                    val capObj = JSONObject(capText)
+                    val token = capObj.optString("token", "").trim()
+                    val question = capObj.optString("question", "").trim()
+                    val answer = solveSimpleMathCaptcha(question)
+                    if (token.isNotBlank() && answer != null) {
+                        val retryUrl = fixUrl(
+                            "\$basePath&captcha=\${URLEncoder.encode(token, "UTF-8")}&captcha_answer=\$answer"
+                        )
+                        val retryText = safeGetText(retryUrl, extraHeaders = ajaxHeaders, timeout = timeoutSec).trim()
+                        if (retryText.startsWith("{")) {
+                            return JSONObject(retryText)
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                // Return original JSON if captcha retry failed
+            }
+        }
+        return root
+    }
+
     private suspend fun trySearchProxyApi(rawQuery: String, encodedQuery: String): List<SearchResponse> {
-        ensureProxyConfigLoaded()
+        ensureProxyHumanGateCookie(force = false)
         val officialSet = cachedProxyOfficialSources ?: setOf("qilin", "fy", "official")
-        val searchUrl = fixUrl("${proxyApiPathKt}?action=search&wd=\$encodedQuery")
         return try {
-            val text = safeGet(searchUrl, extraHeaders = ajaxHeaders, timeout = 12L).text.trim()
-            if (!text.startsWith("{")) return emptyList()
-            val root = JSONObject(text)
-            val arr = root.optJSONArray("results") ?: return emptyList()
+            var root = fetchProxySearchJson(encodedQuery, cachedOnly = false)
+            var arr = root?.optJSONArray("results")
+            if (arr == null || arr.length() == 0) {
+                root = fetchProxySearchJson(encodedQuery, cachedOnly = true)
+                arr = root?.optJSONArray("results")
+            }
+            if (arr == null || arr.length() == 0) return emptyList()
             val scored = mutableListOf<Pair<Int, SearchResponse>>()
             val seen = mutableSetOf<String>()
             for (i in 0 until arr.length().coerceAtMost(80)) {
@@ -1367,7 +1611,8 @@ ${mainPageEntries}
                 seen.add(dedupKey)
 
                 val srcName = obj.optString("source_name", "").trim()
-                val pic = obj.optString("pic", "").trim()
+                val picRaw = if (obj.isNull("pic")) "" else obj.optString("pic", "").trim()
+                val pic = if (picRaw.equals("null", ignoreCase = true)) "" else picRaw
                 val typeStr = obj.optString("type", "").trim()
                 val remarks = obj.optString("remarks", "").trim()
                 val displayName = if (srcName.isNotBlank() && !rawName.contains(srcName)) {
@@ -1645,7 +1890,7 @@ ${getTemplatesKt}
             "${proxyApiPathKt}?action=detail&source=\${URLEncoder.encode(source, "UTF-8")}&id=\${URLEncoder.encode(id, "UTF-8")}"
         )
         return try {
-            val text = safeGet(detailApi, extraHeaders = ajaxHeaders, timeout = 10L).text.trim()
+            val text = safeGetText(detailApi, extraHeaders = ajaxHeaders, timeout = 15L).trim()
             if (!text.startsWith("{")) return Triple(null, emptyList(), false)
             val details = JSONObject(text).optJSONArray("details") ?: return Triple(null, emptyList(), false)
             val item = details.optJSONObject(0) ?: return Triple(null, emptyList(), false)
@@ -1701,10 +1946,10 @@ ${getTemplatesKt}
         if (!primaryHasDirect || src.equals("jl", ignoreCase = true)) {
             try {
                 val encodedTitle = URLEncoder.encode(title, "UTF-8")
-                val searchUrl = fixUrl("${proxyApiPathKt}?action=search&wd=\$encodedTitle")
-                val searchText = safeGet(searchUrl, extraHeaders = ajaxHeaders, timeout = 10L).text.trim()
-                if (searchText.startsWith("{")) {
-                    val arr = JSONObject(searchText).optJSONArray("results")
+                val searchRoot = fetchProxySearchJson(encodedTitle, cachedOnly = false)
+                    ?: fetchProxySearchJson(encodedTitle, cachedOnly = true)
+                if (searchRoot != null) {
+                    val arr = searchRoot.optJSONArray("results")
                     val altCandidates = mutableListOf<Triple<Int, String, Pair<String, String>>>()
                     val seenSrc = mutableSetOf(src)
                     if (arr != null) {

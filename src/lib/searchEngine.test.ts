@@ -19,6 +19,7 @@ import {
   type PipelineFetcher,
 } from './extractPipeline';
 import { analyzeHtmlDocument } from './extractor';
+import type { ExtractedSiteProfile } from '../types/cloudstream';
 
 test('buildEncodedSearchUrl handles Chinese and multi-word English queries in path and query templates', () => {
   const pathCn = buildEncodedSearchUrl(
@@ -676,7 +677,102 @@ test('SPA Proxy Aggregator (/api/proxy.php): auto-extracts categories, verifies 
   assert.ok(kt.includes('tryLoadFromProxyApi'));
   assert.ok(kt.includes('parseProxyHomeCategory'));
   assert.ok(kt.includes('proxyplay::'));
+  assert.ok(kt.includes('ensureProxyHumanGateCookie'));
+  assert.ok(kt.includes('solveSimpleMathCaptcha'));
+  assert.ok(kt.includes('fetchProxySearchJson'));
+  assert.ok(kt.includes('safeGetText'));
+  assert.ok(kt.includes('/turnstile_gate.php'));
+  assert.ok(kt.includes('need_captcha'));
 });
+
+test('SPA Proxy Aggregator: automatically solves need_captcha arithmetic challenge in liveSearchSite', async () => {
+  const { solveSimpleMathCaptcha } = await import('./searchEngine');
+  assert.equal(solveSimpleMathCaptcha('13 + 7 = ?'), 20);
+  assert.equal(solveSimpleMathCaptcha('19 - 5 = ?'), 14);
+  assert.equal(solveSimpleMathCaptcha('6 × 4 = ?'), 24);
+  assert.equal(solveSimpleMathCaptcha('18 ÷ 3 = ?'), 6);
+
+  const profile: ExtractedSiteProfile = {
+    id: 'lxyy-cap',
+    enabled: true,
+    sourceMode: 'live',
+    name: '洛雪TV',
+    internalName: 'LxyyTv',
+    mainUrl: 'https://tv.lxyy.example',
+    description: '测试站点',
+    language: 'zh',
+    iconUrl: 'https://tv.lxyy.example/favicon.ico',
+    tvTypes: ['Movie', 'TvSeries'],
+    cmsType: 'SPA 多源聚合代理站',
+    apiEndpoint: '/api/proxy.php',
+    searchUrlTemplate: '/api/proxy.php?action=search&wd={query}',
+    searchConfig: {
+      method: 'GET',
+      paramName: 'wd',
+      responseType: 'json',
+      verified: true,
+      mode: 'proxy-api',
+    },
+    categories: [{ name: '国产剧', path: '/api/proxy.php?action=home&cat=%E5%9B%BD%E4%BA%A7%E5%89%A7', tvType: 'TvSeries' }],
+    selectors: {
+      listItem: '',
+      title: '',
+      link: '',
+      poster: '',
+      posterAttr: 'src',
+      badge: '',
+      episodeItem: '',
+      playerIframe: '',
+    },
+    streamHints: { hasM3u8: true, hasMp4: false, iframeHosts: [], playerPattern: 'proxy-api' },
+    sampleItems: [],
+    matchedCardCount: 0,
+    version: 1,
+    status: 1,
+    warnings: [],
+    requiresWebView: false,
+    extractedAt: new Date().toISOString(),
+  };
+
+  let captchaSolvedCalls = 0;
+  const captchaFetcher = async (url: string) => {
+    if (url.includes('action=captcha')) {
+      return {
+        finalUrl: url,
+        status: 200,
+        body: JSON.stringify({ success: true, question: '15 + 9 = ?', token: 'tok_abc123' }),
+      };
+    }
+    if (url.includes('action=search')) {
+      if (url.includes('captcha=tok_abc123') && url.includes('captcha_answer=24')) {
+        captchaSolvedCalls += 1;
+        return {
+          finalUrl: url,
+          status: 200,
+          body: JSON.stringify({
+            keyword: '流浪地球',
+            results: [
+              { id: 28716, name: '流浪地球', pic: 'https://img.example.org/lldq.jpg', remarks: '4K', source: 'mj', source_name: '4k60帧🔥' },
+            ],
+          }),
+        };
+      }
+      return {
+        finalUrl: url,
+        status: 200,
+        body: JSON.stringify({ need_captcha: true, message: '请输入验证码' }),
+      };
+    }
+    return { finalUrl: url, status: 404, body: '' };
+  };
+
+  const res = await liveSearchSite(profile, '流浪地球', captchaFetcher);
+  assert.equal(captchaSolvedCalls, 1);
+  assert.equal(res.directMatchCount, 1);
+  assert.equal(res.items[0].title, '流浪地球');
+  assert.ok(res.items[0].url.includes('source=mj&id=28716'));
+});
+
 
 
 

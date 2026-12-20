@@ -1846,6 +1846,79 @@ export function pickProbeKeywords(profile: Pick<ExtractedSiteProfile, 'sampleIte
 }
 
 /**
+ * Solves simple arithmetic CAPTCHA prompts returned by SPA proxy aggregators
+ * (e.g. `{"question": "13 + 7 = ?", "token": "..."}`).
+ */
+export function solveSimpleMathCaptcha(question: string): number | null {
+  const m = (question || '').match(/(\d+)\s*([+\-*×xX/÷])\s*(\d+)/);
+  if (!m) return null;
+  const a = Number.parseInt(m[1], 10);
+  const b = Number.parseInt(m[3], 10);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+  switch (m[2]) {
+    case '+':
+      return a + b;
+    case '-':
+      return a - b;
+    case '*':
+    case '×':
+    case 'x':
+    case 'X':
+      return a * b;
+    case '/':
+    case '÷':
+      return b === 0 ? null : Math.trunc(a / b);
+    default:
+      return null;
+  }
+}
+
+/**
+ * If a `/api/proxy.php?action=search` JSON response reports `need_captcha: true`,
+ * automatically fetches `?action=captcha`, solves the arithmetic question, and retries.
+ */
+async function retryProxySearchWithMathCaptcha(
+  res: { finalUrl: string; body: string; status?: number },
+  targetUrl: string,
+  mainUrl: string,
+  fetcher: GenericSearchFetcher,
+  timeoutMs: number,
+  cookie?: string
+): Promise<{ finalUrl: string; body: string; status?: number; solvedCaptcha: boolean }> {
+  if (!/proxy\.php/i.test(targetUrl) || !/"need_captcha"\s*:\s*true/i.test(res.body || '')) {
+    return { ...res, solvedCaptcha: false };
+  }
+  try {
+    const u = new URL(targetUrl);
+    const captchaUrl = `${u.origin}${u.pathname}?action=captcha`;
+    const capRes = await fetcher(captchaUrl, {
+      method: 'GET',
+      timeoutMs: Math.min(timeoutMs, 6000),
+      acceptJson: true,
+      referer: `${mainUrl}/`,
+      cookie,
+    });
+    const capJson = JSON.parse(capRes.body) as { question?: string; token?: string };
+    const answer = solveSimpleMathCaptcha(capJson.question || '');
+    const token = (capJson.token || '').trim();
+    if (answer === null || !token) return { ...res, solvedCaptcha: false };
+
+    const sep = targetUrl.includes('?') ? '&' : '?';
+    const retryUrl = `${targetUrl}${sep}captcha=${encodeURIComponent(token)}&captcha_answer=${encodeURIComponent(String(answer))}`;
+    const retryRes = await fetcher(retryUrl, {
+      method: 'GET',
+      timeoutMs,
+      acceptJson: true,
+      referer: `${mainUrl}/`,
+      cookie,
+    });
+    return { ...retryRes, solvedCaptcha: true };
+  } catch {
+    return { ...res, solvedCaptcha: false };
+  }
+}
+
+/**
  * Actively probes candidate search endpoints against the live site using a real title
  * from `sampleItems` so the generated CloudStream plugin starts with a verified search rule.
  */
@@ -1885,7 +1958,7 @@ export async function probeWorkingSearchRule(
         : buildEncodedSearchUrl(candidate.template, probeQuery, profile.mainUrl);
 
     try {
-      const res = await fetcher(targetUrl, {
+      const rawRes = await fetcher(targetUrl, {
         method: candidate.method,
         body:
           candidate.method === 'POST'
@@ -1901,6 +1974,13 @@ export async function probeWorkingSearchRule(
         acceptJson: candidate.kind === 'json',
         referer: `${profile.mainUrl}/`,
       });
+      const res = await retryProxySearchWithMathCaptcha(
+        rawRes,
+        targetUrl,
+        profile.mainUrl,
+        fetcher,
+        timeoutMs
+      );
 
       if (isSearchCaptchaPage(res.body)) {
         captchaBlockedAny = true;
@@ -2114,7 +2194,11 @@ export async function liveSearchSite(
     profile.searchConfig?.slugDetailPattern ||
     (profile.searchUrlTemplate.includes('{slug}') ? profile.searchUrlTemplate : undefined) ||
     inferSlugDetailPatternFromSamples(profile.sampleItems, profile.mainUrl);
-  const timeoutMs = options?.timeoutMs ?? 6000;
+  const isProxySite =
+    profile.searchConfig?.mode === 'proxy-api' ||
+    /proxy\.php/i.test(profile.searchUrlTemplate || '') ||
+    /proxy\.php/i.test(profile.apiEndpoint || '');
+  const timeoutMs = options?.timeoutMs ?? (isProxySite ? 10000 : 6000);
 
   // Priority path: if site is already configured for direct pinyin/slug detail search, run it immediately
   if (
@@ -2183,7 +2267,7 @@ export async function liveSearchSite(
         : buildEncodedSearchUrl(candidate.template, query, profile.mainUrl);
 
     try {
-      const res = await fetcher(targetUrl, {
+      const rawRes = await fetcher(targetUrl, {
         method: candidate.method,
         body:
           candidate.method === 'POST'
@@ -2199,6 +2283,16 @@ export async function liveSearchSite(
         acceptJson: candidate.kind === 'json',
         referer: `${profile.mainUrl}/`,
       });
+      const res = await retryProxySearchWithMathCaptcha(
+        rawRes,
+        targetUrl,
+        profile.mainUrl,
+        fetcher,
+        timeoutMs
+      );
+      if (res.solvedCaptcha) {
+        trace.push(`${candidate.label} 自动完成算术验证码并重试成功`);
+      }
 
       if (isSearchCaptchaPage(res.body)) {
         trace.push(`${candidate.label} 触发搜索验证码，跳过`);
@@ -2448,7 +2542,11 @@ export async function sniffAndVerifySearchDirectories(
 
   const maxCandidates = Math.max(4, Math.min(options?.maxCandidates ?? 15, 24));
   const concurrency = Math.max(1, Math.min(options?.concurrency ?? 3, 5));
-  const timeoutMs = options?.timeoutMs ?? 5000;
+  const isProxySite =
+    profile.searchConfig?.mode === 'proxy-api' ||
+    /proxy\.php/i.test(profile.searchUrlTemplate || '') ||
+    /proxy\.php/i.test(profile.apiEndpoint || '');
+  const timeoutMs = options?.timeoutMs ?? (isProxySite ? 9500 : 5000);
   const stopAfterVerifiedCount = Math.max(1, options?.stopAfterVerifiedCount ?? 3);
 
   const allCandidates = buildSearchCandidates(profile, liveHtml || undefined, extraScriptCandidates)
@@ -2472,7 +2570,7 @@ export async function sniffAndVerifySearchDirectories(
         : buildEncodedSearchUrl(candidate.template, query, profile.mainUrl);
 
     try {
-      const res = await fetcher(targetUrl, {
+      const rawRes = await fetcher(targetUrl, {
         method: candidate.method,
         body:
           candidate.method === 'POST'
@@ -2489,6 +2587,14 @@ export async function sniffAndVerifySearchDirectories(
         referer: `${profile.mainUrl}/`,
         cookie: autoCookie || undefined,
       });
+      const res = await retryProxySearchWithMathCaptcha(
+        rawRes,
+        targetUrl,
+        profile.mainUrl,
+        fetcher,
+        timeoutMs,
+        autoCookie || undefined
+      );
 
       const captchaBlocked = isSearchCaptchaPage(res.body);
       if (captchaBlocked) {
