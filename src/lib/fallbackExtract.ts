@@ -1,4 +1,5 @@
 import * as cheerio from 'cheerio';
+import { classifyTvType } from './extractor.ts';
 import type {
   CategoryEntry,
   ExtractedSiteProfile,
@@ -233,17 +234,11 @@ export function extractItemsFromGenericJson(
     const catRaw = obj['type_name'] ?? obj['category'] ?? obj['cat'];
     if (typeof catRaw === 'string' && catRaw.trim() && !seenCats.has(catRaw.trim())) {
       seenCats.add(catRaw.trim());
-      if (categories.length < 8) {
+      if (categories.length < 30) {
         categories.push({
           name: catRaw.trim().slice(0, 18),
           path: obj['type_id'] ? `/?t=${encodeURIComponent(String(obj['type_id']))}` : '/',
-          tvType: /(剧|series|drama)/i.test(catRaw)
-            ? 'TvSeries'
-            : /(动漫|anime|番)/i.test(catRaw)
-              ? 'Anime'
-              : /(直播|live)/i.test(catRaw)
-                ? 'Live'
-                : 'Movie',
+          tvType: classifyTvType(catRaw, String(obj['type_id'] || '')),
         });
       }
     }
@@ -264,23 +259,17 @@ export function extractItemsFromGenericJson(
     }
     const rec = node as Record<string, unknown>;
     if (Array.isArray(rec['class'])) {
-      for (const c of rec['class'].slice(0, 10)) {
+      for (const c of rec['class'].slice(0, 30)) {
         if (c && typeof c === 'object') {
           const catObj = c as Record<string, unknown>;
           const cname = String(catObj['type_name'] || '').trim();
           const cid = catObj['type_id'];
-          if (cname && !seenCats.has(cname)) {
+          if (cname && !seenCats.has(cname) && categories.length < 30) {
             seenCats.add(cname);
             categories.push({
               name: cname.slice(0, 18),
               path: cid ? `/api.php/provide/vod/?ac=videolist&t=${encodeURIComponent(String(cid))}` : '/',
-              tvType: /(剧|series|drama)/i.test(cname)
-                ? 'TvSeries'
-                : /(动漫|anime|番)/i.test(cname)
-                  ? 'Anime'
-                  : /(直播|live)/i.test(cname)
-                    ? 'Live'
-                    : 'Movie',
+              tvType: classifyTvType(cname, String(cid || '')),
             });
           }
         }

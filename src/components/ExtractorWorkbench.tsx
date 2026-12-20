@@ -16,6 +16,7 @@ import {
   Plus,
   Search,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   ALL_TV_TYPES,
@@ -24,7 +25,7 @@ import {
   type TvType,
 } from '../types/cloudstream';
 import { apiUrl } from '../lib/api';
-import { parseUrlBatch } from '../lib/extractor';
+import { classifyTvType, parseUrlBatch } from '../lib/extractor';
 import { SAMPLE_SITE_FIXTURES } from '../lib/sampleFixtures';
 import { extractHtmlLocally, extractUrlsSmart } from '../lib/clientExtract';
 import {
@@ -59,6 +60,8 @@ export function ExtractorWorkbench({
   onDeleteSite,
   onGoToRepo,
 }: ExtractorWorkbenchProps) {
+  const [newCatName, setNewCatName] = useState('');
+  const [newCatPath, setNewCatPath] = useState('');
   const [inputMode, setInputMode] = useState<InputMode>('url');
   const [urlBatchText, setUrlBatchText] = useState('');
   const [includeDetailProbe, setIncludeDetailProbe] = useState(true);
@@ -1369,15 +1372,99 @@ export function ExtractorWorkbench({
                 </div>
               </div>
 
+              {/* Auto-detected Categories Section */}
+              <div className="pt-4 border-t border-slate-100 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    自动识别的分类栏目 ({selectedSite.categories.length} 个)
+                  </h3>
+                  <span className="text-xs text-slate-500">
+                    自动扫描主导航、子菜单与筛选链接（最多 30 个），并自动归类 TvType
+                  </span>
+                </div>
+
+                <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 overflow-hidden bg-white max-h-60 overflow-y-auto">
+                  {selectedSite.categories.map((cat, idx) => (
+                    <div
+                      key={`${cat.path}-${idx}`}
+                      className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs hover:bg-slate-50/70"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-medium text-slate-900 shrink-0">{cat.name}</span>
+                        <span className="text-slate-400 shrink-0">·</span>
+                        <span className="text-slate-600 shrink-0">{cat.tvType}</span>
+                        <span className="font-mono text-slate-400 truncate hidden sm:inline">
+                          {cat.path}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        aria-label={`移除分类 ${cat.name}`}
+                        onClick={() =>
+                          onUpdateSite(selectedSite.id, (s) => ({
+                            ...s,
+                            categories: s.categories.filter((_, i) => i !== idx),
+                          }))
+                        }
+                        className="text-slate-400 hover:text-red-600 p-0.5 rounded shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={newCatName}
+                    onChange={(e) => setNewCatName(e.target.value)}
+                    placeholder="添加分类名称（如 国产剧、美剧、韩剧）"
+                    aria-label="新增分类名称"
+                    className="sm:w-52 rounded-md border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={newCatPath}
+                    onChange={(e) => setNewCatPath(e.target.value)}
+                    placeholder="路径（如 /vodtype/13.html）"
+                    aria-label="新增分类路径"
+                    className="flex-1 min-w-0 rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={!newCatName.trim() || !newCatPath.trim()}
+                    onClick={() => {
+                      const name = newCatName.trim();
+                      const rawPath = newCatPath.trim();
+                      if (!name || !rawPath) return;
+                      const path = rawPath.startsWith('http') || rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+                      const tvType = classifyTvType(name, path);
+                      onUpdateSite(selectedSite.id, (s) => ({
+                        ...s,
+                        categories: [...s.categories, { name, path, tvType }],
+                        tvTypes:
+                          tvType !== 'Others' && !s.tvTypes.includes(tvType)
+                            ? [...s.tvTypes, tvType]
+                            : s.tvTypes,
+                      }));
+                      setNewCatName('');
+                      setNewCatPath('');
+                    }}
+                    className="inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-md border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>添加分类</span>
+                  </button>
+                </div>
+              </div>
+
               {/* Sample Extracted Items Verification Table */}
               <div className="pt-4 border-t border-slate-100 space-y-3">
                 <div className="flex items-center justify-between">
                   <h3 className="text-sm font-semibold text-slate-900">
                     实时抓取样本校验 ({selectedSite.sampleItems.length} 条)
                   </h3>
-                  <span className="text-xs text-slate-500">
-                    分类栏目：{selectedSite.categories.map((c) => c.name).join(' / ')}
-                  </span>
                 </div>
 
                 {selectedSite.sampleItems.length === 0 ? (

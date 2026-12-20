@@ -141,32 +141,86 @@ function detectLanguage($: cheerio.CheerioAPI, textSample: string): string {
   return 'en';
 }
 
-function classifyTvType(label: string, href: string): TvType {
+export function classifyTvType(label: string, href = ''): TvType {
   const combined = `${label} ${href}`.toLowerCase();
-  if (/(anime|动漫|番剧|新番|二次元|ova|dongman)/.test(combined)) return 'Anime';
-  if (/(cartoon|动画|少儿|卡通)/.test(combined)) return 'Cartoon';
-  if (/(documentary|纪录片|记录片|纪实)/.test(combined)) return 'Documentary';
-  if (/(drama|韩剧|日剧|泰剧|港剧|台剧|国产剧|陆剧|asiandrama)/.test(combined)) return 'AsianDrama';
-  if (/(series|tv|剧集|电视剧|连续剧|美剧|英剧|综艺|variety|show)/.test(combined)) return 'TvSeries';
-  if (/(live|直播|电视台|电视频道|iptv|频道)/.test(combined)) return 'Live';
-  if (/(movie|film|电影|影院|大片|院线)/.test(combined)) return 'Movie';
+  if (
+    /(anime|dongman|动漫|番剧|新番|国漫|日漫|美漫|欧美漫|二次元|里番|ova|剧场版|漫画)/.test(
+      combined
+    )
+  ) {
+    return 'Anime';
+  }
+  if (/(cartoon|动画|少儿|卡通|儿童|亲子|益智)/.test(combined)) return 'Cartoon';
+  if (/(documentary|纪录片|记录片|纪实|探索|自然|历史纪实)/.test(combined)) {
+    return 'Documentary';
+  }
+  if (
+    /(asiandrama|c-?drama|k-?drama|j-?drama|thai-?drama|国产剧|国产|大陆剧|内地剧|陆剧|华语剧|韩剧|韩国剧|日剧|日本剧|泰剧|泰国剧|港剧|香港剧|港台剧|台剧|台湾剧|东南亚剧|短剧|微剧|爽剧|古装剧|仙侠剧|甜宠剧|言情剧|谍战剧|年代剧|家庭剧|悬疑剧|网剧)/.test(
+      combined
+    )
+  ) {
+    return 'AsianDrama';
+  }
+  if (
+    /(tv\s*series|series|tv\s*show|variety|drama|美剧|欧美剧|英剧|海外剧|电视剧|剧集|连续剧|新剧|热剧|综艺|大陆综艺|日韩综艺|欧美综艺|港台综艺|真人秀|脱口秀|演唱会|晚会)/.test(
+      combined
+    )
+  ) {
+    return 'TvSeries';
+  }
+  if (/(live|iptv|直播|电视台|电视频道|频道|卫视|cctv|赛事直播)/.test(combined)) {
+    return 'Live';
+  }
+  if (
+    /(movie|film|电影|影片|影院|大片|院线|动作片|喜剧片|爱情片|科幻片|恐怖片|惊悚片|悬疑片|犯罪片|战争片|奇幻片|冒险片|剧情片|武侠片|古装片|灾难片|歌舞片|伦理片|动画片|微电影|高分电影|豆瓣高分|4k电影|蓝光电影|新片)/.test(
+      combined
+    )
+  ) {
+    return 'Movie';
+  }
   return 'Others';
+}
+
+const MAX_AUTO_CATEGORIES = 30;
+
+const CATEGORY_NOISE_TEXT_RE =
+  /^(首页|主页|返回首页|尾页|上一页|下一页|全部|更多|展开|收起|筛选|排序|重置|home|index|all|more|login|sign\s*in|log\s*in|register|sign\s*up|登录|注册|退出|search|搜索|留言|求片|反馈|帮助|客服|about|关于|联系|版权|dmca|privacy|隐私|条款|terms|app|下载|客户端|投屏|历史|播放历史|观看记录|收藏|收藏本站|会员|vip充值|充值|赞助|广告|发布页|防迷路|网址|分享|专题首页|排行榜|热榜|最新更新?)$/i;
+
+const CATEGORY_URL_PATTERN_RE =
+  /\/(vodtype|vodshow|type|show|cat|category|categories|genre|genres|channel|channels|list|label|tag|tags|area|region|sort|class)(\/|$|\?|[-_]\d)/i;
+
+const CATEGORY_QUERY_PATTERN_RE =
+  /[?&](t|type|type_id|tid|cat|category|genre|channel|class|area|m=vod-type)=/i;
+
+const DETAIL_OR_ASSET_URL_RE =
+  /(\/(voddetail|vodplay|detail|play|watch|video|episode|ep)\/|\.(m3u8|mp4|mpd|jpg|jpeg|png|webp|gif|svg|css|js|ico)(\?|$))/i;
+
+function isValidCategoryLabel(text: string): boolean {
+  if (!text || text.length < 2 || text.length > 18) return false;
+  if (/^\d+$/.test(text)) return false;
+  if (/^(19|20)\d{2}s?$/.test(text)) return false;
+  if (/^[a-zA-Z]$/.test(text)) return false;
+  if (CATEGORY_NOISE_TEXT_RE.test(text)) return false;
+  return true;
 }
 
 function extractCategories($: cheerio.CheerioAPI, baseUrl: string): CategoryEntry[] {
   const categories: CategoryEntry[] = [];
   const seenPaths = new Set<string>();
+  const seenLabels = new Set<string>();
   const origin = new URL(baseUrl).origin;
 
-  const navLinks = $('header nav a, nav a, .navbar a, .nav a, .menu a, .head-nav a');
-  navLinks.each((_, el) => {
-    if (categories.length >= 8) return;
-    const text = $(el).text().replace(/\s+/g, ' ').trim();
-    const href = $(el).attr('href') || '';
-    if (!text || text.length > 18 || text.length < 2) return;
-    if (/^(首页|home|login|登录|注册|sign in|search|搜索|留言|帮助|about|dmca|privacy)/i.test(text)) {
-      return;
-    }
+  const tryAddCandidate = (el: cheerio.Cheerio<any>, requireUrlPattern: boolean) => {
+    if (categories.length >= MAX_AUTO_CATEGORIES) return;
+    // Use first concise text node or direct text without nested badge counters
+    const cloned = el.clone();
+    cloned.find('sup, small, .badge, .count, .num, .icon, svg').remove();
+    const text = cloned.text().replace(/\s+/g, ' ').trim();
+    const href = el.attr('href') || '';
+    if (!isValidCategoryLabel(text)) return;
+
+    const normalizedLabel = text.toLowerCase();
+    if (seenLabels.has(normalizedLabel)) return;
 
     const fullUrl = normalizeSafeUrl(href, baseUrl);
     if (!fullUrl || !fullUrl.startsWith(origin)) return;
@@ -174,16 +228,39 @@ function extractCategories($: cheerio.CheerioAPI, baseUrl: string): CategoryEntr
     const urlObj = new URL(fullUrl);
     const path = `${urlObj.pathname}${urlObj.search}`;
     if (path === '/' || seenPaths.has(path)) return;
+    if (DETAIL_OR_ASSET_URL_RE.test(path)) return;
 
+    const matchesUrlPattern =
+      CATEGORY_URL_PATTERN_RE.test(path) || CATEGORY_QUERY_PATTERN_RE.test(path);
     const tvType = classifyTvType(text, path);
-    if (
-      tvType !== 'Others' ||
-      /\/(type|cat|category|genre|vodtype|list|channel|tag)/i.test(path)
-    ) {
-      seenPaths.add(path);
-      categories.push({ name: text, path, tvType });
+
+    if (requireUrlPattern) {
+      if (!matchesUrlPattern) return;
+    } else if (tvType === 'Others' && !matchesUrlPattern) {
+      return;
     }
-  });
+
+    seenPaths.add(path);
+    seenLabels.add(normalizedLabel);
+    categories.push({ name: text, path, tvType });
+  };
+
+  // Tier 1: Primary navigation & header menus (highest priority)
+  const tier1 = $(
+    'header nav a, nav a, .navbar a, .nav a, .menu a, .head-nav a, .nav-menu a, .nav-list a, .stui-header__menu a, .myui-header__menu a, .fed-navs-info a, [role="navigation"] a'
+  );
+  tier1.each((_, el) => tryAddCandidate($(el), false));
+
+  // Tier 2: Secondary sub-nav, dropdowns, filter/sort/tag bars & section heading links
+  const tier2 = $(
+    '.sub-nav a, .dropdown-menu a, .category a, .cate a, .filter a, .filter-list a, .module-tab a, .module-heading a, .sort a, .type-list a, .vod-type a, .tag-list a, .channel a, .grid-items a, .box-head a, .stui-screen__list a, .myui-screen__list a'
+  );
+  tier2.each((_, el) => tryAddCandidate($(el), false));
+
+  // Tier 3: Full-page scan for CMS category/genre/type URLs (handles non-standard class names)
+  if (categories.length < MAX_AUTO_CATEGORIES) {
+    $('a[href]').each((_, el) => tryAddCandidate($(el), true));
+  }
 
   if (categories.length === 0) {
     categories.push({ name: '最新更新', path: '/', tvType: 'Movie' });

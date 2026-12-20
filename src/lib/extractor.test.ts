@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { analyzeHtmlDocument, parseUrlBatch } from './extractor';
+import { analyzeHtmlDocument, classifyTvType, parseUrlBatch } from './extractor';
 import { SAMPLE_SITE_FIXTURES } from './sampleFixtures';
 
 test('parseUrlBatch normalizes multiple URLs, deduplicates, and separates invalid lines', () => {
@@ -91,3 +91,62 @@ test('analyzeHtmlDocument handles full-width pipe titles, skips banner_li, infer
   );
   assert.ok(profile.streamHints.playerPattern.includes('播放页五级自动解析'));
 });
+
+test('analyzeHtmlDocument auto-detects 12+ regional/genre categories across nav, sub-nav, and CMS URLs while filtering noise', () => {
+  assert.equal(classifyTvType('国产剧', '/vodtype/13.html'), 'AsianDrama');
+  assert.equal(classifyTvType('韩剧', '/vodtype/14.html'), 'AsianDrama');
+  assert.equal(classifyTvType('短剧', '/vodtype/30.html'), 'AsianDrama');
+  assert.equal(classifyTvType('美剧', '/vodtype/16.html'), 'TvSeries');
+  assert.equal(classifyTvType('大陆综艺', '/vodtype/25.html'), 'TvSeries');
+  assert.equal(classifyTvType('动作片', '/vodtype/6.html'), 'Movie');
+  assert.equal(classifyTvType('科幻片', '/vodtype/9.html'), 'Movie');
+  assert.equal(classifyTvType('国漫', '/vodtype/20.html'), 'Anime');
+  assert.equal(classifyTvType('纪录片', '/vodtype/28.html'), 'Documentary');
+
+  const html = `<!doctype html>
+  <html lang="zh-CN">
+    <head><title>全能影院</title></head>
+    <body>
+      <header>
+        <nav>
+          <a href="/">首页</a>
+          <a href="/vodtype/13.html">国产剧</a>
+          <a href="/vodtype/14.html">韩剧</a>
+          <a href="/vodtype/15.html">日剧</a>
+          <a href="/vodtype/16.html">美剧</a>
+          <a href="/vodtype/17.html">港台剧</a>
+          <a href="/vodtype/30.html">短剧</a>
+          <a href="/login">登录</a>
+          <a href="/app">APP下载</a>
+        </nav>
+      </header>
+      <div class="sub-nav">
+        <a href="/vodtype/6.html">动作片</a>
+        <a href="/vodtype/7.html">喜剧片</a>
+        <a href="/vodtype/9.html">科幻片</a>
+        <a href="/vodtype/20.html">国漫</a>
+        <a href="/vodtype/21.html">日漫</a>
+        <a href="/vodtype/25.html">大陆综艺</a>
+        <a href="/vodtype/28.html">纪录片</a>
+        <a href="/vodshow/1---2025.html">2025</a>
+      </div>
+      <div class="custom-wrap">
+        <a href="/vodtype/99.html">奈飞精选</a>
+        <a href="/voddetail/1001.html">不要误识别的电影标题</a>
+      </div>
+      <div class="module-item"><a href="/voddetail/1001.html" title="样本片一"><img src="/1.jpg" /></a></div>
+      <div class="module-item"><a href="/voddetail/1002.html" title="样本片二"><img src="/2.jpg" /></a></div>
+    </body>
+  </html>`;
+
+  const profile = analyzeHtmlDocument(html, 'https://allvod.example.org');
+  const names = profile.categories.map((c) => c.name);
+  assert.ok(profile.categories.length >= 14, `expected >=14 categories, got ${profile.categories.length}: ${names.join(',')}`);
+  for (const expected of ['国产剧', '韩剧', '日剧', '美剧', '港台剧', '短剧', '动作片', '喜剧片', '科幻片', '国漫', '日漫', '大陆综艺', '纪录片', '奈飞精选']) {
+    assert.ok(names.includes(expected), `missing expected category: ${expected}`);
+  }
+  assert.equal(names.includes('登录'), false);
+  assert.equal(names.includes('2025'), false);
+  assert.equal(names.includes('不要误识别的电影标题'), false);
+});
+
