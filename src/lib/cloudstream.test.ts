@@ -71,10 +71,27 @@ test('buildSourcesJson and generateKotlinProvider include extracted selectors an
   assert.ok(kotlin.includes('.module-card-item'));
   assert.ok(kotlin.includes('episodeFallbackSelectors'));
   assert.ok(kotlin.includes('trySearchMacCmsJson'));
+  assert.ok(kotlin.includes('trySearchMacCmsSuggest'));
+  assert.ok(kotlin.includes('trySearchWordPressJson'));
+  assert.ok(kotlin.includes('tryPostSearch'));
+  assert.ok(kotlin.includes('extractVideoLinksFallback'));
+  assert.ok(kotlin.includes('extractEmbeddedJsonSearchResults'));
+  assert.ok(kotlin.includes('searchCardSelectors'));
+  assert.ok(kotlin.includes('encodedQuery.replace("+", "%20")'));
+  assert.ok(kotlin.includes('isRootOnlyUrl'));
+  assert.ok(kotlin.includes('matchesQuery'));
+  assert.ok(kotlin.includes('rankSearchResults'));
+  assert.ok(kotlin.includes('tryLoadFromMacCmsApi'));
+  assert.ok(kotlin.includes('import org.json.JSONArray'));
+  assert.equal(kotlin.includes('a[href*=/voddetail/]'), false);
+  assert.equal(kotlin.includes('script[type=application/ld+json]'), false);
+  assert.equal(kotlin.includes('(?:/|?|'), false);
+  assert.ok(kotlin.includes('(?:/|\\?|\\.|$)'));
   assert.ok(kotlin.includes('video source[src], video[src]'));
   assert.ok(kotlin.includes('val sep = if (baseUrl.contains("?")) "&" else "?"'));
   assert.ok(kotlin.includes('apiBase.startsWith("http")'));
   assert.equal(kotlin.includes('\\\\s+'), false);
+  assert.equal(kotlin.includes('\\\\d+'), false);
 
   assert.equal(
     buildCloudStreamDeepLink('https://myhost.app/api/hosted/abc/repo.json'),

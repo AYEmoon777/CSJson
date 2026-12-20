@@ -239,4 +239,56 @@ test('category engine rejects 观看历史/下载/site names, avoids false word 
   );
 });
 
+test('category cleanup removes slug suffixes like 电影fenlei1 and detects SeaCMS/MacCMS search + API endpoints', () => {
+  const html = `<!doctype html>
+  <html lang="zh-CN">
+    <head><title>测试影视站</title></head>
+    <body>
+      <header>
+        <nav>
+          <a href="/vodtype/1.html">电影<span class="en">fenlei1</span></a>
+          <a href="/vodtype/2.html">电视剧fenlei2</a>
+          <a href="/vodtype/3.html">综艺 type_3</a>
+          <a href="/vodtype/4.html">动漫cat1</a>
+          <a href="/vodtype/5.html">fenlei1</a>
+          <a href="/vodtype/6.html">4K电影</a>
+        </nav>
+      </header>
+      <form action="/search.php" method="get">
+        <input type="text" name="searchword" placeholder="输入片名搜索" />
+      </form>
+      <script>const api = "/api.php/provide/vod/";</script>
+      <div class="module-item"><a href="/voddetail/88.html" title="流浪地球"><img src="/1.jpg" /></a></div>
+      <div class="module-item"><a href="/voddetail/89.html" title="The Matrix"><img src="/2.jpg" /></a></div>
+    </body>
+  </html>`;
 
+  const profile = analyzeHtmlDocument(html, 'https://demo.example.org');
+  const names = profile.categories.map((c) => c.name);
+  assert.ok(names.includes('电影'), `expected 电影 in ${names.join(',')}`);
+  assert.ok(names.includes('电视剧'), `expected 电视剧 in ${names.join(',')}`);
+  assert.ok(names.includes('综艺'), `expected 综艺 in ${names.join(',')}`);
+  assert.ok(names.includes('动漫'), `expected 动漫 in ${names.join(',')}`);
+  assert.ok(names.includes('4K电影'), `expected 4K电影 in ${names.join(',')}`);
+  assert.equal(names.some((n) => /fenlei|type_3|cat1/i.test(n)), false, `slug leaked into: ${names.join(',')}`);
+  assert.equal(profile.searchUrlTemplate, '/search.php?searchword={query}');
+  assert.equal(profile.apiEndpoint, '/api.php/provide/vod/');
+
+  const proof = proofreadCategories(
+    [
+      { name: '电影fenlei1', path: '/vodtype/1.html', tvType: 'Others' },
+      { name: '电影', path: '/vodshow/1.html', tvType: 'Movie' },
+      { name: 'fenlei2', path: '/vodtype/2.html', tvType: 'Others' },
+      { name: '科幻片abc3', path: '/vodtype/9.html', tvType: 'Movie' },
+    ],
+    { name: '测试影视站', mainUrl: 'https://demo.example.org' }
+  );
+  assert.equal(proof.removedCount, 2);
+  assert.deepEqual(
+    proof.categories.map((c) => [c.name, c.tvType]),
+    [
+      ['电影', 'Movie'],
+      ['科幻片', 'Movie'],
+    ]
+  );
+});

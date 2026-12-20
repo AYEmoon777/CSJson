@@ -243,7 +243,7 @@ const CATEGORY_NOISE_CONTAINS_RE =
  * Short or ambiguous words rejected only on EXACT match (after trimming decorations).
  */
 const CATEGORY_NOISE_EXACT_RE =
-  /^(首页|主页|网站首页|返回首页|推荐|今日推荐|精品推荐|全部|所有|全部影片|全部视频|全部剧集|更多|查看全部|查看更多|尾页|上一页|下一页|最新|最热|热门|排行|排行榜|热榜|榜单|评分|年份|地区|语言|类型|分类|排序|筛选|时间|人气|历史|记录|足迹|收藏|追剧|关注|订阅|消息|通知|设置|账户|账号|会员|充值|福利|活动|公告|资讯|新闻|动态|帮助|客服|关于|联系|反馈|版权|隐私|条款|协议|网址|分享|留言|首页推荐|正在热播|热播|更新|今日更新|本周更新|home|index|all|more|view\s*all|see\s*all|next|prev|previous|last|first|back|top|new|latest|hot|popular|trending|top\s*rated|ranking|rank|history|favorites?|favourites?|watchlist|bookmarks?|saved|collections?|account|profile|settings|member|vip|search|filter|sort|reset|clear|submit|cancel|ok|help|faq|support|contact|about|news|blog|notice|rss|feed|app|apk|pc|mac|hd|bd|4k|1080p|720p|fhd|uhd)$/i;
+  /^(首页|主页|网站首页|返回首页|推荐|今日推荐|精品推荐|全部|所有|全部影片|全部视频|全部剧集|更多|查看全部|查看更多|尾页|上一页|下一页|最新|最热|热门|排行|排行榜|热榜|榜单|评分|年份|地区|语言|类型|分类|排序|筛选|时间|人气|历史|记录|足迹|收藏|追剧|关注|订阅|消息|通知|设置|账户|账号|会员|充值|福利|活动|公告|资讯|新闻|动态|帮助|客服|关于|联系|反馈|版权|隐私|条款|协议|网址|分享|留言|首页推荐|正在热播|热播|更新|今日更新|本周更新|home|index|all|more|view\s*all|see\s*all|next|prev|previous|last|first|back|top|new|latest|hot|popular|trending|top\s*rated|ranking|rank|history|favorites?|favourites?|watchlist|bookmarks?|saved|collections?|account|profile|settings|member|vip|search|filter|sort|reset|clear|submit|cancel|ok|help|faq|support|contact|about|news|blog|notice|rss|feed|app|apk|pc|mac|hd|bd|4k|1080p|720p|fhd|uhd|(?:fenlei|leixing|pindao|lanmu|biaoqian|quyu|nianfen|zhuanti|type|cat|cate|sort|list|menu|nav|tab|item|vod|channel|show|slug|id)[_-]?\d*)$/i;
 
 /**
  * Strong non-category URL paths (auth, history, downloads, legal, detail/player pages, assets).
@@ -274,6 +274,15 @@ export function cleanCategoryLabel(raw: string): string {
     .replace(/^[\s>›»▸▶►→·•|｜—–\-+]+|[\s>›»▸▶►→·•|｜—–\-+]+$/g, '')
     .replace(/\s+(?:NEW|HOT)$/i, '')
     .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
+    // Strip CMS/DOM slug suffixes glued to CJK labels (e.g. "电影fenlei1", "综艺type2", "动漫cat_3", "短剧list1")
+    .replace(
+      /([\u4e00-\u9fff])\s*(?:fenlei|leixing|pindao|lanmu|biaoqian|quyu|nianfen|zhuanti|type|cat|category|class|sort|list|menu|nav|tab|item|vod|channel|show|cate|slug|id|sec|box|btn|col)[_-]?\d*\s*$/i,
+      '$1'
+    )
+    // Strip generic trailing lowercase ASCII code + digits glued to CJK (e.g. "电影abc1", keeping 4K/3D/HD/HBO)
+    .replace(/([\u4e00-\u9fff])\s*[a-z]{3,}[_-]?\d+\s*$/, '$1')
+    // Strip trailing delimiter + numeric ID (e.g. "电影_1", "电影-2")
+    .replace(/([\u4e00-\u9fff])[_-]\d+\s*$/, '$1')
     .trim();
 }
 
@@ -655,7 +664,11 @@ function extractCategories(
   const registerAnchor = (el: cheerio.Cheerio<any>, tier: number, baseScore: number, requireUrlPattern: boolean) => {
     if (hasExcludedCategoryAncestor(el)) return;
     const cloned = el.clone();
-    cloned.find('sup, small, .badge, .count, .num, .icon, svg, i').remove();
+    cloned
+      .find(
+        'sup, small, .badge, .count, .num, .icon, .iconfont, svg, i, [hidden], [aria-hidden="true"], .hidden, .hide, .sr-only, .visually-hidden, .sub, .sub-title, .en, .pinyin, .slug, .tips, .desc, .label-en, span[style*="display:none"], span[style*="display: none"]'
+      )
+      .remove();
     const text = cloned.text() || el.attr('aria-label') || el.attr('title') || '';
     const href = el.attr('href') || el.attr('data-href') || el.attr('data-url') || '';
     if (!href) return;
@@ -733,16 +746,22 @@ function detectSearchUrlTemplate($: cheerio.CheerioAPI, baseUrl: string): string
     const form = forms.eq(i);
     const input = form
       .find(
-        'input[type="search"], input[name="wd"], input[name="s"], input[name="q"], input[name="keyword"], input[name="search"], input[placeholder*="搜索"], input[placeholder*="Search" i]'
+        'input[type="search"], input[name="wd"], input[name="searchword"], input[name="keyword"], input[name="keywords"], input[name="kw"], input[name="s"], input[name="q"], input[name="k"], input[name="key"], input[name="search"], input[name="query"], input[name="title"], input[name="name"], input[placeholder*="搜索"], input[placeholder*="片名"], input[placeholder*="影片"], input[placeholder*="关键词"], input[placeholder*="电影"], input[placeholder*="剧"], input[placeholder*="Search" i], input[placeholder*="keyword" i], input[placeholder*="movie" i]'
       )
       .first();
 
     if (input.length > 0) {
       const paramName = (input.attr('name') || 'q').trim();
-      const actionRaw = (form.attr('action') || '/').trim();
+      const actionRaw = (form.attr('action') || '').trim();
+      if (!actionRaw || actionRaw === '#' || actionRaw.startsWith('javascript:')) {
+        if (/searchword/i.test(paramName)) return `/search.php?searchword={query}`;
+        if (/^wd$/i.test(paramName)) return `/index.php/vod/search.html?wd={query}`;
+        return `/search?${paramName}={query}`;
+      }
       const resolved = normalizeSafeUrl(actionRaw, baseUrl);
       if (resolved) {
         const parsed = new URL(resolved);
+        // Handle MacCMS rewrite forms such as action="/vodsearch/-------------.html"
         const sep = parsed.search ? '&' : '?';
         return `${parsed.pathname}${parsed.search}${sep}${paramName}={query}`;
       }
@@ -750,13 +769,34 @@ function detectSearchUrlTemplate($: cheerio.CheerioAPI, baseUrl: string): string
     }
   }
 
-  // Fallback heuristics for common CMS search patterns in links
+  // Fallback heuristics for common CMS search patterns in HTML / scripts / links
   const html = $.html();
-  if (/\/vod\/search|vodsearch|index\.php\/vod/i.test(html)) {
+  if (/\/vodsearch\/-+\.html/i.test(html)) {
+    const m = html.match(/(\/vodsearch\/-+\.html)/i);
+    if (m?.[1]) return `${m[1]}?wd={query}`;
+  }
+  if (/\/index\.php\/vod\/search\/wd\//i.test(html)) {
+    return '/index.php/vod/search/wd/{query}.html';
+  }
+  if (/\/vod\/search|vodsearch|index\.php\/vod|player_aaaa|stui-vodlist|module-item/i.test(html)) {
     return '/index.php/vod/search.html?wd={query}';
+  }
+  if (/search\.php\?searchword=|seacms/i.test(html)) {
+    return '/search.php?searchword={query}';
   }
   if (/wp-content|dooplay/i.test(html)) {
     return '/?s={query}';
+  }
+  const searchLink = $('a[href*="search" i]').first().attr('href') || '';
+  if (searchLink) {
+    const resolved = normalizeSafeUrl(searchLink, baseUrl);
+    if (resolved) {
+      const parsed = new URL(resolved);
+      if (parsed.pathname && parsed.pathname !== '/') {
+        const sep = parsed.search ? '&' : '?';
+        return `${parsed.pathname}${parsed.search}${sep}q={query}`;
+      }
+    }
   }
   return '/search?q={query}';
 }
@@ -1139,6 +1179,10 @@ export function analyzeHtmlDocument(
     cjkChars > 0 && asciiLetters <= 4 ? domainSlug : displayName;
   const internalBase = sanitizeInternalName(internalSource, domainSlug);
 
+  // Sniff embedded MacCMS API path if present in inline scripts
+  const apiMatch = html.match(/(\/api\.php\/provide\/vod\/?[^\s"'<>]*)/i);
+  const detectedApiEndpoint = apiMatch?.[1] ? apiMatch[1].split('?')[0] : undefined;
+
   return {
     id: options?.id || `site_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
     enabled: true,
@@ -1161,5 +1205,6 @@ export function analyzeHtmlDocument(
     status: cardResult.matchedCardCount > 0 ? 1 : 3,
     warnings,
     extractedAt: new Date().toISOString(),
+    ...(detectedApiEndpoint ? { apiEndpoint: detectedApiEndpoint } : {}),
   };
 }
