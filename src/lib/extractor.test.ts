@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { analyzeHtmlDocument, classifyTvType, parseUrlBatch } from './extractor';
+import {
+  analyzeHtmlDocument,
+  classifyTvType,
+  parseUrlBatch,
+  proofreadCategories,
+} from './extractor';
 import { SAMPLE_SITE_FIXTURES } from './sampleFixtures';
 
 test('parseUrlBatch normalizes multiple URLs, deduplicates, and separates invalid lines', () => {
@@ -146,7 +151,92 @@ test('analyzeHtmlDocument auto-detects 12+ regional/genre categories across nav,
     assert.ok(names.includes(expected), `missing expected category: ${expected}`);
   }
   assert.equal(names.includes('登录'), false);
+  assert.equal(names.includes('APP下载'), false);
   assert.equal(names.includes('2025'), false);
   assert.equal(names.includes('不要误识别的电影标题'), false);
 });
+
+test('category engine rejects 观看历史/下载/site names, avoids false word matches, and recovers headings + pinyin + embedded JSON', () => {
+  assert.equal(classifyTvType('delivery', '/other'), 'Others');
+  assert.equal(classifyTvType('专栏', '/guocanju/'), 'AsianDrama');
+  assert.equal(classifyTvType('新上映', '/dianying/'), 'Movie');
+
+  const html = `<!doctype html>
+  <html lang="zh-CN">
+    <head>
+      <title>极光影院 - 免费高清影视</title>
+      <meta property="og:site_name" content="极光影院" />
+    </head>
+    <body>
+      <header>
+        <a class="logo" href="/home">极光影院</a>
+        <nav>
+          <a href="/home">极光影院</a>
+          <a href="/vodtype/1.html">极光影院官网</a>
+          <a href="/history">观看历史</a>
+          <a href="/vodtype/90.html">观看历史</a>
+          <a href="/download">下载</a>
+          <a href="/vodtype/91.html">高速下载</a>
+          <a href="/vodtype/92.html">APP下载</a>
+          <a href="/user/center">个人中心</a>
+          <a href="/fav">我的收藏</a>
+          <a href="/contact">联系我们</a>
+          <a href="/dianying/">电影 (128)</a>
+          <a href="/dianshiju/">电视剧</a>
+        </nav>
+      </header>
+      <section>
+        <h2>热播短剧 <a href="/duanju/">更多</a></h2>
+      </section>
+      <script id="__NEXT_DATA__" type="application/json">
+        {"props":{"pageProps":{"class":[{"type_id":33,"type_name":"泰剧"},{"type_id":34,"type_name":"观看历史"},{"type_id":35,"type_name":"客户端下载"}]}}}
+      </script>
+      <div class="module-item"><a href="/voddetail/1.html" title="影片一"><img src="/1.jpg" /></a></div>
+      <div class="module-item"><a href="/voddetail/2.html" title="影片二"><img src="/2.jpg" /></a></div>
+    </body>
+  </html>`;
+
+  const profile = analyzeHtmlDocument(html, 'https://aurora.example.org');
+  const names = profile.categories.map((c) => c.name);
+  assert.ok(names.includes('电影'), `missing 电影 in ${names.join(',')}`);
+  assert.ok(names.includes('电视剧'), `missing 电视剧 in ${names.join(',')}`);
+  assert.ok(names.includes('热播短剧'), `missing 热播短剧 in ${names.join(',')}`);
+  assert.ok(names.includes('泰剧'), `missing 泰剧 in ${names.join(',')}`);
+
+  for (const forbidden of [
+    '极光影院',
+    '极光影院官网',
+    '观看历史',
+    '下载',
+    '高速下载',
+    'APP下载',
+    '个人中心',
+    '我的收藏',
+    '联系我们',
+    '客户端下载',
+  ]) {
+    assert.equal(names.includes(forbidden), false, `should reject noise category: ${forbidden}`);
+  }
+
+  const cleaned = proofreadCategories(
+    [
+      { name: '极光影院', path: '/home', tvType: 'Movie' },
+      { name: '观看历史', path: '/history', tvType: 'Others' },
+      { name: '电影下载', path: '/down', tvType: 'Movie' },
+      { name: '国产剧 (88)', path: '/vodtype/13.html', tvType: 'Others' },
+      { name: '国产剧', path: '/vodshow/13.html', tvType: 'AsianDrama' },
+      { name: '韩剧', path: '/vodtype/14.html', tvType: 'Others' },
+    ],
+    { name: '极光影院', mainUrl: 'https://aurora.example.org' }
+  );
+  assert.equal(cleaned.removedCount, 4);
+  assert.deepEqual(
+    cleaned.categories.map((c) => [c.name, c.tvType]),
+    [
+      ['国产剧', 'AsianDrama'],
+      ['韩剧', 'AsianDrama'],
+    ]
+  );
+});
+
 

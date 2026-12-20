@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   Check,
   ChevronDown,
   ChevronRight,
@@ -12,9 +13,11 @@ import {
   Film,
   Globe,
   Info,
+  Layers,
   Loader2,
   Plus,
   Search,
+  ShieldCheck,
   Trash2,
   X,
 } from 'lucide-react';
@@ -25,7 +28,7 @@ import {
   type TvType,
 } from '../types/cloudstream';
 import { apiUrl } from '../lib/api';
-import { classifyTvType, parseUrlBatch } from '../lib/extractor';
+import { classifyTvType, parseUrlBatch, proofreadCategories } from '../lib/extractor';
 import { SAMPLE_SITE_FIXTURES } from '../lib/sampleFixtures';
 import { extractHtmlLocally, extractUrlsSmart } from '../lib/clientExtract';
 import {
@@ -62,6 +65,7 @@ export function ExtractorWorkbench({
 }: ExtractorWorkbenchProps) {
   const [newCatName, setNewCatName] = useState('');
   const [newCatPath, setNewCatPath] = useState('');
+  const [proofreadNote, setProofreadNote] = useState<string | null>(null);
   const [inputMode, setInputMode] = useState<InputMode>('url');
   const [urlBatchText, setUrlBatchText] = useState('');
   const [includeDetailProbe, setIncludeDetailProbe] = useState(true);
@@ -505,17 +509,79 @@ export function ExtractorWorkbench({
 
   return (
     <div className="space-y-6">
-      {/* Intro Heading Row */}
-      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
-        <div className="max-w-2xl">
-          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 [text-wrap:balance]">
-            视频网站自动提取与规则解析
-          </h1>
-          <p className="mt-1.5 text-sm sm:text-base text-slate-600 leading-relaxed">
-            输入一个或多个视频站点网址，自动识别 CMS 结构、片单选择器、搜索接口与视频流特征，并实时同步至 CloudStream 仓库 JSON。
-          </p>
-        </div>
-        {sites.length > 0 && (
+      {/* Redesigned Opening Hero (full studio welcome when empty, compact header once sites exist) */}
+      {sites.length === 0 ? (
+        <section
+          aria-label="云流源工坊欢迎引导"
+          className="rounded-2xl bg-gradient-to-br from-slate-950 via-slate-900 to-slate-800 text-white p-6 sm:p-8 shadow-sm border border-slate-800"
+        >
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+            <div className="max-w-2xl space-y-3">
+              <div className="text-xs font-medium tracking-wider uppercase text-sky-300">
+                CloudStream v3 规则提取工作台
+              </div>
+              <h1 className="text-2xl sm:text-4xl font-bold tracking-tight text-white [text-wrap:balance] leading-tight">
+                一站式解析影视站点，自动生成纯净分类与扩展源码
+              </h1>
+              <p className="text-sm sm:text-base text-slate-300 leading-relaxed">
+                只需提供网站首页或源码一次，自动识别片单卡片、搜索模板与多级分类栏目，并自动剔除「观看历史」「下载」及网站名等干扰标签。
+              </p>
+              <div className="pt-2 flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInputMode('url');
+                    document.getElementById('url-batch-input')?.focus();
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-500 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <span>开始输入网址</span>
+                  <ArrowRight className="w-4 h-4" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenInAppBrowser()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-medium rounded-lg bg-white/10 text-white hover:bg-white/15 border border-white/15 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Compass className="w-4 h-4 text-sky-300" aria-hidden="true" />
+                  <span>内置浏览器抓源码</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLoadSampleUrls}
+                  className="px-4 py-2.5 text-sm font-medium rounded-lg text-slate-200 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap shrink-0"
+                >
+                  载入 3 个示例站点
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 lg:grid-cols-1 gap-2.5 lg:w-64 shrink-0 text-xs">
+              <div className="rounded-xl bg-white/5 border border-white/10 p-3 space-y-0.5">
+                <div className="font-mono text-sky-300">01 · 提取</div>
+                <div className="text-slate-200 font-medium">网址 / HTML / JSON / cURL</div>
+              </div>
+              <div className="rounded-xl bg-white/5 border border-white/10 p-3 space-y-0.5">
+                <div className="font-mono text-sky-300">02 · 校对</div>
+                <div className="text-slate-200 font-medium">五层分类识别与自动除错</div>
+              </div>
+              <div className="rounded-xl bg-white/5 border border-white/10 p-3 space-y-0.5">
+                <div className="font-mono text-sky-300">03 · 发布</div>
+                <div className="text-slate-200 font-medium">生成 JSON 并同步至 GitHub</div>
+              </div>
+            </div>
+          </div>
+        </section>
+      ) : (
+        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+          <div className="max-w-2xl">
+            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 [text-wrap:balance]">
+              视频网站自动提取与规则解析
+            </h1>
+            <p className="mt-1.5 text-sm sm:text-base text-slate-600 leading-relaxed">
+              输入一个或多个视频站点网址，自动识别 CMS 结构、片单选择器、搜索接口与多级纯净分类，并实时同步至 CloudStream 仓库 JSON。
+            </p>
+          </div>
           <button
             type="button"
             onClick={onGoToRepo}
@@ -523,8 +589,8 @@ export function ExtractorWorkbench({
           >
             查看已生成的 JSON ({sites.filter((s) => s.enabled).length})
           </button>
-        )}
-      </div>
+        </div>
+      )}
 
       {/* Extraction Principle Callout */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -1004,23 +1070,42 @@ export function ExtractorWorkbench({
         </section>
       ) : sites.length === 0 ? (
         <section
-          aria-label="空站点列表"
-          className="bg-white border border-slate-200 rounded-xl px-6 py-12 text-center"
+          aria-label="功能概览与快速开始"
+          className="grid grid-cols-1 md:grid-cols-3 gap-4"
         >
-          <div className="mx-auto w-11 h-11 rounded-xl bg-slate-100 flex items-center justify-center text-slate-500">
-            <Film className="w-5 h-5" aria-hidden="true" />
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2.5">
+            <div className="w-9 h-9 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center">
+              <Layers className="w-4 h-4" aria-hidden="true" />
+            </div>
+            <h2 className="text-sm font-semibold text-slate-900">五层智能分类识别</h2>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              同时扫描主导航、子筛选栏、首页分区「更多」链接、拼音/CMS 路径及内嵌 JSON，自动区分国产剧、美剧、韩剧、动漫、短剧、综艺与电影类型。
+            </p>
           </div>
-          <h2 className="mt-4 text-base font-semibold text-slate-900">尚未提取任何视频站点</h2>
-          <p className="mt-1.5 text-sm text-slate-600 max-w-md mx-auto">
-            在上方输入视频网站地址并点击“开始自动提取”，或先载入内置的 3 个典型影视/动漫站点示例查看完整提取与 JSON 生成流程。
-          </p>
-          <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2.5">
+            <div className="w-9 h-9 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
+              <ShieldCheck className="w-4 h-4" aria-hidden="true" />
+            </div>
+            <h2 className="text-sm font-semibold text-slate-900">自动除错与品牌去噪</h2>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              内置黑名单与站点品牌指纹校验，自动过滤「观看历史」「下载」「APP」「个人中心」与网站名等误识别标签，支持一键复核校对。
+            </p>
+          </div>
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2.5">
+            <div className="w-9 h-9 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center">
+              <Code2 className="w-4 h-4" aria-hidden="true" />
+            </div>
+            <h2 className="text-sm font-semibold text-slate-900">多种抓源兜底方案</h2>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              遇到反爬验证或动态渲染站，可切换「源码粘贴提取」或用「内置浏览器」直接抓取完整渲染 HTML、JSON 接口或 cURL 请求。
+            </p>
             <button
               type="button"
-              onClick={handleLoadSampleUrls}
-              className="px-4 py-2 text-sm font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+              onClick={handleLoadSampleHtml}
+              className="pt-1 inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700"
             >
-              载入 3 个示例视频网站
+              <span>试试示例源码解析</span>
+              <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
             </button>
           </div>
         </section>
@@ -1375,13 +1460,51 @@ export function ExtractorWorkbench({
               {/* Auto-detected Categories Section */}
               <div className="pt-4 border-t border-slate-100 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    自动识别的分类栏目 ({selectedSite.categories.length} 个)
-                  </h3>
+                  <div className="flex items-center gap-2.5">
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      自动识别的分类栏目 ({selectedSite.categories.length} 个)
+                    </h3>
+                    <button
+                      type="button"
+                      data-testid="proofread-categories-btn"
+                      onClick={() => {
+                        const result = proofreadCategories(selectedSite.categories, {
+                          name: selectedSite.name,
+                          mainUrl: selectedSite.mainUrl,
+                        });
+                        const nextTvTypes = Array.from(
+                          new Set(
+                            result.categories
+                              .map((c) => c.tvType)
+                              .filter((t) => t !== 'Others')
+                          )
+                        );
+                        onUpdateSite(selectedSite.id, (s) => ({
+                          ...s,
+                          categories: result.categories,
+                          tvTypes: nextTvTypes.length > 0 ? nextTvTypes : s.tvTypes,
+                        }));
+                        setProofreadNote(
+                          result.removedCount > 0
+                            ? `已除错校对：自动剔除 ${result.removedCount} 个非分类/重复项（如观看历史、下载、网站名等），保留 ${result.categories.length} 个有效分类。`
+                            : `校对完成：当前 ${result.categories.length} 个分类均为有效栏目，未发现明显干扰项。`
+                        );
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>一键除错校对</span>
+                    </button>
+                  </div>
                   <span className="text-xs text-slate-500">
-                    自动扫描主导航、子菜单与筛选链接（最多 30 个），并自动归类 TvType
+                    五层扫描主导航、子菜单、分区标题与内嵌 JSON（最多 40 个），自动过滤干扰词与站名
                   </span>
                 </div>
+                {proofreadNote && (
+                  <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md px-2.5 py-1.5">
+                    {proofreadNote}
+                  </p>
+                )}
 
                 <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 overflow-hidden bg-white max-h-60 overflow-y-auto">
                   {selectedSite.categories.map((cat, idx) => (

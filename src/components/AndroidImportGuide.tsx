@@ -49,6 +49,7 @@ import { KeystoreGeneratorCard } from './KeystoreGeneratorCard';
 
 const STORAGE_REPO_NAME_KEY = 'cloudstream_forge_github_repo_name_v1';
 const STORAGE_DIRECT_TOKEN_KEY = 'cloudstream_forge_gh_token_v1';
+const STORAGE_DIRECT_USER_KEY = 'cloudstream_forge_gh_user_v1';
 const STORAGE_REMEMBER_TOKEN_KEY = 'cloudstream_forge_remember_gh_token_v1';
 const STORAGE_CLIENT_ID_KEY = 'cloudstream_forge_gh_client_id_v1';
 
@@ -69,6 +70,39 @@ function loadSavedDirectToken(): string {
     return localStorage.getItem(STORAGE_DIRECT_TOKEN_KEY)?.trim() || '';
   } catch {
     return '';
+  }
+}
+
+function loadSavedDirectUser(): GitHubUserInfo | null {
+  try {
+    if (!loadSavedDirectToken()) return null;
+    const raw = localStorage.getItem(STORAGE_DIRECT_USER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<GitHubUserInfo> | null;
+    if (!parsed || typeof parsed.login !== 'string' || !parsed.login.trim()) return null;
+    return {
+      login: parsed.login,
+      name: typeof parsed.name === 'string' ? parsed.name : null,
+      avatarUrl: typeof parsed.avatarUrl === 'string' ? parsed.avatarUrl : '',
+      htmlUrl:
+        typeof parsed.htmlUrl === 'string' && parsed.htmlUrl
+          ? parsed.htmlUrl
+          : `https://github.com/${encodeURIComponent(parsed.login)}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedDirectUser(user: GitHubUserInfo | null) {
+  try {
+    if (user) {
+      localStorage.setItem(STORAGE_DIRECT_USER_KEY, JSON.stringify(user));
+    } else {
+      localStorage.removeItem(STORAGE_DIRECT_USER_KEY);
+    }
+  } catch {
+    // ignore storage errors
   }
 }
 
@@ -132,10 +166,10 @@ export function AndroidImportGuide({
   // Direct APK GitHub token sync state (optionally remembered in device localStorage, never exported or committed)
   const [directTokenInput, setDirectTokenInput] = useState('');
   const [directToken, setDirectToken] = useState<string>(loadSavedDirectToken);
-  const [directUser, setDirectUser] = useState<GitHubUserInfo | null>(null);
+  const [directUser, setDirectUser] = useState<GitHubUserInfo | null>(loadSavedDirectUser);
   const [rememberToken, setRememberToken] = useState<boolean>(loadRememberTokenPref);
   const [verifyingToken, setVerifyingToken] = useState(false);
-  const autoVerifiedRef = useRef(false);
+  const mountedRef = useRef(true);
 
   // Quick Device Flow (8-character code login) state — works in both Web and APK
   const [deviceClientIdInput, setDeviceClientIdInput] = useState<string>(loadSavedClientId);
@@ -183,31 +217,88 @@ export function AndroidImportGuide({
     }
   }, []);
 
+  const verifySavedOfflineToken = useCallback(async () => {
+    const savedToken = loadSavedDirectToken();
+    if (!savedToken) return;
+    setVerifyingToken(true);
+    try {
+      const user = await verifyGitHubToken(savedToken);
+      if (!mountedRef.current) return;
+      setDirectToken(savedToken);
+      setDirectUser(user);
+      if (loadRememberTokenPref()) {
+        saveCachedDirectUser(user);
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      // Only wipe the saved token when GitHub explicitly rejects it (401 invalid/expired)
+      if (err instanceof GitHubAuthError && err.status === 401) {
+        try {
+          localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
+        } catch {
+          // ignore
+        }
+        saveCachedDirectUser(null);
+        setDirectToken('');
+        setDirectUser(null);
+        setAuthError('本机保存的 GitHub 令牌已失效或过期，请重新生成并粘贴（建议有效期选 90 天或不过期）。');
+      }
+    } finally {
+      if (mountedRef.current) setVerifyingToken(false);
+    }
+  }, []);
+
   const refreshAuthStatus = useCallback(async () => {
     setAuthLoading(true);
+    let offline = false;
     try {
       const response = await fetch(apiUrl('/api/auth/status'), {
         credentials: 'include',
       });
       const contentType = (response.headers.get('content-type') || '').toLowerCase();
       if (!response.ok || !contentType.includes('application/json')) {
-        setBackendOffline(true);
-        setAuthStatus(null);
+        offline = true;
+      } else {
+        const data = (await response.json()) as GitHubAuthStatus;
+        if (!mountedRef.current) return;
+        setBackendOffline(false);
+        setAuthStatus(data);
+        setAuthLoading(false);
         return;
       }
-      const data = (await response.json()) as GitHubAuthStatus;
-      setBackendOffline(false);
-      setAuthStatus(data);
     } catch {
-      setBackendOffline(true);
-      setAuthStatus(null);
-    } finally {
+      offline = true;
+    }
+
+    if (!offline || !mountedRef.current) return;
+    setAuthStatus(null);
+    setBackendOffline(true);
+
+    const savedToken = loadSavedDirectToken();
+    const cachedUser = loadSavedDirectUser();
+    if (savedToken && cachedUser) {
+      // Show cached authorized view immediately with zero login flash, re-verify silently in background
+      setDirectToken(savedToken);
+      setDirectUser(cachedUser);
+      setAuthLoading(false);
+      void verifySavedOfflineToken();
+      return;
+    }
+    if (savedToken) {
+      // Hold loading state until token verification finishes so the 8-char login card never flashes
+      await verifySavedOfflineToken();
+    }
+    if (mountedRef.current) {
       setAuthLoading(false);
     }
-  }, []);
+  }, [verifySavedOfflineToken]);
 
   useEffect(() => {
+    mountedRef.current = true;
     refreshAuthStatus();
+    return () => {
+      mountedRef.current = false;
+    };
   }, [refreshAuthStatus]);
 
   useEffect(() => {
@@ -223,52 +314,15 @@ export function AndroidImportGuide({
       localStorage.setItem(STORAGE_REMEMBER_TOKEN_KEY, rememberToken ? '1' : '0');
       if (!rememberToken) {
         localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
+        saveCachedDirectUser(null);
       } else if (directToken) {
         localStorage.setItem(STORAGE_DIRECT_TOKEN_KEY, directToken);
+        if (directUser) saveCachedDirectUser(directUser);
       }
     } catch {
       // ignore storage errors
     }
-  }, [rememberToken, directToken]);
-
-  // Silently re-verify a remembered token when running in offline APK mode
-  useEffect(() => {
-    if (!backendOffline || authLoading || autoVerifiedRef.current) return;
-    if (directUser) return;
-    const savedToken = loadSavedDirectToken();
-    if (!savedToken) return;
-
-    autoVerifiedRef.current = true;
-    let cancelled = false;
-    setVerifyingToken(true);
-    verifyGitHubToken(savedToken)
-      .then((user) => {
-        if (cancelled) return;
-        setDirectToken(savedToken);
-        setDirectUser(user);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        // Only wipe the saved token when GitHub explicitly rejects it (401 invalid/expired)
-        if (err instanceof GitHubAuthError && err.status === 401) {
-          try {
-            localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
-          } catch {
-            // ignore
-          }
-          setDirectToken('');
-          setDirectUser(null);
-          setAuthError('本机保存的 GitHub 令牌已失效或过期，请重新生成并粘贴（建议有效期选 90 天或不过期）。');
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setVerifyingToken(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [backendOffline, authLoading, directUser]);
+  }, [rememberToken, directToken, directUser]);
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
@@ -504,8 +558,10 @@ export function AndroidImportGuide({
               try {
                 if (rememberToken) {
                   localStorage.setItem(STORAGE_DIRECT_TOKEN_KEY, res.accessToken);
+                  saveCachedDirectUser(res.user);
                 } else {
                   localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
+                  saveCachedDirectUser(null);
                 }
               } catch {
                 // ignore
@@ -568,8 +624,10 @@ export function AndroidImportGuide({
       try {
         if (rememberToken) {
           localStorage.setItem(STORAGE_DIRECT_TOKEN_KEY, trimmed);
+          saveCachedDirectUser(user);
         } else {
           localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
+          saveCachedDirectUser(null);
         }
       } catch {
         // ignore storage errors
@@ -592,6 +650,7 @@ export function AndroidImportGuide({
       setDirectTokenInput('');
       try {
         localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
+        saveCachedDirectUser(null);
       } catch {
         // ignore storage errors
       }
@@ -685,6 +744,7 @@ export function AndroidImportGuide({
       if (err instanceof GitHubAuthError && err.status === 401 && backendOffline) {
         try {
           localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
+          saveCachedDirectUser(null);
         } catch {
           // ignore
         }
@@ -814,7 +874,7 @@ export function AndroidImportGuide({
               })()}
             </div>
 
-            {authLoading ? (
+            {authLoading || (backendOffline && !directUser && verifyingToken) ? (
               <div className="flex items-center gap-2 text-sm text-slate-500 py-2">
                 <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
                 <span>正在检查 GitHub 连接状态...</span>

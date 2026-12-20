@@ -259,7 +259,11 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'android' && (
+        {/* Keep mounted from startup so GitHub auth detection finishes before opening the tab */}
+        <div
+          className={activeTab === 'android' ? undefined : 'hidden'}
+          aria-hidden={activeTab !== 'android'}
+        >
           <AndroidImportGuide
             config={config}
             sites={sites}
@@ -298,7 +302,7 @@ export default function App() {
             onExportZip={handleExportZip}
             isExporting={isExporting}
           />
-        )}
+        </div>
       </main>
 
       <footer className="border-t border-slate-200 bg-white">

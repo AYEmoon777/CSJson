@@ -1,12 +1,16 @@
 import * as cheerio from 'cheerio';
-import { classifyTvType } from './extractor.ts';
+import {
+  classifyTvType,
+  cleanCategoryLabel,
+  isNoiseCategoryLabel,
+  normalizeSafeUrl,
+} from './extractor.ts';
 import type {
   CategoryEntry,
   ExtractedSiteProfile,
   SampleVideoItem,
 } from '../types/cloudstream.ts';
 import { sanitizeInternalName } from './cloudstream.ts';
-import { normalizeSafeUrl } from './extractor.ts';
 
 export interface StructuredFallbackData {
   strategy: string;
@@ -232,14 +236,17 @@ export function extractItemsFromGenericJson(
     });
 
     const catRaw = obj['type_name'] ?? obj['category'] ?? obj['cat'];
-    if (typeof catRaw === 'string' && catRaw.trim() && !seenCats.has(catRaw.trim())) {
-      seenCats.add(catRaw.trim());
-      if (categories.length < 30) {
-        categories.push({
-          name: catRaw.trim().slice(0, 18),
-          path: obj['type_id'] ? `/?t=${encodeURIComponent(String(obj['type_id']))}` : '/',
-          tvType: classifyTvType(catRaw, String(obj['type_id'] || '')),
-        });
+    if (typeof catRaw === 'string') {
+      const cleanedCat = cleanCategoryLabel(catRaw);
+      if (cleanedCat && !isNoiseCategoryLabel(cleanedCat) && !seenCats.has(cleanedCat.toLowerCase())) {
+        seenCats.add(cleanedCat.toLowerCase());
+        if (categories.length < 40) {
+          categories.push({
+            name: cleanedCat.slice(0, 18),
+            path: obj['type_id'] ? `/?t=${encodeURIComponent(String(obj['type_id']))}` : '/',
+            tvType: classifyTvType(cleanedCat, String(obj['type_id'] || '')),
+          });
+        }
       }
     }
   };
@@ -259,13 +266,13 @@ export function extractItemsFromGenericJson(
     }
     const rec = node as Record<string, unknown>;
     if (Array.isArray(rec['class'])) {
-      for (const c of rec['class'].slice(0, 30)) {
+      for (const c of rec['class'].slice(0, 40)) {
         if (c && typeof c === 'object') {
           const catObj = c as Record<string, unknown>;
-          const cname = String(catObj['type_name'] || '').trim();
+          const cname = cleanCategoryLabel(String(catObj['type_name'] || ''));
           const cid = catObj['type_id'];
-          if (cname && !seenCats.has(cname) && categories.length < 30) {
-            seenCats.add(cname);
+          if (cname && !isNoiseCategoryLabel(cname) && !seenCats.has(cname.toLowerCase()) && categories.length < 40) {
+            seenCats.add(cname.toLowerCase());
             categories.push({
               name: cname.slice(0, 18),
               path: cid ? `/api.php/provide/vod/?ac=videolist&t=${encodeURIComponent(String(cid))}` : '/',
