@@ -66,6 +66,15 @@ test('buildSourcesJson and generateKotlinProvider include extracted selectors an
   assert.ok(kotlin.includes(': MainAPI()'));
   assert.ok(kotlin.includes('.module-item'));
   assert.ok(kotlin.includes('/index.php/vod/search.html?wd={query}'));
+  assert.ok(kotlin.includes('URLEncoder.encode(trimmed, "UTF-8")'));
+  assert.ok(kotlin.includes('cardFallbackSelectors'));
+  assert.ok(kotlin.includes('.module-card-item'));
+  assert.ok(kotlin.includes('episodeFallbackSelectors'));
+  assert.ok(kotlin.includes('trySearchMacCmsJson'));
+  assert.ok(kotlin.includes('video source[src], video[src]'));
+  assert.ok(kotlin.includes('val sep = if (baseUrl.contains("?")) "&" else "?"'));
+  assert.ok(kotlin.includes('apiBase.startsWith("http")'));
+  assert.equal(kotlin.includes('\\\\s+'), false);
 
   assert.equal(
     buildCloudStreamDeepLink('https://myhost.app/api/hosted/abc/repo.json'),

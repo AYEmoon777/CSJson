@@ -26,8 +26,13 @@ export function utf8ToBase64(text: string): string {
 }
 
 function directGitHubHeaders(token: string): Record<string, string> {
+  const clean = token
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .trim()
+    .replace(/^(?:Bearer|token)\s+/i, '')
+    .trim();
   return {
-    Authorization: `Bearer ${token.trim()}`,
+    Authorization: `Bearer ${clean}`,
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
   };
@@ -129,11 +134,19 @@ export class GitHubAuthError extends Error {
   }
 }
 
+function normalizeGitHubToken(raw: string): string {
+  return raw
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .trim()
+    .replace(/^(?:Bearer|token)\s+/i, '')
+    .trim();
+}
+
 export async function verifyGitHubToken(
   rawToken: string,
   fetchImpl: typeof fetch = fetch
 ): Promise<GitHubUserInfo> {
-  const token = rawToken.trim();
+  const token = normalizeGitHubToken(rawToken);
   if (!token) {
     throw new Error('请粘贴 GitHub Personal Access Token（访问令牌）');
   }

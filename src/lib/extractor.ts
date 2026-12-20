@@ -448,7 +448,7 @@ function detectStreamHints($: cheerio.CheerioAPI, rawHtml: string, baseUrl: stri
     }
   });
 
-  let playerPattern = '通用 HTML5 / Iframe 嗅探';
+  let playerPattern = '播放页五级自动解析（player_aaaa / <video> / .m3u8 / iframe / WebView）';
   if (/player_aaaa\s*=/.test(rawHtml)) {
     playerPattern = 'MacCMS player_aaaa JSON 变量解析';
   } else if (hasM3u8) {
@@ -589,9 +589,6 @@ export function analyzeHtmlDocument(
   }
   if (cardResult.matchedCardCount === 0) {
     warnings.push('未能自动匹配到重复视频卡片，该站点可能依赖前端 JS 动态渲染，请手动微调 CSS 选择器。');
-  }
-  if (!streamHints.hasM3u8 && !streamHints.hasMp4 && streamHints.iframeHosts.length === 0) {
-    warnings.push('首页未直接暴露视频流地址，实际播放需在详情页/播放页规则中解析。');
   }
 
   // Prefer domain slug when displayName is mostly CJK/non-ASCII so we don't produce random fragments like "AppProvider"

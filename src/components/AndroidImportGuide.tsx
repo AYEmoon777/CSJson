@@ -119,6 +119,7 @@ export function AndroidImportGuide({
 
   // Optional runtime backend URL override (eliminates rebuilding APK just to change API_BASE_URL)
   const [showBackendConfig, setShowBackendConfig] = useState(false);
+  const [showOAuthUrls, setShowOAuthUrls] = useState(false);
   const [backendUrlInput, setBackendUrlInput] = useState<string>(() => getApiBaseUrl());
   const [backendUrlError, setBackendUrlError] = useState<string | null>(null);
 
@@ -762,6 +763,70 @@ export function AndroidImportGuide({
                     <span>刷新状态</span>
                   </button>
                 </div>
+
+                {authStatus && authStatus.configured && (() => {
+                  const homepageUrl = authStatus.callbackUrl.replace(/\/auth\/callback\/?$/, '');
+                  return (
+                    <div className="border-t border-slate-100 pt-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setShowOAuthUrls((v) => !v)}
+                        data-testid="toggle-oauth-urls-btn"
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"
+                      >
+                        {showOAuthUrls ? (
+                          <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                        <span>查看当前 GitHub OAuth 的 Homepage URL 与回调地址</span>
+                      </button>
+                      {showOAuthUrls && (
+                        <div className="mt-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-2.5 text-xs">
+                          <p className="text-slate-600 leading-relaxed">
+                            请确保 GitHub OAuth App 设置里的两项地址与下方完全一致（个人访问令牌 PAT 不使用这两项地址）：
+                          </p>
+                          {(
+                            [
+                              ['oauth-homepage', 'Homepage URL', homepageUrl],
+                              ['oauth-callback-info', 'Authorization callback URL', authStatus.callbackUrl],
+                            ] as const
+                          ).map(([key, label, value]) => (
+                            <div key={key}>
+                              <div className="font-medium text-slate-700 mb-1">{label}</div>
+                              <div className="flex items-center gap-2">
+                                <input
+                                  type="text"
+                                  readOnly
+                                  value={value}
+                                  aria-label={label}
+                                  className="flex-1 min-w-0 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-800"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => copyText(key, value)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                                >
+                                  {copiedField === key ? (
+                                    <>
+                                      <Check className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                                      <span>已复制</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                                      <span>复制</span>
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {authStatus && !authStatus.configured && (
                   <div

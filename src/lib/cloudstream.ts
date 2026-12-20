@@ -171,8 +171,12 @@ export function generateKotlinProvider(site: ExtractedSiteProfile, config: RepoC
 
   const posterExtractExpr =
     site.selectors.posterAttr && site.selectors.posterAttr !== 'src'
-      ? `selectFirst("${escapeKt(site.selectors.poster)}")?.attr("${escapeKt(site.selectors.posterAttr)}")?.ifBlank { selectFirst("${escapeKt(site.selectors.poster)}")?.attr("src") }`
-      : `selectFirst("${escapeKt(site.selectors.poster)}")?.attr("src")`;
+      ? `posterEl?.attr("${escapeKt(site.selectors.posterAttr)}")?.ifBlank { posterEl.attr("data-src") }?.ifBlank { posterEl.attr("data-lazy-src") }?.ifBlank { posterEl.attr("src") }`
+      : `posterEl?.attr("src")?.ifBlank { posterEl.attr("data-original") }?.ifBlank { posterEl.attr("data-src") }`;
+
+  const apiEndpointKt = escapeKt(site.apiEndpoint || '');
+  const isMacCms = /maccms|苹果/i.test(site.cmsType) || apiEndpointKt.includes('api.php/provide/vod');
+  const escapedSearchTemplate = escapeKt(site.searchUrlTemplate || '/search?q={query}');
 
   return `package com.cloudstream.custom.${pkgSlug}
 
@@ -181,8 +185,10 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import org.json.JSONObject
+import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLDecoder
+import java.net.URLEncoder
 
 /**
  * Auto-generated CloudStream 3 MainAPI Provider (Multi-Stage Resilient Resolver)
@@ -200,27 +206,111 @@ class ${className} : MainAPI() {
     override val supportedTypes = setOf(${tvTypeSet})
 
     private val defaultHeaders = mapOf(
-        "User-Agent" to "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+        "User-Agent" to "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+        "Accept-Language" to "zh-CN,zh;q=0.9,en;q=0.8",
         "Referer" to "\$mainUrl/"
     )
+
+    private val cardFallbackSelectors = listOf(
+        "${escapeKt(site.selectors.listItem)}",
+        ".module-card-item",
+        ".module-item",
+        ".stui-vodlist__media li",
+        ".stui-vodlist__box",
+        ".myui-vodlist__media li",
+        ".myui-vodlist__box",
+        ".vodlist_item",
+        ".fed-list-item",
+        ".search-item",
+        ".result-item",
+        "article.item",
+        ".ml-item",
+        ".flw-item",
+        ".video-item",
+        ".movie-card"
+    ).distinct()
+
+    private val episodeFallbackSelectors = listOf(
+        "${escapeKt(site.selectors.episodeItem)}",
+        ".module-play-list-link",
+        ".stui-content__playlist a",
+        ".myui-content__list a",
+        ".episodios a",
+        ".episode-list a",
+        ".ep-list a",
+        ".play-list a",
+        "a[href*=/play/]",
+        "a[href*=/watch/]"
+    ).distinct()
 
     override val mainPage = mainPageOf(
 ${mainPageEntries}
     )
 
+    private fun extractCardsFromDocument(document: Document): List<SearchResponse> {
+        for (selector in cardFallbackSelectors) {
+            if (selector.isBlank()) continue
+            val elements = try {
+                document.select(selector)
+            } catch (_: Throwable) {
+                continue
+            }
+            if (elements.isEmpty()) continue
+            val mapped = elements.mapNotNull { it.toSearchResult() }
+            if (mapped.isNotEmpty()) {
+                return mapped.distinctBy { it.url }
+            }
+        }
+        return emptyList()
+    }
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val url = if (page <= 1) "\$mainUrl\${request.data}" else "\$mainUrl\${request.data}?page=\$page"
-        val document = app.get(url, headers = defaultHeaders).document
-        val items = document.select("${escapeKt(site.selectors.listItem)}").mapNotNull { it.toSearchResult() }
+        val baseUrl = when {
+            request.data.startsWith("http") -> request.data
+            request.data.startsWith("/") -> "\$mainUrl\${request.data}"
+            else -> "\$mainUrl/\${request.data}"
+        }
+        val url = if (page <= 1) {
+            baseUrl
+        } else {
+            val sep = if (baseUrl.contains("?")) "&" else "?"
+            "\$baseUrl\${sep}page=\$page"
+        }
+        val items = try {
+            val document = app.get(url, headers = defaultHeaders).document
+            extractCardsFromDocument(document)
+        } catch (_: Throwable) {
+            emptyList()
+        }
         return newHomePageResponse(request.name, items)
     }
 
     private fun Element.toSearchResult(): SearchResponse? {
-        val linkEl = selectFirst("${escapeKt(site.selectors.link)}") ?: return null
-        val href = fixUrl(linkEl.attr("href"))
-        val title = selectFirst("${escapeKt(site.selectors.title)}")?.text()?.trim()
-            ?.ifBlank { linkEl.attr("title").trim() }
+        val linkEl = if (tagName().equals("a", ignoreCase = true) && hasAttr("href")) {
+            this
+        } else {
+            selectFirst("${escapeKt(site.selectors.link)}") ?: selectFirst("a[href]")
+        } ?: return null
+
+        val rawHref = linkEl.attr("href").trim()
+        if (rawHref.isBlank() || rawHref.startsWith("#") || rawHref.startsWith("javascript:", ignoreCase = true)) {
+            return null
+        }
+        val href = fixUrl(rawHref)
+
+        val title = sequenceOf(
+            selectFirst("${escapeKt(site.selectors.title)}")?.attr("title"),
+            selectFirst("${escapeKt(site.selectors.title)}")?.text(),
+            linkEl.attr("title"),
+            selectFirst("img")?.attr("alt"),
+            selectFirst("h1, h2, h3, h4, .title, .name")?.text(),
+            linkEl.text()
+        )
+            .mapNotNull { it?.replace(Regex("""\\s+"""), " ")?.trim() }
+            .firstOrNull { it.isNotEmpty() && it.length <= 120 }
             ?: return null
+
+        val posterEl = selectFirst("${escapeKt(site.selectors.poster)}") ?: selectFirst("img")
         val posterUrl = fixUrlNull(${posterExtractExpr})
 
         return newMovieSearchResponse(title, href, TvType.${site.tvTypes[0] || 'Movie'}) {
@@ -228,22 +318,111 @@ ${mainPageEntries}
         }
     }
 
+    private suspend fun trySearchMacCmsJson(encodedQuery: String): List<SearchResponse> {
+        val configuredApi = "${apiEndpointKt}"
+        val apiBase = if (configuredApi.contains("api.php/provide/vod")) {
+            configuredApi.substringBefore("?")
+        } else {
+            "/api.php/provide/vod/"
+        }
+        val apiUrl = when {
+            apiBase.startsWith("http") -> "\$apiBase?ac=videolist&wd=\$encodedQuery"
+            apiBase.startsWith("/") -> "\$mainUrl\$apiBase?ac=videolist&wd=\$encodedQuery"
+            else -> "\$mainUrl/\$apiBase?ac=videolist&wd=\$encodedQuery"
+        }
+        return try {
+            val text = app.get(apiUrl, headers = defaultHeaders).text.trim()
+            if (!text.startsWith("{")) return emptyList()
+            val list = JSONObject(text).optJSONArray("list") ?: return emptyList()
+            val results = mutableListOf<SearchResponse>()
+            for (i in 0 until list.length()) {
+                val obj = list.optJSONObject(i) ?: continue
+                val vodId = obj.optString("vod_id", "").trim()
+                val vodName = obj.optString("vod_name", "").trim()
+                if (vodId.isBlank() || vodName.isBlank()) continue
+                val vodPic = obj.optString("vod_pic", "").trim().ifBlank { null }
+                val detailUrl = "\$mainUrl/index.php/vod/detail/id/\$vodId.html"
+                results.add(
+                    newMovieSearchResponse(vodName, detailUrl, TvType.${site.tvTypes[0] || 'Movie'}) {
+                        this.posterUrl = fixUrlNull(vodPic)
+                    }
+                )
+            }
+            results
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
     override suspend fun search(query: String): List<SearchResponse> {
-        val searchUrl = "\$mainUrl${escapeKt(site.searchUrlTemplate)}".replace("{query}", query)
-        val document = app.get(searchUrl, headers = defaultHeaders).document
-        return document.select("${escapeKt(site.selectors.listItem)}").mapNotNull { it.toSearchResult() }
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return emptyList()
+        val encoded = URLEncoder.encode(trimmed, "UTF-8")
+
+        // Stage 1: Try the primary extracted search URL template + common CMS search endpoints
+        val candidateTemplates = listOf(
+            "${escapedSearchTemplate}",
+            "/index.php/vod/search.html?wd={query}",
+            "/vodsearch/-------------.html?wd={query}",
+            "/index.php/vod/search/wd/{query}.html",
+            "/?s={query}",
+            "/search?q={query}"
+        ).distinct()
+
+        for (template in candidateTemplates) {
+            val path = template.replace("{query}", encoded)
+            val searchUrl = when {
+                path.startsWith("http") -> path
+                path.startsWith("/") -> "\$mainUrl\$path"
+                else -> "\$mainUrl/\$path"
+            }
+            try {
+                val document = app.get(searchUrl, headers = defaultHeaders).document
+                val items = extractCardsFromDocument(document)
+                if (items.isNotEmpty()) {
+                    return items
+                }
+            } catch (_: Throwable) {
+                // Continue trying fallback search endpoints
+            }
+        }
+
+        // Stage 2: MacCMS public JSON search API fallback
+        ${isMacCms ? 'return trySearchMacCmsJson(encoded)' : 'val jsonHits = trySearchMacCmsJson(encoded)\n        return jsonHits'}
     }
 
     override suspend fun load(url: String): LoadResponse? {
         val document = app.get(url, headers = defaultHeaders).document
-        val title = document.selectFirst("h1, .module-info-heading h1, title")?.text()?.trim() ?: return null
-        val poster = fixUrlNull(document.selectFirst("meta[property=og:image]")?.attr("content"))
+        val title = document.selectFirst("h1, .module-info-heading h1, .stui-content__detail h1, title")
+            ?.text()?.trim()?.ifBlank { null }
+            ?: return null
+        val poster = fixUrlNull(
+            document.selectFirst("meta[property=og:image]")?.attr("content")
+                ?.ifBlank { document.selectFirst(".module-info-poster img, .stui-content__thumb img")?.attr("data-original") }
+                ?.ifBlank { document.selectFirst(".module-info-poster img, .stui-content__thumb img")?.attr("src") }
+        )
         val plot = document.selectFirst("meta[name=description]")?.attr("content")?.trim()
 
-        val episodeElements = document.select("${escapeKt(site.selectors.episodeItem)}")
+        var episodeElements = emptyList<Element>()
+        for (sel in episodeFallbackSelectors) {
+            if (sel.isBlank()) continue
+            val found = try {
+                document.select(sel).filter { el ->
+                    val href = el.attr("href").trim()
+                    href.isNotBlank() && !href.startsWith("#") && !href.startsWith("javascript:", ignoreCase = true)
+                }
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            if (found.isNotEmpty()) {
+                episodeElements = found
+                break
+            }
+        }
+
         if (episodeElements.isNotEmpty()) {
-            val episodes = episodeElements.mapIndexed { index, el ->
-                newEpisode(fixUrl(el.attr("href"))) {
+            val episodes = episodeElements.distinctBy { it.attr("href").trim() }.mapIndexed { index, el ->
+                newEpisode(fixUrl(el.attr("href").trim())) {
                     this.name = el.text().trim().ifBlank { "第 \${index + 1} 集" }
                     this.episode = index + 1
                 }
@@ -319,7 +498,14 @@ ${mainPageEntries}
             found = true
         }
 
-        // Stage 2: Direct HLS (.m3u8) / MP4 URL regex scan
+        // Stage 2: Direct HLS (.m3u8) / MP4 URL regex scan & HTML5 <video> tags
+        if (!found) {
+            val videoSrc = response.document.selectFirst("video source[src], video[src]")?.attr("src")
+            if (!videoSrc.isNullOrBlank()) {
+                emitStream(fixUrl(videoSrc), data, "Video", callback)
+                found = true
+            }
+        }
         if (!found) {
             val mediaRegex = Regex("""https?:(?:\\/|/){2}[^"'\\s<>]+\\.(?:m3u8|mp4|mpd)(?:\\?[^"'\\s<>]*)?""")
             mediaRegex.findAll(html).take(3).forEach { m ->

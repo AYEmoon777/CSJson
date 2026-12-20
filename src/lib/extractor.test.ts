@@ -85,5 +85,9 @@ test('analyzeHtmlDocument handles full-width pipe titles, skips banner_li, infer
   assert.ok(profile.tvTypes.includes('Movie'));
   assert.ok(profile.tvTypes.includes('Live'));
   assert.ok(profile.warnings.some((w) => w.includes('反爬虫人机验证')));
+  assert.equal(
+    profile.warnings.some((w) => w.includes('首页未直接暴露视频流地址')),
+    false
+  );
+  assert.ok(profile.streamHints.playerPattern.includes('播放页五级自动解析'));
 });
-
