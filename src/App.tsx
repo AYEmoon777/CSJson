@@ -3,6 +3,7 @@ import { TopBar, type WorkspaceTab } from './components/TopBar';
 import { ExtractorWorkbench } from './components/ExtractorWorkbench';
 import { RepoStudio } from './components/RepoStudio';
 import { AndroidImportGuide } from './components/AndroidImportGuide';
+import { SplashScreen } from './components/SplashScreen';
 import {
   buildPluginsJson,
   buildRepoJson,
@@ -90,6 +91,7 @@ export default function App() {
   );
   const [isExporting, setIsExporting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [showSplash, setShowSplash] = useState(true);
 
   useEffect(() => {
     try {
@@ -204,6 +206,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
+      {showSplash && <SplashScreen onFinish={() => setShowSplash(false)} />}
       <TopBar
         activeTab={activeTab}
         onSelectTab={setActiveTab}

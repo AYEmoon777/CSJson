@@ -3,7 +3,7 @@
   "short_name": "云流源工坊",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#08142C",
+  "background_color": "#F8FAFC",
   "theme_color": "#0E3B95",
   "icons": [
     {

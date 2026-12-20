@@ -755,7 +755,21 @@ export function ExtractorWorkbench({
           className="bg-white border border-slate-200 rounded-2xl overflow-hidden"
         >
           <div className="grid grid-cols-1 md:grid-cols-12 items-stretch">
-            <div className="md:col-span-8 p-5 sm:p-6 flex flex-col justify-between gap-4">
+            <div className="md:order-2 md:col-span-4 relative h-36 sm:h-40 md:h-auto bg-slate-100 border-b md:border-b-0 md:border-l border-slate-200 overflow-hidden">
+              {!heroImageError ? (
+                <img
+                  src={heroPrismArtwork}
+                  alt="精密金属电影镜头与光学棱镜折射深蓝光束"
+                  referrerPolicy="no-referrer"
+                  onError={() => setHeroImageError(true)}
+                  className="w-full h-full object-cover object-center"
+                />
+              ) : (
+                <div className="w-full h-full bg-gradient-to-br from-slate-100 to-blue-100" />
+              )}
+              <div className="absolute inset-0 bg-gradient-to-t md:bg-gradient-to-r from-slate-950/35 via-transparent to-transparent md:from-white/25 md:via-transparent md:to-transparent pointer-events-none" />
+            </div>
+            <div className="md:order-1 md:col-span-8 p-5 sm:p-6 flex flex-col justify-between gap-4">
               <div className="space-y-1.5 max-w-2xl">
                 <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 tabular-nums">
                   <span className="font-medium text-slate-800">提取工坊</span>
@@ -789,20 +803,6 @@ export function ExtractorWorkbench({
                   <span>内置浏览器抓源码</span>
                 </button>
               </div>
-            </div>
-            <div className="hidden md:block md:col-span-4 relative bg-slate-100 border-l border-slate-200 overflow-hidden">
-              {!heroImageError ? (
-                <img
-                  src={heroPrismArtwork}
-                  alt="精密金属电影镜头与光学棱镜折射深蓝光束"
-                  referrerPolicy="no-referrer"
-                  onError={() => setHeroImageError(true)}
-                  className="w-full h-full object-cover object-center"
-                />
-              ) : (
-                <div className="w-full h-full bg-gradient-to-br from-slate-100 to-blue-100" />
-              )}
-              <div className="absolute inset-0 bg-gradient-to-r from-white/25 via-transparent to-transparent pointer-events-none" />
             </div>
           </div>
         </section>
