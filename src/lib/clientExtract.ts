@@ -2,6 +2,7 @@ import { analyzeHtmlDocument } from './extractor';
 import {
   enrichHtmlProfile,
   runUnifiedSiteExtraction,
+  wrapFetcherWithCookieGate,
   type PipelineFetchOptions,
   type PipelineFetcher,
 } from './extractPipeline';
@@ -113,7 +114,10 @@ function buildClientHeaders(
   };
   const referer = opts?.referer || extra?.customReferer?.trim();
   if (referer) headers['Referer'] = referer;
-  if (extra?.customCookie?.trim()) headers['Cookie'] = extra.customCookie.trim();
+  const mergedCookie = [extra?.customCookie?.trim(), opts?.cookie?.trim()]
+    .filter(Boolean)
+    .join('; ');
+  if (mergedCookie) headers['Cookie'] = mergedCookie;
   if (opts?.acceptJson) headers['X-Requested-With'] = 'XMLHttpRequest';
   return headers;
 }
@@ -340,19 +344,28 @@ export async function testSiteSearchSmart(
   const hasExplicitBackend = /^https?:\/\//i.test(endpoint);
 
   const runOnDevice = async (): Promise<LiveSearchTestResult> => {
+    const initialCookies: Record<string, string> = {};
+    try {
+      if (site.searchConfig?.autoCookie) {
+        initialCookies[new URL(site.mainUrl).origin] = site.searchConfig.autoCookie;
+      }
+    } catch {
+      // ignore invalid mainUrl
+    }
+    const { fetcher: gatedFetch } = wrapFetcherWithCookieGate(
+      (url: string, opts?: PipelineFetchOptions) => fetchDirectly(url, opts, requestHeaders),
+      initialCookies
+    );
     const searchFetcher: GenericSearchFetcher = async (url, opts) => {
-      const res = await fetchDirectly(
-        url,
-        {
-          method: opts?.method || 'GET',
-          body: opts?.body,
-          timeoutMs: opts?.timeoutMs ?? 6000,
-          profile: 'desktop',
-          acceptJson: opts?.acceptJson,
-          referer: opts?.referer || `${site.mainUrl}/`,
-        },
-        requestHeaders
-      );
+      const res = await gatedFetch(url, {
+        method: opts?.method || 'GET',
+        body: opts?.body,
+        timeoutMs: opts?.timeoutMs ?? 6000,
+        profile: 'desktop',
+        acceptJson: opts?.acceptJson,
+        referer: opts?.referer || `${site.mainUrl}/`,
+        cookie: opts?.cookie,
+      });
       return { finalUrl: res.finalUrl, body: res.body, status: res.status };
     };
     return liveSearchSite(site, trimmed, searchFetcher, {
@@ -450,19 +463,28 @@ export async function sniffSearchDirectoriesSmart(
   const hasExplicitBackend = /^https?:\/\//i.test(endpoint);
 
   const runOnDevice = async (): Promise<SniffSearchDirectoriesResult> => {
+    const initialCookies: Record<string, string> = {};
+    try {
+      if (site.searchConfig?.autoCookie) {
+        initialCookies[new URL(site.mainUrl).origin] = site.searchConfig.autoCookie;
+      }
+    } catch {
+      // ignore invalid mainUrl
+    }
+    const { fetcher: gatedFetch } = wrapFetcherWithCookieGate(
+      (url: string, opts?: PipelineFetchOptions) => fetchDirectly(url, opts, requestHeaders),
+      initialCookies
+    );
     const searchFetcher: GenericSearchFetcher = async (url, opts) => {
-      const res = await fetchDirectly(
-        url,
-        {
-          method: opts?.method || 'GET',
-          body: opts?.body,
-          timeoutMs: opts?.timeoutMs ?? 5000,
-          profile: 'desktop',
-          acceptJson: opts?.acceptJson,
-          referer: opts?.referer || `${site.mainUrl}/`,
-        },
-        requestHeaders
-      );
+      const res = await gatedFetch(url, {
+        method: opts?.method || 'GET',
+        body: opts?.body,
+        timeoutMs: opts?.timeoutMs ?? 5000,
+        profile: 'desktop',
+        acceptJson: opts?.acceptJson,
+        referer: opts?.referer || `${site.mainUrl}/`,
+        cookie: opts?.cookie,
+      });
       return { finalUrl: res.finalUrl, body: res.body, status: res.status };
     };
     return sniffAndVerifySearchDirectories(site, trimmed, searchFetcher, {

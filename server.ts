@@ -20,6 +20,7 @@ import {
   enrichHtmlProfile,
   runCmsFallbackProbes,
   runUnifiedSiteExtraction,
+  wrapFetcherWithCookieGate,
   type PipelineFetcher,
 } from './src/lib/extractPipeline.ts';
 import {
@@ -288,10 +289,14 @@ function createServerPipelineFetcher(baseOpts: {
   customUserAgent?: string;
 }): PipelineFetcher {
   return async (url, opts) => {
+    const mergedCookie = [baseOpts.customCookie, opts?.cookie]
+      .map((s) => (s || '').trim())
+      .filter(Boolean)
+      .join('; ') || undefined;
     const res = await safeFetchHtml(url, {
       timeoutMs: opts?.timeoutMs ?? 10000,
       profile: opts?.profile || 'desktop',
-      customCookie: baseOpts.customCookie,
+      customCookie: mergedCookie,
       customReferer: opts?.referer || baseOpts.customReferer,
       customUserAgent: baseOpts.customUserAgent,
       acceptJsonOrXml: opts?.acceptJsonOrXml || opts?.acceptJson,
@@ -1306,11 +1311,16 @@ async function createServer(): Promise<void> {
     }
 
     try {
-      const fetcher = createServerPipelineFetcher({
+      const rawFetcher = createServerPipelineFetcher({
         customCookie,
         customReferer,
         customUserAgent,
       });
+      const initialCookies: Record<string, string> = {};
+      if (site.searchConfig?.autoCookie) {
+        initialCookies[check.url.origin] = site.searchConfig.autoCookie;
+      }
+      const { fetcher } = wrapFetcherWithCookieGate(rawFetcher, initialCookies);
       const searchFetcher: GenericSearchFetcher = async (url, opts) => {
         const r = await fetcher(url, {
           method: opts?.method || 'GET',
@@ -1320,6 +1330,7 @@ async function createServer(): Promise<void> {
           acceptJson: opts?.acceptJson,
           acceptJsonOrXml: opts?.acceptJson,
           referer: opts?.referer || `${site.mainUrl}/`,
+          cookie: opts?.cookie,
         });
         return { finalUrl: r.finalUrl, body: r.body };
       };
@@ -1401,11 +1412,16 @@ async function createServer(): Promise<void> {
     }
 
     try {
-      const fetcher = createServerPipelineFetcher({
+      const rawFetcher = createServerPipelineFetcher({
         customCookie,
         customReferer,
         customUserAgent,
       });
+      const initialCookies: Record<string, string> = {};
+      if (site.searchConfig?.autoCookie) {
+        initialCookies[check.url.origin] = site.searchConfig.autoCookie;
+      }
+      const { fetcher } = wrapFetcherWithCookieGate(rawFetcher, initialCookies);
       const searchFetcher: GenericSearchFetcher = async (url, opts) => {
         const r = await fetcher(url, {
           method: opts?.method || 'GET',
@@ -1415,6 +1431,7 @@ async function createServer(): Promise<void> {
           acceptJson: opts?.acceptJson,
           acceptJsonOrXml: opts?.acceptJson,
           referer: opts?.referer || `${site.mainUrl}/`,
+          cookie: opts?.cookie,
         });
         return { finalUrl: r.finalUrl, body: r.body };
       };

@@ -1101,6 +1101,7 @@ function detectEpisodeSelector($: cheerio.CheerioAPI): string | null {
     '.ep-list a',
     '.play-list a',
     'a[href*="/vodplay/"]',
+    'a[href*="/player/"]',
     'a[href*="/play/"]',
   ];
   for (const sel of candidates) {

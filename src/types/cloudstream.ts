@@ -63,6 +63,10 @@ export interface SearchRuleConfig {
   verifiedCount?: number;
   detailUrlPattern?: string;
   fallbackTemplates?: string[];
+  mode?: 'standard' | 'slug-direct' | 'rss';
+  slugDetailPattern?: string;
+  rssFeedPath?: string;
+  autoCookie?: string;
 }
 
 export interface ExtractedSiteProfile {

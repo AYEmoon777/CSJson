@@ -8,6 +8,7 @@ import {
   isSpaShellHtml,
 } from './fallbackExtract.ts';
 import {
+  extractJsCookieGate,
   probeWorkingSearchRule,
   type GenericSearchFetcher,
   type SearchFetchOptions,
@@ -23,6 +24,55 @@ export type PipelineFetcher = (
   url: string,
   options?: PipelineFetchOptions
 ) => Promise<{ finalUrl: string; body: string; status?: number }>;
+
+function mergeCookieHeader(existing?: string, extra?: string): string | undefined {
+  const parts = [existing, extra]
+    .map((s) => (s || '').trim())
+    .filter(Boolean);
+  if (parts.length === 0) return undefined;
+  return Array.from(new Set(parts.flatMap((p) => p.split(';').map((x) => x.trim()).filter(Boolean)))).join('; ');
+}
+
+/**
+ * Wraps a fetcher so lightweight client-side JS cookie gates (e.g. `ddys.run` `setCookie("pageLogin","ok")`)
+ * are automatically detected, cached per origin, and retried transparently on both Web & Android APK.
+ */
+export function wrapFetcherWithCookieGate<
+  T extends (url: string, options?: any) => Promise<{ finalUrl: string; body: string; status?: number }>
+>(
+  baseFetcher: T,
+  initialCookies?: Record<string, string>
+): { fetcher: T; discoveredCookies: Map<string, string> } {
+  const discoveredCookies = new Map<string, string>(Object.entries(initialCookies || {}));
+
+  const wrapped = (async (url: string, options?: PipelineFetchOptions) => {
+    let origin = '';
+    try {
+      origin = new URL(url).origin;
+    } catch {
+      origin = '';
+    }
+    const cachedCookie = origin ? discoveredCookies.get(origin) : undefined;
+    const effectiveCookie = mergeCookieHeader(options?.cookie, cachedCookie);
+    const res = await baseFetcher(url, {
+      ...options,
+      ...(effectiveCookie ? { cookie: effectiveCookie } : {}),
+    });
+
+    const gateCookie = extractJsCookieGate(res.body);
+    if (gateCookie && (!effectiveCookie || !effectiveCookie.includes(gateCookie))) {
+      if (origin) discoveredCookies.set(origin, gateCookie);
+      const retryCookie = mergeCookieHeader(effectiveCookie, gateCookie);
+      return baseFetcher(url, {
+        ...options,
+        cookie: retryCookie,
+      });
+    }
+    return res;
+  }) as T;
+
+  return { fetcher: wrapped, discoveredCookies };
+}
 
 /**
  * Enriches a parsed HTML profile with embedded structured data (JSON-LD, __NEXT_DATA__,
@@ -221,6 +271,7 @@ function findPlayLinkInDetailHtml(detailHtml: string, detailUrl: string): string
     '.episodios a',
     'a[href*="/vodplay/"]',
     'a[href*="/vod/play/"]',
+    'a[href*="/player/"]',
     'a[href*="/play/"]',
   ];
   for (const sel of selectors) {
@@ -248,7 +299,7 @@ function findPlayLinkInDetailHtml(detailHtml: string, detailUrl: string): string
  */
 export async function runUnifiedSiteExtraction(
   targetUrl: string,
-  fetcher: PipelineFetcher,
+  rawFetcher: PipelineFetcher,
   options?: {
     includeDetailProbe?: boolean;
     includeSearchProbe?: boolean;
@@ -257,6 +308,7 @@ export async function runUnifiedSiteExtraction(
   const includeDetailProbe = options?.includeDetailProbe !== false;
   const includeSearchProbe = options?.includeSearchProbe !== false;
   const trace: string[] = [];
+  const { fetcher, discoveredCookies } = wrapFetcherWithCookieGate(rawFetcher);
 
   // Stage 1: Mobile UA fetch
   let fetched = await fetcher(targetUrl, {
@@ -299,6 +351,10 @@ export async function runUnifiedSiteExtraction(
   let detailHtml: string | undefined;
   let playHtml: string | undefined;
   const origin = new URL(fetched.finalUrl).origin;
+  const autoCookie = discoveredCookies.get(origin);
+  if (autoCookie) {
+    trace.push(`已自动识别并解锁前端 Cookie 访问门禁 (${autoCookie})`);
+  }
 
   if (includeDetailProbe && initialProfile.sampleItems.length > 0) {
     const firstItemUrl = initialProfile.sampleItems[0].url;
@@ -367,6 +423,7 @@ export async function runUnifiedSiteExtraction(
         acceptJson: opts?.acceptJson,
         acceptJsonOrXml: opts?.acceptJson,
         referer: opts?.referer || `${origin}/`,
+        cookie: opts?.cookie,
       });
       return { finalUrl: res.finalUrl, body: res.body, status: res.status };
     };
@@ -381,7 +438,21 @@ export async function runUnifiedSiteExtraction(
       ...finalProfile,
       searchUrlTemplate: searchResult.searchUrlTemplate,
       apiEndpoint: searchResult.apiEndpoint || finalProfile.apiEndpoint,
-      searchConfig: searchResult.searchConfig,
+      searchConfig: {
+        ...searchResult.searchConfig,
+        ...(autoCookie ? { autoCookie } : {}),
+      },
+    };
+  } else if (autoCookie) {
+    finalProfile = {
+      ...finalProfile,
+      searchConfig: {
+        method: finalProfile.searchConfig?.method || 'GET',
+        responseType: finalProfile.searchConfig?.responseType || 'html',
+        verified: Boolean(finalProfile.searchConfig?.verified),
+        ...finalProfile.searchConfig,
+        autoCookie,
+      },
     };
   }
 

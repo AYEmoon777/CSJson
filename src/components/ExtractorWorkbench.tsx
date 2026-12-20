@@ -1731,8 +1731,10 @@ export function ExtractorWorkbench({
                             <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
                             <span>
                               {sniffResult.verifiedCount > 0
-                                ? '检测到该站网页搜索开启了验证码，已自动切换为免验证码接口（联想/JSON/直搜目录），无需手动输验证码。'
-                                : '检测到该站网页搜索强制开启了验证码，且未开放免验证码 JSON/联想接口；生成的 CloudStream 插件已内置免验证接口探测与首页分类本地筛选兜底，但全站深度搜片仍受目标站验证码限制。'}
+                                ? sniffResult.slugBypassUsed
+                                  ? '检测到该站网页搜索开启了验证码，已自动切换为「免验证码拼音/英文直达详情页」模式（同时内置 RSS 检索与自动免密 Cookie），在 CloudStream 中可直接搜中英文片名并播放，重新同步 GitHub 后即可生效。'
+                                  : '检测到该站网页搜索开启了验证码，已自动切换为免验证码接口（联想/JSON/RSS/直搜目录），无需手动输验证码。'
+                                : '检测到该站网页搜索强制开启了验证码；请换一部本站存在的完整片名（如「流浪地球2」「奥本海默」）再点「自动嗅探目录」验证免验证码拼音直达模式。'}
                             </span>
                           </div>
                         )}

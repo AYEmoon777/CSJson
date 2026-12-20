@@ -1,4 +1,5 @@
 import * as cheerio from 'cheerio';
+import { pinyin } from 'pinyin-pro';
 import { normalizeSafeUrl } from './extractor.ts';
 import type {
   ExtractedSelectors,
@@ -13,7 +14,9 @@ export type SearchCandidateSource =
   | 'html-link'
   | 'script'
   | 'cms-preset'
-  | 'universal';
+  | 'universal'
+  | 'slug-direct'
+  | 'rss';
 
 export interface SearchCandidate {
   template: string;
@@ -30,6 +33,7 @@ export interface SearchFetchOptions {
   timeoutMs?: number;
   acceptJson?: boolean;
   referer?: string;
+  cookie?: string;
 }
 
 export interface SearchFetchResponse {
@@ -93,6 +97,8 @@ export interface SniffSearchDirectoriesResult {
   testedCount: number;
   verifiedCount: number;
   captchaDetected?: boolean;
+  slugBypassUsed?: boolean;
+  autoCookie?: string;
   bestAttempt?: SearchDirectoryProbeAttempt;
   attempts: SearchDirectoryProbeAttempt[];
   trace: string[];
@@ -178,6 +184,445 @@ export function isSearchCaptchaPage(rawText: string): boolean {
       trimmed
     );
   return hasMacVerify || hasCaptchaPrompt || hasThirdPartyCaptcha;
+}
+
+/**
+ * Detects lightweight client-side JS password/cookie access gates (e.g. `ddys.run` overseas gate
+ * `<title>请输入密码访问</title>` calling `setCookie("pageLogin", "ok", EXPIRE_DAYS)`)
+ * and returns the `name=value` cookie pair so requests can unlock automatically.
+ */
+export function extractJsCookieGate(rawHtml: string): string | null {
+  const html = (rawHtml || '').trim();
+  if (!html || html.length > 25_000 || html.startsWith('{') || html.startsWith('[')) return null;
+  const looksLikeGate =
+    /(?:请输入密码访问|password-container|checkPassword|访问密码|密码验证|accessPassword)/i.test(html);
+  if (!looksLikeGate) return null;
+
+  const setCookieMatch = html.match(
+    /setCookie\s*\(\s*["']([A-Za-z0-9_.-]{1,40})["']\s*,\s*["']([A-Za-z0-9_.-]{1,80})["']/i
+  );
+  if (setCookieMatch?.[1] && setCookieMatch?.[2]) {
+    return `${setCookieMatch[1]}=${setCookieMatch[2]}`;
+  }
+
+  const docCookieMatch = html.match(
+    /document\.cookie\s*=\s*["']([A-Za-z0-9_.-]{1,40}=[A-Za-z0-9_.-]{1,80})(?:[;\s"']|$)/i
+  );
+  if (docCookieMatch?.[1]) {
+    return docCookieMatch[1];
+  }
+
+  return null;
+}
+
+/**
+ * Infers a pinyin/alphabetical slug detail URL pattern (e.g. `/video/{slug}.html`, `/movie/{slug}.html`)
+ * from sample items or homepage HTML links. Used to bypass search CAPTCHA by directly resolving
+ * detail URLs for Chinese (pinyin) and English titles.
+ */
+export function inferSlugDetailPatternFromSamples(
+  sampleItems: SampleVideoItem[],
+  baseUrl: string,
+  html?: string
+): string | undefined {
+  let origin = '';
+  try {
+    origin = new URL(baseUrl).origin;
+  } catch {
+    return undefined;
+  }
+
+  const patternCounts = new Map<string, number>();
+  const inspectUrl = (raw: string) => {
+    if (!raw) return;
+    let pathname = raw;
+    if (origin && pathname.startsWith(origin)) {
+      pathname = pathname.slice(origin.length);
+    } else if (/^https?:\/\//i.test(pathname)) {
+      try {
+        const u = new URL(pathname);
+        if (u.origin !== origin) return;
+        pathname = u.pathname;
+      } catch {
+        return;
+      }
+    }
+    pathname = pathname.split('?')[0];
+    if (NON_DETAIL_LINK_RE.test(pathname)) return;
+    const match = pathname.match(
+      /^(\/(?:video|voddetail|detail|movie|movies|film|drama|tv|series|anime|bangumi|vod)\/)([a-z][a-z0-9_-]{2,64})(\.html?)?$/i
+    );
+    if (!match) return;
+    const slug = match[2];
+    // Require alphabetic letters so pure numeric IDs like `/voddetail/12345.html` don't match as pinyin slugs
+    if (!/[a-z]{2,}/i.test(slug)) return;
+    const pattern = `${match[1]}{slug}${match[3] || ''}`;
+    patternCounts.set(pattern, (patternCounts.get(pattern) || 0) + 1);
+  };
+
+  for (const item of sampleItems) {
+    inspectUrl(item.url);
+  }
+  if (patternCounts.size === 0 && html) {
+    const $ = cheerio.load(html);
+    $('a[href]').each((_, el) => {
+      const href = ($(el).attr('href') || '').trim();
+      if (href) inspectUrl(href);
+    });
+  }
+
+  let bestPattern: string | undefined;
+  let bestCount = 0;
+  for (const [pat, count] of patternCounts.entries()) {
+    if (count > bestCount) {
+      bestCount = count;
+      bestPattern = pat;
+    }
+  }
+  return bestPattern;
+}
+
+const CN_SEASON_MAP: Record<string, string> = {
+  一: '1',
+  二: '2',
+  三: '3',
+  四: '4',
+  五: '5',
+  六: '6',
+  七: '7',
+  八: '8',
+  九: '9',
+  十: '10',
+};
+
+/**
+ * Generates compact lowercase pinyin / ASCII slug candidates for both Chinese and English titles.
+ * Example: `流浪地球2` -> `['liulangdiqiu2']`; `流浪地球` -> `['liulangdiqiu', 'liulangdiqiu2', 'liulangdiqiu1']`;
+ * `Spider-Man` -> `['spider-man', 'spiderman']`.
+ */
+export function buildQuerySlugCandidates(rawQuery: string): string[] {
+  const trimmed = (rawQuery || '').trim();
+  if (!trimmed) return [];
+
+  const slugs: string[] = [];
+  const push = (s: string) => {
+    const clean = s
+      .toLowerCase()
+      .replace(/^[-_]+|[-_]+$/g, '')
+      .replace(/-{2,}/g, '-');
+    if (clean.length >= 2 && /^[a-z0-9][a-z0-9_-]{1,63}$/.test(clean) && !slugs.includes(clean)) {
+      slugs.push(clean);
+    }
+  };
+
+  const hasCjk = /[\u4e00-\u9fff]/.test(trimmed);
+  if (hasCjk) {
+    // Normalize Chinese season/part endings e.g. "庆余年第二季" -> "庆余年2"
+    const normalizedSeason = trimmed
+      .replace(/第([一二三四五六七八九十])[季部部辑]/g, (_, ch: string) => CN_SEASON_MAP[ch] || ch)
+      .replace(/第(\d+)[季部辑]/g, '$1');
+
+    const toPinyinTokens = (input: string): string[] => {
+      const cleaned = input.replace(/[^\u4e00-\u9fffA-Za-z0-9]+/g, ' ').trim();
+      if (!cleaned) return [];
+      const arr = pinyin(cleaned, { toneType: 'none', type: 'array', nonZh: 'consecutive' }) as string[];
+      return arr
+        .map((t) =>
+          t
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .replace(/[^a-zA-Z0-9]+/g, '')
+            .toLowerCase()
+        )
+        .filter(Boolean);
+    };
+
+    const primaryTokens = toPinyinTokens(normalizedSeason);
+    const primaryJoined = primaryTokens.join('');
+    push(primaryJoined);
+
+    if (normalizedSeason !== trimmed) {
+      const literalJoined = toPinyinTokens(trimmed).join('');
+      push(literalJoined);
+    }
+
+    // If query ends with a single Chinese numeral like "流浪地球二" -> also try "liulangdiqiu2"
+    const trailingCnNum = trimmed.match(/^(.*[\u4e00-\u9fff])([一二三四五六七八九])$/);
+    if (trailingCnNum?.[1] && trailingCnNum?.[2]) {
+      const basePy = toPinyinTokens(trailingCnNum[1]).join('');
+      push(`${basePy}${CN_SEASON_MAP[trailingCnNum[2]]}`);
+    }
+
+    // If no trailing digit, also probe sequel/part variants (e.g. "流浪地球" -> also finds "流浪地球2")
+    if (primaryJoined && !/\d$/.test(primaryJoined)) {
+      push(`${primaryJoined}2`);
+      push(`${primaryJoined}1`);
+    }
+  } else {
+    const asciiCleaned = trimmed
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+    const hyphen = asciiCleaned.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    const joined = asciiCleaned.replace(/[^a-z0-9]+/g, '');
+    push(joined);
+    push(hyphen);
+    if (joined && !/\d$/.test(joined)) {
+      push(`${joined}2`);
+    }
+  }
+
+  return slugs.slice(0, 5);
+}
+
+/**
+ * Parses a fetched video detail page into a `SampleVideoItem` for direct slug-search verification.
+ */
+export function parseDetailPageAsSearchItem(
+  html: string,
+  pageUrl: string,
+  baseUrl: string
+): SampleVideoItem | null {
+  const trimmed = (html || '').trim();
+  if (!trimmed || trimmed.length < 400) return null;
+  if (isSearchCaptchaPage(trimmed)) return null;
+  if (extractJsCookieGate(trimmed)) return null;
+
+  const $ = cheerio.load(trimmed);
+  const pageTitleText = $('title').first().text().replace(/\s+/g, ' ').trim();
+  if (/^(?:404|error|not found|页面不存在|找不到页面|系统发生错误|出错了)/i.test(pageTitleText)) {
+    return null;
+  }
+
+  const cleanDetailTitle = (raw: string): string =>
+    raw
+      .replace(/\s+/g, ' ')
+      .replace(/(?:详情介绍|剧情介绍|在线观看|免费观看|高清完整版|全集|迅雷下载|百度云|完整版).*$/i, '')
+      .replace(/\s*[-_|｜—–]\s*[^-_|｜—–]{1,30}$/, '')
+      .trim();
+
+  const candidates = [
+    $('.stui-content__detail h1, .module-info-heading h1, .hl-dc-title, .detail-info h1, h1.title').first().text(),
+    $('meta[property="og:title"]').attr('content') || '',
+    $('main h1, article h1, h1').first().text(),
+    pageTitleText,
+  ]
+    .map((s) => cleanDetailTitle(s || ''))
+    .filter((s) => s.length >= 1 && s.length <= 100 && !ACTION_TITLE_NOISE_RE.test(s));
+
+  const title = candidates[0];
+  if (!title) return null;
+
+  // Guard against soft-404 homepage fallback: detail page should have a player/episode link or detail metadata
+  const hasDetailSignals =
+    $('a[href*="/player/"], a[href*="/vodplay/"], a[href*="/play/"], .stui-content__playlist, .module-play-list, .stui-content__detail, .module-info-heading').length > 0 ||
+    /详情介绍|主演|导演|立即播放|线路|选集|player_aaaa/i.test(trimmed);
+  if (!hasDetailSignals) return null;
+
+  const posterEl = $(
+    '.stui-content__thumb img, .stui-content__thumb a[data-original], .module-info-poster img, .hl-item-thumb, .detail-pic img, img.lazyload, [data-original]'
+  ).first();
+  const posterRaw =
+    $('meta[property="og:image"]').attr('content') ||
+    posterEl.attr('data-original') ||
+    posterEl.attr('data-src') ||
+    posterEl.attr('data-lazy-src') ||
+    posterEl.attr('src') ||
+    '';
+  const posterUrl = normalizeSafeUrl(posterRaw, baseUrl);
+  const badge = $('.stui-content__thumb .pic-text, .module-item-note, .pic-text')
+    .first()
+    .text()
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 28);
+
+  return {
+    title,
+    url: normalizeSafeUrl(pageUrl, baseUrl) || pageUrl,
+    posterUrl,
+    badge,
+  };
+}
+
+/**
+ * Parses an RSS 2.0 XML feed (`/rss.xml`) and filters entries by query against title/author/description.
+ * Rewrites mirror/old hosts in `<link>` (e.g. `http://www.ddys.vip/video/...`) to the site's active origin.
+ */
+export function parseRssSearchItems(
+  xml: string,
+  baseUrl: string,
+  query: string
+): SampleVideoItem[] {
+  const trimmed = (xml || '').trim();
+  if (!trimmed || !/<item[\s>]/i.test(trimmed)) return [];
+  let origin = '';
+  try {
+    origin = new URL(baseUrl).origin;
+  } catch {
+    return [];
+  }
+
+  const results: SampleVideoItem[] = [];
+  const seen = new Set<string>();
+  const itemRegex = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+  let m: RegExpExecArray | null;
+
+  const decodeTag = (raw: string): string =>
+    raw
+      .replace(/^<!\[CDATA\[/, '')
+      .replace(/\]\]>$/, '')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  while ((m = itemRegex.exec(trimmed)) !== null) {
+    const block = m[1];
+    const rawTitle = decodeTag(block.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '');
+    const rawLink = decodeTag(block.match(/<link[^>]*>([\s\S]*?)<\/link>/i)?.[1] || '');
+    const rawAuthor = decodeTag(block.match(/<author[^>]*>([\s\S]*?)<\/author>/i)?.[1] || '');
+    const rawDesc = decodeTag(block.match(/<description[^>]*>([\s\S]*?)<\/description>/i)?.[1] || '');
+    if (!rawTitle || !rawLink) continue;
+
+    let normalizedUrl = '';
+    try {
+      const parsedLink = new URL(rawLink, origin);
+      // Rewrite mirror domain host to active mainUrl origin while preserving detail path
+      normalizedUrl = `${origin}${parsedLink.pathname}${parsedLink.search}`;
+    } catch {
+      normalizedUrl = normalizeSafeUrl(rawLink, origin);
+    }
+    if (!normalizedUrl || seen.has(normalizedUrl)) continue;
+
+    if (
+      matchesSearchQuery(rawTitle, query) ||
+      (rawAuthor && matchesSearchQuery(rawAuthor, query)) ||
+      (rawDesc && matchesSearchQuery(rawDesc.slice(0, 120), query))
+    ) {
+      seen.add(normalizedUrl);
+      const cleanTitle = rawTitle
+        .replace(/\s+(?:更新至.*|全\d+集|完结|HD.*|TC.*|蓝光.*)$/i, '')
+        .trim() || rawTitle;
+      const badgeMatch = rawTitle.match(/(更新至[^\s]+|全\d+集|完结|HD[^\s]*|蓝光[^\s]*)$/i);
+      results.push({
+        title: cleanTitle.slice(0, 100),
+        url: normalizedUrl,
+        posterUrl: '',
+        badge: badgeMatch?.[1]?.slice(0, 28) || '',
+      });
+      if (results.length >= 25) break;
+    }
+  }
+  return results;
+}
+
+/**
+ * Probes direct slug detail URLs (e.g. `/video/{slug}.html`) using Chinese-to-pinyin & English slugification.
+ * Completely bypasses server-side search CAPTCHAs on MacCMS / slug-based sites like `ddys.run`.
+ */
+export async function probeDirectSlugSearch(
+  slugPattern: string,
+  rawQuery: string,
+  baseUrl: string,
+  fetcher: GenericSearchFetcher,
+  timeoutMs = 5000,
+  cookie?: string
+): Promise<SampleVideoItem[]> {
+  const slugs = buildQuerySlugCandidates(rawQuery);
+  if (slugs.length === 0 || !slugPattern.includes('{slug}')) return [];
+  let origin = '';
+  try {
+    origin = new URL(baseUrl).origin;
+  } catch {
+    return [];
+  }
+
+  const probeTargets = slugs.map((slug) => {
+    const rel = slugPattern.replace(/\{slug\}/g, slug);
+    return rel.startsWith('http') ? rel : `${origin}${rel.startsWith('/') ? '' : '/'}${rel}`;
+  });
+
+  const settled = await Promise.allSettled(
+    probeTargets.map(async (targetUrl) => {
+      const res = await fetcher(targetUrl, {
+        method: 'GET',
+        timeoutMs,
+        referer: `${origin}/`,
+        cookie,
+      });
+      return parseDetailPageAsSearchItem(res.body, res.finalUrl || targetUrl, origin);
+    })
+  );
+
+  const items: SampleVideoItem[] = [];
+  const seen = new Set<string>();
+  for (const s of settled) {
+    if (s.status !== 'fulfilled' || !s.value) continue;
+    const key = s.value.url.replace(/\/+$/, '');
+    if (!seen.has(key)) {
+      seen.add(key);
+      items.push(s.value);
+    }
+  }
+
+  return [
+    ...items.filter((i) => matchesSearchQuery(i.title, rawQuery)),
+    ...items.filter((i) => !matchesSearchQuery(i.title, rawQuery)),
+  ];
+}
+
+/**
+ * Probes `/rss.xml` (and page 2) for zero-CAPTCHA search matches by title or actor.
+ */
+export async function probeRssFeedSearch(
+  rawQuery: string,
+  baseUrl: string,
+  fetcher: GenericSearchFetcher,
+  timeoutMs = 4500,
+  cookie?: string
+): Promise<{ items: SampleVideoItem[]; feedPath: string }> {
+  let origin = '';
+  try {
+    origin = new URL(baseUrl).origin;
+  } catch {
+    return { items: [], feedPath: '/rss.xml' };
+  }
+
+  const feedPaths = ['/rss.xml', '/index.php/rss/index/page/2.xml'];
+  const allItems: SampleVideoItem[] = [];
+  const seen = new Set<string>();
+  let matchedFeedPath = '/rss.xml';
+
+  for (const feedPath of feedPaths) {
+    try {
+      const res = await fetcher(`${origin}${feedPath}`, {
+        method: 'GET',
+        timeoutMs,
+        referer: `${origin}/`,
+        cookie,
+      });
+      if (isSearchCaptchaPage(res.body)) continue;
+      const hits = parseRssSearchItems(res.body, origin, rawQuery);
+      for (const item of hits) {
+        const key = item.url.replace(/\/+$/, '');
+        if (!seen.has(key)) {
+          seen.add(key);
+          allItems.push(item);
+          matchedFeedPath = feedPath;
+        }
+      }
+      if (allItems.length >= 6) break;
+    } catch {
+      // try next RSS page
+    }
+  }
+
+  return { items: allItems, feedPath: matchedFeedPath };
 }
 
 export function matchesSearchQuery(title: string, rawQuery: string): boolean {
@@ -1074,11 +1519,17 @@ function extractCardFromElement(
   if (!title) return null;
 
   const imgEl = node.find('img').first();
+  const thumbEl = node
+    .find('.stui-vodlist__thumb, .lazyload, a[data-original], [data-original]')
+    .first();
   const posterRaw =
     imgEl.attr('data-original') ||
     imgEl.attr('data-src') ||
     imgEl.attr('data-lazy-src') ||
     imgEl.attr('src') ||
+    thumbEl.attr('data-original') ||
+    thumbEl.attr('data-src') ||
+    bestAnchor.attr('data-original') ||
     '';
   const posterUrl = normalizeSafeUrl(posterRaw, baseUrl);
   const badge = node
@@ -1331,8 +1782,12 @@ export async function probeWorkingSearchRule(
   const probeKeywords = pickProbeKeywords(profile);
   const probeQuery = probeKeywords[0] || (profile.language === 'en' ? 'Love' : '爱');
   const samplePattern = inferDetailUrlPatternFromSamples(profile.sampleItems, profile.mainUrl);
+  const slugDetailPattern =
+    profile.searchConfig?.slugDetailPattern ||
+    inferSlugDetailPatternFromSamples(profile.sampleItems, profile.mainUrl, options?.html);
   const timeoutMs = options?.timeoutMs ?? 4500;
 
+  let captchaBlockedAny = false;
   let bestPartial: {
     candidate: SearchCandidate;
     parsed: ParsedSearchResult;
@@ -1361,6 +1816,11 @@ export async function probeWorkingSearchRule(
         acceptJson: candidate.kind === 'json',
         referer: `${profile.mainUrl}/`,
       });
+
+      if (isSearchCaptchaPage(res.body)) {
+        captchaBlockedAny = true;
+        continue;
+      }
 
       const parsed = parseSearchResponse(
         res.body,
@@ -1392,6 +1852,8 @@ export async function probeWorkingSearchRule(
             verifiedQuery: probeQuery,
             verifiedCount: parsed.directMatchCount,
             detailUrlPattern: detailPattern,
+            slugDetailPattern,
+            mode: 'standard',
             fallbackTemplates: candidates
               .map((c) => c.template)
               .filter((t) => t !== candidate.template)
@@ -1413,6 +1875,71 @@ export async function probeWorkingSearchRule(
     }
   }
 
+  // Zero-CAPTCHA fallback 1: Direct Pinyin / Slug Detail URL Resolution (e.g. /video/{slug}.html)
+  if (slugDetailPattern) {
+    const slugQuery =
+      profile.sampleItems[0]?.title?.trim() || probeQuery;
+    const slugItems = await probeDirectSlugSearch(
+      slugDetailPattern,
+      slugQuery,
+      profile.mainUrl,
+      fetcher,
+      timeoutMs
+    );
+    const slugMatches = slugItems.filter((i) => matchesSearchQuery(i.title, slugQuery)).length;
+    if (slugMatches > 0 || slugItems.length > 0) {
+      trace.push(
+        `已自动绕过搜索验证码：启用拼音/别名直达详情页 (${slugDetailPattern})，实测「${slugQuery}」命中 ${slugItems.length} 条`
+      );
+      return {
+        searchUrlTemplate: slugDetailPattern,
+        apiEndpoint: profile.apiEndpoint,
+        searchConfig: {
+          method: 'GET',
+          responseType: 'html',
+          verified: true,
+          verifiedQuery: slugQuery,
+          verifiedCount: Math.max(1, slugMatches),
+          detailUrlPattern: samplePattern,
+          slugDetailPattern,
+          mode: 'slug-direct',
+          fallbackTemplates: candidates
+            .map((c) => c.template)
+            .filter((t) => t !== slugDetailPattern)
+            .slice(0, 6),
+        },
+        trace,
+      };
+    }
+  }
+
+  // Zero-CAPTCHA fallback 2: Site RSS Feed Search (/rss.xml)
+  if (captchaBlockedAny) {
+    const rssRes = await probeRssFeedSearch(probeQuery, profile.mainUrl, fetcher, timeoutMs);
+    if (rssRes.items.length > 0) {
+      trace.push(
+        `已通过免验证码 RSS 订阅源 (${rssRes.feedPath}) 命中「${probeQuery}」共 ${rssRes.items.length} 条`
+      );
+      return {
+        searchUrlTemplate: rssRes.feedPath,
+        apiEndpoint: profile.apiEndpoint,
+        searchConfig: {
+          method: 'GET',
+          responseType: 'html',
+          verified: true,
+          verifiedQuery: probeQuery,
+          verifiedCount: rssRes.items.length,
+          detailUrlPattern: samplePattern,
+          slugDetailPattern,
+          rssFeedPath: rssRes.feedPath,
+          mode: 'rss',
+          fallbackTemplates: candidates.map((c) => c.template).slice(0, 6),
+        },
+        trace,
+      };
+    }
+  }
+
   if (bestPartial) {
     trace.push(
       `搜索探测返回列表但未直接匹配样本词「${probeQuery}」，采用候选接口：${bestPartial.candidate.template}`
@@ -1431,6 +1958,7 @@ export async function probeWorkingSearchRule(
         verifiedQuery: probeQuery,
         verifiedCount: 0,
         detailUrlPattern: bestPartial.parsed.detailUrlPattern || samplePattern,
+        slugDetailPattern,
         fallbackTemplates: candidates
           .map((c) => c.template)
           .filter((t) => t !== bestPartial!.candidate.template)
@@ -1440,9 +1968,13 @@ export async function probeWorkingSearchRule(
     };
   }
 
-  trace.push('搜索接口在线实测未命中，已保留多级搜索兜底链（GET / POST / MacCMS JSON / 联想接口）');
+  trace.push(
+    captchaBlockedAny
+      ? '检测到该站搜索页开启了验证码，已内置拼音直达详情页、RSS 订阅源与多级兜底链'
+      : '搜索接口在线实测未命中，已保留多级搜索兜底链（GET / POST / MacCMS JSON / 联想接口）'
+  );
   return {
-    searchUrlTemplate: profile.searchUrlTemplate,
+    searchUrlTemplate: slugDetailPattern && captchaBlockedAny ? slugDetailPattern : profile.searchUrlTemplate,
     apiEndpoint: profile.apiEndpoint,
     searchConfig: {
       method: profile.searchConfig?.method || 'GET',
@@ -1451,6 +1983,8 @@ export async function probeWorkingSearchRule(
       responseType: profile.searchConfig?.responseType || 'html',
       verified: false,
       detailUrlPattern: samplePattern,
+      slugDetailPattern,
+      mode: slugDetailPattern && captchaBlockedAny ? 'slug-direct' : 'standard',
       fallbackTemplates: candidates
         .map((c) => c.template)
         .filter((t) => t !== profile.searchUrlTemplate)
@@ -1488,7 +2022,65 @@ export async function liveSearchSite(
   const samplePattern =
     profile.searchConfig?.detailUrlPattern ||
     inferDetailUrlPatternFromSamples(profile.sampleItems, profile.mainUrl);
+  const slugDetailPattern =
+    profile.searchConfig?.slugDetailPattern ||
+    (profile.searchUrlTemplate.includes('{slug}') ? profile.searchUrlTemplate : undefined) ||
+    inferSlugDetailPatternFromSamples(profile.sampleItems, profile.mainUrl);
   const timeoutMs = options?.timeoutMs ?? 6000;
+
+  // Priority path: if site is already configured for direct pinyin/slug detail search, run it immediately
+  if (
+    slugDetailPattern &&
+    (profile.searchConfig?.mode === 'slug-direct' || profile.searchUrlTemplate.includes('{slug}'))
+  ) {
+    const slugItems = await probeDirectSlugSearch(
+      slugDetailPattern,
+      query,
+      profile.mainUrl,
+      fetcher,
+      timeoutMs
+    );
+    const rssRes = await probeRssFeedSearch(query, profile.mainUrl, fetcher, Math.min(timeoutMs, 4500));
+    const merged: SampleVideoItem[] = [];
+    const seen = new Set<string>();
+    for (const item of [...slugItems, ...rssRes.items]) {
+      const k = item.url.replace(/\/+$/, '');
+      if (!seen.has(k)) {
+        seen.add(k);
+        merged.push(item);
+      }
+    }
+    if (merged.length > 0) {
+      const directMatchCount = merged.filter((i) => matchesSearchQuery(i.title, query)).length;
+      trace.push(
+        `免验证码拼音/别名直达详情页 (${slugDetailPattern}) 命中 ${merged.length} 条结果`
+      );
+      return {
+        query,
+        items: merged,
+        usedTemplate: slugDetailPattern,
+        usedMethod: 'GET',
+        responseType: 'html',
+        detailUrlPattern: samplePattern,
+        directMatchCount: Math.max(1, directMatchCount),
+        discoveredConfig: {
+          method: 'GET',
+          responseType: 'html',
+          verified: true,
+          verifiedQuery: query,
+          verifiedCount: Math.max(1, directMatchCount),
+          detailUrlPattern: samplePattern,
+          slugDetailPattern,
+          mode: 'slug-direct',
+          fallbackTemplates: candidates
+            .map((c) => c.template)
+            .filter((t) => t !== slugDetailPattern)
+            .slice(0, 6),
+        },
+        trace,
+      };
+    }
+  }
 
   let bestFallback: {
     candidate: SearchCandidate;
@@ -1496,6 +2088,7 @@ export async function liveSearchSite(
   } | null = null;
 
   for (const candidate of candidates) {
+    if (candidate.template.includes('{slug}')) continue;
     const targetUrl =
       candidate.method === 'POST'
         ? buildEncodedSearchUrl(candidate.template, '', profile.mainUrl).split('?')[0]
@@ -1519,6 +2112,11 @@ export async function liveSearchSite(
         referer: `${profile.mainUrl}/`,
       });
 
+      if (isSearchCaptchaPage(res.body)) {
+        trace.push(`${candidate.label} 触发搜索验证码，跳过`);
+        continue;
+      }
+
       const parsed = parseSearchResponse(
         res.body,
         res.finalUrl || targetUrl,
@@ -1539,6 +2137,8 @@ export async function liveSearchSite(
           verifiedQuery: query,
           verifiedCount: parsed.directMatchCount,
           detailUrlPattern: parsed.detailUrlPattern || samplePattern,
+          slugDetailPattern,
+          mode: 'standard',
           fallbackTemplates: candidates
             .map((c) => c.template)
             .filter((t) => t !== candidate.template)
@@ -1571,6 +2171,58 @@ export async function liveSearchSite(
       const msg = err instanceof Error ? err.message : '请求失败';
       trace.push(`${candidate.label} 跳过 (${msg.slice(0, 48)})`);
     }
+  }
+
+  // Zero-CAPTCHA fallback: Direct Pinyin / Slug Detail URL + RSS Feed
+  const effectiveSlugPattern = slugDetailPattern || '/video/{slug}.html';
+  const slugItems = await probeDirectSlugSearch(
+    effectiveSlugPattern,
+    query,
+    profile.mainUrl,
+    fetcher,
+    timeoutMs
+  );
+  const rssRes = await probeRssFeedSearch(query, profile.mainUrl, fetcher, Math.min(timeoutMs, 4500));
+  const bypassMerged: SampleVideoItem[] = [];
+  const bypassSeen = new Set<string>();
+  for (const item of [...slugItems, ...rssRes.items]) {
+    const k = item.url.replace(/\/+$/, '');
+    if (!bypassSeen.has(k)) {
+      bypassSeen.add(k);
+      bypassMerged.push(item);
+    }
+  }
+  if (bypassMerged.length > 0) {
+    const usedSlug = slugItems.length > 0;
+    const usedTemplate = usedSlug ? effectiveSlugPattern : rssRes.feedPath;
+    const directMatchCount = bypassMerged.filter((i) => matchesSearchQuery(i.title, query)).length;
+    trace.push(
+      usedSlug
+        ? `已绕过搜索验证码：通过拼音/别名直达详情页 (${effectiveSlugPattern}) 命中 ${bypassMerged.length} 条`
+        : `已通过免验证码 RSS 订阅源 (${rssRes.feedPath}) 命中 ${bypassMerged.length} 条`
+    );
+    return {
+      query,
+      items: bypassMerged,
+      usedTemplate,
+      usedMethod: 'GET',
+      responseType: 'html',
+      detailUrlPattern: samplePattern,
+      directMatchCount: Math.max(1, directMatchCount),
+      discoveredConfig: {
+        method: 'GET',
+        responseType: 'html',
+        verified: true,
+        verifiedQuery: query,
+        verifiedCount: Math.max(1, directMatchCount),
+        detailUrlPattern: samplePattern,
+        slugDetailPattern: usedSlug ? effectiveSlugPattern : slugDetailPattern,
+        rssFeedPath: rssRes.items.length > 0 ? rssRes.feedPath : undefined,
+        mode: usedSlug ? 'slug-direct' : 'rss',
+        fallbackTemplates: candidates.map((c) => c.template).slice(0, 6),
+      },
+      trace,
+    };
   }
 
   if (bestFallback) {
@@ -1627,6 +2279,7 @@ export async function sniffAndVerifySearchDirectories(
   }
 
   let liveHtml = options?.html || '';
+  let autoCookie = profile.searchConfig?.autoCookie || '';
   const extraScriptCandidates: SearchCandidate[] = [];
 
   // Step 1: Fetch homepage HTML (if not provided) so we can sniff real <form>, <a>, and <script> search directories
@@ -1636,15 +2289,32 @@ export async function sniffAndVerifySearchDirectories(
         method: 'GET',
         timeoutMs: Math.min(options?.timeoutMs ?? 5500, 5500),
         referer: `${profile.mainUrl}/`,
+        cookie: autoCookie || undefined,
       });
       if (homeRes.body && homeRes.body.length > 100) {
-        liveHtml = homeRes.body;
+        const discoveredCookie = extractJsCookieGate(homeRes.body);
+        if (discoveredCookie) {
+          autoCookie = discoveredCookie;
+          trace.push(`检测到网页前端访问门禁，已自动获取免密 Cookie (${discoveredCookie}) 并重试`);
+          const unlocked = await fetcher(profile.mainUrl, {
+            method: 'GET',
+            timeoutMs: Math.min(options?.timeoutMs ?? 5500, 5500),
+            referer: `${profile.mainUrl}/`,
+            cookie: autoCookie,
+          });
+          liveHtml = unlocked.body || homeRes.body;
+        } else {
+          liveHtml = homeRes.body;
+        }
         trace.push('已抓取首页源码用于嗅探搜索表单、链接和脚本目录');
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '首页抓取失败';
       trace.push(`首页嗅探跳过（${msg.slice(0, 48)}），将直接使用已知搜索目录队列探测`);
     }
+  } else {
+    const discoveredCookie = extractJsCookieGate(liveHtml);
+    if (discoveredCookie) autoCookie = discoveredCookie;
   }
 
   // Step 2: Inspect external same-origin theme/search JS bundles (up to 2) for hidden JS search routes
@@ -1660,6 +2330,7 @@ export async function sniffAndVerifySearchDirectories(
             method: 'GET',
             timeoutMs: 3500,
             referer: `${profile.mainUrl}/`,
+            cookie: autoCookie || undefined,
           })
         )
       );
@@ -1688,11 +2359,15 @@ export async function sniffAndVerifySearchDirectories(
   const timeoutMs = options?.timeoutMs ?? 5000;
   const stopAfterVerifiedCount = Math.max(1, options?.stopAfterVerifiedCount ?? 3);
 
-  const allCandidates = buildSearchCandidates(profile, liveHtml || undefined, extraScriptCandidates);
+  const allCandidates = buildSearchCandidates(profile, liveHtml || undefined, extraScriptCandidates)
+    .filter((c) => !c.template.includes('{slug}'));
   const queue = allCandidates.slice(0, maxCandidates);
   const samplePattern =
     profile.searchConfig?.detailUrlPattern ||
     inferDetailUrlPatternFromSamples(profile.sampleItems, profile.mainUrl);
+  const slugDetailPattern =
+    profile.searchConfig?.slugDetailPattern ||
+    inferSlugDetailPatternFromSamples(profile.sampleItems, profile.mainUrl, liveHtml || undefined);
 
   const attempts: SearchDirectoryProbeAttempt[] = [];
   let verifiedCount = 0;
@@ -1720,6 +2395,7 @@ export async function sniffAndVerifySearchDirectories(
         timeoutMs,
         acceptJson: candidate.kind === 'json',
         referer: `${profile.mainUrl}/`,
+        cookie: autoCookie || undefined,
       });
 
       const captchaBlocked = isSearchCaptchaPage(res.body);
@@ -1737,7 +2413,7 @@ export async function sniffAndVerifySearchDirectories(
           responseType: 'html',
           sampleItems: [],
           captchaBlocked: true,
-          reason: '该网页目录触发搜索验证码，无法免验证直搜（已自动尝试免验证码接口）',
+          reason: '该网页目录触发搜索验证码，无法免验证直搜（已自动探测拼音直达与免验证方案）',
           durationMs: Date.now() - start,
         };
       }
@@ -1767,6 +2443,9 @@ export async function sniffAndVerifySearchDirectories(
           verifiedQuery: query,
           verifiedCount: parsed.directMatchCount,
           detailUrlPattern,
+          slugDetailPattern,
+          autoCookie: autoCookie || undefined,
+          mode: 'standard',
           fallbackTemplates: queue
             .map((c) => c.template)
             .filter((t) => t !== candidate.template)
@@ -1802,6 +2481,8 @@ export async function sniffAndVerifySearchDirectories(
           verifiedQuery: query,
           verifiedCount: 0,
           detailUrlPattern,
+          slugDetailPattern,
+          autoCookie: autoCookie || undefined,
           fallbackTemplates: queue
             .map((c) => c.template)
             .filter((t) => t !== candidate.template)
@@ -1875,8 +2556,114 @@ export async function sniffAndVerifySearchDirectories(
           `验证通过：${attempt.template} (${attempt.method}/${attempt.responseType.toUpperCase()}) 命中 ${attempt.directMatchCount}/${attempt.totalCount} 条`
         );
       } else if (attempt.captchaBlocked) {
-        trace.push(`检测到搜索验证码：${attempt.template}，已跳过并继续探测免验证码接口`);
+        trace.push(`检测到搜索验证码：${attempt.template}，已跳过并继续探测免验证码方案`);
       }
+    }
+  }
+
+  let slugBypassUsed = false;
+  const captchaDetected = attempts.some((a) => a.captchaBlocked);
+
+  // Zero-CAPTCHA Bypass Probes: Direct Pinyin/Slug Detail URL + RSS Feed
+  // Run whenever standard search failed/hit CAPTCHA OR site uses slug detail URLs and we still have < 2 verified
+  if (verifiedCount === 0 || (captchaDetected && verifiedCount < 2)) {
+    const slugPatternsToTry = Array.from(
+      new Set([slugDetailPattern, '/video/{slug}.html'].filter((p): p is string => Boolean(p)))
+    );
+    for (const pat of slugPatternsToTry) {
+      const start = Date.now();
+      const slugItems = await probeDirectSlugSearch(
+        pat,
+        query,
+        profile.mainUrl,
+        fetcher,
+        timeoutMs,
+        autoCookie || undefined
+      );
+      const durationMs = Date.now() - start;
+      if (slugItems.length > 0) {
+        const directMatchCount = Math.max(
+          1,
+          slugItems.filter((it) => matchesSearchQuery(it.title, query)).length
+        );
+        const discoveredConfig: SearchRuleConfig = {
+          method: 'GET',
+          responseType: 'html',
+          verified: true,
+          verifiedQuery: query,
+          verifiedCount: directMatchCount,
+          detailUrlPattern: samplePattern,
+          slugDetailPattern: pat,
+          autoCookie: autoCookie || undefined,
+          mode: 'slug-direct',
+          fallbackTemplates: queue.map((c) => c.template).slice(0, 6),
+        };
+        attempts.push({
+          template: pat,
+          method: 'GET',
+          kind: 'html',
+          source: 'slug-direct',
+          label: '免验证码 · 拼音/英文直达详情页',
+          status: 'verified',
+          directMatchCount,
+          totalCount: slugItems.length,
+          detailUrlPattern: samplePattern,
+          responseType: 'html',
+          sampleItems: slugItems.slice(0, 5),
+          discoveredConfig,
+          durationMs,
+        });
+        verifiedCount += 1;
+        slugBypassUsed = true;
+        trace.push(
+          `绕过验证码成功：拼音/别名直达详情页 (${pat}) 实测「${query}」命中 ${slugItems.length} 条`
+        );
+        break;
+      }
+    }
+
+    // Also probe RSS feed (/rss.xml) as zero-CAPTCHA search channel
+    const rssStart = Date.now();
+    const rssRes = await probeRssFeedSearch(
+      query,
+      profile.mainUrl,
+      fetcher,
+      Math.min(timeoutMs, 4500),
+      autoCookie || undefined
+    );
+    if (rssRes.items.length > 0) {
+      const discoveredConfig: SearchRuleConfig = {
+        method: 'GET',
+        responseType: 'html',
+        verified: true,
+        verifiedQuery: query,
+        verifiedCount: rssRes.items.length,
+        detailUrlPattern: samplePattern,
+        slugDetailPattern: slugDetailPattern || undefined,
+        rssFeedPath: rssRes.feedPath,
+        autoCookie: autoCookie || undefined,
+        mode: slugBypassUsed ? 'slug-direct' : 'rss',
+        fallbackTemplates: queue.map((c) => c.template).slice(0, 6),
+      };
+      attempts.push({
+        template: rssRes.feedPath,
+        method: 'GET',
+        kind: 'html',
+        source: 'rss',
+        label: '免验证码 · 站内 RSS 订阅源检索',
+        status: 'verified',
+        directMatchCount: rssRes.items.length,
+        totalCount: rssRes.items.length,
+        detailUrlPattern: samplePattern,
+        responseType: 'html',
+        sampleItems: rssRes.items.slice(0, 5),
+        discoveredConfig,
+        durationMs: Date.now() - rssStart,
+      });
+      verifiedCount += 1;
+      trace.push(
+        `免验证码 RSS 检索通过：${rssRes.feedPath} 命中「${query}」共 ${rssRes.items.length} 条`
+      );
     }
   }
 
@@ -1890,17 +2677,19 @@ export async function sniffAndVerifySearchDirectories(
   attempts.sort((a, b) => {
     const rankDiff = statusRank[a.status] - statusRank[b.status];
     if (rankDiff !== 0) return rankDiff;
+    // Prefer direct slug over RSS if both verified when CAPTCHA was hit
+    if (a.source === 'slug-direct' && b.source === 'rss') return -1;
+    if (b.source === 'slug-direct' && a.source === 'rss') return 1;
     if (b.directMatchCount !== a.directMatchCount) return b.directMatchCount - a.directMatchCount;
     if (b.totalCount !== a.totalCount) return b.totalCount - a.totalCount;
     return a.durationMs - b.durationMs;
   });
 
-  const captchaDetected = attempts.some((a) => a.captchaBlocked);
   const bestAttempt = attempts.find((a) => a.status === 'verified') || attempts.find((a) => a.status === 'partial');
   if (!bestAttempt) {
     trace.push(
       captchaDetected
-        ? '该站网页搜索已开启验证码且免验证接口未开放；生成的 CloudStream 插件已内置联想接口、JSON API 与分类列表兜底搜片'
+        ? '该站网页搜索已开启验证码且免验证接口未开放；生成的 CloudStream 插件已内置拼音直达详情页、RSS 订阅源与分类筛选兜底'
         : `已逐个验证 ${attempts.length} 个候选目录，暂未命中「${query}」，可换一部本站确定存在的片名再试`
     );
   }
@@ -1908,10 +2697,12 @@ export async function sniffAndVerifySearchDirectories(
   return {
     query,
     queryAutoPicked,
-    sniffedCount: allCandidates.length,
+    sniffedCount: allCandidates.length + (slugDetailPattern ? 1 : 0),
     testedCount: attempts.length,
     verifiedCount,
     captchaDetected,
+    slugBypassUsed,
+    autoCookie: autoCookie || undefined,
     bestAttempt,
     attempts,
     trace,

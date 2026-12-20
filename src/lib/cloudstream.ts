@@ -213,6 +213,30 @@ export function generateKotlinProvider(site: ExtractedSiteProfile, config: RepoC
       (prefersShortVodDetail ? '/voddetail/{id}.html' : '/index.php/vod/detail/id/{id}.html')
   );
 
+  // Infer alphabetical/pinyin slug detail pattern (e.g. `/video/{slug}.html`) from sample items or config
+  const inferredSlugPattern = (() => {
+    if (site.searchConfig?.slugDetailPattern) return site.searchConfig.slugDetailPattern;
+    if (site.searchUrlTemplate?.includes('{slug}')) return site.searchUrlTemplate;
+    for (const item of site.sampleItems) {
+      try {
+        const p = new URL(item.url).pathname;
+        const m = p.match(/^(\/(?:video|voddetail|detail|movie|movies|film|drama|tv|series|anime|bangumi|vod)\/)([a-z][a-z0-9_-]{2,64})(\.html?)?$/i);
+        if (m && /[a-z]{2,}/i.test(m[2])) {
+          return `${m[1]}{slug}${m[3] || ''}`;
+        }
+      } catch {
+        // ignore invalid sample URL
+      }
+    }
+    return '';
+  })();
+  const slugDetailPatternKt = escapeKt(inferredSlugPattern);
+  const searchModeKt = escapeKt(
+    site.searchConfig?.mode ||
+      (site.searchUrlTemplate?.includes('{slug}') ? 'slug-direct' : 'standard')
+  );
+  const autoCookieKt = escapeKt(site.searchConfig?.autoCookie || '');
+
   // Default fallback type for unclassified items: prefer Movie or TvSeries, never AsianDrama-only
   const defaultTvType =
     isLiveOnly
@@ -261,7 +285,13 @@ export function generateKotlinProvider(site: ExtractedSiteProfile, config: RepoC
     new Set(
       rawTemplates
         .map((t) => t.trim())
-        .filter((t) => t && !t.includes('api.php/provide/vod') && !t.includes('ajax/suggest'))
+        .filter(
+          (t) =>
+            t &&
+            !t.includes('{slug}') &&
+            !t.includes('api.php/provide/vod') &&
+            !t.includes('ajax/suggest')
+        )
     )
   ).slice(0, 7);
 
@@ -271,6 +301,9 @@ export function generateKotlinProvider(site: ExtractedSiteProfile, config: RepoC
 
   return `package com.cloudstream.custom.${pkgSlug}
 
+import android.annotation.SuppressLint
+import android.icu.text.Transliterator
+import android.os.Build
 import android.util.Base64
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
@@ -283,7 +316,7 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 
 /**
- * Auto-generated CloudStream 3 MainAPI Provider (Verified Search + 6-Stage Playback Resolver)
+ * Auto-generated CloudStream 3 MainAPI Provider (Zero-CAPTCHA Search + 7-Stage Playback Resolver)
  * Target: ${escapeKt(site.mainUrl)}
  * CMS Fingerprint: ${escapeKt(site.cmsType)}
  * Strategy: ${escapeKt(site.extractionStrategy || 'HTML DOM + Multi-Tier Fallback')}
@@ -297,6 +330,18 @@ class ${className} : MainAPI() {
     override val hasQuickSearch = true
     override val supportedTypes = setOf(${tvTypeSet})
 
+    private data class PageResult(
+        val url: String,
+        val text: String,
+        val document: Document
+    )
+
+    @Volatile
+    private var gateCookie: String = "${autoCookieKt}"
+
+    @Volatile
+    private var cachedPlayerList: JSONObject? = null
+
     private val defaultHeaders = mapOf(
         "User-Agent" to "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
         "Accept-Language" to "zh-CN,zh;q=0.9,en;q=0.8",
@@ -307,6 +352,49 @@ class ${className} : MainAPI() {
         "X-Requested-With" to "XMLHttpRequest",
         "Accept" to "application/json, text/javascript, */*; q=0.01"
     )
+
+    private fun buildRequestHeaders(extra: Map<String, String> = emptyMap()): Map<String, String> {
+        val merged = LinkedHashMap<String, String>(defaultHeaders)
+        val cookie = gateCookie.trim()
+        if (cookie.isNotBlank()) {
+            merged["Cookie"] = cookie
+        }
+        merged.putAll(extra)
+        return merged
+    }
+
+    private fun extractJsCookieGate(rawHtml: String): String? {
+        val html = rawHtml.trim()
+        if (html.isEmpty() || html.length > 25000 || html.startsWith("{") || html.startsWith("[")) return null
+        if (!Regex("""(?:请输入密码访问|password-container|checkPassword|访问密码|密码验证|accessPassword)""", RegexOption.IGNORE_CASE).containsMatchIn(html)) {
+            return null
+        }
+        Regex("""setCookie\\s*\\(\\s*["']([A-Za-z0-9_.-]{1,40})["']\\s*,\\s*["']([A-Za-z0-9_.-]{1,80})["']""", RegexOption.IGNORE_CASE)
+            .find(html)?.let { m ->
+                return "\${m.groupValues[1]}=\${m.groupValues[2]}"
+            }
+        Regex("""document\\.cookie\\s*=\\s*["']([A-Za-z0-9_.-]{1,40}=[A-Za-z0-9_.-]{1,80})(?:[;\\s"']|$)""", RegexOption.IGNORE_CASE)
+            .find(html)?.let { m ->
+                return m.groupValues[1]
+            }
+        return null
+    }
+
+    private suspend fun safeGet(
+        url: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+        timeout: Long = 10L
+    ): PageResult {
+        var resp = app.get(url, headers = buildRequestHeaders(extraHeaders), timeout = timeout)
+        var txt = resp.text
+        val discovered = extractJsCookieGate(txt)
+        if (discovered != null && !gateCookie.contains(discovered)) {
+            gateCookie = discovered
+            resp = app.get(url, headers = buildRequestHeaders(extraHeaders), timeout = timeout)
+            txt = resp.text
+        }
+        return PageResult(resp.url, txt, resp.document)
+    }
 
     private val cardFallbackSelectors = listOf(
         "${escapeKt(site.selectors.listItem)}",
@@ -392,6 +480,7 @@ class ${className} : MainAPI() {
         ".play-list a",
         "a[href*=\\"/vodplay/\\"]",
         "a[href*=\\"/vod/play/\\"]",
+        "a[href*=\\"/player/\\"]",
         "a[href*=\\"/play/\\"]",
         "a[href*=\\"/watch/\\"]"
     ).filter { it.isNotBlank() }.distinct()
@@ -731,7 +820,7 @@ ${mainPageEntries}
             "\$baseUrl\${sep}page=\$page"
         }
         val items = try {
-            val response = app.get(url, headers = defaultHeaders, timeout = 12L)
+            val response = safeGet(url, timeout = 12L)
             val rawText = response.text.trim()
             if (rawText.startsWith("{") || rawText.startsWith("[")) {
                 parseJsonSearchResults(rawText)
@@ -764,10 +853,10 @@ ${mainPageEntries}
                 val h = a.attr("href")
                 var s = 1
                 if (Regex("""/(?:voddetail|vod/detail|detail)/""", RegexOption.IGNORE_CASE).containsMatchIn(h)) s += 6
-                else if (Regex("""/(?:vodplay|play|watch|movie|video|tv|series|anime)/""", RegexOption.IGNORE_CASE).containsMatchIn(h)) s += 3
+                else if (Regex("""/(?:vodplay|player|play|watch|movie|video|tv|series|anime)/""", RegexOption.IGNORE_CASE).containsMatchIn(h)) s += 3
                 val t = a.attr("title").trim()
                 if (t.isNotBlank() && !actionTitleNoiseRegex.matches(t)) s += 2
-                if (a.selectFirst("img") != null) s += 1
+                if (a.selectFirst("img") != null || a.hasAttr("data-original")) s += 1
                 s
             }
             ?: selectFirst("${linkSelectorKt}")
@@ -793,8 +882,12 @@ ${mainPageEntries}
             .firstOrNull { it.isNotEmpty() && it.length <= 120 && !actionTitleNoiseRegex.matches(it) }
             ?: return null
 
-        val posterEl = selectFirst("${posterSelectorKt}") ?: selectFirst("img")
-        val posterUrl = fixUrlNull(${posterExtractExpr})
+        val posterEl = selectFirst("${posterSelectorKt}")
+            ?: selectFirst(".stui-vodlist__thumb, a.lazyload, img, [data-original]")
+        val posterRaw = (${posterExtractExpr})
+            ?.ifBlank { selectFirst(".stui-vodlist__thumb, a.lazyload, [data-original]")?.attr("data-original") }
+            ?.ifBlank { linkEl.attr("data-original") }
+        val posterUrl = fixUrlNull(posterRaw)
         val badgeText = selectFirst(".module-item-note, .pic-text, .pic-tag, .quality, .badge, .remarks")?.text().orEmpty()
         val tvType = inferTvTypeFromHint("\$title \$badgeText")
 
@@ -806,7 +899,7 @@ ${mainPageEntries}
     private suspend fun trySearchMacCmsSuggest(encodedQuery: String): List<SearchResponse> {
         val url = "\$mainUrl/index.php/ajax/suggest?mid=1&wd=\$encodedQuery&limit=20"
         return try {
-            val text = app.get(url, headers = ajaxHeaders, timeout = 7L).text.trim()
+            val text = safeGet(url, extraHeaders = ajaxHeaders, timeout = 7L).text.trim()
             parseJsonSearchResults(text)
         } catch (_: Throwable) {
             emptyList()
@@ -831,7 +924,7 @@ ${mainPageEntries}
         )
         for (apiUrl in variants) {
             try {
-                val text = app.get(apiUrl, headers = ajaxHeaders, timeout = 7L).text.trim()
+                val text = safeGet(apiUrl, extraHeaders = ajaxHeaders, timeout = 7L).text.trim()
                 val hits = parseJsonSearchResults(text)
                 if (hits.isNotEmpty()) return hits
             } catch (_: Throwable) {
@@ -848,7 +941,7 @@ ${mainPageEntries}
         )
         for (apiUrl in urls) {
             try {
-                val text = app.get(apiUrl, headers = ajaxHeaders, timeout = 7L).text.trim()
+                val text = safeGet(apiUrl, extraHeaders = ajaxHeaders, timeout = 7L).text.trim()
                 val hits = parseJsonSearchResults(text)
                 if (hits.isNotEmpty()) return hits
             } catch (_: Throwable) {
@@ -861,14 +954,192 @@ ${mainPageEntries}
     private fun isSearchCaptchaHtml(rawText: String): Boolean {
         if (rawText.startsWith("{") || rawText.startsWith("[")) return false
         return Regex(
-            """(?:/(?:index\\.php/)?verify/index\\.html|mac_verify|verify_img|search_verify|请输入验证码|搜索验证码|输入验证码|图形验证码|安全验证|人机验证|滑块验证|cf-turnstile|g-recaptcha|h-captcha|geetest)""",
+            """(?:/(?:index\\.php/)?verify/index\\.html|mac_verify|verify_img|search_verify|请输入验证码|搜索验证码|输入验证码|图形验证码|安全验证|系统安全验证|人机验证|滑块验证|cf-turnstile|g-recaptcha|h-captcha|geetest)""",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(rawText)
     }
 
+    @SuppressLint("NewApi")
+    private fun toPinyinSlugs(rawQuery: String): List<String> {
+        val trimmed = rawQuery.trim()
+        if (trimmed.isBlank()) return emptyList()
+        val slugs = mutableListOf<String>()
+        fun push(s: String) {
+            val clean = s.lowercase()
+                .replace(Regex("""^[-_]+|[-_]+$"""), "")
+                .replace(Regex("""-{2,}"""), "-")
+            if (clean.length in 2..64 && Regex("""^[a-z0-9][a-z0-9_-]+$""").matches(clean) && clean !in slugs) {
+                slugs.add(clean)
+            }
+        }
+        val cnMap = mapOf(
+            '一' to "1", '二' to "2", '三' to "3", '四' to "4", '五' to "5",
+            '六' to "6", '七' to "7", '八' to "8", '九' to "9", '十' to "10"
+        )
+        val hasCjk = trimmed.any { it in '\\u4e00'..'\\u9fff' }
+        if (hasCjk) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return emptyList()
+            val transliterator = try {
+                Transliterator.getInstance("Han-Latin; NFD; [:Nonspacing Mark:] Remove; NFC")
+            } catch (_: Throwable) {
+                return emptyList()
+            }
+            fun hanToSlug(input: String): String {
+                return transliterator.transliterate(input)
+                    .lowercase()
+                    .replace(Regex("""[^a-z0-9]+"""), "")
+            }
+            val normSeason = Regex("""第([一二三四五六七八九十])[季部辑]""").replace(trimmed) { m ->
+                cnMap[m.groupValues[1].firstOrNull()] ?: m.groupValues[1]
+            }.let { s ->
+                Regex("""第(\\d+)[季部辑]""").replace(s) { m -> m.groupValues[1] }
+            }
+            val primary = hanToSlug(normSeason)
+            push(primary)
+            if (normSeason != trimmed) {
+                push(hanToSlug(trimmed))
+            }
+            val lastChar = trimmed.lastOrNull()
+            if (trimmed.length >= 2 && lastChar != null && cnMap.containsKey(lastChar)) {
+                push(hanToSlug(trimmed.dropLast(1)) + cnMap[lastChar])
+            }
+            if (primary.isNotBlank() && !primary.last().isDigit()) {
+                push("\${primary}2")
+                push("\${primary}1")
+            }
+        } else {
+            val lower = trimmed.lowercase()
+            val joined = lower.replace(Regex("""[^a-z0-9]+"""), "")
+            val hyphen = lower.replace(Regex("""[^a-z0-9]+"""), "-").trim('-')
+            push(joined)
+            push(hyphen)
+            if (joined.isNotBlank() && !joined.last().isDigit()) {
+                push("\${joined}2")
+            }
+        }
+        return slugs.take(4)
+    }
+
+    private fun parseDetailPageAsSearchResponse(page: PageResult, fallbackUrl: String): SearchResponse? {
+        val raw = page.text.trim()
+        if (raw.length < 400 || isSearchCaptchaHtml(raw)) return null
+        val doc = page.document
+        val htmlTitle = doc.selectFirst("title")?.text()?.replace(Regex("""\\s+"""), " ")?.trim().orEmpty()
+        if (Regex("""^(?:404|error|not found|页面不存在|找不到页面|系统发生错误|出错了)""", RegexOption.IGNORE_CASE).containsMatchIn(htmlTitle)) {
+            return null
+        }
+        val hasDetailSignals =
+            doc.selectFirst("a[href*=\\"/player/\\"], a[href*=\\"/vodplay/\\"], a[href*=\\"/play/\\"], .stui-content__playlist, .module-play-list, .stui-content__detail, .module-info-heading") != null ||
+                Regex("""(?:详情介绍|主演|导演|立即播放|选集|player_aaaa)""").containsMatchIn(raw)
+        if (!hasDetailSignals) return null
+
+        fun cleanTitle(s: String): String = s
+            .replace(Regex("""\\s+"""), " ")
+            .replace(Regex("""(?:详情介绍|剧情介绍|在线观看|免费观看|高清完整版|全集|迅雷下载|百度云|完整版).*$"""), "")
+            .replace(Regex("""\\s*[-_|｜—–]\\s*[^-_|｜—–]{1,30}$"""), "")
+            .trim()
+
+        val title = sequenceOf(
+            doc.selectFirst(".stui-content__detail h1, .module-info-heading h1, .hl-dc-title, .detail-info h1, h1.title")?.text(),
+            doc.selectFirst("meta[property=\\"og:title\\"]")?.attr("content"),
+            doc.selectFirst("main h1, article h1, h1")?.text(),
+            htmlTitle
+        )
+            .mapNotNull { it?.let(::cleanTitle) }
+            .firstOrNull { it.length in 1..100 && !actionTitleNoiseRegex.matches(it) }
+            ?: return null
+
+        val posterEl = doc.selectFirst(".stui-content__thumb img, .stui-content__thumb a[data-original], .module-info-poster img, .hl-item-thumb, .detail-pic img, img.lazyload, [data-original]")
+        val posterRaw = doc.selectFirst("meta[property=\\"og:image\\"]")?.attr("content")
+            ?.ifBlank { posterEl?.attr("data-original") }
+            ?.ifBlank { posterEl?.attr("data-src") }
+            ?.ifBlank { posterEl?.attr("data-lazy-src") }
+            ?.ifBlank { posterEl?.attr("src") }
+        val finalUrl = page.url.ifBlank { fallbackUrl }
+        val tvType = inferTvTypeFromHint(title)
+        return newMovieSearchResponse(title, finalUrl, tvType) {
+            this.posterUrl = fixUrlNull(posterRaw)
+        }
+    }
+
+    private suspend fun tryDirectSlugSearch(rawQuery: String): List<SearchResponse> {
+        val slugs = toPinyinSlugs(rawQuery)
+        if (slugs.isEmpty()) return emptyList()
+        val configuredPattern = "${slugDetailPatternKt}"
+        val pattern = if (configuredPattern.contains("{slug}")) configuredPattern else "/video/{slug}.html"
+        val results = mutableListOf<SearchResponse>()
+        val seen = mutableSetOf<String>()
+        for (slug in slugs) {
+            val targetUrl = fixUrl(pattern.replace("{slug}", slug))
+            try {
+                val page = safeGet(targetUrl, timeout = 6L)
+                val item = parseDetailPageAsSearchResponse(page, targetUrl)
+                if (item != null) {
+                    val key = item.url.trimEnd('/')
+                    if (key !in seen) {
+                        seen.add(key)
+                        results.add(item)
+                    }
+                }
+            } catch (_: Throwable) {
+                // slug does not exist on this site, try next variant
+            }
+        }
+        return rankSearchResults(results, rawQuery)
+    }
+
+    private suspend fun tryRssSearch(rawQuery: String): List<SearchResponse> {
+        val feeds = listOf("\$mainUrl/rss.xml", "\$mainUrl/index.php/rss/index/page/2.xml")
+        val results = mutableListOf<SearchResponse>()
+        val seen = mutableSetOf<String>()
+        val itemRegex = Regex("""<item\\b[^>]*>([\\s\\S]*?)</item>""", RegexOption.IGNORE_CASE)
+        fun extractTag(block: String, tag: String): String {
+            val raw = Regex("""<\$tag[^>]*>([\\s\\S]*?)</\$tag>""", RegexOption.IGNORE_CASE)
+                .find(block)?.groupValues?.getOrNull(1).orEmpty()
+            return raw
+                .replace(Regex("""^<!\\[CDATA\\["""), "")
+                .replace(Regex("""\\]\\]>$"""), "")
+                .replace(Regex("<[^>]+>"), "")
+                .replace("&amp;", "&")
+                .replace("&quot;", "\\"")
+                .replace(Regex("""\\s+"""), " ")
+                .trim()
+        }
+        for (feedUrl in feeds) {
+            try {
+                val page = safeGet(feedUrl, timeout = 6L)
+                val xml = page.text.trim()
+                if (xml.isEmpty() || isSearchCaptchaHtml(xml) || !xml.contains("<item", ignoreCase = true)) continue
+                for (m in itemRegex.findAll(xml)) {
+                    val block = m.groupValues[1]
+                    val rawTitle = extractTag(block, "title")
+                    val rawLink = extractTag(block, "link")
+                    val rawAuthor = extractTag(block, "author")
+                    if (rawTitle.isBlank() || rawLink.isBlank()) continue
+                    if (!matchesQuery(rawTitle, rawQuery) && !matchesQuery(rawAuthor, rawQuery)) continue
+                    // Rewrite foreign mirror host (e.g. www.ddys.vip) to active mainUrl origin
+                    val pathOnly = Regex("""^https?://[^/]+""", RegexOption.IGNORE_CASE).replace(rawLink, "")
+                    val fullUrl = fixUrl(pathOnly.ifBlank { rawLink })
+                    val key = fullUrl.trimEnd('/')
+                    if (key in seen) continue
+                    seen.add(key)
+                    val cleanTitle = rawTitle.replace(Regex("""\\s+(?:更新至.*|全\\d+集|完结|HD.*|TC.*|蓝光.*)$"""), "").trim().ifBlank { rawTitle }
+                    results.add(
+                        newMovieSearchResponse(cleanTitle, fullUrl, inferTvTypeFromHint(rawTitle))
+                    )
+                    if (results.size >= 20) break
+                }
+                if (results.size >= 8) break
+            } catch (_: Throwable) {
+                // continue to next RSS page
+            }
+        }
+        return rankSearchResults(results, rawQuery)
+    }
+
     private suspend fun tryPostSearch(rawQuery: String, customEndpoint: String? = null): List<SearchResponse> {
         val postEndpoints = listOfNotNull(
-            customEndpoint?.takeIf { it.isNotBlank() }?.let { fixUrl(it.substringBefore("?")) },
+            customEndpoint?.takeIf { it.isNotBlank() && !it.contains("{slug}") }?.let { fixUrl(it.substringBefore("?")) },
             "\$mainUrl/search/-------------.html",
             "\$mainUrl/index.php/vod/search.html",
             "\$mainUrl/search.php",
@@ -878,7 +1149,7 @@ ${mainPageEntries}
             try {
                 val response = app.post(
                     endpoint,
-                    headers = defaultHeaders,
+                    headers = buildRequestHeaders(),
                     timeout = 8L,
                     data = mapOf(
                         "${searchParamKt}" to rawQuery,
@@ -908,12 +1179,15 @@ ${mainPageEntries}
     private suspend fun tryCatalogFilterSearch(rawQuery: String): List<SearchResponse> {
         val matched = mutableListOf<SearchResponse>()
         val seen = mutableSetOf<String>()
-        for (entry in mainPage.take(3)) {
-            val url = if (entry.data.startsWith("http")) entry.data else "\$mainUrl\${entry.data}"
+        val scanUrls = (listOf("\$mainUrl/") + mainPage.take(4).map { entry ->
+            if (entry.data.startsWith("http")) entry.data else "\$mainUrl\${entry.data}"
+        }).distinct()
+        for (url in scanUrls) {
             try {
-                val response = app.get(url, headers = defaultHeaders, timeout = 6L)
-                val cards = extractCardsFromDocument(response.document, false)
-                    .ifEmpty { extractEmbeddedJsonSearchResults(response.document) }
+                val page = safeGet(url, timeout = 6L)
+                if (isSearchCaptchaHtml(page.text)) continue
+                val cards = extractCardsFromDocument(page.document, false)
+                    .ifEmpty { extractEmbeddedJsonSearchResults(page.document) }
                 for (item in cards) {
                     val key = item.url.trimEnd('/')
                     if (key !in seen && matchesQuery(item.name, rawQuery)) {
@@ -935,8 +1209,18 @@ ${mainPageEntries}
         if (trimmed.isBlank()) return emptyList()
         val encoded = URLEncoder.encode(trimmed, "UTF-8")
         var fallbackResults: List<SearchResponse> = emptyList()
+        var captchaHit = false
 
-        // Stage 0: Fast CAPTCHA-free JSON APIs first for MacCMS / JSON-verified sites
+        // Stage 0a: If extraction verified zero-CAPTCHA direct pinyin/slug detail resolution, run it first!
+        val primarySearchMode = "${searchModeKt}"
+        if (primarySearchMode == "slug-direct") {
+            val slugHits = tryDirectSlugSearch(trimmed)
+            val rssHits = tryRssSearch(trimmed)
+            val combined = rankSearchResults(slugHits + rssHits, trimmed)
+            if (combined.isNotEmpty()) return combined
+        }
+
+        // Stage 0b: Fast CAPTCHA-free JSON APIs first for MacCMS / JSON-verified sites
         ${
           isMacCms || (searchVerified && site.searchConfig?.responseType === 'json')
             ? `val primarySuggestHits = trySearchMacCmsSuggest(encoded)
@@ -956,7 +1240,7 @@ ${mainPageEntries}
 
         ${
           searchMethodKt === 'POST'
-            ? `// Priority 0b: Extraction detected a POST search form
+            ? `// Priority 0c: Extraction detected a POST search form
         val primaryPostHits = tryPostSearch(trimmed, "${escapedSearchTemplate}")
         if (primaryPostHits.isNotEmpty()) {
             if (primaryPostHits.any { matchesQuery(it.name, trimmed) }) return primaryPostHits
@@ -973,13 +1257,16 @@ ${getTemplatesKt}
         for (template in candidateTemplates) {
             val searchUrl = buildSearchUrl(template, trimmed)
             try {
-                val response = app.get(searchUrl, headers = defaultHeaders, timeout = 8L)
-                val rawText = response.text.trim()
-                if (isSearchCaptchaHtml(rawText)) continue
+                val page = safeGet(searchUrl, timeout = 8L)
+                val rawText = page.text.trim()
+                if (isSearchCaptchaHtml(rawText)) {
+                    captchaHit = true
+                    continue
+                }
                 val items = if (rawText.startsWith("{") || rawText.startsWith("[")) {
                     parseJsonSearchResults(rawText)
                 } else {
-                    val doc = response.document
+                    val doc = page.document
                     extractCardsFromDocument(doc, true, trimmed)
                         .ifEmpty { extractEmbeddedJsonSearchResults(doc) }
                         .ifEmpty { extractVideoLinksFallback(doc) }
@@ -1029,7 +1316,7 @@ ${getTemplatesKt}
         // Stage 4: POST form search fallback
         ${
           searchMethodKt === 'POST'
-            ? `// POST search already attempted in Priority 0b.`
+            ? `// POST search already attempted in Priority 0c.`
             : `val postHits = tryPostSearch(trimmed)
         if (postHits.isNotEmpty()) {
             if (postHits.any { matchesQuery(it.name, trimmed) }) return postHits
@@ -1037,7 +1324,15 @@ ${getTemplatesKt}
         }`
         }
 
-        // Stage 5: Catalog-scan fallback when site enforces server-side search CAPTCHA
+        // Stage 5: Zero-CAPTCHA Direct Pinyin/Slug Detail Resolution + RSS Feed Search
+        if (primarySearchMode != "slug-direct" && (fallbackResults.isEmpty() || captchaHit)) {
+            val slugHits = tryDirectSlugSearch(trimmed)
+            val rssHits = tryRssSearch(trimmed)
+            val bypassCombined = rankSearchResults(slugHits + rssHits, trimmed)
+            if (bypassCombined.isNotEmpty()) return bypassCombined
+        }
+
+        // Stage 6: Non-CAPTCHA homepage & category catalog scan fallback
         if (fallbackResults.isEmpty()) {
             val catalogHits = tryCatalogFilterSearch(trimmed)
             if (catalogHits.isNotEmpty()) return catalogHits
@@ -1145,7 +1440,7 @@ ${getTemplatesKt}
             return newMovieLoadResponse(name, url, TvType.Movie, url)
         }
         val document = try {
-            app.get(url, headers = defaultHeaders, timeout = 12L).document
+            safeGet(url, timeout = 12L).document
         } catch (_: Throwable) {
             return tryLoadFromMacCmsApi(url)
         }
@@ -1159,11 +1454,13 @@ ${getTemplatesKt}
             .firstOrNull { it.isNotBlank() }
             ?: return tryLoadFromMacCmsApi(url)
 
+        val thumbEl = document.selectFirst(".module-info-poster img, .stui-content__thumb img, .stui-content__thumb a[data-original], .hl-item-thumb, .detail-pic img, img.lazyload, [data-original]")
         val poster = fixUrlNull(
             document.selectFirst("meta[property=\\"og:image\\"]")?.attr("content")
-                ?.ifBlank { document.selectFirst(".module-info-poster img, .stui-content__thumb img, .hl-item-thumb, .detail-pic img")?.attr("data-original") }
-                ?.ifBlank { document.selectFirst(".module-info-poster img, .stui-content__thumb img, .hl-item-thumb, .detail-pic img")?.attr("data-src") }
-                ?.ifBlank { document.selectFirst(".module-info-poster img, .stui-content__thumb img, .detail-pic img")?.attr("src") }
+                ?.ifBlank { thumbEl?.attr("data-original") }
+                ?.ifBlank { thumbEl?.attr("data-src") }
+                ?.ifBlank { thumbEl?.attr("data-lazy-src") }
+                ?.ifBlank { thumbEl?.attr("src") }
         )
         val plot = document.selectFirst("meta[name=\\"description\\"]")?.attr("content")?.trim()
 
@@ -1285,13 +1582,21 @@ ${getTemplatesKt}
         )
     }
 
-    private fun tryDecodePlayerAaaa(html: String): String? {
+    private fun extractPlayerAaaaJson(html: String): JSONObject? {
         val match = Regex("""player_aaaa\\s*=\\s*(\\{[\\s\\S]*?\\})\\s*(?:;|</script>)""")
             .find(html)
             ?: Regex("""player_aaaa\\s*=\\s*(\\{[^\\n]+\\})""").find(html)
             ?: return null
         return try {
-            val json = JSONObject(match.groupValues[1])
+            JSONObject(match.groupValues[1])
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun tryDecodePlayerAaaa(html: String): String? {
+        val json = extractPlayerAaaaJson(html) ?: return null
+        return try {
             val rawUrl = json.optString("url", "").trim()
             if (rawUrl.isBlank()) return null
             val encrypt = json.optInt("encrypt", 0)
@@ -1311,6 +1616,42 @@ ${getTemplatesKt}
         } catch (_: Throwable) {
             null
         }
+    }
+
+    /**
+     * Resolves MacCMS playerconfig.js custom parser URLs (e.g. ffm3u8 / zy1080_01
+     * mapping to /ddcloud/index.php?url=...) so tokenized player_aaaa.url
+     * streams resolve directly to .m3u8 without waiting for WebView.
+     */
+    private suspend fun resolveMacCmsPlayerConfigUrl(html: String, pageUrl: String): String? {
+        val json = extractPlayerAaaaJson(html) ?: return null
+        val rawUrl = json.optString("url", "").trim()
+        val fromKey = json.optString("from", "").trim()
+        if (rawUrl.isBlank() || fromKey.isBlank()) return null
+        try {
+            var playerList = cachedPlayerList
+            if (playerList == null) {
+                val cfgSrc = Regex("""<script[^>]+src=["']([^"']*playerconfig\\.js[^"']*)["']""", RegexOption.IGNORE_CASE)
+                    .find(html)?.groupValues?.getOrNull(1)
+                    ?: "/static/js/playerconfig.js"
+                val cfgResp = safeGet(fixUrl(cfgSrc), extraHeaders = mapOf("Referer" to pageUrl), timeout = 8L)
+                val listMatch = Regex("""player_list\\s*=\\s*(\\{[\\s\\S]*?\\})\\s*;""").find(cfgResp.text)
+                    ?: Regex("""player_list\\s*=\\s*(\\{[^\\n]+\\})""").find(cfgResp.text)
+                if (listMatch != null) {
+                    playerList = JSONObject(listMatch.groupValues[1])
+                    cachedPlayerList = playerList
+                }
+            }
+            val parsePrefix = playerList?.optJSONObject(fromKey)?.optString("parse", "").orEmpty().trim()
+                .replace("\\\\/", "/")
+            if (parsePrefix.isNotBlank()) {
+                val combined = parsePrefix + rawUrl
+                return fixUrl(combined)
+            }
+        } catch (_: Throwable) {
+            // Fall through to iframe / WebView resolver
+        }
+        return null
     }
 
     private suspend fun extractStreamsFromHtml(
@@ -1405,9 +1746,9 @@ ${getTemplatesKt}
 
         // Fetch embed iframe HTML directly and scan for m3u8/mp4/player config
         return try {
-            val iframeResp = app.get(
+            val iframeResp = safeGet(
                 embedUrl,
-                headers = defaultHeaders + mapOf("Referer" to refererUrl),
+                extraHeaders = mapOf("Referer" to refererUrl),
                 timeout = 10L
             )
             val (ok, _) = extractStreamsFromHtml(iframeResp.text, iframeResp.document, embedUrl, "Iframe", callback)
@@ -1433,7 +1774,7 @@ ${getTemplatesKt}
         val embedUrls = mutableListOf<String>()
 
         try {
-            val response = app.get(data, headers = defaultHeaders, timeout = 12L)
+            val response = safeGet(data, timeout = 12L)
             val html = response.text
             val doc = response.document
 
@@ -1442,6 +1783,15 @@ ${getTemplatesKt}
             found = pageFound
             if (!playerEmbed.isNullOrBlank()) {
                 embedUrls.add(fixUrl(playerEmbed))
+            }
+
+            // Stage 3b: MacCMS playerconfig.js parser proxy (e.g. /ddcloud/index.php?url=...)
+            if (!found) {
+                resolveMacCmsPlayerConfigUrl(html, data)?.let { parseUrl ->
+                    if (parseUrl != data && parseUrl !in embedUrls) {
+                        embedUrls.add(0, parseUrl)
+                    }
+                }
             }
 
             // Collect candidate player iframes (skipping ad/comment/analytics iframes)
@@ -1496,7 +1846,7 @@ ${getTemplatesKt}
                 try {
                     val resolved = app.get(
                         target,
-                        headers = defaultHeaders + mapOf("Referer" to data),
+                        headers = buildRequestHeaders(mapOf("Referer" to data)),
                         interceptor = webViewResolver,
                         timeout = 15L
                     ).url

@@ -2,15 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildEncodedSearchUrl,
+  buildQuerySlugCandidates,
+  extractJsCookieGate,
   liveSearchSite,
   matchesSearchQuery,
+  parseRssSearchItems,
   parseSearchResponse,
   probeWorkingSearchRule,
   sniffAndVerifySearchDirectories,
   sniffSearchCandidatesFromHtml,
   type GenericSearchFetcher,
 } from './searchEngine';
-import { runUnifiedSiteExtraction, type PipelineFetcher } from './extractPipeline';
+import {
+  runUnifiedSiteExtraction,
+  wrapFetcherWithCookieGate,
+  type PipelineFetcher,
+} from './extractPipeline';
 import { analyzeHtmlDocument } from './extractor';
 
 test('buildEncodedSearchUrl handles Chinese and multi-word English queries in path and query templates', () => {
@@ -457,5 +464,121 @@ test('handles /search/-------------.html with search CAPTCHA by flagging captcha
   assert.ok(kt.includes('tryCatalogFilterSearch'));
   assert.ok(kt.includes('/search/{query}-------------.html'));
 });
+
+test('extractJsCookieGate, buildQuerySlugCandidates, and parseRssSearchItems handle ddys-style CAPTCHA + cookie gate sites', async () => {
+  const gateHtml = `
+    <html><head><title>请输入密码访问</title></head>
+    <body><div class="password-container"><script>
+      function checkPassword() { setCookie("pageLogin", "ok", EXPIRE_DAYS); }
+    </script></div></body></html>
+  `;
+  assert.equal(extractJsCookieGate(gateHtml), 'pageLogin=ok');
+
+  const cnSlugs = buildQuerySlugCandidates('流浪地球');
+  assert.ok(cnSlugs.includes('liulangdiqiu'));
+  assert.ok(cnSlugs.includes('liulangdiqiu2'));
+  assert.deepEqual(buildQuerySlugCandidates('流浪地球2')[0], 'liulangdiqiu2');
+  assert.ok(buildQuerySlugCandidates('庆余年第二季').includes('qingyunian2'));
+  const enSlugs = buildQuerySlugCandidates('Spider-Man');
+  assert.ok(enSlugs.includes('spiderman'));
+  assert.ok(enSlugs.includes('spider-man'));
+
+  const rssXml = `<?xml version="1.0" encoding="UTF-8" ?><rss version="2.0"><channel>
+    <item>
+      <title>奥本海默 HD国语</title>
+      <link>http://www.old-mirror.vip/video/aobenhaimo.html</link>
+      <author>基里安·墨菲,艾米莉·布朗特</author>
+      <description><![CDATA[科学家奥本海默传记片]]></description>
+    </item>
+  </channel></rss>`;
+  const rssHits = parseRssSearchItems(rssXml, 'https://ddys.example.org', '基里安');
+  assert.equal(rssHits.length, 1);
+  assert.equal(rssHits[0].title, '奥本海默');
+  assert.equal(rssHits[0].url, 'https://ddys.example.org/video/aobenhaimo.html');
+
+  // End-to-end: gate cookie + locked search + disabled ajax/api -> bypasses via /video/{slug}.html
+  const unlockedHomeHtml = `
+    <html><head><title>低端影视</title></head><body>
+      <nav><a href="/category/dianying.html">电影</a><a href="/category/juji.html">剧集</a></nav>
+      <form action="/search/-------------.html" method="post"><input name="wd" /></form>
+      <div class="stui-vodlist__box">
+        <a class="stui-vodlist__thumb lazyload" href="/video/liulangdiqiu2.html" title="流浪地球2" data-original="https://img.example.org/lldq2.jpg"></a>
+      </div>
+      <div class="stui-vodlist__box">
+        <a class="stui-vodlist__thumb lazyload" href="/video/aobenhaimo.html" title="奥本海默" data-original="https://img.example.org/obhm.jpg"></a>
+      </div>
+    </body></html>
+  `;
+  const detailHtml = `
+    <html><head><title>奥本海默详情介绍-在线观看 - 低端影视</title></head><body>
+      <div class="stui-content__thumb"><a class="pic"><img class="lazyload" data-original="https://img.example.org/obhm.jpg" src="/load.gif" /></a></div>
+      <div class="stui-content__detail"><h1 class="title">奥本海默</h1></div>
+      <ul class="stui-content__playlist"><li><a href="/player/aobenhaimo-1-1.html">蓝光</a></li></ul>
+    </body></html>
+  `;
+  const captchaHtml = `<html><head><title>系统安全验证</title></head><body><img src="/verify/index.html" />请输入验证码</body></html>`;
+
+  const rawFetcher: PipelineFetcher = async (url, opts) => {
+    if (!opts?.cookie?.includes('pageLogin=ok')) {
+      return { finalUrl: url, body: gateHtml, status: 200 };
+    }
+    if (url === 'https://ddys.example.org' || url === 'https://ddys.example.org/') {
+      return { finalUrl: 'https://ddys.example.org/', body: unlockedHomeHtml, status: 200 };
+    }
+    if (url.includes('/video/aobenhaimo.html')) {
+      return { finalUrl: url, body: detailHtml, status: 200 };
+    }
+    if (url.includes('/search/')) {
+      return { finalUrl: url, body: captchaHtml, status: 200 };
+    }
+    if (url.includes('/rss.xml')) {
+      return { finalUrl: url, body: rssXml, status: 200 };
+    }
+    throw new Error('HTTP 404');
+  };
+
+  const { fetcher: gatedFetcher } = wrapFetcherWithCookieGate(rawFetcher);
+  const profile = await runUnifiedSiteExtraction('https://ddys.example.org/', rawFetcher, {
+    includeDetailProbe: true,
+    includeSearchProbe: false,
+  });
+  assert.equal(profile.searchConfig?.autoCookie, 'pageLogin=ok');
+
+  const sniff = await sniffAndVerifySearchDirectories(profile, '奥本海默', gatedFetcher, {
+    maxCandidates: 8,
+    concurrency: 3,
+  });
+  assert.equal(sniff.captchaDetected, true);
+  assert.equal(sniff.slugBypassUsed, true);
+  assert.equal(sniff.bestAttempt?.status, 'verified');
+  assert.equal(sniff.bestAttempt?.template, '/video/{slug}.html');
+  assert.equal(sniff.bestAttempt?.sampleItems[0]?.title, '奥本海默');
+  assert.equal(sniff.bestAttempt?.sampleItems[0]?.posterUrl, 'https://img.example.org/obhm.jpg');
+
+  const { generateKotlinProvider } = await import('./cloudstream');
+  const upgradedProfile = {
+    ...profile,
+    searchUrlTemplate: sniff.bestAttempt!.template,
+    searchConfig: sniff.bestAttempt!.discoveredConfig,
+  };
+  const kt = generateKotlinProvider(upgradedProfile, {
+    name: 'Test',
+    description: 'Desc',
+    author: 'Tester',
+    repositoryUrl: 'https://github.com/a/b',
+    baseRawUrl: 'https://raw.githubusercontent.com/a/b/builds',
+    manifestVersion: 1,
+    apiVersion: 1,
+  });
+  assert.ok(kt.includes('Transliterator.getInstance'));
+  assert.ok(kt.includes('Build.VERSION.SDK_INT < Build.VERSION_CODES.Q'));
+  assert.ok(kt.includes('tryDirectSlugSearch'));
+  assert.ok(kt.includes('tryRssSearch'));
+  assert.ok(kt.includes('resolveMacCmsPlayerConfigUrl'));
+  assert.ok(kt.includes('extractJsCookieGate'));
+  assert.ok(kt.includes('pageLogin=ok'));
+  assert.ok(kt.includes('a[href*=\\"/player/\\"]'));
+});
+
 
 
