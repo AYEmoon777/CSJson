@@ -114,6 +114,9 @@ test('APK GitHub Actions workflow exists and contains Capacitor + Gradle APK bui
   assert.ok(fileYaml.includes('Publish GitHub Release'));
   assert.ok(fileYaml.includes('gh release create'));
   assert.ok(fileYaml.includes('sha256sum'));
+  assert.ok(fileYaml.includes('CHANGELOG.md'));
+  assert.ok(fileYaml.includes('SHA256SUMS.txt'));
+  assert.ok(fileYaml.includes('/compare/'));
   assert.equal(fileYaml.includes("cache: 'npm'"), false);
 
   const generatedYaml = generateApkGitHubWorkflow();
@@ -136,6 +139,9 @@ test('APK GitHub Actions workflow exists and contains Capacitor + Gradle APK bui
   assert.ok(generatedYaml.includes('Publish GitHub Release'));
   assert.ok(generatedYaml.includes('gh release create'));
   assert.ok(generatedYaml.includes('sha256sum'));
+  assert.ok(generatedYaml.includes('CHANGELOG.md'));
+  assert.ok(generatedYaml.includes('SHA256SUMS.txt'));
+  assert.ok(generatedYaml.includes('/compare/'));
   assert.ok(generatedYaml.includes('assembleDebug'));
   assert.ok(generatedYaml.includes('assembleRelease'));
   assert.ok(generatedYaml.includes('npx cap sync android'));

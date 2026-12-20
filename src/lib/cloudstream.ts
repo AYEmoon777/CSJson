@@ -1121,22 +1121,32 @@ jobs:
           CUSTOM_NOTES: \${{ inputs.release_notes }}
         run: |
           set -euo pipefail
+          REPO_URL="\${GITHUB_SERVER_URL}/\${GITHUB_REPOSITORY}"
           PREV_TAG=$(git describe --tags --abbrev=0 "\${GITHUB_SHA}^" 2>/dev/null || true)
           if [ -n "$PREV_TAG" ]; then
             RANGE_LABEL="\${PREV_TAG}...\${RELEASE_TAG}"
-            COMMIT_LOG=$(git log "\${PREV_TAG}..\${GITHUB_SHA}" --no-merges --pretty=format:"- %s (\\\`%h\\\` · %an)" || true)
+            COMPARE_LINE="完整代码对比：[\${PREV_TAG}...\${RELEASE_TAG}](\${REPO_URL}/compare/\${PREV_TAG}...\${GITHUB_SHA})"
+            COMMIT_LOG=$(git log "\${PREV_TAG}..\${GITHUB_SHA}" --no-merges --pretty=format:"- %s ([\\\`%h\\\`](\${REPO_URL}/commit/%H) · %an)" || true)
           else
             RANGE_LABEL="最近 20 条提交"
-            COMMIT_LOG=$(git log -n 20 --no-merges --pretty=format:"- %s (\\\`%h\\\` · %an)" || true)
+            COMPARE_LINE="提交历史：[查看最近提交](\${REPO_URL}/commits/\${GITHUB_REF_NAME})"
+            COMMIT_LOG=$(git log -n 20 --no-merges --pretty=format:"- %s ([\\\`%h\\\`](\${REPO_URL}/commit/%H) · %an)" || true)
           fi
           if [ -z "$COMMIT_LOG" ]; then
-            COMMIT_LOG=$(git log -n 1 --pretty=format:"- %s (\\\`%h\\\` · %an)")
+            COMMIT_LOG=$(git log -n 1 --pretty=format:"- %s ([\\\`%h\\\`](\${REPO_URL}/commit/%H) · %an)")
           fi
 
           BUILD_TIME_UTC=$(date -u +"%Y-%m-%d %H:%M UTC")
           SHORT_SHA=$(git rev-parse --short "\${GITHUB_SHA}")
-          REPO_URL="\${GITHUB_SERVER_URL}/\${GITHUB_REPOSITORY}"
-          APK_FILES=$(find android/app/build/outputs/apk -name "*.apk" -type f | sort)
+          mapfile -t APK_ARRAY < <(find android/app/build/outputs/apk -name "*.apk" -type f | sort)
+
+          rm -f SHA256SUMS.txt
+          touch SHA256SUMS.txt
+          for f in "\${APK_ARRAY[@]}"; do
+            NAME=$(basename "$f")
+            SHA=$(sha256sum "$f" | awk '{print $1}')
+            echo "\${SHA}  \${NAME}" >> SHA256SUMS.txt
+          done
 
           {
             echo "## 云流源工坊 \${RELEASE_TAG}"
@@ -1156,10 +1166,12 @@ jobs:
             echo "| 构建时间 | \${BUILD_TIME_UTC} |"
             echo ""
             echo "### 更新日志 (\${RANGE_LABEL})"
+            echo "\${COMPARE_LINE}"
+            echo ""
             echo "\${COMMIT_LOG}"
             echo ""
             echo "### APK 文件与校验 (SHA-256)"
-            for f in $APK_FILES; do
+            for f in "\${APK_ARRAY[@]}"; do
               NAME=$(basename "$f")
               SIZE_MB=$(awk -v s="$(stat -c%s "$f")" 'BEGIN { printf "%.2f", s/1048576 }')
               SHA=$(sha256sum "$f" | awk '{print $1}')
@@ -1168,10 +1180,12 @@ jobs:
             done
             echo ""
             echo "### 安装说明"
+            echo "- 本次 Release 已同步附带 \\\`CHANGELOG.md\\\` 与 \\\`SHA256SUMS.txt\\\` 校验文件。"
             echo "- 若此前安装的是早期随机签名版，首次切换时需先卸载旧版再安装；之后每次 Release 均可直接覆盖安装保留数据。"
             echo "- 所有 APK 均已通过 v1/v2/v3 签名与 \\\`apksigner verify\\\` 校验。"
           } > release-notes.md
 
+          cp release-notes.md CHANGELOG.md
           cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK artifact
@@ -1181,6 +1195,8 @@ jobs:
           path: |
             android/app/build/outputs/apk/debug/*.apk
             android/app/build/outputs/apk/release/*.apk
+            CHANGELOG.md
+            SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
 
@@ -1191,18 +1207,19 @@ jobs:
         run: |
           set -euo pipefail
           TAG="\${RELEASE_TAG}"
-          APK_FILES=$(find android/app/build/outputs/apk -name "*.apk" -type f | sort)
-          if [ -z "$APK_FILES" ]; then
+          mapfile -t RELEASE_ASSETS < <(find android/app/build/outputs/apk -name "*.apk" -type f | sort)
+          if [ \${#RELEASE_ASSETS[@]} -eq 0 ]; then
             echo "Error: No APK files found to publish."
             exit 1
           fi
+          RELEASE_ASSETS+=("CHANGELOG.md" "SHA256SUMS.txt")
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release \${TAG} 已存在，更新说明并覆盖上传 APK..."
-            gh release upload "$TAG" $APK_FILES --clobber
+            echo "Release \${TAG} 已存在，更新说明并覆盖上传 APK 与 CHANGELOG..."
+            gh release upload "$TAG" "\${RELEASE_ASSETS[@]}" --clobber
             gh release edit "$TAG" --title "云流源工坊 \${TAG}" --notes-file release-notes.md --latest
           else
             echo "创建并发布新 Release \${TAG}..."
-            gh release create "$TAG" $APK_FILES \\
+            gh release create "$TAG" "\${RELEASE_ASSETS[@]}" \\
               --target "$GITHUB_SHA" \\
               --title "云流源工坊 \${TAG}" \\
               --notes-file release-notes.md \\
