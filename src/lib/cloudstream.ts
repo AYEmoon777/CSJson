@@ -327,8 +327,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
@@ -494,105 +492,112 @@ class ${className} : MainAPI() {
      * Solves LocalHumanGate v2 SHA-256 PoW at /turnstile_gate.php (used by tv.lxyy.club and similar
      * SPA aggregator sites) to acquire mv_res_human & mv_search_pass cookies in <100ms.
      */
-    private suspend fun ensureProxyHumanGateCookie(force: Boolean = false) {
+    private fun extractSetCookieHeaders(conn: HttpURLConnection): List<String> {
+        val out = ArrayList<String>()
+        val fields = conn.headerFields ?: return out
+        for ((hk, hv) in fields) {
+            if (hk != null && hk.equals("set-cookie", ignoreCase = true) && hv != null) {
+                for (cookieVal in hv) {
+                    if (!cookieVal.isNullOrBlank()) out.add(cookieVal)
+                }
+            }
+        }
+        return out
+    }
+
+    private fun ensureProxyHumanGateCookie(force: Boolean = false) {
         val now = System.currentTimeMillis()
         if (!force && proxyHumanGateAtMs > 0L && (now - proxyHumanGateAtMs) < 240_000L && gateCookie.contains("mv_search_pass=")) {
             return
         }
-        withContext(Dispatchers.IO) {
-            try {
-                val gateUrl = fixUrl("/turnstile_gate.php")
-                val getConn = (URL(gateUrl).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 6000
-                    readTimeout = 6000
-                    for ((k, v) in buildRequestHeaders(mapOf("Accept" to "application/json", "Accept-Encoding" to "identity"))) {
-                        setRequestProperty(k, v)
-                    }
+        try {
+            val gateUrl = fixUrl("/turnstile_gate.php")
+            val getConn = (URL(gateUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 6000
+                readTimeout = 6000
+                for ((k, v) in buildRequestHeaders(mapOf("Accept" to "application/json", "Accept-Encoding" to "identity"))) {
+                    setRequestProperty(k, v)
                 }
-                val getCode = getConn.responseCode
-                val getCookies = getConn.headerFields
-                    .filterKeys { it != null && it.equals("set-cookie", ignoreCase = true) }
-                    .values.flatten()
-                if (getCookies.isNotEmpty()) {
-                    gateCookie = mergeCookiePairs(gateCookie, getCookies)
-                }
-                val body = (if (getCode in 200..299) getConn.inputStream else getConn.errorStream)
-                    ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }?.trim().orEmpty()
-                getConn.disconnect()
-                if (!body.startsWith("{")) return@withContext
-                val root = JSONObject(body)
-                if (root.optBoolean("verified", false)) {
-                    proxyHumanGateAtMs = System.currentTimeMillis()
-                    return@withContext
-                }
-                if (root.optString("mode", "") != "pow") return@withContext
-                val ch = root.optJSONObject("challenge") ?: return@withContext
-                val salt = ch.optString("salt", "").trim()
-                val chId = ch.optString("id", "").trim()
-                val sig = ch.optString("sig", "").trim()
-                if (salt.isBlank() || chId.isBlank() || sig.isBlank()) return@withContext
-                val bits = ch.optInt("bits", 14).coerceIn(12, 22)
-                val shift = 32 - bits
-                val digest = MessageDigest.getInstance("SHA-256")
-                val started = System.currentTimeMillis()
-                var nonce = 0
-                var solved = false
-                while (nonce < 350_000) {
-                    val hash = digest.digest("\$salt:\$nonce".toByteArray(Charsets.UTF_8))
-                    val w0 = ((hash[0].toInt() and 0xFF) shl 24) or
-                        ((hash[1].toInt() and 0xFF) shl 16) or
-                        ((hash[2].toInt() and 0xFF) shl 8) or
-                        (hash[3].toInt() and 0xFF)
-                    if ((w0 ushr shift) == 0) {
-                        solved = true
-                        break
-                    }
-                    nonce++
-                }
-                if (!solved) return@withContext
-                val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
-                val payload = JSONObject()
-                    .put("mode", "pow")
-                    .put("id", chId)
-                    .put("sig", sig)
-                    .put("nonce", nonce)
-                    .put("elapsed_ms", elapsed)
-                    .toString()
-                    .toByteArray(Charsets.UTF_8)
-
-                val postConn = (URL(gateUrl).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    doOutput = true
-                    connectTimeout = 6000
-                    readTimeout = 6000
-                    for ((k, v) in buildRequestHeaders(
-                        mapOf(
-                            "Accept" to "application/json",
-                            "Accept-Encoding" to "identity",
-                            "Content-Type" to "application/json"
-                        )
-                    )) {
-                        setRequestProperty(k, v)
-                    }
-                    outputStream.use { it.write(payload) }
-                }
-                val postCode = postConn.responseCode
-                val postCookies = postConn.headerFields
-                    .filterKeys { it != null && it.equals("set-cookie", ignoreCase = true) }
-                    .values.flatten()
-                if (postCookies.isNotEmpty()) {
-                    gateCookie = mergeCookiePairs(gateCookie, postCookies)
-                }
-                val postBody = (if (postCode in 200..299) postConn.inputStream else postConn.errorStream)
-                    ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }?.trim().orEmpty()
-                postConn.disconnect()
-                if (postBody.startsWith("{") && JSONObject(postBody).optBoolean("verified", false)) {
-                    proxyHumanGateAtMs = System.currentTimeMillis()
-                }
-            } catch (_: Throwable) {
-                // Site may not use LocalHumanGate; continue normally
             }
+            val getCode = getConn.responseCode
+            val getCookies = extractSetCookieHeaders(getConn)
+            if (getCookies.isNotEmpty()) {
+                gateCookie = mergeCookiePairs(gateCookie, getCookies)
+            }
+            val body = (if (getCode in 200..299) getConn.inputStream else getConn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }?.trim().orEmpty()
+            getConn.disconnect()
+            if (!body.startsWith("{")) return
+            val root = JSONObject(body)
+            if (root.optBoolean("verified", false)) {
+                proxyHumanGateAtMs = System.currentTimeMillis()
+                return
+            }
+            if (root.optString("mode", "") != "pow") return
+            val ch = root.optJSONObject("challenge") ?: return
+            val salt = ch.optString("salt", "").trim()
+            val chId = ch.optString("id", "").trim()
+            val sig = ch.optString("sig", "").trim()
+            if (salt.isBlank() || chId.isBlank() || sig.isBlank()) return
+            val bits = ch.optInt("bits", 14).coerceIn(12, 22)
+            val shift = 32 - bits
+            val digest = MessageDigest.getInstance("SHA-256")
+            val started = System.currentTimeMillis()
+            var nonce = 0
+            var solved = false
+            while (nonce < 350_000) {
+                val hash = digest.digest("\$salt:\$nonce".toByteArray(Charsets.UTF_8))
+                val w0 = ((hash[0].toInt() and 0xFF) shl 24) or
+                    ((hash[1].toInt() and 0xFF) shl 16) or
+                    ((hash[2].toInt() and 0xFF) shl 8) or
+                    (hash[3].toInt() and 0xFF)
+                if ((w0 ushr shift) == 0) {
+                    solved = true
+                    break
+                }
+                nonce++
+            }
+            if (!solved) return
+            val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+            val payload = JSONObject()
+                .put("mode", "pow")
+                .put("id", chId)
+                .put("sig", sig)
+                .put("nonce", nonce)
+                .put("elapsed_ms", elapsed)
+                .toString()
+                .toByteArray(Charsets.UTF_8)
+
+            val postConn = (URL(gateUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 6000
+                readTimeout = 6000
+                for ((k, v) in buildRequestHeaders(
+                    mapOf(
+                        "Accept" to "application/json",
+                        "Accept-Encoding" to "identity",
+                        "Content-Type" to "application/json"
+                    )
+                )) {
+                    setRequestProperty(k, v)
+                }
+                outputStream.use { it.write(payload) }
+            }
+            val postCode = postConn.responseCode
+            val postCookies = extractSetCookieHeaders(postConn)
+            if (postCookies.isNotEmpty()) {
+                gateCookie = mergeCookiePairs(gateCookie, postCookies)
+            }
+            val postBody = (if (postCode in 200..299) postConn.inputStream else postConn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }?.trim().orEmpty()
+            postConn.disconnect()
+            if (postBody.startsWith("{") && JSONObject(postBody).optBoolean("verified", false)) {
+                proxyHumanGateAtMs = System.currentTimeMillis()
+            }
+        } catch (_: Throwable) {
+            // Site may not use LocalHumanGate; continue normally
         }
     }
 
@@ -1064,8 +1069,8 @@ ${mainPageEntries}
         return try {
             val root = JSONObject(trimmed)
             val categories = root.optJSONObject("categories") ?: return emptyList()
-            var arr = categories.optJSONArray(categoryName)
-            if (arr == null) {
+            var arr = if (categoryName.isNotBlank()) categories.optJSONArray(categoryName) else null
+            if (arr == null && categoryName.isNotBlank()) {
                 val keys = categories.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()
@@ -1099,8 +1104,9 @@ ${mainPageEntries}
             if (arr != null) {
                 collect(arr)
             } else {
+                val maxItems = if (categoryName.isBlank()) 120 else 30
                 val keys = categories.keys()
-                while (keys.hasNext() && list.size < 30) {
+                while (keys.hasNext() && list.size < maxItems) {
                     collect(categories.optJSONArray(keys.next()))
                 }
             }

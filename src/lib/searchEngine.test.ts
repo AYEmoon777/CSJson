@@ -683,6 +683,7 @@ test('SPA Proxy Aggregator (/api/proxy.php): auto-extracts categories, verifies 
   assert.ok(kt.includes('safeGetText'));
   assert.ok(kt.includes('/turnstile_gate.php'));
   assert.ok(kt.includes('need_captcha'));
+  assert.ok(!kt.includes('kotlinx.coroutines'));
 });
 
 test('SPA Proxy Aggregator: automatically solves need_captcha arithmetic challenge in liveSearchSite', async () => {
