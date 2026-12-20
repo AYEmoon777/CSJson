@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -30,7 +30,8 @@ import {
 import { apiUrl } from '../lib/api';
 import { classifyTvType, parseUrlBatch, proofreadCategories } from '../lib/extractor';
 import { SAMPLE_SITE_FIXTURES } from '../lib/sampleFixtures';
-import { extractHtmlLocally, extractUrlsSmart } from '../lib/clientExtract';
+import { extractHtmlLocally, extractUrlsSmart, testSiteSearchSmart } from '../lib/clientExtract';
+import { matchesSearchQuery, type LiveSearchTestResult } from '../lib/searchEngine';
 import {
   buildProfileFromJsonPayload,
   extractEmbeddedStructuredData,
@@ -89,8 +90,67 @@ export function ExtractorWorkbench({
   const [formError, setFormError] = useState<string | null>(null);
   const [extractErrors, setExtractErrors] = useState<ExtractionErrorItem[]>([]);
   const [searchFilter, setSearchFilter] = useState('');
+  const [searchTestQuery, setSearchTestQuery] = useState('');
+  const [isTestingSearch, setIsTestingSearch] = useState(false);
+  const [searchTestResult, setSearchTestResult] = useState<LiveSearchTestResult | null>(null);
+  const [searchTestError, setSearchTestError] = useState<string | null>(null);
+  const [searchRuleApplied, setSearchRuleApplied] = useState(false);
 
   const selectedSite = sites.find((s) => s.id === selectedSiteId) || sites[0] || null;
+
+  useEffect(() => {
+    setSearchTestResult(null);
+    setSearchTestError(null);
+    setSearchRuleApplied(false);
+  }, [selectedSite?.id]);
+
+  async function handleTestSiteSearch(overrideQuery?: string) {
+    if (!selectedSite) return;
+    const query = (overrideQuery ?? searchTestQuery).trim();
+    if (!query) {
+      setSearchTestError('请输入要测试的中文或英文影视名称，例如：流浪地球、Avatar');
+      return;
+    }
+    if (overrideQuery !== undefined) {
+      setSearchTestQuery(overrideQuery);
+    }
+    setIsTestingSearch(true);
+    setSearchTestError(null);
+    setSearchRuleApplied(false);
+    try {
+      const result = await testSiteSearchSmart(selectedSite, query, {
+        customCookie,
+        customReferer,
+        customUserAgent,
+      });
+      setSearchTestResult(result);
+    } catch (err) {
+      setSearchTestResult(null);
+      setSearchTestError(
+        err instanceof Error ? err.message : '搜索接口实测失败，请检查网络连接或目标站状态'
+      );
+    } finally {
+      setIsTestingSearch(false);
+    }
+  }
+
+  function handleApplyDiscoveredSearchRule(result: LiveSearchTestResult) {
+    if (!selectedSite || !result.discoveredConfig) return;
+    const discovered = result.discoveredConfig;
+    onUpdateSite(selectedSite.id, (prev) => ({
+      ...prev,
+      searchUrlTemplate: result.usedTemplate || prev.searchUrlTemplate,
+      apiEndpoint: result.discoveredApiEndpoint || prev.apiEndpoint,
+      searchConfig: {
+        ...prev.searchConfig,
+        ...discovered,
+        verified: result.directMatchCount > 0 || discovered.verified,
+        verifiedQuery: result.query,
+        verifiedCount: result.items.length,
+      },
+    }));
+    setSearchRuleApplied(true);
+  }
 
   const filteredSites = sites.filter((site) => {
     const q = searchFilter.trim().toLowerCase();
@@ -1435,13 +1495,29 @@ export function ExtractorWorkbench({
                   ))}
                 </div>
 
-                <div>
-                  <label
-                    htmlFor="site-search-template"
-                    className="block text-xs text-slate-600 mb-1"
-                  >
-                    搜索接口路径模板 (使用 {'{query}'} 作为关键词占位符)
-                  </label>
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="site-search-template"
+                      className="block text-xs text-slate-600"
+                    >
+                      搜索接口路径模板 (使用 {'{query}'} 作为关键词占位符)
+                    </label>
+                    {selectedSite.searchConfig?.verified ? (
+                      <span className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+                        <Check className="h-3 w-3" />
+                        已实测验证 · {selectedSite.searchConfig.method} ·{' '}
+                        {selectedSite.searchConfig.responseType.toUpperCase()}
+                        {selectedSite.searchConfig.listItemSelector
+                          ? ` · ${selectedSite.searchConfig.listItemSelector}`
+                          : ''}
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 rounded bg-amber-50 border border-amber-200 px-2 py-0.5 text-[11px] text-amber-700">
+                        待搜索实测（下方可输入中英文片名验证）
+                      </span>
+                    )}
+                  </div>
                   <input
                     id="site-search-template"
                     type="text"
@@ -1450,10 +1526,144 @@ export function ExtractorWorkbench({
                       onUpdateSite(selectedSite.id, (prev) => ({
                         ...prev,
                         searchUrlTemplate: e.target.value,
+                        searchConfig: prev.searchConfig
+                          ? { ...prev.searchConfig, verified: false }
+                          : undefined,
                       }))
                     }
                     className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
                   />
+
+                  {/* Live Chinese / English Search Verification Tool */}
+                  <div className="rounded-md border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-slate-700 flex items-center gap-1.5">
+                        <Search className="h-3.5 w-3.5 text-blue-600" />
+                        中英文片名实测搜索（验证导入 CloudStream 后能否精准搜片）
+                      </span>
+                      {selectedSite.sampleItems[0]?.title && (
+                        <button
+                          type="button"
+                          onClick={() => handleTestSiteSearch(selectedSite.sampleItems[0].title)}
+                          disabled={isTestingSearch}
+                          className="text-[11px] text-blue-700 hover:underline disabled:opacity-50"
+                        >
+                          用本站片名「{selectedSite.sampleItems[0].title.slice(0, 14)}」实测
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        value={searchTestQuery}
+                        onChange={(e) => setSearchTestQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleTestSiteSearch();
+                          }
+                        }}
+                        placeholder="输入中文或英文片名实测，例如：流浪地球 / Avatar / Spider-Man"
+                        className="flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleTestSiteSearch()}
+                        disabled={isTestingSearch}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50 shrink-0"
+                      >
+                        {isTestingSearch ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            实测中...
+                          </>
+                        ) : (
+                          <>
+                            <Search className="h-3.5 w-3.5" />
+                            实测搜索
+                          </>
+                        )}
+                      </button>
+                    </div>
+
+                    {searchTestError && (
+                      <div className="rounded border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs text-red-700">
+                        {searchTestError}
+                      </div>
+                    )}
+
+                    {searchTestResult && (
+                      <div className="rounded border border-slate-200 bg-white p-2.5 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={
+                                searchTestResult.directMatchCount > 0
+                                  ? 'font-semibold text-emerald-700'
+                                  : searchTestResult.items.length > 0
+                                    ? 'font-semibold text-amber-700'
+                                    : 'font-semibold text-red-700'
+                              }
+                            >
+                              {searchTestResult.directMatchCount > 0
+                                ? `实测通过：命中 ${searchTestResult.directMatchCount} 条匹配结果（共 ${searchTestResult.items.length} 条）`
+                                : searchTestResult.items.length > 0
+                                  ? `返回 ${searchTestResult.items.length} 条候选，但未包含关键词「${searchTestResult.query}」`
+                                  : `未搜到「${searchTestResult.query}」相关影片，请换片名或手动修正搜索路径模板`}
+                            </span>
+                            <span className="font-mono text-[11px] text-slate-500">
+                              {searchTestResult.usedMethod} · {searchTestResult.responseType.toUpperCase()} ·{' '}
+                              {searchTestResult.usedTemplate}
+                            </span>
+                          </div>
+
+                          {searchTestResult.discoveredConfig && searchTestResult.items.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => handleApplyDiscoveredSearchRule(searchTestResult)}
+                              className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                                searchRuleApplied
+                                  ? 'bg-emerald-50 border border-emerald-200 text-emerald-700'
+                                  : 'bg-slate-900 text-white hover:bg-slate-800'
+                              }`}
+                            >
+                              <Check className="h-3 w-3" />
+                              {searchRuleApplied ? '已应用到站点规则' : '应用此搜索规则'}
+                            </button>
+                          )}
+                        </div>
+
+                        {searchTestResult.items.length > 0 && (
+                          <div className="divide-y divide-slate-100 max-h-44 overflow-y-auto">
+                            {searchTestResult.items.slice(0, 6).map((item, idx) => {
+                              const isDirect = matchesSearchQuery(item.title, searchTestResult.query);
+                              return (
+                                <div
+                                  key={`${item.url}-${idx}`}
+                                  className="py-1.5 flex items-center justify-between gap-2 text-xs"
+                                >
+                                  <div className="min-w-0 flex items-center gap-1.5">
+                                    {isDirect && (
+                                      <span className="shrink-0 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800">
+                                        命中
+                                      </span>
+                                    )}
+                                    <span className="font-medium text-slate-800 truncate">
+                                      {item.title}
+                                    </span>
+                                  </div>
+                                  <span className="shrink-0 font-mono text-[11px] text-slate-400 max-w-[45%] truncate">
+                                    {item.url}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
 

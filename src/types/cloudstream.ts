@@ -50,6 +50,21 @@ export interface StreamHints {
   playerPattern: string;
 }
 
+export interface SearchRuleConfig {
+  method: 'GET' | 'POST';
+  paramName?: string;
+  listItemSelector?: string;
+  titleSelector?: string;
+  linkSelector?: string;
+  posterSelector?: string;
+  responseType: 'html' | 'json';
+  verified: boolean;
+  verifiedQuery?: string;
+  verifiedCount?: number;
+  detailUrlPattern?: string;
+  fallbackTemplates?: string[];
+}
+
 export interface ExtractedSiteProfile {
   id: string;
   enabled: boolean;
@@ -76,6 +91,7 @@ export interface ExtractedSiteProfile {
   extractionStrategy?: string;
   fallbackTrace?: string[];
   requiresWebView?: boolean;
+  searchConfig?: SearchRuleConfig;
 }
 
 export interface RepoConfig {
@@ -125,6 +141,7 @@ export interface CloudStreamSourceRule {
   apiEndpoint?: string;
   requiresWebView?: boolean;
   extractionStrategy?: string;
+  searchConfig?: SearchRuleConfig;
 }
 
 export interface CloudStreamSourcesJson {

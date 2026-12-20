@@ -55,20 +55,24 @@ test('buildRepoJson and buildPluginsJson adhere to CloudStream 3 schema and dedu
   assert.equal(errors.length, 0);
 });
 
-test('buildSourcesJson and generateKotlinProvider include extracted selectors and deep link formatting', () => {
+test('buildSourcesJson and generateKotlinProvider include extracted selectors, verified searchConfig, and 6-stage playback', () => {
   const s1 = analyzeHtmlDocument(SAMPLE_SITE_FIXTURES[0].html, SAMPLE_SITE_FIXTURES[0].url);
   const sources = buildSourcesJson(baseConfig, [s1]);
   assert.equal(sources.sources.length, 1);
   assert.equal(sources.sources[0].selectors.listItem, '.module-item');
+  assert.ok(sources.sources[0].searchConfig);
 
   const kotlin = generateKotlinProvider(s1, baseConfig);
   assert.ok(kotlin.includes('class '));
   assert.ok(kotlin.includes(': MainAPI()'));
+  assert.ok(kotlin.includes('override val hasQuickSearch = true'));
+  assert.ok(kotlin.includes('override suspend fun quickSearch('));
   assert.ok(kotlin.includes('.module-item'));
   assert.ok(kotlin.includes('/index.php/vod/search.html?wd={query}'));
   assert.ok(kotlin.includes('URLEncoder.encode(trimmed, "UTF-8")'));
   assert.ok(kotlin.includes('cardFallbackSelectors'));
   assert.ok(kotlin.includes('.module-card-item'));
+  assert.ok(kotlin.includes('playlistContainerSelectors'));
   assert.ok(kotlin.includes('episodeFallbackSelectors'));
   assert.ok(kotlin.includes('trySearchMacCmsJson'));
   assert.ok(kotlin.includes('trySearchMacCmsSuggest'));
@@ -82,11 +86,15 @@ test('buildSourcesJson and generateKotlinProvider include extracted selectors an
   assert.ok(kotlin.includes('matchesQuery'));
   assert.ok(kotlin.includes('rankSearchResults'));
   assert.ok(kotlin.includes('tryLoadFromMacCmsApi'));
+  assert.ok(kotlin.includes('isDirectMediaUrl'));
+  assert.ok(kotlin.includes('inspectEmbedUrl'));
+  assert.ok(kotlin.includes('timeout = 8L'));
+  assert.ok(kotlin.includes('timeout = 12L'));
   assert.ok(kotlin.includes('import org.json.JSONArray'));
   assert.equal(kotlin.includes('a[href*=/voddetail/]'), false);
   assert.equal(kotlin.includes('script[type=application/ld+json]'), false);
   assert.equal(kotlin.includes('(?:/|?|'), false);
-  assert.ok(kotlin.includes('(?:/|\\?|\\.|$)'));
+  assert.ok(kotlin.includes('(?:/|\\?|[-_.]|$)'));
   assert.ok(kotlin.includes('video source[src], video[src]'));
   assert.ok(kotlin.includes('val sep = if (baseUrl.contains("?")) "&" else "?"'));
   assert.ok(kotlin.includes('apiBase.startsWith("http")'));

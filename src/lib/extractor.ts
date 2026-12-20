@@ -39,13 +39,22 @@ const KNOWN_CARD_PATTERNS: CandidatePattern[] = [
     badge: '.pic-text, .pic-tag, .fed-list-remarks',
   },
   {
+    cmsHint: 'MacCMS / 苹果CMS (海螺/首涂)',
+    listItem: '.hl-list-item, .public-list-box, .pack-ykpack',
+    title: '.hl-item-title a, .public-list-subtitle, .pack-title a, a[title]',
+    link: 'a[href]',
+    poster: '.hl-lazy, .lazy, img',
+    posterAttr: 'data-original',
+    badge: '.hl-pic-text, .public-list-prb, .pack-prb',
+  },
+  {
     cmsHint: 'WordPress / DooPlay',
-    listItem: 'article.item, .items article, .ml-item, .film-item, .flw-item',
-    title: '.data h3 a, .mli-info h2, .film-name a, h3 a, h2 a',
+    listItem: 'article.item, .items article, .ml-item, .film-item, .flw-item, .TPost, .TPostMv',
+    title: '.data h3 a, .mli-info h2, .film-name a, .Title, h3 a, h2 a',
     link: 'a[href]',
     poster: 'img',
     posterAttr: 'data-src',
-    badge: '.quality, .rating, .tick-item, .mli-eps',
+    badge: '.quality, .rating, .tick-item, .mli-eps, .Qlty',
   },
   {
     cmsHint: '动漫目录站',
@@ -58,7 +67,7 @@ const KNOWN_CARD_PATTERNS: CandidatePattern[] = [
   },
   {
     cmsHint: '通用视频站',
-    listItem: '.video-card, .movie-card, .video-item, .media-card, .card',
+    listItem: '.video-card, .movie-card, .video-item, .movie-item, .media-card, .card',
     title: 'h3, h4, .title, .name, a[title]',
     link: 'a[href]',
     poster: 'img',
@@ -274,15 +283,20 @@ export function cleanCategoryLabel(raw: string): string {
     .replace(/^[\s>›»▸▶►→·•|｜—–\-+]+|[\s>›»▸▶►→·•|｜—–\-+]+$/g, '')
     .replace(/\s+(?:NEW|HOT)$/i, '')
     .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
-    // Strip CMS/DOM slug suffixes glued to CJK labels (e.g. "电影fenlei1", "综艺type2", "动漫cat_3", "短剧list1")
+    // Strip CMS/DOM slug prefixes & suffixes glued to CJK labels (e.g. "电影fenlei1", "fenlei1电影", "综艺type2", "动漫cat_3")
     .replace(
-      /([\u4e00-\u9fff])\s*(?:fenlei|leixing|pindao|lanmu|biaoqian|quyu|nianfen|zhuanti|type|cat|category|class|sort|list|menu|nav|tab|item|vod|channel|show|cate|slug|id|sec|box|btn|col)[_-]?\d*\s*$/i,
+      /^\s*(?:fenlei|leixing|pindao|lanmu|biaoqian|quyu|nianfen|zhuanti|vodtype|vodshow|type|cat|category|class|sort|list|menu|nav|tab|item|vod|channel|show|cate|slug|id)[_-]?\d*\s*([\u4e00-\u9fff])/i,
+      '$1'
+    )
+    .replace(
+      /([\u4e00-\u9fff])\s*(?:fenlei|leixing|pindao|lanmu|biaoqian|quyu|nianfen|zhuanti|vodtype|vodshow|type|cat|category|class|sort|list|menu|nav|tab|item|vod|channel|show|cate|slug|id|sec|box|btn|col)[_-]?\d*\s*$/i,
       '$1'
     )
     // Strip generic trailing lowercase ASCII code + digits glued to CJK (e.g. "电影abc1", keeping 4K/3D/HD/HBO)
     .replace(/([\u4e00-\u9fff])\s*[a-z]{3,}[_-]?\d+\s*$/, '$1')
-    // Strip trailing delimiter + numeric ID (e.g. "电影_1", "电影-2")
+    // Strip trailing delimiter + numeric ID (e.g. "电影_1", "电影-2", "电影 1")
     .replace(/([\u4e00-\u9fff])[_-]\d+\s*$/, '$1')
+    .replace(/([\u4e00-\u9fff])\s+\d{1,3}\s*$/, '$1')
     .trim();
 }
 
@@ -740,7 +754,13 @@ function extractCategories(
   return ranked;
 }
 
-function detectSearchUrlTemplate($: cheerio.CheerioAPI, baseUrl: string): string {
+interface DetectedSearchInfo {
+  template: string;
+  method: 'GET' | 'POST';
+  paramName?: string;
+}
+
+function detectSearchInfo($: cheerio.CheerioAPI, baseUrl: string): DetectedSearchInfo {
   const forms = $('form');
   for (let i = 0; i < forms.length; i++) {
     const form = forms.eq(i);
@@ -752,40 +772,55 @@ function detectSearchUrlTemplate($: cheerio.CheerioAPI, baseUrl: string): string
 
     if (input.length > 0) {
       const paramName = (input.attr('name') || 'q').trim();
+      const rawMethod = (form.attr('method') || 'GET').trim().toUpperCase();
+      const method: 'GET' | 'POST' = rawMethod === 'POST' ? 'POST' : 'GET';
       const actionRaw = (form.attr('action') || '').trim();
       if (!actionRaw || actionRaw === '#' || actionRaw.startsWith('javascript:')) {
-        if (/searchword/i.test(paramName)) return `/search.php?searchword={query}`;
-        if (/^wd$/i.test(paramName)) return `/index.php/vod/search.html?wd={query}`;
-        return `/search?${paramName}={query}`;
+        if (/searchword/i.test(paramName)) {
+          return { template: `/search.php?searchword={query}`, method, paramName };
+        }
+        if (/^wd$/i.test(paramName)) {
+          return { template: `/index.php/vod/search.html?wd={query}`, method, paramName };
+        }
+        return { template: `/search?${paramName}={query}`, method, paramName };
       }
       const resolved = normalizeSafeUrl(actionRaw, baseUrl);
       if (resolved) {
         const parsed = new URL(resolved);
         // Handle MacCMS rewrite forms such as action="/vodsearch/-------------.html"
         const sep = parsed.search ? '&' : '?';
-        return `${parsed.pathname}${parsed.search}${sep}${paramName}={query}`;
+        return {
+          template: `${parsed.pathname}${parsed.search}${sep}${paramName}={query}`,
+          method,
+          paramName,
+        };
       }
-      return `/?${paramName}={query}`;
+      return { template: `/?${paramName}={query}`, method, paramName };
     }
   }
 
   // Fallback heuristics for common CMS search patterns in HTML / scripts / links
   const html = $.html();
+  const vodSearchJsRe = /['"](\/(?:vodsearch|vsearch)\/)['"]\s*\+\s*[^+;\n]+\+\s*['"](-+[^'"]*\.html)['"]/i;
+  const jsMatch = html.match(vodSearchJsRe);
+  if (jsMatch?.[1] && jsMatch?.[2]) {
+    return { template: `${jsMatch[1]}{query}${jsMatch[2]}`, method: 'GET', paramName: 'wd' };
+  }
   if (/\/vodsearch\/-+\.html/i.test(html)) {
-    const m = html.match(/(\/vodsearch\/-+\.html)/i);
-    if (m?.[1]) return `${m[1]}?wd={query}`;
+    const m = html.match(/(\/vodsearch\/(-+\.html))/i);
+    if (m?.[2]) return { template: `/vodsearch/{query}${m[2]}`, method: 'GET', paramName: 'wd' };
   }
   if (/\/index\.php\/vod\/search\/wd\//i.test(html)) {
-    return '/index.php/vod/search/wd/{query}.html';
+    return { template: '/index.php/vod/search/wd/{query}.html', method: 'GET', paramName: 'wd' };
   }
-  if (/\/vod\/search|vodsearch|index\.php\/vod|player_aaaa|stui-vodlist|module-item/i.test(html)) {
-    return '/index.php/vod/search.html?wd={query}';
+  if (/\/vod\/search|vodsearch|index\.php\/vod|player_aaaa|stui-vodlist|module-item|hl-list-item|public-list-box/i.test(html)) {
+    return { template: '/index.php/vod/search.html?wd={query}', method: 'GET', paramName: 'wd' };
   }
   if (/search\.php\?searchword=|seacms/i.test(html)) {
-    return '/search.php?searchword={query}';
+    return { template: '/search.php?searchword={query}', method: 'GET', paramName: 'searchword' };
   }
   if (/wp-content|dooplay/i.test(html)) {
-    return '/?s={query}';
+    return { template: '/?s={query}', method: 'GET', paramName: 's' };
   }
   const searchLink = $('a[href*="search" i]').first().attr('href') || '';
   if (searchLink) {
@@ -794,11 +829,11 @@ function detectSearchUrlTemplate($: cheerio.CheerioAPI, baseUrl: string): string
       const parsed = new URL(resolved);
       if (parsed.pathname && parsed.pathname !== '/') {
         const sep = parsed.search ? '&' : '?';
-        return `${parsed.pathname}${parsed.search}${sep}q={query}`;
+        return { template: `${parsed.pathname}${parsed.search}${sep}q={query}`, method: 'GET', paramName: 'q' };
       }
     }
   }
-  return '/search?q={query}';
+  return { template: '/search?q={query}', method: 'GET', paramName: 'q' };
 }
 
 function extractImageFromNode($: cheerio.CheerioAPI, imgEl: cheerio.Cheerio<any>, baseUrl: string): {
@@ -1045,12 +1080,17 @@ function detectStreamHints($: cheerio.CheerioAPI, rawHtml: string, baseUrl: stri
 function detectEpisodeSelector($: cheerio.CheerioAPI): string | null {
   const candidates = [
     '.module-play-list-link',
+    '.hl-plays-list a',
+    '.anthology-list-play a',
     '.stui-content__playlist a',
     '.myui-content__list a',
+    '.fed-play-item a',
     '.episodios a',
     '.episode-list a',
     '.ep-list a',
     '.play-list a',
+    'a[href*="/vodplay/"]',
+    'a[href*="/play/"]',
   ];
   for (const sel of candidates) {
     if ($(sel).length >= 1) {
@@ -1112,7 +1152,8 @@ export function analyzeHtmlDocument(
     domainHost,
     domainSlug,
   });
-  const searchUrlTemplate = detectSearchUrlTemplate($, mainUrl);
+  const searchInfo = detectSearchInfo($, mainUrl);
+  const searchUrlTemplate = searchInfo.template;
   const cardResult = detectCardsAndSelectors($, mainUrl);
   const combinedHtml = options?.detailHtml ? `${html}\n${options.detailHtml}` : html;
   const streamHints = detectStreamHints(
@@ -1155,8 +1196,11 @@ export function analyzeHtmlDocument(
       inferredTvTypes.add('Live');
     }
   }
-  const tvTypes: TvType[] =
+  // Ensure core Movie / TvSeries types come first so CloudStream search filters don't hide results under AsianDrama-only defaults
+  const rawTvTypes: TvType[] =
     inferredTvTypes.size > 0 ? Array.from(inferredTvTypes) : ['Movie', 'TvSeries'];
+  const priorityOrder: TvType[] = ['Movie', 'TvSeries', 'Anime', 'AsianDrama', 'Documentary', 'Cartoon', 'Live', 'Others'];
+  const tvTypes = rawTvTypes.sort((a, b) => priorityOrder.indexOf(a) - priorityOrder.indexOf(b));
 
   const warnings: string[] = [];
   const isAntiBotChallenge =
@@ -1183,6 +1227,21 @@ export function analyzeHtmlDocument(
   const apiMatch = html.match(/(\/api\.php\/provide\/vod\/?[^\s"'<>]*)/i);
   const detectedApiEndpoint = apiMatch?.[1] ? apiMatch[1].split('?')[0] : undefined;
 
+  // Infer detail URL pattern from sample items (e.g. /voddetail/{id}.html)
+  let detailUrlPattern: string | undefined;
+  for (const sItem of cardResult.sampleItems) {
+    try {
+      const p = new URL(sItem.url).pathname;
+      const dm = p.match(/^(\/[a-z0-9/_-]*?(?:voddetail|vod\/detail\/id|detail|video|movie|vod|v)\/)(\d+)(\.html?)?$/i);
+      if (dm) {
+        detailUrlPattern = `${dm[1]}{id}${dm[3] || ''}`;
+        break;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   return {
     id: options?.id || `site_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
     enabled: true,
@@ -1206,5 +1265,14 @@ export function analyzeHtmlDocument(
     warnings,
     extractedAt: new Date().toISOString(),
     ...(detectedApiEndpoint ? { apiEndpoint: detectedApiEndpoint } : {}),
+    searchConfig: {
+      method: searchInfo.method,
+      paramName: searchInfo.paramName,
+      responseType: /api\.php\/provide\/vod|ajax\/suggest|wp-json/i.test(searchUrlTemplate)
+        ? 'json'
+        : 'html',
+      verified: false,
+      ...(detailUrlPattern ? { detailUrlPattern } : {}),
+    },
   };
 }

@@ -1,4 +1,15 @@
 import { analyzeHtmlDocument } from './extractor';
+import {
+  enrichHtmlProfile,
+  runUnifiedSiteExtraction,
+  type PipelineFetchOptions,
+  type PipelineFetcher,
+} from './extractPipeline';
+import {
+  liveSearchSite,
+  type GenericSearchFetcher,
+  type LiveSearchTestResult,
+} from './searchEngine';
 import { SAMPLE_SITE_FIXTURES } from './sampleFixtures';
 import { apiUrl } from './api';
 import type {
@@ -6,6 +17,15 @@ import type {
   ExtractedSiteProfile,
   ExtractionErrorItem,
 } from '../types/cloudstream';
+
+interface CapacitorHttpRequestOptions {
+  url: string;
+  headers?: Record<string, string>;
+  data?: unknown;
+  connectTimeout?: number;
+  readTimeout?: number;
+  responseType?: string;
+}
 
 interface CapacitorHttpResponse {
   status: number;
@@ -19,13 +39,11 @@ interface CapacitorBridge {
   getPlatform?: () => string;
   Plugins?: {
     CapacitorHttp?: {
-      get: (options: {
-        url: string;
-        headers?: Record<string, string>;
-        connectTimeout?: number;
-        readTimeout?: number;
-        responseType?: string;
-      }) => Promise<CapacitorHttpResponse>;
+      get: (options: CapacitorHttpRequestOptions) => Promise<CapacitorHttpResponse>;
+      post?: (options: CapacitorHttpRequestOptions) => Promise<CapacitorHttpResponse>;
+      request?: (
+        options: CapacitorHttpRequestOptions & { method: string }
+      ) => Promise<CapacitorHttpResponse>;
     };
   };
 }
@@ -66,51 +84,102 @@ export function validateClientHttpUrl(rawUrl: string): { ok: boolean; url?: URL;
   }
 }
 
-const MOBILE_HEADERS: Record<string, string> = {
-  'User-Agent':
-    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
-  Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-  'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-};
+export interface OptionalExtractHeaders {
+  customCookie?: string;
+  customReferer?: string;
+  customUserAgent?: string;
+}
 
-async function fetchHtmlDirectly(targetUrl: string, timeoutMs = 12000): Promise<{
-  finalUrl: string;
-  html: string;
-}> {
+const MOBILE_UA =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+const DESKTOP_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+function buildClientHeaders(
+  opts?: PipelineFetchOptions,
+  extra?: OptionalExtractHeaders
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    'User-Agent':
+      extra?.customUserAgent?.trim() ||
+      (opts?.profile === 'desktop' ? DESKTOP_UA : MOBILE_UA),
+    Accept: opts?.acceptJson
+      ? 'application/json, text/javascript, */*; q=0.01'
+      : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+  };
+  const referer = opts?.referer || extra?.customReferer?.trim();
+  if (referer) headers['Referer'] = referer;
+  if (extra?.customCookie?.trim()) headers['Cookie'] = extra.customCookie.trim();
+  if (opts?.acceptJson) headers['X-Requested-With'] = 'XMLHttpRequest';
+  return headers;
+}
+
+async function fetchDirectly(
+  targetUrl: string,
+  opts?: PipelineFetchOptions,
+  extraHeaders?: OptionalExtractHeaders
+): Promise<{ finalUrl: string; body: string; status: number }> {
+  const timeoutMs = opts?.timeoutMs ?? 12000;
+  const method = opts?.method || 'GET';
+  const headers = buildClientHeaders(opts, extraHeaders);
+  const encodedBody =
+    method === 'POST' && opts?.body ? new URLSearchParams(opts.body).toString() : undefined;
+  if (encodedBody) {
+    headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+  }
+
   const cap = getCapacitorBridge();
   const nativeHttp = cap?.Plugins?.CapacitorHttp;
 
   // Prefer Capacitor's native Android HTTP plugin when running inside the APK (no CORS restrictions)
-  if (isNativeAndroidApp() && nativeHttp?.get) {
-    const res = await nativeHttp.get({
+  if (isNativeAndroidApp() && nativeHttp) {
+    const reqOpts: CapacitorHttpRequestOptions = {
       url: targetUrl,
-      headers: MOBILE_HEADERS,
+      headers,
       connectTimeout: timeoutMs,
       readTimeout: timeoutMs,
       responseType: 'text',
-    });
+      ...(encodedBody ? { data: encodedBody } : {}),
+    };
+
+    const res =
+      method === 'POST' && nativeHttp.post
+        ? await nativeHttp.post(reqOpts)
+        : method === 'POST' && nativeHttp.request
+          ? await nativeHttp.request({ ...reqOpts, method: 'POST' })
+          : await nativeHttp.get(reqOpts);
 
     if (res.status < 200 || res.status >= 400) {
       throw new Error(`目标网站返回状态码 HTTP ${res.status}`);
     }
 
-    const html = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
-    return { finalUrl: res.url || targetUrl, html: html.slice(0, 2 * 1024 * 1024) };
+    const body = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
+    return {
+      finalUrl: res.url || targetUrl,
+      body: body.slice(0, 2 * 1024 * 1024),
+      status: res.status,
+    };
   }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(targetUrl, {
-      method: 'GET',
+      method,
       signal: controller.signal,
-      headers: isNativeAndroidApp() ? MOBILE_HEADERS : undefined,
+      headers: isNativeAndroidApp() || encodedBody ? headers : undefined,
+      ...(encodedBody ? { body: encodedBody } : {}),
     });
     if (!res.ok) {
       throw new Error(`目标网站返回状态码 HTTP ${res.status}`);
     }
-    const html = await res.text();
-    return { finalUrl: res.url || targetUrl, html: html.slice(0, 2 * 1024 * 1024) };
+    const body = await res.text();
+    return {
+      finalUrl: res.url || targetUrl,
+      body: body.slice(0, 2 * 1024 * 1024),
+      status: res.status,
+    };
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
       throw new Error('请求目标网站超时，可尝试“源码粘贴提取”模式');
@@ -123,11 +192,14 @@ async function fetchHtmlDirectly(targetUrl: string, timeoutMs = 12000): Promise<
 
 export async function extractUrlsLocally(
   urls: string[],
-  includeDetailProbe: boolean
+  includeDetailProbe: boolean,
+  requestHeaders?: OptionalExtractHeaders
 ): Promise<BatchExtractResponse> {
   const sites: ExtractedSiteProfile[] = [];
   const errors: ExtractionErrorItem[] = [];
   const native = isNativeAndroidApp();
+
+  const fetcher: PipelineFetcher = (url, opts) => fetchDirectly(url, opts, requestHeaders);
 
   for (const rawTarget of urls) {
     const normalized = /^https?:\/\//i.test(rawTarget) ? rawTarget : `https://${rawTarget}`;
@@ -137,7 +209,7 @@ export async function extractUrlsLocally(
     );
     if (sampleMatch) {
       sites.push(
-        analyzeHtmlDocument(sampleMatch.html, sampleMatch.url, {
+        enrichHtmlProfile(sampleMatch.html, sampleMatch.url, {
           sourceMode: 'sample',
           detailHtml: includeDetailProbe ? sampleMatch.detailHtml : undefined,
         })
@@ -152,26 +224,10 @@ export async function extractUrlsLocally(
     }
 
     try {
-      const { finalUrl, html } = await fetchHtmlDirectly(check.url.toString(), 12000);
-      const initialProfile = analyzeHtmlDocument(html, finalUrl, { sourceMode: 'live' });
-
-      let detailHtml: string | undefined;
-      if (includeDetailProbe && initialProfile.sampleItems.length > 0) {
-        const firstItemUrl = initialProfile.sampleItems[0].url;
-        try {
-          if (new URL(firstItemUrl).origin === new URL(finalUrl).origin) {
-            const detailRes = await fetchHtmlDirectly(firstItemUrl, 7000);
-            detailHtml = detailRes.html;
-          }
-        } catch {
-          // Best-effort detail probe; ignore failures
-        }
-      }
-
-      const finalProfile = detailHtml
-        ? analyzeHtmlDocument(html, finalUrl, { sourceMode: 'live', detailHtml })
-        : initialProfile;
-
+      const finalProfile = await runUnifiedSiteExtraction(check.url.toString(), fetcher, {
+        includeDetailProbe,
+        includeSearchProbe: true,
+      });
       sites.push(finalProfile);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '抓取目标网页失败';
@@ -186,15 +242,9 @@ export async function extractUrlsLocally(
   return { sites, errors };
 }
 
-export interface OptionalExtractHeaders {
-  customCookie?: string;
-  customReferer?: string;
-  customUserAgent?: string;
-}
-
 /**
  * Smart multi-environment extractor:
- * - Inside native Android APK (without custom API server): fetches & parses directly on-device via CapacitorHttp + Cheerio.
+ * - Inside native Android APK (without custom API server): runs the full 5-stage pipeline directly on-device via CapacitorHttp.
  * - On web (or when backend is reachable): uses `/api/extract` first, with automatic fallback to on-device extraction.
  */
 export async function extractUrlsSmart(
@@ -207,7 +257,7 @@ export async function extractUrlsSmart(
 
   // In standalone Android APK without an explicit remote API backend, run directly on-device
   if (isNativeAndroidApp() && !hasExplicitBackend) {
-    return extractUrlsLocally(urls, includeDetailProbe);
+    return extractUrlsLocally(urls, includeDetailProbe, requestHeaders);
   }
 
   try {
@@ -230,8 +280,7 @@ export async function extractUrlsSmart(
 
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
     if (!contentType.includes('application/json')) {
-      // Static hosting or APK WebView returned HTML/404 instead of backend JSON -> fall back locally
-      return extractUrlsLocally(urls, includeDetailProbe);
+      return extractUrlsLocally(urls, includeDetailProbe, requestHeaders);
     }
 
     const data = (await response.json()) as BatchExtractResponse & { error?: string };
@@ -243,12 +292,101 @@ export async function extractUrlsSmart(
       errors: data.errors || [],
     };
   } catch (err) {
-    // If backend threw a structured validation error, rethrow it
     if (err instanceof Error && !/failed to fetch|networkerror|load failed|json/i.test(err.message)) {
       throw err;
     }
-    // Otherwise backend is unavailable (e.g. standalone APK / static deployment) -> run locally
-    return extractUrlsLocally(urls, includeDetailProbe);
+    return extractUrlsLocally(urls, includeDetailProbe, requestHeaders);
+  }
+}
+
+/**
+ * Live-tests a Chinese or English search query against an extracted site profile.
+ * Works via `/api/test-search` on Web and directly on-device via CapacitorHttp inside the Android APK.
+ */
+export async function testSiteSearchSmart(
+  site: ExtractedSiteProfile,
+  query: string,
+  requestHeaders?: OptionalExtractHeaders
+): Promise<LiveSearchTestResult> {
+  const trimmed = query.trim();
+  if (!trimmed) {
+    throw new Error('请输入要测试搜索的中文或英文影片名称');
+  }
+
+  // Handle sample sites offline immediately
+  const sampleMatch = SAMPLE_SITE_FIXTURES.find(
+    (f) => f.url.replace(/\/+$/, '') === site.mainUrl.replace(/\/+$/, '')
+  );
+  if (sampleMatch) {
+    const parsed = analyzeHtmlDocument(sampleMatch.html, sampleMatch.url, { sourceMode: 'sample' });
+    const hits = parsed.sampleItems.filter((item) =>
+      item.title.toLowerCase().includes(trimmed.toLowerCase())
+    );
+    return {
+      query: trimmed,
+      items: hits.length > 0 ? hits : parsed.sampleItems,
+      usedTemplate: site.searchUrlTemplate,
+      usedMethod: site.searchConfig?.method || 'GET',
+      responseType: 'html',
+      directMatchCount: hits.length,
+      trace: ['示例站点本地匹配测试完成'],
+    };
+  }
+
+  const endpoint = apiUrl('/api/test-search');
+  const hasExplicitBackend = /^https?:\/\//i.test(endpoint);
+
+  const runOnDevice = async (): Promise<LiveSearchTestResult> => {
+    const searchFetcher: GenericSearchFetcher = async (url, opts) => {
+      const res = await fetchDirectly(
+        url,
+        {
+          method: opts?.method || 'GET',
+          body: opts?.body,
+          timeoutMs: opts?.timeoutMs ?? 6000,
+          profile: 'desktop',
+          acceptJson: opts?.acceptJson,
+          referer: opts?.referer || `${site.mainUrl}/`,
+        },
+        requestHeaders
+      );
+      return { finalUrl: res.finalUrl, body: res.body, status: res.status };
+    };
+    return liveSearchSite(site, trimmed, searchFetcher, {
+      maxCandidates: 9,
+      timeoutMs: 6000,
+    });
+  };
+
+  if (isNativeAndroidApp() && !hasExplicitBackend) {
+    return runOnDevice();
+  }
+
+  try {
+    const payload: Record<string, unknown> = { site, query: trimmed };
+    if (requestHeaders?.customCookie?.trim()) payload['customCookie'] = requestHeaders.customCookie.trim();
+    if (requestHeaders?.customReferer?.trim()) payload['customReferer'] = requestHeaders.customReferer.trim();
+    if (requestHeaders?.customUserAgent?.trim()) payload['customUserAgent'] = requestHeaders.customUserAgent.trim();
+
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('application/json')) {
+      return runOnDevice();
+    }
+    const data = (await resp.json()) as LiveSearchTestResult & { error?: string };
+    if (!resp.ok) {
+      throw new Error(data.error || `搜索实测失败 (HTTP ${resp.status})`);
+    }
+    return data;
+  } catch (err) {
+    if (err instanceof Error && !/failed to fetch|networkerror|load failed|json/i.test(err.message)) {
+      throw err;
+    }
+    return runOnDevice();
   }
 }
 
@@ -266,5 +404,5 @@ export function extractHtmlLocally(url: string, html: string): ExtractedSiteProf
   if (html.length > 2 * 1024 * 1024) {
     throw new Error('HTML 内容超过 2MB 大小限制');
   }
-  return analyzeHtmlDocument(html, check.url.toString(), { sourceMode: 'html' });
+  return enrichHtmlProfile(html, check.url.toString(), { sourceMode: 'html' });
 }

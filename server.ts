@@ -14,12 +14,19 @@ import {
 } from './src/lib/fetchProfiles.ts';
 import { rewritePreviewHtml } from './src/lib/previewHtml.ts';
 import {
-  extractEmbeddedStructuredData,
-  extractItemsFromGenericJson,
-  extractItemsFromXmlFeed,
   isAntiBotChallengeHtml,
-  isSpaShellHtml,
 } from './src/lib/fallbackExtract.ts';
+import {
+  enrichHtmlProfile,
+  runCmsFallbackProbes,
+  runUnifiedSiteExtraction,
+  type PipelineFetcher,
+} from './src/lib/extractPipeline.ts';
+import {
+  liveSearchSite,
+  probeWorkingSearchRule,
+  type GenericSearchFetcher,
+} from './src/lib/searchEngine.ts';
 import { isPrivateIp, validatePublicUrl } from './src/lib/ssrf.ts';
 import { SAMPLE_SITE_FIXTURES } from './src/lib/sampleFixtures.ts';
 import { buildCloudStreamDeepLink } from './src/lib/cloudstream.ts';
@@ -104,6 +111,8 @@ interface SafeFetchOptions {
   customReferer?: string;
   customUserAgent?: string;
   acceptJsonOrXml?: boolean;
+  method?: 'GET' | 'POST';
+  body?: Record<string, string>;
 }
 
 class HttpStatusError extends Error {
@@ -130,6 +139,7 @@ async function safeFetchHtml(
   const timeoutMs = options.timeoutMs ?? 10000;
   let currentUrl = rawUrl;
   const retryOrder = getHeaderProfileOrder(options.profile || 'desktop');
+  const httpMethod = options.method || 'GET';
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const validation = validatePublicUrl(currentUrl);
@@ -148,11 +158,18 @@ async function safeFetchHtml(
       const timer = setTimeout(() => controller.abort(), timeoutMs);
 
       try {
+        const headers = buildRetryHeaders(validation.url, strategy, options);
+        let requestBody: string | undefined;
+        if (httpMethod === 'POST' && options.body) {
+          headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+          requestBody = new URLSearchParams(options.body).toString();
+        }
         const response = await fetch(validation.url.toString(), {
-          method: 'GET',
+          method: httpMethod,
           redirect: 'manual',
           signal: controller.signal,
-          headers: buildRetryHeaders(validation.url, strategy, options),
+          headers,
+          ...(requestBody ? { body: requestBody } : {}),
         });
 
         if (response.status >= 300 && response.status < 400) {
@@ -263,97 +280,23 @@ function escapeHtmlAttr(str: string): string {
     .replace(/>/g, '&gt;');
 }
 
-async function runFallbackProbes(
-  origin: string,
-  profile: ExtractedSiteProfile,
-  trace: string[],
-  fetchOpts: SafeFetchOptions
-): Promise<ExtractedSiteProfile> {
-  // Probe common public CMS JSON APIs and XML feeds on same origin
-  const probes: { path: string; kind: 'json' | 'xml'; label: string }[] = [
-    {
-      path: '/api.php/provide/vod/?ac=videolist&pg=1',
-      kind: 'json',
-      label: 'MacCMS 公开 JSON 接口 (/api.php/provide/vod/)',
-    },
-    {
-      path: '/wp-json/wp/v2/posts?per_page=10',
-      kind: 'json',
-      label: 'WordPress REST 接口 (/wp-json/wp/v2/posts)',
-    },
-    { path: '/rss.xml', kind: 'xml', label: 'RSS 订阅源 (/rss.xml)' },
-    { path: '/sitemap.xml', kind: 'xml', label: 'XML 站点地图 (/sitemap.xml)' },
-  ];
-
-  for (const probe of probes) {
-    try {
-      const target = `${origin}${probe.path}`;
-      const res = await safeFetchHtml(target, {
-        timeoutMs: 4500,
-        profile: 'desktop',
-        acceptJsonOrXml: true,
-        customCookie: fetchOpts.customCookie,
-        customReferer: fetchOpts.customReferer,
-        customUserAgent: fetchOpts.customUserAgent,
-      });
-
-      if (probe.kind === 'json') {
-        const trimmed = res.html.trim();
-        if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) continue;
-        const parsed = JSON.parse(trimmed);
-        const extracted = extractItemsFromGenericJson(parsed, origin);
-        if (extracted.sampleItems.length > 0) {
-          trace.push(`已通过降级探测成功恢复：${probe.label}（${extracted.sampleItems.length} 条）`);
-          return {
-            ...profile,
-            cmsType: extracted.cmsHint || profile.cmsType,
-            apiEndpoint: probe.path,
-            extractionStrategy: extracted.strategy,
-            categories:
-              extracted.categories.length > 0 ? extracted.categories : profile.categories,
-            sampleItems: extracted.sampleItems,
-            matchedCardCount: Math.max(profile.matchedCardCount, extracted.sampleItems.length),
-            streamHints: {
-              ...profile.streamHints,
-              hasM3u8: profile.streamHints.hasM3u8 || Boolean(extracted.hasM3u8),
-              hasMp4: profile.streamHints.hasMp4 || Boolean(extracted.hasMp4),
-              playerPattern: extracted.hasM3u8
-                ? 'JSON API 直连 HLS (.m3u8) 提取'
-                : profile.streamHints.playerPattern,
-            },
-            searchUrlTemplate: probe.path.includes('/api.php/provide/vod')
-              ? '/api.php/provide/vod/?ac=videolist&wd={query}'
-              : profile.searchUrlTemplate,
-            status: 1,
-            requiresWebView: !extracted.hasM3u8 && !extracted.hasMp4,
-            fallbackTrace: trace,
-          };
-        }
-      } else {
-        const xmlItems = extractItemsFromXmlFeed(res.html, origin);
-        if (xmlItems.length > 0) {
-          trace.push(`已通过降级探测成功恢复：${probe.label}（${xmlItems.length} 条详情链接）`);
-          return {
-            ...profile,
-            extractionStrategy: `${probe.label} 降级提取`,
-            sampleItems: xmlItems,
-            matchedCardCount: Math.max(profile.matchedCardCount, xmlItems.length),
-            requiresWebView: true,
-            fallbackTrace: trace,
-            status: 3,
-          };
-        }
-      }
-    } catch {
-      // Silently try next fallback probe
-    }
-  }
-
-  trace.push('常规接口与站点地图均未返回公开列表，已自动开启 WebViewResolver 嗅探模式作为播放兜底');
-  return {
-    ...profile,
-    requiresWebView: true,
-    fallbackTrace: trace,
+function createServerPipelineFetcher(baseOpts: {
+  customCookie?: string;
+  customReferer?: string;
+  customUserAgent?: string;
+}): PipelineFetcher {
+  return async (url, opts) => {
+    const res = await safeFetchHtml(url, {
+      timeoutMs: opts?.timeoutMs ?? 10000,
+      profile: opts?.profile || 'desktop',
+      customCookie: baseOpts.customCookie,
+      customReferer: opts?.referer || baseOpts.customReferer,
+      customUserAgent: baseOpts.customUserAgent,
+      acceptJsonOrXml: opts?.acceptJsonOrXml || opts?.acceptJson,
+      method: opts?.method || 'GET',
+      body: opts?.body,
+    });
+    return { finalUrl: res.finalUrl, body: res.html };
   };
 }
 
@@ -1186,128 +1129,17 @@ async function createServer(): Promise<void> {
         continue;
       }
 
-      const trace: string[] = [];
+      const fetcher = createServerPipelineFetcher({
+        customCookie,
+        customReferer,
+        customUserAgent,
+      });
+
       try {
-        // Stage 1: Mobile UA fetch
-        let fetched = await safeFetchHtml(check.url.toString(), {
-          timeoutMs: 10000,
-          profile: 'mobile',
-          customCookie,
-          customReferer,
-          customUserAgent,
+        const finalProfile = await runUnifiedSiteExtraction(check.url.toString(), fetcher, {
+          includeDetailProbe,
+          includeSearchProbe: true,
         });
-        trace.push('Stage 1 移动端请求已获取 HTML');
-
-        let initialProfile = analyzeHtmlDocument(fetched.html, fetched.finalUrl, {
-          sourceMode: 'live',
-        });
-
-        // Stage 2: Retry with Desktop Chrome UA + Referer if anti-bot / SPA / 0 cards
-        if (
-          initialProfile.matchedCardCount === 0 ||
-          isAntiBotChallengeHtml(fetched.html) ||
-          isSpaShellHtml(fetched.html)
-        ) {
-          try {
-            const desktopFetched = await safeFetchHtml(check.url.toString(), {
-              timeoutMs: 10000,
-              profile: 'desktop',
-              customCookie,
-              customReferer,
-              customUserAgent,
-            });
-            const desktopProfile = analyzeHtmlDocument(desktopFetched.html, desktopFetched.finalUrl, {
-              sourceMode: 'live',
-            });
-            if (desktopProfile.matchedCardCount > initialProfile.matchedCardCount) {
-              fetched = desktopFetched;
-              initialProfile = desktopProfile;
-              trace.push('Stage 2 切换桌面端浏览器请求头后命中更多视频卡片');
-            } else {
-              trace.push('Stage 2 桌面端请求头重试未获得更多卡片，继续执行结构化降级');
-            }
-          } catch {
-            trace.push('Stage 2 桌面端重试失败，继续执行结构化降级');
-          }
-        }
-
-        // Stage 3: Detail page probe if cards exist
-        let detailHtml: string | undefined;
-        if (includeDetailProbe && initialProfile.sampleItems.length > 0) {
-          const firstItemUrl = initialProfile.sampleItems[0].url;
-          try {
-            const parsedItem = new URL(firstItemUrl);
-            if (parsedItem.origin === new URL(fetched.finalUrl).origin) {
-              const detailRes = await safeFetchHtml(firstItemUrl, {
-                timeoutMs: 6000,
-                profile: 'desktop',
-                customCookie,
-                customReferer: fetched.finalUrl,
-                customUserAgent,
-              });
-              detailHtml = detailRes.html;
-            }
-          } catch {
-            // Detail probe is best-effort
-          }
-        }
-
-        let finalProfile: ExtractedSiteProfile = detailHtml
-          ? analyzeHtmlDocument(fetched.html, fetched.finalUrl, { sourceMode: 'live', detailHtml })
-          : initialProfile;
-
-        // Stage 3b: Embedded JSON-LD / __NEXT_DATA__ / inline API path extraction
-        if (finalProfile.matchedCardCount === 0 || !finalProfile.streamHints.hasM3u8) {
-          const embedded = extractEmbeddedStructuredData(
-            detailHtml ? `${fetched.html}\n${detailHtml}` : fetched.html,
-            fetched.finalUrl
-          );
-          if (embedded) {
-            trace.push(`Stage 3 ${embedded.strategy}`);
-            finalProfile = {
-              ...finalProfile,
-              cmsType: embedded.cmsHint || finalProfile.cmsType,
-              apiEndpoint: embedded.apiEndpoint || finalProfile.apiEndpoint,
-              extractionStrategy: embedded.strategy,
-              sampleItems:
-                finalProfile.sampleItems.length > 0
-                  ? finalProfile.sampleItems
-                  : embedded.sampleItems,
-              matchedCardCount: Math.max(
-                finalProfile.matchedCardCount,
-                embedded.sampleItems.length
-              ),
-              streamHints: {
-                ...finalProfile.streamHints,
-                hasM3u8: finalProfile.streamHints.hasM3u8 || Boolean(embedded.hasM3u8),
-                hasMp4: finalProfile.streamHints.hasMp4 || Boolean(embedded.hasMp4),
-              },
-            };
-          }
-        }
-
-        // Stage 4: Probe public CMS JSON APIs / RSS / XML Sitemap if still empty or challenged
-        if (
-          finalProfile.matchedCardCount === 0 ||
-          isAntiBotChallengeHtml(fetched.html) ||
-          isSpaShellHtml(fetched.html)
-        ) {
-          finalProfile = await runFallbackProbes(
-            new URL(fetched.finalUrl).origin,
-            finalProfile,
-            trace,
-            { customCookie, customReferer, customUserAgent }
-          );
-        } else {
-          finalProfile = {
-            ...finalProfile,
-            extractionStrategy: finalProfile.extractionStrategy || 'HTML DOM 自动解析',
-            requiresWebView:
-              !finalProfile.streamHints.hasM3u8 && !finalProfile.streamHints.hasMp4,
-            fallbackTrace: trace,
-          };
-        }
-
         sites.push(finalProfile);
       } catch (err) {
         // When homepage returns HTTP 403/503, still probe public CMS APIs/RSS/sitemap
@@ -1355,12 +1187,30 @@ async function createServer(): Promise<void> {
             `首页请求返回 HTTP ${err.status}（已自动轮换 4 组请求头）`,
             '正在探测同域公开 CMS JSON 接口 / RSS / Sitemap...',
           ];
-          const recovered = await runFallbackProbes(origin, emptyProfile, probeTrace, {
-            customCookie,
-            customReferer,
-            customUserAgent,
-          });
+          let recovered = await runCmsFallbackProbes(origin, emptyProfile, probeTrace, fetcher);
           if (recovered.matchedCardCount > 0) {
+            const searchFetcher: GenericSearchFetcher = async (url, opts) => {
+              const r = await fetcher(url, {
+                method: opts?.method || 'GET',
+                body: opts?.body,
+                timeoutMs: opts?.timeoutMs ?? 4000,
+                acceptJson: opts?.acceptJson,
+                acceptJsonOrXml: opts?.acceptJson,
+                referer: opts?.referer || `${origin}/`,
+              });
+              return { finalUrl: r.finalUrl, body: r.body };
+            };
+            const probed = await probeWorkingSearchRule(recovered, searchFetcher, {
+              maxCandidates: 5,
+              timeoutMs: 4000,
+            });
+            recovered = {
+              ...recovered,
+              searchUrlTemplate: probed.searchUrlTemplate,
+              apiEndpoint: probed.apiEndpoint || recovered.apiEndpoint,
+              searchConfig: probed.searchConfig,
+              fallbackTrace: [...(recovered.fallbackTrace || []), ...probed.trace],
+            };
             sites.push(recovered);
             continue;
           }
@@ -1399,11 +1249,86 @@ async function createServer(): Promise<void> {
     }
 
     try {
-      const profile = analyzeHtmlDocument(html, check.url.toString(), { sourceMode: 'html' });
+      const profile = enrichHtmlProfile(html, check.url.toString(), { sourceMode: 'html' });
       res.json({ site: profile });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '解析 HTML 失败';
       res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/test-search', async (req, res) => {
+    const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+    const site = req.body?.site as ExtractedSiteProfile | undefined;
+    const customCookie =
+      typeof req.body?.customCookie === 'string' ? req.body.customCookie : undefined;
+    const customReferer =
+      typeof req.body?.customReferer === 'string' ? req.body.customReferer : undefined;
+    const customUserAgent =
+      typeof req.body?.customUserAgent === 'string' ? req.body.customUserAgent : undefined;
+
+    if (!rawQuery) {
+      res.status(400).json({ error: '请输入要测试搜索的中文或英文影片名称' });
+      return;
+    }
+    if (!site || typeof site.mainUrl !== 'string') {
+      res.status(400).json({ error: '缺少站点配置信息' });
+      return;
+    }
+
+    // Handle built-in sample fixtures locally without outbound network calls
+    const sampleMatch = SAMPLE_SITE_FIXTURES.find(
+      (f) => f.url.replace(/\/+$/, '') === site.mainUrl.replace(/\/+$/, '')
+    );
+    if (sampleMatch) {
+      const parsed = analyzeHtmlDocument(sampleMatch.html, sampleMatch.url, { sourceMode: 'sample' });
+      const hits = parsed.sampleItems.filter((item) =>
+        item.title.toLowerCase().includes(rawQuery.toLowerCase())
+      );
+      res.json({
+        query: rawQuery,
+        items: hits.length > 0 ? hits : parsed.sampleItems,
+        usedTemplate: site.searchUrlTemplate,
+        usedMethod: site.searchConfig?.method || 'GET',
+        responseType: 'html',
+        directMatchCount: hits.length,
+        trace: ['示例站点本地匹配测试完成'],
+      });
+      return;
+    }
+
+    const check = validatePublicUrl(site.mainUrl);
+    if (!check.ok || !check.url) {
+      res.status(400).json({ error: check.error || '目标站点网址校验未通过' });
+      return;
+    }
+
+    try {
+      const fetcher = createServerPipelineFetcher({
+        customCookie,
+        customReferer,
+        customUserAgent,
+      });
+      const searchFetcher: GenericSearchFetcher = async (url, opts) => {
+        const r = await fetcher(url, {
+          method: opts?.method || 'GET',
+          body: opts?.body,
+          timeoutMs: opts?.timeoutMs ?? 6000,
+          profile: 'desktop',
+          acceptJson: opts?.acceptJson,
+          acceptJsonOrXml: opts?.acceptJson,
+          referer: opts?.referer || `${site.mainUrl}/`,
+        });
+        return { finalUrl: r.finalUrl, body: r.body };
+      };
+      const result = await liveSearchSite(site, rawQuery, searchFetcher, {
+        maxCandidates: 9,
+        timeoutMs: 6000,
+      });
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '实测搜索请求失败';
+      res.status(500).json({ error: msg });
     }
   });
 
