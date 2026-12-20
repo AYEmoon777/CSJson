@@ -155,7 +155,163 @@ export function extractEmbeddedStructuredData(
     };
   }
 
+  // 5. Detect SPA Proxy Aggregator API references (e.g. /api/proxy.php, CESHI_WEBHOME_SETTINGS)
+  const proxyApiMatch = html.match(/(\/(?:api\/)?proxy\.php)\b/i);
+  if (proxyApiMatch?.[1] || /CESHI_WEBHOME_SETTINGS/i.test(html)) {
+    return {
+      strategy: '脚本内置聚合代理 API 嗅探',
+      apiEndpoint: proxyApiMatch?.[1] || '/api/proxy.php',
+      sampleItems: [],
+      categories: [],
+      cmsHint: '聚合代理 API (Proxy JSON)',
+      hasM3u8: true,
+      hasMp4,
+    };
+  }
+
   return null;
+}
+
+export interface ProxyAggregatorExtractedData extends StructuredFallbackData {
+  homeSource: string;
+  directSourceNames: string[];
+  siteTitle?: string;
+  detailUrlPattern: string;
+  searchUrlTemplate: string;
+}
+
+/**
+ * Parses multi-source Proxy Aggregator JSON payloads (`/api/proxy.php?action=config`
+ * + `/api/proxy.php?action=home`) used by modern SPA aggregator sites like 洛雪TV / Ceshi WebHome.
+ */
+export function extractProxyAggregatorPayload(
+  homePayload: unknown,
+  origin: string,
+  apiPath = '/api/proxy.php',
+  configPayload?: unknown
+): ProxyAggregatorExtractedData | null {
+  if (!homePayload || typeof homePayload !== 'object' || Array.isArray(homePayload)) {
+    return null;
+  }
+  const homeRec = homePayload as Record<string, unknown>;
+  const rawCategories = homeRec['categories'];
+  if (!rawCategories || typeof rawCategories !== 'object' || Array.isArray(rawCategories)) {
+    return null;
+  }
+
+  const cfgRec =
+    configPayload && typeof configPayload === 'object' && !Array.isArray(configPayload)
+      ? (configPayload as Record<string, unknown>)
+      : {};
+  const homeSource =
+    typeof cfgRec['home_source'] === 'string' && cfgRec['home_source'].trim()
+      ? cfgRec['home_source'].trim()
+      : 'qilin';
+  const officialSource =
+    typeof cfgRec['official_source'] === 'string' ? cfgRec['official_source'].trim() : '';
+
+  const directSourceNames: string[] = [];
+  const rawSources = cfgRec['sources'];
+  if (rawSources && typeof rawSources === 'object' && !Array.isArray(rawSources)) {
+    for (const [srcKey, srcVal] of Object.entries(rawSources as Record<string, unknown>)) {
+      if (!srcVal || typeof srcVal !== 'object' || Array.isArray(srcVal)) continue;
+      const sObj = srcVal as Record<string, unknown>;
+      const fmt = String(sObj['format'] || '').toLowerCase();
+      const sName = String(sObj['name'] || srcKey).trim();
+      const isOfficial =
+        srcKey === officialSource ||
+        /^(qilin|fy|official)$/i.test(srcKey) ||
+        /官采|官方源/.test(sName);
+      if (!isOfficial || fmt === 'xml') {
+        directSourceNames.push(sName || srcKey);
+      }
+    }
+  }
+
+  const cleanApiPath = apiPath.startsWith('/') ? apiPath : `/${apiPath}`;
+  const cleanOrigin = origin.replace(/\/+$/, '');
+  const categories: CategoryEntry[] = [];
+  const sampleItems: SampleVideoItem[] = [];
+  const seenCat = new Set<string>();
+  const seenUrl = new Set<string>();
+  let hasM3u8 = directSourceNames.length > 0;
+  let hasMp4 = false;
+
+  const catEntries = Object.entries(rawCategories as Record<string, unknown>);
+  for (const [rawCatName, rawList] of catEntries) {
+    if (!Array.isArray(rawList) || rawList.length === 0) continue;
+    const cleanedCat = cleanCategoryLabel(rawCatName) || rawCatName.trim();
+    if (!cleanedCat || isNoiseCategoryLabel(cleanedCat)) continue;
+    const catKey = cleanedCat.toLowerCase();
+    if (!seenCat.has(catKey) && categories.length < 30) {
+      seenCat.add(catKey);
+      categories.push({
+        name: cleanedCat.slice(0, 18),
+        path: `${cleanApiPath}?action=home&source=${encodeURIComponent(homeSource)}&cat=${encodeURIComponent(rawCatName.trim())}`,
+        tvType: classifyTvType(cleanedCat, rawCatName),
+      });
+    }
+
+    let pickedForCat = 0;
+    for (const entry of rawList) {
+      if (sampleItems.length >= 16 || pickedForCat >= 4) break;
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const item = entry as Record<string, unknown>;
+      const rawId = item['id'] ?? item['vod_id'];
+      const rawName = item['name'] ?? item['vod_name'] ?? item['title'];
+      if (rawId === undefined || rawId === null || typeof rawName !== 'string') continue;
+      const title = rawName.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+      const idStr = String(rawId).trim();
+      if (!title || !idStr) continue;
+
+      const itemSource =
+        typeof item['source'] === 'string' && item['source'].trim()
+          ? item['source'].trim()
+          : homeSource;
+      const detailUrl = `${cleanOrigin}${cleanApiPath}?action=detail&source=${encodeURIComponent(itemSource)}&id=${encodeURIComponent(idStr)}`;
+      if (seenUrl.has(detailUrl)) continue;
+      seenUrl.add(detailUrl);
+
+      const playRaw = String(item['play_url'] ?? item['vod_play_url'] ?? '');
+      if (/\.m3u8/i.test(playRaw)) hasM3u8 = true;
+      if (/\.mp4/i.test(playRaw)) hasMp4 = true;
+
+      const posterRaw = item['pic'] ?? item['vod_pic'] ?? item['poster'] ?? item['cover'];
+      const posterUrl = typeof posterRaw === 'string' ? normalizeSafeUrl(posterRaw, cleanOrigin) : '';
+      const badgeRaw = item['remarks'] ?? item['vod_remarks'] ?? item['type'] ?? cleanedCat;
+      const badge = typeof badgeRaw === 'string' ? badgeRaw.trim().slice(0, 28) : cleanedCat;
+
+      sampleItems.push({
+        title: title.slice(0, 80),
+        url: detailUrl,
+        posterUrl,
+        badge,
+      });
+      pickedForCat++;
+    }
+  }
+
+  if (sampleItems.length === 0 && categories.length === 0) return null;
+
+  const siteTitle =
+    (typeof cfgRec['home_title'] === 'string' && cfgRec['home_title'].trim()) ||
+    (typeof cfgRec['site_name'] === 'string' && cfgRec['site_name'].trim()) ||
+    undefined;
+
+  return {
+    strategy: `聚合代理 JSON 接口提取 (${cleanApiPath})`,
+    apiEndpoint: cleanApiPath,
+    sampleItems,
+    categories,
+    cmsHint: '聚合代理 API (Proxy JSON)',
+    hasM3u8,
+    hasMp4,
+    homeSource,
+    directSourceNames,
+    siteTitle,
+    detailUrlPattern: `${cleanApiPath}?action=detail&source={source}&id={id}`,
+    searchUrlTemplate: `${cleanApiPath}?action=search&wd={query}`,
+  };
 }
 
 /**

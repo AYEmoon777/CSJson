@@ -580,5 +580,103 @@ test('extractJsCookieGate, buildQuerySlugCandidates, and parseRssSearchItems han
   assert.ok(kt.includes('a[href*=\\"/player/\\"]'));
 });
 
+test('SPA Proxy Aggregator (/api/proxy.php): auto-extracts categories, verifies bilingual search, ranks direct m3u8 lines, and generates Kotlin provider', async () => {
+  const { runUnifiedSiteExtraction } = await import('./extractPipeline');
+  const { generateKotlinProvider } = await import('./cloudstream');
+
+  const spaHtml = `<!doctype html><html lang="zh-CN"><head><title>洛雪TV · 影视推荐</title>
+    <script>window.CESHI_WEBHOME_SETTINGS = {"homeTitle":"洛雪TV"};</script>
+    <script src="/js/webhome-app.js"></script></head><body><div id="app"></div></body></html>`;
+
+  const configJson = JSON.stringify({
+    home_title: '洛雪TV',
+    home_source: 'qilin',
+    official_source: 'qilin',
+    sources: {
+      qilin: { format: 'json', name: '官采蓝光', order: 0 },
+      mj: { format: 'xml', name: '4k60帧🔥', order: 1 },
+      '360zy': { format: 'xml', name: '360资源', order: 3 },
+    },
+  });
+
+  const homeJson = JSON.stringify({
+    categories: {
+      国产剧: [
+        { id: 79586, name: '庆余年第二季', pic: 'https://img.example.org/qyn2.jpg', remarks: '全36集' },
+      ],
+      科幻片: [
+        { id: 28716, name: '流浪地球', pic: 'https://img.example.org/lldq.jpg', remarks: '高清正片' },
+      ],
+    },
+  });
+
+  const searchCnJson = JSON.stringify({
+    keyword: '庆余年',
+    results: [
+      { id: 15639, name: '庆余年第二季', pic: '', remarks: '全36集', source: 'qilin', source_name: '官采蓝光', type: '国产剧' },
+      { id: 14144, name: '庆余年第二季', pic: 'https://img.example.org/mj.jpg', remarks: '4K', source: 'mj', source_name: '4k60帧🔥', type: '国产剧' },
+    ],
+    sources: { qilin: '官采蓝光', mj: '4k60帧🔥' },
+  });
+
+  const searchEnJson = JSON.stringify({
+    keyword: 'Spider-Man',
+    results: [
+      { id: '629541', name: 'Spider-Man: No Way Home', pic: 'https://img.example.org/spidey.webp', remarks: 'HD', source: '360zy', source_name: '360资源', type: '动作片' },
+    ],
+    sources: { '360zy': '360资源' },
+  });
+
+  const mockFetcher = async (url: string) => {
+    if (url.includes('/api/proxy.php?action=config')) {
+      return { finalUrl: url, body: configJson, status: 200 };
+    }
+    if (url.includes('/api/proxy.php?action=home')) {
+      return { finalUrl: url, body: homeJson, status: 200 };
+    }
+    if (url.includes('/api/proxy.php?action=search')) {
+      if (url.toLowerCase().includes('spider')) {
+        return { finalUrl: url, body: searchEnJson, status: 200 };
+      }
+      return { finalUrl: url, body: searchCnJson, status: 200 };
+    }
+    return { finalUrl: 'https://tv.lxyy.example/', body: spaHtml, status: 200 };
+  };
+
+  const profile = await runUnifiedSiteExtraction('https://tv.lxyy.example/', mockFetcher);
+  assert.equal(profile.apiEndpoint, '/api/proxy.php');
+  assert.equal(profile.searchConfig?.mode, 'proxy-api');
+  assert.equal(profile.searchConfig?.verified, true);
+  assert.equal(profile.searchUrlTemplate, '/api/proxy.php?action=search&wd={query}');
+  assert.ok(profile.categories.length >= 2);
+  assert.ok(profile.categories[0].path.includes('/api/proxy.php?action=home'));
+  assert.equal(profile.requiresWebView, false);
+
+  // Direct m3u8 source (`mj`) should rank above official source (`qilin`) in live search
+  const cnRes = await liveSearchSite(profile, '庆余年', mockFetcher);
+  assert.equal(cnRes.directMatchCount, 2);
+  assert.ok(cnRes.items[0].url.includes('source=mj&id=14144'));
+  assert.ok(cnRes.items[0].badge.includes('4k60帧'));
+
+  const enRes = await liveSearchSite(profile, 'Spider-Man', mockFetcher);
+  assert.equal(enRes.directMatchCount, 1);
+  assert.ok(enRes.items[0].url.includes('source=360zy&id=629541'));
+
+  const kt = generateKotlinProvider(profile, {
+    name: 'TestRepo',
+    description: 'Desc',
+    author: 'Tester',
+    repositoryUrl: 'https://github.com/a/b',
+    baseRawUrl: 'https://raw.githubusercontent.com/a/b/builds',
+    manifestVersion: 1,
+    apiVersion: 1,
+  });
+  assert.ok(kt.includes('val primarySearchMode = "proxy-api"'));
+  assert.ok(kt.includes('trySearchProxyApi'));
+  assert.ok(kt.includes('tryLoadFromProxyApi'));
+  assert.ok(kt.includes('parseProxyHomeCategory'));
+  assert.ok(kt.includes('proxyplay::'));
+});
+
 
 

@@ -481,7 +481,10 @@ export function proofreadCategories(
   for (const cat of categories) {
     const name = cleanCategoryLabel(cat.name);
     const path = (cat.path || '').trim() || '/';
-    const invalidPath = path !== '/' && NON_CATEGORY_PATH_RE.test(path);
+    const isExplicitApiCategoryPath =
+      /^\/(?:api\/)?proxy\.php\?action=home\b/i.test(path) ||
+      /^\/api\.php\/provide\/vod\/?\?.*(?:ac=videolist|t=)/i.test(path);
+    const invalidPath = path !== '/' && !isExplicitApiCategoryPath && NON_CATEGORY_PATH_RE.test(path);
     if (invalidPath || isNoiseCategoryLabel(name, { brandTokens })) {
       removedCount++;
       continue;

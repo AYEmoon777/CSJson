@@ -4,6 +4,7 @@ import {
   extractEmbeddedStructuredData,
   extractItemsFromGenericJson,
   extractItemsFromXmlFeed,
+  extractProxyAggregatorPayload,
   isAntiBotChallengeHtml,
   isSpaShellHtml,
 } from './fallbackExtract.ts';
@@ -13,7 +14,7 @@ import {
   type GenericSearchFetcher,
   type SearchFetchOptions,
 } from './searchEngine.ts';
-import type { ExtractedSiteProfile } from '../types/cloudstream.ts';
+import type { ExtractedSiteProfile, TvType } from '../types/cloudstream.ts';
 
 export interface PipelineFetchOptions extends SearchFetchOptions {
   profile?: 'mobile' | 'desktop';
@@ -146,6 +147,132 @@ export async function runCmsFallbackProbes(
   trace: string[],
   fetcher: PipelineFetcher
 ): Promise<ExtractedSiteProfile> {
+  // 0. Probe SPA Multi-Source Proxy Aggregator API (e.g. 洛雪TV / Ceshi WebHome `/api/proxy.php`)
+  const proxyCandidates = Array.from(
+    new Set(
+      [
+        profile.apiEndpoint && /proxy\.php/i.test(profile.apiEndpoint)
+          ? profile.apiEndpoint.split('?')[0]
+          : '',
+        '/api/proxy.php',
+        '/proxy.php',
+      ].filter(Boolean)
+    )
+  );
+
+  for (const proxyPath of proxyCandidates) {
+    try {
+      const cfgRes = await fetcher(`${origin}${proxyPath}?action=config`, {
+        timeoutMs: 5500,
+        profile: 'desktop',
+        acceptJson: true,
+        acceptJsonOrXml: true,
+        referer: `${origin}/`,
+      });
+      const cfgTrim = cfgRes.body.trim();
+      if (!cfgTrim.startsWith('{')) continue;
+      const cfgJson = JSON.parse(cfgTrim) as Record<string, unknown>;
+      const hasProxySignals =
+        Boolean(cfgJson['sources'] && typeof cfgJson['sources'] === 'object') ||
+        Boolean(cfgJson['home_source']) ||
+        Boolean(cfgJson['official_routes']);
+      if (!hasProxySignals) continue;
+
+      const homeSource =
+        typeof cfgJson['home_source'] === 'string' && cfgJson['home_source'].trim()
+          ? cfgJson['home_source'].trim()
+          : 'qilin';
+      const homeRes = await fetcher(
+        `${origin}${proxyPath}?action=home&source=${encodeURIComponent(homeSource)}&pg=1`,
+        {
+          timeoutMs: 7500,
+          profile: 'desktop',
+          acceptJson: true,
+          acceptJsonOrXml: true,
+          referer: `${origin}/`,
+        }
+      );
+      const homeTrim = homeRes.body.trim();
+      if (!homeTrim.startsWith('{')) continue;
+      const homeJson = JSON.parse(homeTrim);
+      const extracted = extractProxyAggregatorPayload(homeJson, origin, proxyPath, cfgJson);
+      if (extracted && (extracted.sampleItems.length > 0 || extracted.categories.length > 0)) {
+        const cleanCategories =
+          extracted.categories.length > 0
+            ? proofreadCategories(extracted.categories, {
+                name: profile.name,
+                mainUrl: origin,
+              }).categories
+            : profile.categories;
+
+        const derivedTvTypes = Array.from(
+          new Set<TvType>([
+            'Movie',
+            'TvSeries',
+            ...cleanCategories.map((c) => c.tvType).filter((t): t is TvType => t !== 'Others'),
+          ])
+        );
+        const directSummary =
+          extracted.directSourceNames.length > 0
+            ? `，含 ${extracted.directSourceNames.length} 条直连 m3u8 线路（${extracted.directSourceNames.slice(0, 4).join(' / ')}）`
+            : '';
+        trace.push(
+          `已自动识别前端聚合代理 JSON 接口：${proxyPath}（${cleanCategories.length} 个分类，${extracted.sampleItems.length} 条样本${directSummary}）`
+        );
+
+        const resolvedName =
+          profile.name && !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(profile.name.trim())
+            ? profile.name
+            : extracted.siteTitle || profile.name;
+
+        return {
+          ...profile,
+          name: resolvedName,
+          cmsType: extracted.cmsHint || '聚合代理 API (Proxy JSON)',
+          apiEndpoint: proxyPath,
+          extractionStrategy: extracted.strategy,
+          tvTypes: derivedTvTypes,
+          categories: cleanCategories.length > 0 ? cleanCategories : profile.categories,
+          sampleItems: extracted.sampleItems,
+          matchedCardCount: Math.max(profile.matchedCardCount, extracted.sampleItems.length),
+          selectors: {
+            listItem: 'json:results',
+            title: 'name',
+            link: 'id',
+            poster: 'pic',
+            posterAttr: 'json',
+            badge: 'remarks',
+            episodeItem: 'episodes',
+            playerIframe: 'json:m3u8',
+          },
+          streamHints: {
+            hasM3u8: true,
+            hasMp4: Boolean(extracted.hasMp4),
+            iframeHosts: [],
+            playerPattern: '聚合代理 API 多线路直连 HLS (.m3u8) + 自动切源',
+          },
+          searchUrlTemplate: extracted.searchUrlTemplate,
+          searchConfig: {
+            method: 'GET',
+            paramName: 'wd',
+            responseType: 'json',
+            verified: false,
+            mode: 'proxy-api',
+            detailUrlPattern: extracted.detailUrlPattern,
+          },
+          warnings: [
+            `已自动识别为前端聚合代理站（${proxyPath}）：支持中英文免验证码全站搜索，CloudStream 插件将自动优先使用直连 .m3u8 线路播放。`,
+          ],
+          status: 1,
+          requiresWebView: false,
+          fallbackTrace: trace,
+        };
+      }
+    } catch {
+      // Silently try next probe
+    }
+  }
+
   const probes: { path: string; kind: 'json' | 'xml'; label: string }[] = [
     {
       path: '/api.php/provide/vod/?ac=detail&pg=1',
@@ -428,10 +555,15 @@ export async function runUnifiedSiteExtraction(
       return { finalUrl: res.finalUrl, body: res.body, status: res.status };
     };
 
+    const isProxyApiSite =
+      finalProfile.searchConfig?.mode === 'proxy-api' ||
+      Boolean(finalProfile.apiEndpoint && /proxy\.php/i.test(finalProfile.apiEndpoint));
+    const searchTimeoutMs = isProxyApiSite ? 8500 : 4000;
+
     const searchResult = await probeWorkingSearchRule(finalProfile, searchFetcher, {
       html: fetched.body,
       maxCandidates: 6,
-      timeoutMs: 4000,
+      timeoutMs: searchTimeoutMs,
     });
     trace.push(...searchResult.trace);
     finalProfile = {

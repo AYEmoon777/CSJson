@@ -230,10 +230,25 @@ export function generateKotlinProvider(site: ExtractedSiteProfile, config: RepoC
     }
     return '';
   })();
+  const isProxyApi =
+    site.searchConfig?.mode === 'proxy-api' ||
+    apiEndpointKt.includes('proxy.php') ||
+    (site.searchUrlTemplate || '').includes('proxy.php');
+  const proxyApiPathKt = escapeKt(
+    site.apiEndpoint && /proxy\.php/i.test(site.apiEndpoint)
+      ? site.apiEndpoint.split('?')[0]
+      : site.searchUrlTemplate && /proxy\.php/i.test(site.searchUrlTemplate)
+        ? site.searchUrlTemplate.split('?')[0]
+        : '/api/proxy.php'
+  );
   const slugDetailPatternKt = escapeKt(inferredSlugPattern);
   const searchModeKt = escapeKt(
     site.searchConfig?.mode ||
-      (site.searchUrlTemplate?.includes('{slug}') ? 'slug-direct' : 'standard')
+      (isProxyApi
+        ? 'proxy-api'
+        : site.searchUrlTemplate?.includes('{slug}')
+          ? 'slug-direct'
+          : 'standard')
   );
   const autoCookieKt = escapeKt(site.searchConfig?.autoCookie || '');
 
@@ -341,6 +356,15 @@ class ${className} : MainAPI() {
 
     @Volatile
     private var cachedPlayerList: JSONObject? = null
+
+    @Volatile
+    private var cachedProxyHomeJson: String? = null
+
+    @Volatile
+    private var cachedProxyOfficialSources: Set<String>? = null
+
+    @Volatile
+    private var cachedProxyDirectSources: List<String>? = null
 
     private val defaultHeaders = mapOf(
         "User-Agent" to "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
@@ -807,11 +831,130 @@ ${mainPageEntries}
         }
     }
 
+    private fun extractQueryParam(url: String, key: String): String? {
+        val raw = Regex("""[?&]\$key=([^&#]+)""").find(url)?.groupValues?.getOrNull(1) ?: return null
+        return try {
+            URLDecoder.decode(raw, "UTF-8").trim()
+        } catch (_: Throwable) {
+            raw.trim()
+        }
+    }
+
+    private suspend fun ensureProxyConfigLoaded() {
+        if (cachedProxyOfficialSources != null && cachedProxyDirectSources != null) return
+        val official = mutableSetOf("qilin", "fy", "official")
+        val directPairs = mutableListOf<Pair<Int, String>>()
+        try {
+            val cfgUrl = fixUrl("${proxyApiPathKt}?action=config")
+            val text = safeGet(cfgUrl, extraHeaders = ajaxHeaders, timeout = 8L).text.trim()
+            if (text.startsWith("{")) {
+                val root = JSONObject(text)
+                root.optString("official_source", "").trim().takeIf { it.isNotBlank() }?.let { official.add(it) }
+                val sourcesObj = root.optJSONObject("sources")
+                if (sourcesObj != null) {
+                    val keys = sourcesObj.keys()
+                    while (keys.hasNext()) {
+                        val srcKey = keys.next()
+                        val item = sourcesObj.optJSONObject(srcKey) ?: continue
+                        val srcName = item.optString("name", "")
+                        val fmt = item.optString("format", "").lowercase()
+                        val order = item.optInt("order", 99)
+                        val isOff = srcKey in official || srcName.contains("官采") || srcName.contains("官方源")
+                        if (isOff && fmt != "xml") {
+                            official.add(srcKey)
+                        } else {
+                            // Prefer 4k/360/dytt/ik/md before jl which can return 403 on some networks
+                            val penalty = if (srcKey.equals("jl", ignoreCase = true)) 50 else 0
+                            directPairs.add((order + penalty) to srcKey)
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // Fall back to default source classification
+        }
+        cachedProxyOfficialSources = official
+        cachedProxyDirectSources = directPairs.sortedBy { it.first }.map { it.second }.distinct()
+            .ifEmpty { listOf("mj", "360zy", "dytt", "ik", "md", "jl") }
+    }
+
+    private fun parseProxyHomeCategory(
+        rawJson: String,
+        categoryName: String,
+        homeSource: String
+    ): List<SearchResponse> {
+        val trimmed = rawJson.trim()
+        if (!trimmed.startsWith("{")) return emptyList()
+        return try {
+            val root = JSONObject(trimmed)
+            val categories = root.optJSONObject("categories") ?: return emptyList()
+            var arr = categories.optJSONArray(categoryName)
+            if (arr == null) {
+                val keys = categories.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    if (k.equals(categoryName, ignoreCase = true) || k.contains(categoryName)) {
+                        arr = categories.optJSONArray(k)
+                        break
+                    }
+                }
+            }
+            val list = mutableListOf<SearchResponse>()
+            fun collect(itemsArr: JSONArray?) {
+                if (itemsArr == null) return
+                for (i in 0 until itemsArr.length().coerceAtMost(40)) {
+                    val obj = itemsArr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id", "").ifBlank { obj.optString("vod_id", "") }.trim()
+                    val title = obj.optString("name", "").ifBlank { obj.optString("vod_name", "") }.trim()
+                    if (id.isBlank() || title.isBlank()) continue
+                    val src = obj.optString("source", "").trim().ifBlank { homeSource }
+                    val detailUrl = fixUrl(
+                        "${proxyApiPathKt}?action=detail&source=\${URLEncoder.encode(src, "UTF-8")}&id=\${URLEncoder.encode(id, "UTF-8")}&title=\${URLEncoder.encode(title, "UTF-8")}"
+                    )
+                    val pic = obj.optString("pic", "").ifBlank { obj.optString("vod_pic", "") }.trim()
+                    val hint = listOf(categoryName, obj.optString("type", ""), obj.optString("remarks", ""), title).joinToString(" ")
+                    list.add(
+                        newMovieSearchResponse(title, detailUrl, inferTvTypeFromHint(hint)) {
+                            this.posterUrl = fixUrlNull(pic.ifBlank { null })
+                        }
+                    )
+                }
+            }
+            if (arr != null) {
+                collect(arr)
+            } else {
+                val keys = categories.keys()
+                while (keys.hasNext() && list.size < 30) {
+                    collect(categories.optJSONArray(keys.next()))
+                }
+            }
+            list.distinctBy { it.url }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val baseUrl = when {
             request.data.startsWith("http") -> request.data
             request.data.startsWith("/") -> "\$mainUrl\${request.data}"
             else -> "\$mainUrl/\${request.data}"
+        }
+        if (baseUrl.contains("proxy.php", ignoreCase = true) && baseUrl.contains("action=home", ignoreCase = true)) {
+            if (page > 1) return newHomePageResponse(request.name, emptyList(), hasNext = false)
+            val homeSource = extractQueryParam(baseUrl, "source")?.ifBlank { "qilin" } ?: "qilin"
+            val catName = extractQueryParam(baseUrl, "cat")?.ifBlank { request.name } ?: request.name
+            val rawJson = cachedProxyHomeJson ?: try {
+                val fetched = safeGet(baseUrl, extraHeaders = ajaxHeaders, timeout = 12L).text.trim()
+                if (fetched.startsWith("{")) {
+                    cachedProxyHomeJson = fetched
+                }
+                fetched
+            } catch (_: Throwable) {
+                ""
+            }
+            val items = parseProxyHomeCategory(rawJson, catName, homeSource)
+            return newHomePageResponse(request.name, items, hasNext = false)
         }
         val url = if (page <= 1) {
             baseUrl
@@ -1202,6 +1345,58 @@ ${mainPageEntries}
         return matched
     }
 
+    private suspend fun trySearchProxyApi(rawQuery: String, encodedQuery: String): List<SearchResponse> {
+        ensureProxyConfigLoaded()
+        val officialSet = cachedProxyOfficialSources ?: setOf("qilin", "fy", "official")
+        val searchUrl = fixUrl("${proxyApiPathKt}?action=search&wd=\$encodedQuery")
+        return try {
+            val text = safeGet(searchUrl, extraHeaders = ajaxHeaders, timeout = 12L).text.trim()
+            if (!text.startsWith("{")) return emptyList()
+            val root = JSONObject(text)
+            val arr = root.optJSONArray("results") ?: return emptyList()
+            val scored = mutableListOf<Pair<Int, SearchResponse>>()
+            val seen = mutableSetOf<String>()
+            for (i in 0 until arr.length().coerceAtMost(80)) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "").trim()
+                val rawName = obj.optString("name", "").replace(Regex("""\\s+"""), " ").trim()
+                val src = obj.optString("source", "").trim().ifBlank { "qilin" }
+                if (id.isBlank() || rawName.isBlank()) continue
+                val dedupKey = "\$src:\$id"
+                if (dedupKey in seen) continue
+                seen.add(dedupKey)
+
+                val srcName = obj.optString("source_name", "").trim()
+                val pic = obj.optString("pic", "").trim()
+                val typeStr = obj.optString("type", "").trim()
+                val remarks = obj.optString("remarks", "").trim()
+                val displayName = if (srcName.isNotBlank() && !rawName.contains(srcName)) {
+                    "\$rawName [\$srcName]"
+                } else {
+                    rawName
+                }
+                val detailUrl = fixUrl(
+                    "${proxyApiPathKt}?action=detail&source=\${URLEncoder.encode(src, "UTF-8")}&id=\${URLEncoder.encode(id, "UTF-8")}&title=\${URLEncoder.encode(rawName, "UTF-8")}"
+                )
+                val tvType = inferTvTypeFromHint("\$typeStr \$remarks \$rawName")
+                val resp = newMovieSearchResponse(displayName, detailUrl, tvType) {
+                    this.posterUrl = fixUrlNull(pic.ifBlank { null })
+                }
+                val isOfficial = src in officialSet || srcName.contains("官采") || srcName.contains("官方源")
+                var score = 0
+                if (matchesQuery(rawName, rawQuery)) score += 1000
+                if (!isOfficial) {
+                    score += if (src.equals("jl", ignoreCase = true)) 160 else 220
+                }
+                if (pic.isNotBlank()) score += 20
+                scored.add(score to resp)
+            }
+            scored.sortedByDescending { it.first }.map { it.second }.take(35)
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
 
     override suspend fun search(query: String): List<SearchResponse> {
@@ -1211,8 +1406,15 @@ ${mainPageEntries}
         var fallbackResults: List<SearchResponse> = emptyList()
         var captchaHit = false
 
-        // Stage 0a: If extraction verified zero-CAPTCHA direct pinyin/slug detail resolution, run it first!
         val primarySearchMode = "${searchModeKt}"
+
+        // Stage 0p: Multi-source Proxy Aggregator JSON API (e.g. /api/proxy.php?action=search&wd=...)
+        if (primarySearchMode == "proxy-api" || "${apiEndpointKt}".contains("proxy.php", ignoreCase = true)) {
+            val proxyHits = trySearchProxyApi(trimmed, encoded)
+            if (proxyHits.isNotEmpty()) return proxyHits
+        }
+
+        // Stage 0a: If extraction verified zero-CAPTCHA direct pinyin/slug detail resolution, run it first!
         if (primarySearchMode == "slug-direct") {
             val slugHits = tryDirectSlugSearch(trimmed)
             val rssHits = tryRssSearch(trimmed)
@@ -1435,9 +1637,182 @@ ${getTemplatesKt}
         }
     }
 
+    private suspend fun fetchProxyDetailInfo(
+        source: String,
+        id: String
+    ): Triple<JSONObject?, List<Pair<String, String>>, Boolean> {
+        val detailApi = fixUrl(
+            "${proxyApiPathKt}?action=detail&source=\${URLEncoder.encode(source, "UTF-8")}&id=\${URLEncoder.encode(id, "UTF-8")}"
+        )
+        return try {
+            val text = safeGet(detailApi, extraHeaders = ajaxHeaders, timeout = 10L).text.trim()
+            if (!text.startsWith("{")) return Triple(null, emptyList(), false)
+            val details = JSONObject(text).optJSONArray("details") ?: return Triple(null, emptyList(), false)
+            val item = details.optJSONObject(0) ?: return Triple(null, emptyList(), false)
+            val groupsArr = item.optJSONArray("episodes")
+            val parsedGroups = mutableListOf<List<Pair<String, String>>>()
+            if (groupsArr != null) {
+                for (g in 0 until groupsArr.length()) {
+                    val gObj = groupsArr.optJSONObject(g) ?: continue
+                    val epsArr = gObj.optJSONArray("episodes") ?: continue
+                    val eps = mutableListOf<Pair<String, String>>()
+                    for (e in 0 until epsArr.length()) {
+                        val epObj = epsArr.optJSONObject(e) ?: continue
+                        val epName = epObj.optString("name", "").trim().ifBlank { "第 \${e + 1} 集" }
+                        val epUrl = epObj.optString("url", "").trim()
+                        if (epUrl.startsWith("http")) {
+                            eps.add(epName to epUrl)
+                        }
+                    }
+                    if (eps.isNotEmpty()) parsedGroups.add(eps)
+                }
+            }
+            val directGroup = parsedGroups.firstOrNull { g -> g.any { isDirectMediaUrl(it.second) } }
+            val chosen = directGroup ?: parsedGroups.firstOrNull() ?: emptyList()
+            Triple(item, chosen, directGroup != null)
+        } catch (_: Throwable) {
+            Triple(null, emptyList(), false)
+        }
+    }
+
+    private suspend fun tryLoadFromProxyApi(url: String): LoadResponse? {
+        val src = extractQueryParam(url, "source")?.ifBlank { "qilin" } ?: "qilin"
+        val id = extractQueryParam(url, "id")?.takeIf { it.isNotBlank() } ?: return null
+        val hintTitle = extractQueryParam(url, "title").orEmpty()
+            .replace(Regex("""\\s*\\[[^\\]]+\\]$"""), "")
+            .trim()
+        ensureProxyConfigLoaded()
+        val officialSet = cachedProxyOfficialSources ?: setOf("qilin", "fy", "official")
+
+        val (primaryObj, primaryEps, primaryHasDirect) = fetchProxyDetailInfo(src, id)
+        val title = primaryObj?.optString("name", "")?.trim()?.ifBlank { hintTitle } ?: hintTitle
+        if (title.isBlank()) return null
+        var poster = primaryObj?.optString("pic", "")?.trim().orEmpty()
+        var plot = primaryObj?.optString("content", "")?.replace(Regex("<[^>]+>"), "")?.trim().orEmpty()
+
+        // Collect playable direct-m3u8 line(s): (sourceLabel, episodes)
+        val directLinePacks = mutableListOf<Pair<String, List<Pair<String, String>>>>()
+        if (primaryHasDirect && primaryEps.isNotEmpty()) {
+            directLinePacks.add(src to primaryEps)
+        }
+
+        // If user clicked an official-link item (e.g. from Homepage qilin) or jl (which can 403),
+        // automatically cross-search matching direct .m3u8 lines so playback succeeds immediately!
+        if (!primaryHasDirect || src.equals("jl", ignoreCase = true)) {
+            try {
+                val encodedTitle = URLEncoder.encode(title, "UTF-8")
+                val searchUrl = fixUrl("${proxyApiPathKt}?action=search&wd=\$encodedTitle")
+                val searchText = safeGet(searchUrl, extraHeaders = ajaxHeaders, timeout = 10L).text.trim()
+                if (searchText.startsWith("{")) {
+                    val arr = JSONObject(searchText).optJSONArray("results")
+                    val altCandidates = mutableListOf<Triple<Int, String, Pair<String, String>>>()
+                    val seenSrc = mutableSetOf(src)
+                    if (arr != null) {
+                        for (i in 0 until arr.length().coerceAtMost(50)) {
+                            val cand = arr.optJSONObject(i) ?: continue
+                            val cSrc = cand.optString("source", "").trim()
+                            val cId = cand.optString("id", "").trim()
+                            val cName = cand.optString("name", "").trim()
+                            val cSrcName = cand.optString("source_name", "").trim().ifBlank { cSrc }
+                            if (cSrc.isBlank() || cId.isBlank() || cSrc in seenSrc) continue
+                            if (cSrc in officialSet || cSrcName.contains("官采") || cSrcName.contains("官方源")) continue
+                            if (!matchesQuery(cName, title)) continue
+                            seenSrc.add(cSrc)
+                            val exactBonus = if (normalizeSearchText(cName) == normalizeSearchText(title)) 100 else 0
+                            val lineBonus = if (cSrc.equals("jl", ignoreCase = true)) 10 else 50
+                            altCandidates.add(Triple(exactBonus + lineBonus, cSrcName, cSrc to cId))
+                        }
+                    }
+                    for ((_, label, pair) in altCandidates.sortedByDescending { it.first }.take(3)) {
+                        val (altObj, altEps, altDirect) = fetchProxyDetailInfo(pair.first, pair.second)
+                        if (altDirect && altEps.isNotEmpty()) {
+                            // Prefer reliable direct lines (mj/360zy/dytt/ik/md) ahead of jl
+                            if (src.equals("jl", ignoreCase = true) && !pair.first.equals("jl", ignoreCase = true)) {
+                                directLinePacks.add(0, label to altEps)
+                            } else {
+                                directLinePacks.add(label to altEps)
+                            }
+                            if (poster.isBlank()) poster = altObj?.optString("pic", "")?.trim().orEmpty()
+                            if (plot.isBlank()) plot = altObj?.optString("content", "")?.replace(Regex("<[^>]+>"), "")?.trim().orEmpty()
+                            if (directLinePacks.size >= 3) break
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                // Keep whatever episodes we already fetched
+            }
+        }
+
+        val finalPoster = fixUrlNull(poster.ifBlank { null })
+        val finalPlot = plot.ifBlank { null }
+
+        if (directLinePacks.isNotEmpty()) {
+            val basePack = directLinePacks.first().second
+            val packedEpisodes = basePack.mapIndexed { idx, (epName, epUrl) ->
+                val sourcesArr = JSONArray()
+                val seenEpUrls = mutableSetOf<String>()
+                for ((lineLabel, lineEps) in directLinePacks) {
+                    val matchEp = lineEps.getOrNull(idx) ?: if (basePack.size == 1) lineEps.firstOrNull() else null
+                    val u = matchEp?.second ?: continue
+                    if (u in seenEpUrls) continue
+                    seenEpUrls.add(u)
+                    sourcesArr.put(JSONObject().put("label", lineLabel).put("url", u))
+                }
+                val epData = if (sourcesArr.length() > 1) {
+                    "proxyplay::" + sourcesArr.toString()
+                } else {
+                    epUrl
+                }
+                epName to epData
+            }
+            return if (packedEpisodes.size > 1) {
+                val episodes = packedEpisodes.mapIndexed { index, (epName, epData) ->
+                    newEpisode(epData) {
+                        this.name = epName
+                        this.episode = index + 1
+                    }
+                }
+                newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
+                    this.posterUrl = finalPoster
+                    this.plot = finalPlot
+                }
+            } else {
+                newMovieLoadResponse(title, url, TvType.Movie, packedEpisodes[0].second) {
+                    this.posterUrl = finalPoster
+                    this.plot = finalPlot
+                }
+            }
+        }
+
+        if (primaryEps.isNotEmpty()) {
+            return if (primaryEps.size > 1) {
+                val episodes = primaryEps.mapIndexed { index, (epName, epUrl) ->
+                    newEpisode(epUrl) {
+                        this.name = epName
+                        this.episode = index + 1
+                    }
+                }
+                newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
+                    this.posterUrl = finalPoster
+                    this.plot = finalPlot
+                }
+            } else {
+                newMovieLoadResponse(title, url, TvType.Movie, primaryEps[0].second) {
+                    this.posterUrl = finalPoster
+                    this.plot = finalPlot
+                }
+            }
+        }
+
+        return null
+    }
+
     override suspend fun load(url: String): LoadResponse? {
         if (isDirectMediaUrl(url)) {
             return newMovieLoadResponse(name, url, TvType.Movie, url)
+        }
+        if (url.contains("proxy.php", ignoreCase = true) && url.contains("action=detail", ignoreCase = true)) {
+            tryLoadFromProxyApi(url)?.let { return it }
         }
         val document = try {
             safeGet(url, timeout = 12L).document
@@ -1573,11 +1948,13 @@ ${getTemplatesKt}
                 url = cleaned,
                 type = type
             ) {
-                this.referer = refererUrl
-                this.headers = mapOf(
-                    "User-Agent" to (defaultHeaders["User-Agent"] ?: ""),
-                    "Referer" to refererUrl
-                )
+                val hdrs = LinkedHashMap<String, String>()
+                hdrs["User-Agent"] = defaultHeaders["User-Agent"] ?: ""
+                if (refererUrl.isNotBlank()) {
+                    this.referer = refererUrl
+                    hdrs["Referer"] = refererUrl
+                }
+                this.headers = hdrs
             }
         )
     }
@@ -1764,9 +2141,40 @@ ${getTemplatesKt}
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        // Stage 0p: Multi-line Proxy Aggregator packed episode payload
+        if (data.startsWith("proxyplay::")) {
+            var emittedAny = false
+            try {
+                val arr = JSONArray(data.removePrefix("proxyplay::"))
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val epUrl = obj.optString("url", "").trim()
+                    val label = obj.optString("label", "线路\${i + 1}").trim().ifBlank { "线路\${i + 1}" }
+                    if (epUrl.startsWith("http") && isDirectMediaUrl(epUrl)) {
+                        emitStream(epUrl, "", label, callback)
+                        emittedAny = true
+                    }
+                }
+                if (!emittedAny) {
+                    for (i in 0 until arr.length().coerceAtMost(3)) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val epUrl = obj.optString("url", "").trim()
+                        if (epUrl.startsWith("http") && inspectEmbedUrl(epUrl, "\$mainUrl/", subtitleCallback, callback)) {
+                            emittedAny = true
+                            break
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                // Fall through if payload malformed
+            }
+            if (emittedAny) return true
+        }
+
         // Stage 0: Short-circuit if data is already a direct .m3u8 / .mp4 / .mpd stream URL
         if (isDirectMediaUrl(data)) {
-            emitStream(data, "\$mainUrl/", "Direct", callback)
+            val isProxySite = "${searchModeKt}" == "proxy-api"
+            emitStream(data, if (isProxySite) "" else "\$mainUrl/", "Direct", callback)
             return true
         }
 

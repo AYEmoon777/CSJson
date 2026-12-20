@@ -63,7 +63,7 @@ export interface SearchRuleConfig {
   verifiedCount?: number;
   detailUrlPattern?: string;
   fallbackTemplates?: string[];
-  mode?: 'standard' | 'slug-direct' | 'rss';
+  mode?: 'standard' | 'slug-direct' | 'rss' | 'proxy-api';
   slugDetailPattern?: string;
   rssFeedPath?: string;
   autoCookie?: string;

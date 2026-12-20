@@ -765,6 +765,13 @@ export function extractInlineSearchTemplates(html: string): string[] {
     add(`${base}?ac=videolist&wd={query}`);
   }
 
+  // SPA Multi-Source Proxy Aggregator API (e.g. /api/proxy.php)
+  const proxyMatch = html.match(/(\/(?:api\/)?proxy\.php)\b/i);
+  if (proxyMatch?.[1] || /CESHI_WEBHOME_SETTINGS/i.test(html)) {
+    const base = proxyMatch?.[1] || '/api/proxy.php';
+    add(`${base}?action=search&wd={query}`);
+  }
+
   // Generic JS search routes like `"/search?keyword=" + ...`, `"/api/v1/search?q=" + ...`, `"/so.html?wd=" + ...`
   const jsSearchQueryRe =
     /['"](\/(?:api\/(?:v\d+\/)?)?(?:index\.php\/)?(?:vod\/|movie\/|video\/)?(?:vodsearch|vsearch|search|so|s|find|query)(?:\.php|\.html)?\?(?:[^'"&\s]*&)?(?:wd|q|s|kw|key|keyword|keywords|searchword|query|title|name|k)=)['"]/gi;
@@ -1095,7 +1102,7 @@ export function buildSearchCandidates(
   // 2. Primary extracted search template (and MacCMS path-rewrite companion)
   if (profile.searchUrlTemplate) {
     const tpl = profile.searchUrlTemplate.trim();
-    const isJsonTpl = /api\.php\/provide\/vod|ajax\/suggest|wp-json/i.test(tpl);
+    const isJsonTpl = /api\.php\/provide\/vod|ajax\/suggest|wp-json|proxy\.php/i.test(tpl);
     push({
       template: tpl,
       method: profile.searchConfig?.method || 'GET',
@@ -1126,13 +1133,34 @@ export function buildSearchCandidates(
     }
   }
 
+  // 2b. SPA Multi-Source Proxy Aggregator API (e.g. /api/proxy.php?action=search&wd={query})
+  if (
+    profile.searchConfig?.mode === 'proxy-api' ||
+    profile.apiEndpoint?.includes('proxy.php') ||
+    profile.searchUrlTemplate?.includes('proxy.php') ||
+    /聚合代理/i.test(profile.cmsType || '')
+  ) {
+    const proxyBase =
+      profile.apiEndpoint && /proxy\.php/i.test(profile.apiEndpoint)
+        ? profile.apiEndpoint.split('?')[0]
+        : '/api/proxy.php';
+    push({
+      template: `${proxyBase}?action=search&wd={query}`,
+      method: 'GET',
+      paramName: 'wd',
+      kind: 'json',
+      label: '聚合代理全站 JSON 搜索接口',
+      source: 'cms-preset',
+    });
+  }
+
   // 3. Dynamically sniffed candidates from live HTML (forms + search links + inline JS)
   if (html && profile.mainUrl) {
     const sniffed = sniffSearchCandidatesFromHtml(html, profile.mainUrl);
     for (const c of sniffed.candidates) push(c);
   } else if (html) {
     for (const tpl of extractInlineSearchTemplates(html)) {
-      const isJsonTpl = /api\.php\/provide\/vod|ajax\/suggest|\/api\//i.test(tpl);
+      const isJsonTpl = /api\.php\/provide\/vod|ajax\/suggest|\/api\/|proxy\.php/i.test(tpl);
       push({
         template: tpl,
         method: 'GET',
@@ -1330,6 +1358,17 @@ function resolveDetailUrlFromJsonItem(
   const rawId = obj['vod_id'] ?? obj['id'];
   if (rawId !== undefined && rawId !== null && String(rawId).trim()) {
     const idStr = encodeURIComponent(String(rawId).trim());
+    const rawSource = typeof obj['source'] === 'string' ? obj['source'].trim() : '';
+    if (rootUrlPattern && rootUrlPattern.includes('{source}') && rootUrlPattern.includes('{id}')) {
+      const srcStr = encodeURIComponent(rawSource || 'qilin');
+      return normalizeSafeUrl(
+        rootUrlPattern.replace(/\{source\}/g, srcStr).replace(/\{id\}/g, idStr),
+        baseUrl
+      );
+    }
+    if (rawSource && (!rootUrlPattern || rootUrlPattern.includes('proxy.php'))) {
+      return `${origin}/api/proxy.php?action=detail&source=${encodeURIComponent(rawSource)}&id=${idStr}`;
+    }
     if (rootUrlPattern && rootUrlPattern.includes('{id}')) {
       return normalizeSafeUrl(rootUrlPattern.replace(/\{id\}/g, idStr), baseUrl);
     }
@@ -1355,7 +1394,8 @@ function parseJsonSearchBody(
   rawText: string,
   baseUrl: string,
   query: string,
-  preferredDetailPattern?: string
+  preferredDetailPattern?: string,
+  searchUrl?: string
 ): ParsedSearchResult {
   const trimmed = rawText.trim();
   if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
@@ -1365,6 +1405,7 @@ function parseJsonSearchBody(
   try {
     const parsed = JSON.parse(trimmed) as unknown;
     let detailUrlPattern = preferredDetailPattern;
+    let isProxyAggregator = Boolean(searchUrl && /proxy\.php/i.test(searchUrl));
     const records: Record<string, unknown>[] = [];
 
     if (Array.isArray(parsed)) {
@@ -1378,6 +1419,26 @@ function parseJsonSearchBody(
       const suggestPattern = normalizeSuggestUrlPattern(root['url']);
       if (suggestPattern) detailUrlPattern = suggestPattern;
 
+      if (
+        root['sources'] &&
+        typeof root['sources'] === 'object' &&
+        !Array.isArray(root['sources']) &&
+        Array.isArray(root['results'])
+      ) {
+        isProxyAggregator = true;
+        if (!detailUrlPattern || !detailUrlPattern.includes('{source}')) {
+          const proxyPath = (() => {
+            try {
+              const p = searchUrl ? new URL(searchUrl, baseUrl).pathname : '/api/proxy.php';
+              return /proxy\.php/i.test(p) ? p : '/api/proxy.php';
+            } catch {
+              return '/api/proxy.php';
+            }
+          })();
+          detailUrlPattern = `${proxyPath}?action=detail&source={source}&id={id}`;
+        }
+      }
+
       const candidateArrays: unknown[] = [
         root['list'],
         root['data'],
@@ -1390,7 +1451,7 @@ function parseJsonSearchBody(
       }
       for (const arr of candidateArrays) {
         if (!Array.isArray(arr)) continue;
-        for (const el of arr.slice(0, 40)) {
+        for (const el of arr.slice(0, 60)) {
           if (el && typeof el === 'object' && !Array.isArray(el)) {
             records.push(el as Record<string, unknown>);
           }
@@ -1398,7 +1459,7 @@ function parseJsonSearchBody(
       }
     }
 
-    const items: SampleVideoItem[] = [];
+    const items: Array<SampleVideoItem & { _directSource?: boolean }> = [];
     const seen = new Set<string>();
     for (const rec of records) {
       const titleField =
@@ -1432,17 +1493,41 @@ function parseJsonSearchBody(
         featured;
       const posterUrl =
         typeof posterRaw === 'string' ? normalizeSafeUrl(posterRaw, baseUrl) : '';
-      const badgeRaw = rec['vod_remarks'] ?? rec['remarks'] ?? rec['type_name'] ?? rec['badge'];
-      const badge = typeof badgeRaw === 'string' ? badgeRaw.trim().slice(0, 28) : '';
 
-      items.push({ title: title.slice(0, 100), url, posterUrl, badge });
+      const sourceKey = typeof rec['source'] === 'string' ? rec['source'].trim() : '';
+      const sourceName = typeof rec['source_name'] === 'string' ? rec['source_name'].trim() : '';
+      const badgeRaw = rec['vod_remarks'] ?? rec['remarks'] ?? rec['type_name'] ?? rec['type'] ?? rec['badge'];
+      const cleanBadge = typeof badgeRaw === 'string' ? badgeRaw.trim() : '';
+      const badge = isProxyAggregator && sourceName
+        ? `${sourceName}${cleanBadge ? ` · ${cleanBadge}` : ''}`.slice(0, 28)
+        : cleanBadge.slice(0, 28);
+
+      const isDirectSource =
+        isProxyAggregator &&
+        Boolean(sourceKey) &&
+        !/^(qilin|fy|official)$/i.test(sourceKey) &&
+        !/官采|官方源/.test(sourceName);
+
+      items.push({
+        title: title.slice(0, 100),
+        url,
+        posterUrl,
+        badge,
+        _directSource: isDirectSource,
+      });
     }
 
     const directMatchCount = items.filter((item) => matchesSearchQuery(item.title, query)).length;
-    const ranked = [
-      ...items.filter((item) => matchesSearchQuery(item.title, query)),
-      ...items.filter((item) => !matchesSearchQuery(item.title, query)),
-    ];
+    const scoreItem = (item: SampleVideoItem & { _directSource?: boolean }): number => {
+      let s = 0;
+      if (matchesSearchQuery(item.title, query)) s += 100;
+      if (item._directSource) s += 20;
+      if (item.posterUrl) s += 5;
+      return s;
+    };
+    const ranked = [...items]
+      .sort((a, b) => scoreItem(b) - scoreItem(a))
+      .map(({ _directSource: _, ...rest }) => rest);
 
     return {
       items: ranked.slice(0, 30),
@@ -1561,7 +1646,7 @@ export function parseSearchResponse(
   }
 
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    return parseJsonSearchBody(trimmed, baseUrl, query, preferredDetailPattern);
+    return parseJsonSearchBody(trimmed, baseUrl, query, preferredDetailPattern, searchUrl);
   }
 
   const $ = cheerio.load(trimmed);
@@ -1836,9 +1921,12 @@ export async function probeWorkingSearchRule(
           `搜索实测通过：${candidate.label} (${candidate.template})，关键词「${probeQuery}」命中 ${parsed.directMatchCount}/${parsed.items.length} 条`
         );
         const detailPattern = parsed.detailUrlPattern || samplePattern;
-        const apiEndpoint = candidate.template.includes('api.php/provide/vod')
-          ? candidate.template.split('?')[0]
-          : profile.apiEndpoint;
+        const isProxyHit =
+          /proxy\.php/i.test(candidate.template) || Boolean(detailPattern?.includes('{source}'));
+        const apiEndpoint =
+          candidate.template.includes('api.php/provide/vod') || /proxy\.php/i.test(candidate.template)
+            ? candidate.template.split('?')[0]
+            : profile.apiEndpoint;
 
         return {
           searchUrlTemplate: candidate.template,
@@ -1853,7 +1941,7 @@ export async function probeWorkingSearchRule(
             verifiedCount: parsed.directMatchCount,
             detailUrlPattern: detailPattern,
             slugDetailPattern,
-            mode: 'standard',
+            mode: isProxyHit ? 'proxy-api' : 'standard',
             fallbackTemplates: candidates
               .map((c) => c.template)
               .filter((t) => t !== candidate.template)
@@ -2128,6 +2216,9 @@ export async function liveSearchSite(
 
       if (parsed.directMatchCount > 0) {
         trace.push(`命中 ${candidate.label} (${candidate.template})：精确匹配 ${parsed.directMatchCount} 条`);
+        const resolvedDetailPattern = parsed.detailUrlPattern || samplePattern;
+        const isProxyHit =
+          /proxy\.php/i.test(candidate.template) || Boolean(resolvedDetailPattern?.includes('{source}'));
         const discoveredConfig: SearchRuleConfig = {
           method: candidate.method,
           paramName: candidate.paramName,
@@ -2136,9 +2227,9 @@ export async function liveSearchSite(
           verified: true,
           verifiedQuery: query,
           verifiedCount: parsed.directMatchCount,
-          detailUrlPattern: parsed.detailUrlPattern || samplePattern,
+          detailUrlPattern: resolvedDetailPattern,
           slugDetailPattern,
-          mode: 'standard',
+          mode: isProxyHit ? 'proxy-api' : 'standard',
           fallbackTemplates: candidates
             .map((c) => c.template)
             .filter((t) => t !== candidate.template)
@@ -2151,12 +2242,13 @@ export async function liveSearchSite(
           usedMethod: candidate.method,
           usedSelector: parsed.matchedSelector,
           responseType: parsed.responseType,
-          detailUrlPattern: parsed.detailUrlPattern || samplePattern,
+          detailUrlPattern: resolvedDetailPattern,
           directMatchCount: parsed.directMatchCount,
           discoveredConfig,
-          discoveredApiEndpoint: candidate.template.includes('api.php/provide/vod')
-            ? candidate.template.split('?')[0]
-            : undefined,
+          discoveredApiEndpoint:
+            candidate.template.includes('api.php/provide/vod') || /proxy\.php/i.test(candidate.template)
+              ? candidate.template.split('?')[0]
+              : undefined,
           trace,
         };
       }
@@ -2429,9 +2521,12 @@ export async function sniffAndVerifySearchDirectories(
       const durationMs = Date.now() - start;
       const redirectedToRoot = isRootOnlyUrl(res.finalUrl || targetUrl) && !isRootOnlyUrl(targetUrl);
       const detailUrlPattern = parsed.detailUrlPattern || samplePattern;
-      const discoveredApiEndpoint = candidate.template.includes('api.php/provide/vod')
-        ? candidate.template.split('?')[0]
-        : undefined;
+      const isProxyHit =
+        /proxy\.php/i.test(candidate.template) || Boolean(detailUrlPattern?.includes('{source}'));
+      const discoveredApiEndpoint =
+        candidate.template.includes('api.php/provide/vod') || /proxy\.php/i.test(candidate.template)
+          ? candidate.template.split('?')[0]
+          : undefined;
 
       if (parsed.directMatchCount > 0) {
         const discoveredConfig: SearchRuleConfig = {
@@ -2445,7 +2540,7 @@ export async function sniffAndVerifySearchDirectories(
           detailUrlPattern,
           slugDetailPattern,
           autoCookie: autoCookie || undefined,
-          mode: 'standard',
+          mode: isProxyHit ? 'proxy-api' : 'standard',
           fallbackTemplates: queue
             .map((c) => c.template)
             .filter((t) => t !== candidate.template)
