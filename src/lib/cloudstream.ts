@@ -827,13 +827,23 @@ on:
   workflow_dispatch:
     inputs:
       build_type:
-        description: 'APK 构建类型 (debug 可直接安装测试；release 需配置签名 Secrets)'
+        description: 'APK 构建类型 (默认 release；未配置 Secrets 时自动用持久化签名证书签名)'
         required: true
-        default: 'debug'
+        default: 'release'
         type: choice
         options:
-          - debug
           - release
+          - debug
+      publish_release:
+        description: '构建完成后自动发布 GitHub Release（含更新日志与 Commit）'
+        required: false
+        default: true
+        type: boolean
+      release_notes:
+        description: '可选：附加在自动更新日志顶部的说明'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
@@ -846,6 +856,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v5
@@ -881,6 +893,8 @@ jobs:
       - name: Generate and sync Android Gradle project
         env:
           CI: 'true'
+          GITHUB_RUN_NUMBER: \${{ github.run_number }}
+          GITHUB_REF_NAME: \${{ github.ref_name }}
         run: |
           if [ ! -d "android" ]; then
             npx cap add android
@@ -918,6 +932,19 @@ jobs:
             }
             fs.writeFileSync(manifestPath, xml, "utf8");
 
+            const gradlePath = "android/app/build.gradle";
+            if (fs.existsSync(gradlePath)) {
+              let gradle = fs.readFileSync(gradlePath, "utf8");
+              const runNumber = Number.parseInt(process.env.GITHUB_RUN_NUMBER || "1", 10) || 1;
+              const versionCode = 100 + runNumber;
+              const refName = process.env.GITHUB_REF_NAME || "";
+              const versionName = /^v\\d/.test(refName) ? refName.slice(1) : \`1.0.\${runNumber}\`;
+              gradle = gradle.replace(/versionCode\\s+\\d+/, \`versionCode \${versionCode}\`);
+              gradle = gradle.replace(/versionName\\s+"[^"]*"/, \`versionName "\${versionName}"\`);
+              fs.writeFileSync(gradlePath, gradle, "utf8");
+              console.log(\`Updated Android versionCode=\${versionCode}, versionName=\${versionName}\`);
+            }
+
             const mainActivityPath = "android/app/src/main/java/com/streamforge/cloudstream/MainActivity.java";
             if (fs.existsSync(mainActivityPath)) {
               const ma = fs.readFileSync(mainActivityPath, "utf8");
@@ -951,10 +978,200 @@ jobs:
           '
           chmod +x android/gradlew
 
+      - name: Restore cached debug keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-v1
+
+      - name: Prepare persistent debug keystore
+        run: |
+          mkdir -p "$HOME/.android"
+          if [ -f "android-assets/debug.keystore" ]; then
+            cp "android-assets/debug.keystore" "$HOME/.android/debug.keystore"
+            echo "Using repository persistent debug keystore: android-assets/debug.keystore"
+          elif [ ! -f "$HOME/.android/debug.keystore" ]; then
+            keytool -genkeypair -v \\
+              -keystore "$HOME/.android/debug.keystore" \\
+              -storepass android \\
+              -alias androiddebugkey \\
+              -keypass android \\
+              -keyalg RSA \\
+              -keysize 2048 \\
+              -validity 10000 \\
+              -dname "CN=Android Debug,O=Android,C=US"
+            echo "Generated new persistent debug keystore (cached for future runs)."
+          else
+            echo "Reusing cached persistent debug keystore."
+          fi
+          keytool -list -v -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey | grep -E "SHA256:|Valid from:" || true
+
+      - name: Resolve version metadata
+        run: |
+          RUN_NUM="\${GITHUB_RUN_NUMBER:-1}"
+          VERSION_CODE=$((100 + RUN_NUM))
+          if echo "\${GITHUB_REF_NAME}" | grep -Eq '^v[0-9]'; then
+            RELEASE_TAG="\${GITHUB_REF_NAME}"
+            VERSION_NAME="\${GITHUB_REF_NAME#v}"
+          else
+            RELEASE_TAG="v1.0.\${RUN_NUM}"
+            VERSION_NAME="1.0.\${RUN_NUM}"
+          fi
+          {
+            echo "VERSION_CODE=\${VERSION_CODE}"
+            echo "VERSION_NAME=\${VERSION_NAME}"
+            echo "RELEASE_TAG=\${RELEASE_TAG}"
+          } >> "$GITHUB_ENV"
+          echo "Resolved release tag=\${RELEASE_TAG}, versionName=\${VERSION_NAME}, versionCode=\${VERSION_CODE}"
+
       - name: Build Debug APK
-        if: \${{ inputs.build_type != 'release' }}
+        if: \${{ inputs.build_type == 'debug' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: \${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: \${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: \${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: \${{ secrets.ANDROID_KEY_PASSWORD }}
         working-directory: android
-        run: ./gradlew assembleDebug --no-daemon --stacktrace
+        run: |
+          set -euo pipefail
+          ./gradlew assembleDebug --no-daemon --stacktrace
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME/build-tools"/* | sort -V | tail -n 1)
+          DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Detected ANDROID_KEYSTORE_BASE64 secret — signing debug APK with your permanent keystore."
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > ci-keystore.jks
+            ALIGNED_APK="app/build/outputs/apk/debug/app-debug-aligned.apk"
+            SIGNED_APK="app/build/outputs/apk/debug/cloudstream-forge-\${RELEASE_TAG}-debug.apk"
+            "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$DEBUG_APK" "$ALIGNED_APK"
+            "$BUILD_TOOLS_DIR/apksigner" sign \\
+              --v1-signing-enabled true \\
+              --v2-signing-enabled true \\
+              --v3-signing-enabled true \\
+              --ks ci-keystore.jks \\
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD \\
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \\
+              --key-pass env:ANDROID_KEY_PASSWORD \\
+              --out "$SIGNED_APK" \\
+              "$ALIGNED_APK"
+            "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$SIGNED_APK"
+            rm -f ci-keystore.jks "$ALIGNED_APK" "$DEBUG_APK"
+            echo "SIGN_MODE=Secret 正式签名 (Debug 构建)" >> "$GITHUB_ENV"
+          else
+            "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$DEBUG_APK"
+            mv "$DEBUG_APK" "app/build/outputs/apk/debug/cloudstream-forge-\${RELEASE_TAG}-debug.apk"
+            echo "SIGN_MODE=持久化 Debug 证书签名" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build & Sign Release APK
+        if: \${{ inputs.build_type != 'debug' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: \${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: \${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: \${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: \${{ secrets.ANDROID_KEY_PASSWORD }}
+        working-directory: android
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME/build-tools"/* | sort -V | tail -n 1)
+
+          ./gradlew assembleRelease --no-daemon --stacktrace
+
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED_APK="app/build/outputs/apk/release/app-release-aligned.apk"
+          SIGNED_APK="app/build/outputs/apk/release/cloudstream-forge-\${RELEASE_TAG}.apk"
+
+          "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > release-keystore.jks
+            "$BUILD_TOOLS_DIR/apksigner" sign \\
+              --v1-signing-enabled true \\
+              --v2-signing-enabled true \\
+              --v3-signing-enabled true \\
+              --ks release-keystore.jks \\
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD \\
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \\
+              --key-pass env:ANDROID_KEY_PASSWORD \\
+              --out "$SIGNED_APK" \\
+              "$ALIGNED_APK"
+            echo "SIGN_MODE=Secret 正式签名 (Release)" >> "$GITHUB_ENV"
+          else
+            echo "未配置 ANDROID_KEYSTORE_BASE64 Secret，使用持久化 Debug 证书签署 Release APK（支持覆盖安装）"
+            "$BUILD_TOOLS_DIR/apksigner" sign \\
+              --v1-signing-enabled true \\
+              --v2-signing-enabled true \\
+              --v3-signing-enabled true \\
+              --ks "$HOME/.android/debug.keystore" \\
+              --ks-pass pass:android \\
+              --ks-key-alias androiddebugkey \\
+              --key-pass pass:android \\
+              --out "$SIGNED_APK" \\
+              "$ALIGNED_APK"
+            echo "SIGN_MODE=持久化 Debug 证书签名 (Release 优化包)" >> "$GITHUB_ENV"
+          fi
+
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$SIGNED_APK"
+
+          rm -f release-keystore.jks "$ALIGNED_APK" "$UNSIGNED_APK"
+
+      - name: Generate Changelog & Release Notes
+        id: changelog
+        env:
+          CUSTOM_NOTES: \${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          PREV_TAG=$(git describe --tags --abbrev=0 "\${GITHUB_SHA}^" 2>/dev/null || true)
+          if [ -n "$PREV_TAG" ]; then
+            RANGE_LABEL="\${PREV_TAG}...\${RELEASE_TAG}"
+            COMMIT_LOG=$(git log "\${PREV_TAG}..\${GITHUB_SHA}" --no-merges --pretty=format:"- %s (\\\`%h\\\` · %an)" || true)
+          else
+            RANGE_LABEL="最近 20 条提交"
+            COMMIT_LOG=$(git log -n 20 --no-merges --pretty=format:"- %s (\\\`%h\\\` · %an)" || true)
+          fi
+          if [ -z "$COMMIT_LOG" ]; then
+            COMMIT_LOG=$(git log -n 1 --pretty=format:"- %s (\\\`%h\\\` · %an)")
+          fi
+
+          BUILD_TIME_UTC=$(date -u +"%Y-%m-%d %H:%M UTC")
+          SHORT_SHA=$(git rev-parse --short "\${GITHUB_SHA}")
+          REPO_URL="\${GITHUB_SERVER_URL}/\${GITHUB_REPOSITORY}"
+          APK_FILES=$(find android/app/build/outputs/apk -name "*.apk" -type f | sort)
+
+          {
+            echo "## 云流源工坊 \${RELEASE_TAG}"
+            echo ""
+            if [ -n "\${CUSTOM_NOTES}" ]; then
+              echo "### 发布说明"
+              echo "\${CUSTOM_NOTES}"
+              echo ""
+            fi
+            echo "### 构建信息"
+            echo "| 项目 | 内容 |"
+            echo "| --- | --- |"
+            echo "| 版本号 | \\\`\${VERSION_NAME}\\\` (versionCode: \\\`\${VERSION_CODE}\\\`) |"
+            echo "| 签名方式 | \${SIGN_MODE:-自动签名} |"
+            echo "| 提交 Commit | [\\\`\${SHORT_SHA}\\\`](\${REPO_URL}/commit/\${GITHUB_SHA}) |"
+            echo "| 触发分支 / 标签 | \\\`\${GITHUB_REF_NAME}\\\` (\${GITHUB_EVENT_NAME}) |"
+            echo "| 构建时间 | \${BUILD_TIME_UTC} |"
+            echo ""
+            echo "### 更新日志 (\${RANGE_LABEL})"
+            echo "\${COMMIT_LOG}"
+            echo ""
+            echo "### APK 文件与校验 (SHA-256)"
+            for f in $APK_FILES; do
+              NAME=$(basename "$f")
+              SIZE_MB=$(awk -v s="$(stat -c%s "$f")" 'BEGIN { printf "%.2f", s/1048576 }')
+              SHA=$(sha256sum "$f" | awk '{print $1}')
+              echo "- **\${NAME}** (\${SIZE_MB} MB)"
+              echo "  - SHA-256: \\\`\${SHA}\\\`"
+            done
+            echo ""
+            echo "### 安装说明"
+            echo "- 若此前安装的是早期随机签名版，首次切换时需先卸载旧版再安装；之后每次 Release 均可直接覆盖安装保留数据。"
+            echo "- 所有 APK 均已通过 v1/v2/v3 签名与 \\\`apksigner verify\\\` 校验。"
+          } > release-notes.md
+
+          cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v6
@@ -965,6 +1182,31 @@ jobs:
             android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish GitHub Release
+        if: \${{ inputs.publish_release != false }}
+        env:
+          GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="\${RELEASE_TAG}"
+          APK_FILES=$(find android/app/build/outputs/apk -name "*.apk" -type f | sort)
+          if [ -z "$APK_FILES" ]; then
+            echo "Error: No APK files found to publish."
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release \${TAG} 已存在，更新说明并覆盖上传 APK..."
+            gh release upload "$TAG" $APK_FILES --clobber
+            gh release edit "$TAG" --title "云流源工坊 \${TAG}" --notes-file release-notes.md --latest
+          else
+            echo "创建并发布新 Release \${TAG}..."
+            gh release create "$TAG" $APK_FILES \\
+              --target "$GITHUB_SHA" \\
+              --title "云流源工坊 \${TAG}" \\
+              --notes-file release-notes.md \\
+              --latest
+          fi
 `;
 }
 

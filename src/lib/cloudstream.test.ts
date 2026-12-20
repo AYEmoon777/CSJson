@@ -104,6 +104,16 @@ test('APK GitHub Actions workflow exists and contains Capacitor + Gradle APK bui
   assert.ok(fileYaml.includes('android-assets/java'));
   assert.ok(fileYaml.includes('InAppBrowserActivity'));
   assert.ok(fileYaml.includes('NativeBrowserPlugin.class'));
+  assert.ok(fileYaml.includes('android-debug-keystore-v1'));
+  assert.ok(fileYaml.includes('versionCode'));
+  assert.ok(fileYaml.includes('apksigner" verify'));
+  assert.ok(fileYaml.includes('rm -f release-keystore.jks "$ALIGNED_APK" "$UNSIGNED_APK"'));
+  assert.ok(fileYaml.includes('fetch-depth: 0'));
+  assert.ok(fileYaml.includes('publish_release'));
+  assert.ok(fileYaml.includes('Generate Changelog & Release Notes'));
+  assert.ok(fileYaml.includes('Publish GitHub Release'));
+  assert.ok(fileYaml.includes('gh release create'));
+  assert.ok(fileYaml.includes('sha256sum'));
   assert.equal(fileYaml.includes("cache: 'npm'"), false);
 
   const generatedYaml = generateApkGitHubWorkflow();
@@ -116,7 +126,18 @@ test('APK GitHub Actions workflow exists and contains Capacitor + Gradle APK bui
   assert.ok(generatedYaml.includes('android-assets/java'));
   assert.ok(generatedYaml.includes('InAppBrowserActivity'));
   assert.ok(generatedYaml.includes('NativeBrowserPlugin.class'));
+  assert.ok(generatedYaml.includes('android-debug-keystore-v1'));
+  assert.ok(generatedYaml.includes('versionCode'));
+  assert.ok(generatedYaml.includes('apksigner" verify'));
+  assert.ok(generatedYaml.includes('rm -f release-keystore.jks "$ALIGNED_APK" "$UNSIGNED_APK"'));
+  assert.ok(generatedYaml.includes('fetch-depth: 0'));
+  assert.ok(generatedYaml.includes('publish_release'));
+  assert.ok(generatedYaml.includes('Generate Changelog & Release Notes'));
+  assert.ok(generatedYaml.includes('Publish GitHub Release'));
+  assert.ok(generatedYaml.includes('gh release create'));
+  assert.ok(generatedYaml.includes('sha256sum'));
   assert.ok(generatedYaml.includes('assembleDebug'));
+  assert.ok(generatedYaml.includes('assembleRelease'));
   assert.ok(generatedYaml.includes('npx cap sync android'));
   assert.equal(generatedYaml.includes("cache: 'npm'"), false);
 });
