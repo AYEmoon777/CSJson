@@ -917,6 +917,9 @@ jobs:
             if (!xml.includes("android:requestLegacyExternalStorage")) {
               xml = xml.replace("<application", "<application\\n        android:requestLegacyExternalStorage=\\"true\\"");
             }
+            if (!xml.includes("android:extractNativeLibs")) {
+              xml = xml.replace("<application", "<application\\n        android:extractNativeLibs=\\"true\\"");
+            }
             if (!xml.includes(".InAppBrowserActivity")) {
               const activityTag = "        <activity android:name=\\".InAppBrowserActivity\\" android:configChanges=\\"orientation|screenSize|keyboardHidden\\" android:exported=\\"false\\" android:theme=\\"@android:style/Theme.Material.Light.NoActionBar\\" />\\n";
               xml = xml.replace("</application>", \`\${activityTag}    </application>\`);
@@ -937,7 +940,7 @@ jobs:
             if (fs.existsSync(gradlePath)) {
               let gradle = fs.readFileSync(gradlePath, "utf8");
               const runNumber = Number.parseInt(process.env.GITHUB_RUN_NUMBER || "1", 10) || 1;
-              const versionCode = 100 + runNumber;
+              const versionCode = 1000 + runNumber;
               const refName = process.env.GITHUB_REF_NAME || "";
               const versionName = /^v\\d/.test(refName) ? refName.slice(1) : \`1.0.\${runNumber}\`;
               gradle = gradle.replace(/versionCode\\s+\\d+/, \`versionCode \${versionCode}\`);
@@ -984,6 +987,8 @@ jobs:
         with:
           path: ~/.android/debug.keystore
           key: android-debug-keystore-v1
+          restore-keys: |
+            android-debug-keystore-
 
       - name: Prepare persistent debug keystore
         run: |
@@ -1010,7 +1015,7 @@ jobs:
       - name: Resolve version metadata
         run: |
           RUN_NUM="\${GITHUB_RUN_NUMBER:-1}"
-          VERSION_CODE=$((100 + RUN_NUM))
+          VERSION_CODE=$((1000 + RUN_NUM))
           if echo "\${GITHUB_REF_NAME}" | grep -Eq '^v[0-9]'; then
             RELEASE_TAG="\${GITHUB_REF_NAME}"
             VERSION_NAME="\${GITHUB_REF_NAME#v}"
@@ -1038,29 +1043,50 @@ jobs:
           ./gradlew assembleDebug --no-daemon --stacktrace
           BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME/build-tools"/* | sort -V | tail -n 1)
           DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
+          SIGNED_APK="app/build/outputs/apk/debug/cloudstream-forge-\${RELEASE_TAG}-debug.apk"
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
             echo "Detected ANDROID_KEYSTORE_BASE64 secret — signing debug APK with your permanent keystore."
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > ci-keystore.jks
+            export ANDROID_KEY_PASSWORD="\${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > raw-keystore.p12
+            KS_FILE="raw-keystore.p12"
+            if ! keytool -list -keystore "$KS_FILE" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" >/dev/null 2>&1; then
+              echo "Keystore not directly readable by Java 17 keytool; normalizing via OpenSSL PKCS#12..."
+              openssl pkcs12 -in "$KS_FILE" -passin env:ANDROID_KEYSTORE_PASSWORD -nodes -out temp-ks.pem
+              openssl pkcs12 -export -in temp-ks.pem -inkey temp-ks.pem -name "$ANDROID_KEY_ALIAS" -passout env:ANDROID_KEYSTORE_PASSWORD -out normalized-keystore.p12
+              rm -f temp-ks.pem
+              KS_FILE="normalized-keystore.p12"
+            fi
             ALIGNED_APK="app/build/outputs/apk/debug/app-debug-aligned.apk"
-            SIGNED_APK="app/build/outputs/apk/debug/cloudstream-forge-\${RELEASE_TAG}-debug.apk"
             "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$DEBUG_APK" "$ALIGNED_APK"
             "$BUILD_TOOLS_DIR/apksigner" sign \\
               --v1-signing-enabled true \\
               --v2-signing-enabled true \\
               --v3-signing-enabled true \\
-              --ks ci-keystore.jks \\
+              --v4-signing-enabled false \\
+              --ks "$KS_FILE" \\
               --ks-pass env:ANDROID_KEYSTORE_PASSWORD \\
               --ks-key-alias "$ANDROID_KEY_ALIAS" \\
               --key-pass env:ANDROID_KEY_PASSWORD \\
               --out "$SIGNED_APK" \\
               "$ALIGNED_APK"
-            "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$SIGNED_APK"
-            rm -f ci-keystore.jks "$ALIGNED_APK" "$DEBUG_APK"
+            CERT_OUT=$("$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$SIGNED_APK")
+            echo "$CERT_OUT"
+            CERT_SHA256=$(echo "$CERT_OUT" | awk '/certificate SHA-256 digest:/ {print $NF; exit}')
+            echo "CERT_SHA256=\${CERT_SHA256:-未知}" >> "$GITHUB_ENV"
+            rm -f raw-keystore.p12 normalized-keystore.p12 temp-ks.pem "\${SIGNED_APK}.idsig" "$ALIGNED_APK" "$DEBUG_APK"
             echo "SIGN_MODE=Secret 正式签名 (Debug 构建)" >> "$GITHUB_ENV"
+            echo "USED_PERSISTENT_SECRET=true" >> "$GITHUB_ENV"
           else
-            "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$DEBUG_APK"
-            mv "$DEBUG_APK" "app/build/outputs/apk/debug/cloudstream-forge-\${RELEASE_TAG}-debug.apk"
+            CERT_OUT=$("$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$DEBUG_APK")
+            echo "$CERT_OUT"
+            CERT_SHA256=$(echo "$CERT_OUT" | awk '/certificate SHA-256 digest:/ {print $NF; exit}')
+            echo "CERT_SHA256=\${CERT_SHA256:-未知}" >> "$GITHUB_ENV"
+            mv "$DEBUG_APK" "$SIGNED_APK"
             echo "SIGN_MODE=持久化 Debug 证书签名" >> "$GITHUB_ENV"
+            echo "USED_PERSISTENT_SECRET=false" >> "$GITHUB_ENV"
+          fi
+          if [ -x "$BUILD_TOOLS_DIR/aapt" ]; then
+            "$BUILD_TOOLS_DIR/aapt" dump badging "$SIGNED_APK" | head -n 5 || true
           fi
 
       - name: Build & Sign Release APK
@@ -1084,24 +1110,36 @@ jobs:
           "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
 
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > release-keystore.jks
+            export ANDROID_KEY_PASSWORD="\${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > raw-keystore.p12
+            KS_FILE="raw-keystore.p12"
+            if ! keytool -list -keystore "$KS_FILE" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" >/dev/null 2>&1; then
+              echo "Keystore not directly readable by Java 17 keytool; normalizing via OpenSSL PKCS#12..."
+              openssl pkcs12 -in "$KS_FILE" -passin env:ANDROID_KEYSTORE_PASSWORD -nodes -out temp-ks.pem
+              openssl pkcs12 -export -in temp-ks.pem -inkey temp-ks.pem -name "$ANDROID_KEY_ALIAS" -passout env:ANDROID_KEYSTORE_PASSWORD -out normalized-keystore.p12
+              rm -f temp-ks.pem
+              KS_FILE="normalized-keystore.p12"
+            fi
             "$BUILD_TOOLS_DIR/apksigner" sign \\
               --v1-signing-enabled true \\
               --v2-signing-enabled true \\
               --v3-signing-enabled true \\
-              --ks release-keystore.jks \\
+              --v4-signing-enabled false \\
+              --ks "$KS_FILE" \\
               --ks-pass env:ANDROID_KEYSTORE_PASSWORD \\
               --ks-key-alias "$ANDROID_KEY_ALIAS" \\
               --key-pass env:ANDROID_KEY_PASSWORD \\
               --out "$SIGNED_APK" \\
               "$ALIGNED_APK"
             echo "SIGN_MODE=Secret 正式签名 (Release)" >> "$GITHUB_ENV"
+            echo "USED_PERSISTENT_SECRET=true" >> "$GITHUB_ENV"
           else
-            echo "未配置 ANDROID_KEYSTORE_BASE64 Secret，使用持久化 Debug 证书签署 Release APK（支持覆盖安装）"
+            echo "未配置 ANDROID_KEYSTORE_BASE64 Secret，使用持久化 Debug 证书签署 Release APK（注意：无 Secret 时缓存可能失效）"
             "$BUILD_TOOLS_DIR/apksigner" sign \\
               --v1-signing-enabled true \\
               --v2-signing-enabled true \\
               --v3-signing-enabled true \\
+              --v4-signing-enabled false \\
               --ks "$HOME/.android/debug.keystore" \\
               --ks-pass pass:android \\
               --ks-key-alias androiddebugkey \\
@@ -1109,11 +1147,18 @@ jobs:
               --out "$SIGNED_APK" \\
               "$ALIGNED_APK"
             echo "SIGN_MODE=持久化 Debug 证书签名 (Release 优化包)" >> "$GITHUB_ENV"
+            echo "USED_PERSISTENT_SECRET=false" >> "$GITHUB_ENV"
           fi
 
-          "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$SIGNED_APK"
+          CERT_OUT=$("$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$SIGNED_APK")
+          echo "$CERT_OUT"
+          CERT_SHA256=$(echo "$CERT_OUT" | awk '/certificate SHA-256 digest:/ {print $NF; exit}')
+          echo "CERT_SHA256=\${CERT_SHA256:-未知}" >> "$GITHUB_ENV"
+          if [ -x "$BUILD_TOOLS_DIR/aapt" ]; then
+            "$BUILD_TOOLS_DIR/aapt" dump badging "$SIGNED_APK" | head -n 5 || true
+          fi
 
-          rm -f release-keystore.jks "$ALIGNED_APK" "$UNSIGNED_APK"
+          rm -f release-keystore.jks raw-keystore.p12 normalized-keystore.p12 temp-ks.pem "\${SIGNED_APK}.idsig" "$ALIGNED_APK" "$UNSIGNED_APK"
 
       - name: Generate Changelog & Release Notes
         id: changelog
@@ -1161,10 +1206,15 @@ jobs:
             echo "| --- | --- |"
             echo "| 版本号 | \\\`\${VERSION_NAME}\\\` (versionCode: \\\`\${VERSION_CODE}\\\`) |"
             echo "| 签名方式 | \${SIGN_MODE:-自动签名} |"
+            echo "| 签名证书 SHA-256 | \\\`\${CERT_SHA256:-未知}\\\` |"
             echo "| 提交 Commit | [\\\`\${SHORT_SHA}\\\`](\${REPO_URL}/commit/\${GITHUB_SHA}) |"
             echo "| 触发分支 / 标签 | \\\`\${GITHUB_REF_NAME}\\\` (\${GITHUB_EVENT_NAME}) |"
             echo "| 构建时间 | \${BUILD_TIME_UTC} |"
             echo ""
+            if [ "\${USED_PERSISTENT_SECRET:-false}" != "true" ]; then
+              echo "> **提示**：当前未配置 \\\`ANDROID_KEYSTORE_BASE64\\\` 等 4 项签名 Secrets。不同标签或超过 7 天缓存失效后证书会变化，导致覆盖安装提示「应用未安装」。建议在应用内用手机本地生成 4 项 Secrets 后填入仓库设置。"
+              echo ""
+            fi
             echo "### 更新日志 (\${RANGE_LABEL})"
             echo "\${COMPARE_LINE}"
             echo ""
@@ -1180,33 +1230,22 @@ jobs:
             done
             echo ""
             echo "### 安装说明"
-            echo "- 本次 Release 已同步附带 \\\`CHANGELOG.md\\\` 与 \\\`SHA256SUMS.txt\\\` 校验文件。"
-            echo "- 若此前安装的是早期随机签名版，首次切换时需先卸载旧版再安装；之后每次 Release 均可直接覆盖安装保留数据。"
-            echo "- 所有 APK 均已通过 v1/v2/v3 签名与 \\\`apksigner verify\\\` 校验。"
+            echo "- 所有成品（APK、\\\`CHANGELOG.md\\\`、\\\`SHA256SUMS.txt\\\`）均直接发布在仓库 **Releases** 区域，可直接下载安装。"
+            echo "- 对比两次 Release 的「签名证书 SHA-256」一致且 \\\`versionCode\\\` 更大时，即可直接覆盖安装保留数据；若提示「应用未安装」，通常是签名不一致或分身/旧版本残留，先备份并卸载旧版再安装即可。"
+            echo "- 所有 APK 均已通过 v1/v2/v3 签名、4KB/页对齐与 \\\`apksigner verify\\\` 校验。"
           } > release-notes.md
 
           cp release-notes.md CHANGELOG.md
           cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v6
-        with:
-          name: cloudstream-forge-apk
-          path: |
-            android/app/build/outputs/apk/debug/*.apk
-            android/app/build/outputs/apk/release/*.apk
-            CHANGELOG.md
-            SHA256SUMS.txt
-          if-no-files-found: error
-          retention-days: 30
-
       - name: Publish GitHub Release
-        if: \${{ inputs.publish_release != false }}
+        if: \${{ github.event_name != 'workflow_dispatch' || inputs.publish_release != false }}
         env:
           GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           TAG="\${RELEASE_TAG}"
+          RELEASE_URL="\${GITHUB_SERVER_URL}/\${GITHUB_REPOSITORY}/releases/tag/\${TAG}"
           mapfile -t RELEASE_ASSETS < <(find android/app/build/outputs/apk -name "*.apk" -type f | sort)
           if [ \${#RELEASE_ASSETS[@]} -eq 0 ]; then
             echo "Error: No APK files found to publish."
@@ -1215,16 +1254,25 @@ jobs:
           RELEASE_ASSETS+=("CHANGELOG.md" "SHA256SUMS.txt")
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release \${TAG} 已存在，更新说明并覆盖上传 APK 与 CHANGELOG..."
-            gh release upload "$TAG" "\${RELEASE_ASSETS[@]}" --clobber
-            gh release edit "$TAG" --title "云流源工坊 \${TAG}" --notes-file release-notes.md --latest
+            if ! (gh release upload "$TAG" "\${RELEASE_ASSETS[@]}" --clobber && gh release edit "$TAG" --title "云流源工坊 \${TAG}" --notes-file release-notes.md --latest); then
+              echo "::error::发布 GitHub Release 失败，请检查仓库 Settings → Actions → General → Workflow permissions 是否选为 Read and write permissions。"
+              exit 1
+            fi
           else
             echo "创建并发布新 Release \${TAG}..."
-            gh release create "$TAG" "\${RELEASE_ASSETS[@]}" \\
+            if ! gh release create "$TAG" "\${RELEASE_ASSETS[@]}" \\
               --target "$GITHUB_SHA" \\
               --title "云流源工坊 \${TAG}" \\
               --notes-file release-notes.md \\
-              --latest
+              --latest; then
+              echo "::error::创建 GitHub Release 失败，请检查仓库 Settings → Actions → General → Workflow permissions 是否选为 Read and write permissions。"
+              exit 1
+            fi
           fi
+          echo "已发布到 Releases 区域: \${RELEASE_URL}"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Release 下载地址" >> "$GITHUB_STEP_SUMMARY"
+          echo "- [云流源工坊 \${TAG}](\${RELEASE_URL})" >> "$GITHUB_STEP_SUMMARY"
 `;
 }
 
