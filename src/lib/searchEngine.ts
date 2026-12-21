@@ -5,18 +5,17 @@ import type {
   ExtractedSelectors,
   ExtractedSiteProfile,
   SampleVideoItem,
+  SearchCandidateSource,
+  SearchDirectoryProbeAttempt,
   SearchRuleConfig,
+  SniffSearchDirectoriesResult,
 } from '../types/cloudstream.ts';
 
-export type SearchCandidateSource =
-  | 'current'
-  | 'html-form'
-  | 'html-link'
-  | 'script'
-  | 'cms-preset'
-  | 'universal'
-  | 'slug-direct'
-  | 'rss';
+export type {
+  SearchCandidateSource,
+  SearchDirectoryProbeAttempt,
+  SniffSearchDirectoriesResult,
+};
 
 export interface SearchCandidate {
   template: string;
@@ -69,40 +68,7 @@ export interface LiveSearchTestResult {
   trace: string[];
 }
 
-export interface SearchDirectoryProbeAttempt {
-  template: string;
-  method: 'GET' | 'POST';
-  paramName?: string;
-  kind: 'html' | 'json';
-  source: SearchCandidateSource;
-  label: string;
-  status: 'verified' | 'partial' | 'empty' | 'failed';
-  directMatchCount: number;
-  totalCount: number;
-  matchedSelector?: string;
-  detailUrlPattern?: string;
-  responseType: 'html' | 'json';
-  sampleItems: SampleVideoItem[];
-  discoveredConfig?: SearchRuleConfig;
-  discoveredApiEndpoint?: string;
-  captchaBlocked?: boolean;
-  reason?: string;
-  durationMs: number;
-}
 
-export interface SniffSearchDirectoriesResult {
-  query: string;
-  queryAutoPicked: boolean;
-  sniffedCount: number;
-  testedCount: number;
-  verifiedCount: number;
-  captchaDetected?: boolean;
-  slugBypassUsed?: boolean;
-  autoCookie?: string;
-  bestAttempt?: SearchDirectoryProbeAttempt;
-  attempts: SearchDirectoryProbeAttempt[];
-  trace: string[];
-}
 
 export const SEARCH_CARD_SELECTORS: string[] = [
   // Chinese MacCMS / MXPro / Conch / Stui / Myui / Fed / Short-drama search result layouts

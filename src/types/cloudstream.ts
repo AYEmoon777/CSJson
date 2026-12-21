@@ -98,6 +98,51 @@ export interface ExtractionToolStep {
   detail: string;
 }
 
+export type SearchCandidateSource =
+  | 'current'
+  | 'html-form'
+  | 'html-link'
+  | 'script'
+  | 'cms-preset'
+  | 'universal'
+  | 'slug-direct'
+  | 'rss';
+
+export interface SearchDirectoryProbeAttempt {
+  template: string;
+  method: 'GET' | 'POST';
+  paramName?: string;
+  kind: 'html' | 'json';
+  source: SearchCandidateSource;
+  label: string;
+  status: 'verified' | 'partial' | 'empty' | 'failed';
+  directMatchCount: number;
+  totalCount: number;
+  matchedSelector?: string;
+  detailUrlPattern?: string;
+  responseType: 'html' | 'json';
+  sampleItems: SampleVideoItem[];
+  discoveredConfig?: SearchRuleConfig;
+  discoveredApiEndpoint?: string;
+  captchaBlocked?: boolean;
+  reason?: string;
+  durationMs: number;
+}
+
+export interface SniffSearchDirectoriesResult {
+  query: string;
+  queryAutoPicked: boolean;
+  sniffedCount: number;
+  testedCount: number;
+  verifiedCount: number;
+  captchaDetected?: boolean;
+  slugBypassUsed?: boolean;
+  autoCookie?: string;
+  bestAttempt?: SearchDirectoryProbeAttempt;
+  attempts: SearchDirectoryProbeAttempt[];
+  trace: string[];
+}
+
 export interface ExtractedSiteProfile {
   id: string;
   enabled: boolean;
@@ -124,6 +169,7 @@ export interface ExtractedSiteProfile {
   extractionStrategy?: string;
   fallbackTrace?: string[];
   toolSteps?: ExtractionToolStep[];
+  savedSniffResult?: SniffSearchDirectoriesResult;
   requiresWebView?: boolean;
   searchConfig?: SearchRuleConfig;
   dynamicPlayer?: DynamicPlayerConfig;

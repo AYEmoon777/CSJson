@@ -123,6 +123,7 @@ export function ExtractorWorkbench({
   const [showFailedSniffAttempts, setShowFailedSniffAttempts] = useState(false);
 
   const selectedSite = sites.find((s) => s.id === selectedSiteId) || sites[0] || null;
+  const activeSniffResult = sniffResult ?? selectedSite?.savedSniffResult ?? null;
 
   useEffect(() => {
     setSearchTestResult(null);
@@ -131,7 +132,33 @@ export function ExtractorWorkbench({
     setSniffResult(null);
     setSniffAutoSwitched(null);
     setShowFailedSniffAttempts(false);
+    if (selectedSite?.savedSniffResult?.query) {
+      setSearchTestQuery(selectedSite.savedSniffResult.query);
+    }
   }, [selectedSite?.id]);
+
+  function compactSniffResultForStorage(
+    res: SniffSearchDirectoriesResult
+  ): SniffSearchDirectoriesResult {
+    const trimAttempt = (a: SearchDirectoryProbeAttempt): SearchDirectoryProbeAttempt => ({
+      ...a,
+      sampleItems:
+        a.status === 'verified' || a.status === 'partial'
+          ? a.sampleItems.slice(0, 3).map((it) => ({
+              title: it.title.slice(0, 80),
+              url: it.url,
+              posterUrl: '',
+              badge: it.badge || '',
+            }))
+          : [],
+    });
+    return {
+      ...res,
+      bestAttempt: res.bestAttempt ? trimAttempt(res.bestAttempt) : undefined,
+      attempts: res.attempts.slice(0, 20).map(trimAttempt),
+      trace: res.trace.slice(0, 12),
+    };
+  }
 
   function upsertSearchToolStep(
     steps: ExtractionToolStep[] | undefined,
@@ -196,7 +223,11 @@ export function ExtractorWorkbench({
     return steps;
   }
 
-  function applySearchAttemptToSite(attempt: SearchDirectoryProbeAttempt, queryUsed: string) {
+  function applySearchAttemptToSite(
+    attempt: SearchDirectoryProbeAttempt,
+    queryUsed: string,
+    savedSniff?: SniffSearchDirectoriesResult
+  ) {
     if (!selectedSite) return;
     onUpdateSite(selectedSite.id, (prev) => ({
       ...prev,
@@ -214,6 +245,7 @@ export function ExtractorWorkbench({
         verifiedCount: attempt.directMatchCount,
         detailUrlPattern: attempt.detailUrlPattern || prev.searchConfig?.detailUrlPattern,
       },
+      ...(savedSniff ? { savedSniffResult: savedSniff } : {}),
       toolSteps: upsertSearchToolStep(
         prev.toolSteps,
         attempt.status === 'verified' ? 'success' : 'partial',
@@ -238,16 +270,18 @@ export function ExtractorWorkbench({
         customReferer,
         customUserAgent,
       });
+      const persistedSniff = compactSniffResultForStorage(result);
       setSniffResult(result);
       if (!query && result.query) {
         setSearchTestQuery(result.query);
       }
       if (result.bestAttempt && result.bestAttempt.status === 'verified') {
-        applySearchAttemptToSite(result.bestAttempt, result.query);
+        applySearchAttemptToSite(result.bestAttempt, result.query, persistedSniff);
         setSniffAutoSwitched(result.bestAttempt.template);
       } else {
         onUpdateSite(selectedSite.id, (prev) => ({
           ...prev,
+          savedSniffResult: persistedSniff,
           toolSteps: upsertSearchToolStep(
             prev.toolSteps,
             'failed',
@@ -1823,7 +1857,7 @@ export function ExtractorWorkbench({
                     {selectedSite.searchConfig?.verified ? (
                       <span className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
                         <Check className="h-3 w-3" />
-                        已实测验证 · {selectedSite.searchConfig.method} ·{' '}
+                        已实测并写入 JSON · {selectedSite.searchConfig.method} ·{' '}
                         {selectedSite.searchConfig.responseType.toUpperCase()}
                         {selectedSite.searchConfig.listItemSelector
                           ? ` · ${selectedSite.searchConfig.listItemSelector}`
@@ -1946,24 +1980,24 @@ export function ExtractorWorkbench({
                       </div>
                     )}
 
-                    {/* Auto-Sniffed Candidate Directories & One-Click Switch List */}
-                    {sniffResult && (
+                    {/* Auto-Sniffed Candidate Directories & One-Click Switch List (Persisted per Site) */}
+                    {activeSniffResult && (
                       <div className="rounded border border-slate-200 bg-white p-2.5 space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                           <div className="flex flex-wrap items-center gap-2">
                             <span
                               className={
-                                sniffResult.verifiedCount > 0
+                                activeSniffResult.verifiedCount > 0
                                   ? 'font-semibold text-emerald-700'
                                   : 'font-semibold text-amber-700'
                               }
                             >
-                              {sniffResult.verifiedCount > 0
-                                ? `嗅探完成：逐个验证 ${sniffResult.testedCount} 个目录，找到 ${sniffResult.verifiedCount} 个可用（验证片名：${sniffResult.query}）`
-                                : `已逐个验证 ${sniffResult.testedCount} 个目录，暂未直接命中「${sniffResult.query}」，可换一部本站片名重试`}
+                              {activeSniffResult.verifiedCount > 0
+                                ? `嗅探结果已保存：逐个验证 ${activeSniffResult.testedCount} 个目录，找到 ${activeSniffResult.verifiedCount} 个可用（验证片名：${activeSniffResult.query}）`
+                                : `已逐个验证 ${activeSniffResult.testedCount} 个目录，暂未直接命中「${activeSniffResult.query}」，可换一部本站片名重试`}
                             </span>
                           </div>
-                          {sniffResult.attempts.some((a) => a.status === 'empty' || a.status === 'failed') && (
+                          {activeSniffResult.attempts.some((a) => a.status === 'empty' || a.status === 'failed') && (
                             <button
                               type="button"
                               onClick={() => setShowFailedSniffAttempts((v) => !v)}
@@ -1971,23 +2005,23 @@ export function ExtractorWorkbench({
                             >
                               {showFailedSniffAttempts
                                 ? '收起不可用目录'
-                                : `查看未命中目录 (${sniffResult.attempts.filter((a) => a.status === 'empty' || a.status === 'failed').length})`}
+                                : `查看未命中目录 (${activeSniffResult.attempts.filter((a) => a.status === 'empty' || a.status === 'failed').length})`}
                             </button>
                           )}
                         </div>
 
-                        {sniffResult.captchaDetected && (
+                        {activeSniffResult.captchaDetected && (
                           <div
                             className={`rounded border px-2.5 py-1.5 text-[11px] flex items-start gap-1.5 ${
-                              sniffResult.verifiedCount > 0
+                              activeSniffResult.verifiedCount > 0
                                 ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                                 : 'bg-amber-50 border-amber-200 text-amber-800'
                             }`}
                           >
                             <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
                             <span>
-                              {sniffResult.verifiedCount > 0
-                                ? sniffResult.slugBypassUsed
+                              {activeSniffResult.verifiedCount > 0
+                                ? activeSniffResult.slugBypassUsed
                                   ? '检测到该站网页搜索开启了验证码，已自动切换为「免验证码拼音/英文直达详情页」模式（同时内置 RSS 检索与自动免密 Cookie），在 CloudStream 中可直接搜中英文片名并播放，重新同步 GitHub 后即可生效。'
                                   : '检测到该站网页搜索开启了验证码，已自动切换为免验证码接口（联想/JSON/RSS/直搜目录），无需手动输验证码。'
                                 : '检测到该站网页搜索强制开启了验证码；请换一部本站存在的完整片名（如「流浪地球2」「奥本海默」）再点「自动嗅探目录」验证免验证码拼音直达模式。'}
@@ -1995,17 +2029,18 @@ export function ExtractorWorkbench({
                           </div>
                         )}
 
-                        {sniffAutoSwitched && (
+                        {(sniffAutoSwitched ||
+                          (selectedSite.searchConfig?.verified && activeSniffResult.verifiedCount > 0)) && (
                           <div className="rounded bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-[11px] text-emerald-800 flex items-center gap-1.5">
                             <Check className="h-3.5 w-3.5 shrink-0" />
                             <span>
-                              已自动切换为最佳可用搜索目录：<code className="font-mono font-semibold">{sniffAutoSwitched}</code>（下方也可手动切换其他可用目录）
+                              当前使用目录 <code className="font-mono font-semibold">{selectedSite.searchUrlTemplate}</code>（{selectedSite.searchConfig?.method || 'GET'} · {(selectedSite.searchConfig?.responseType || 'html').toUpperCase()}）已永久保存并写入站点 JSON，重新打开软件无需再次嗅探（下方也可随时切换其他可用目录）
                             </span>
                           </div>
                         )}
 
                         <div className="divide-y divide-slate-100 max-h-60 overflow-y-auto">
-                          {sniffResult.attempts
+                          {activeSniffResult.attempts
                             .filter(
                               (attempt) =>
                                 showFailedSniffAttempts ||
@@ -2056,7 +2091,7 @@ export function ExtractorWorkbench({
                                       <button
                                         type="button"
                                         onClick={() => {
-                                          applySearchAttemptToSite(attempt, sniffResult.query);
+                                          applySearchAttemptToSite(attempt, activeSniffResult.query);
                                           setSniffAutoSwitched(attempt.template);
                                         }}
                                         disabled={isActive}
@@ -2067,7 +2102,7 @@ export function ExtractorWorkbench({
                                         }`}
                                       >
                                         <Check className="h-3 w-3" />
-                                        {isActive ? '当前使用' : '切换使用'}
+                                        {isActive ? '当前使用（已保存）' : '切换并保存'}
                                       </button>
                                     )}
                                   </div>
