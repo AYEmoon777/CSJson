@@ -357,6 +357,7 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import okhttp3.Interceptor
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Document
@@ -2462,57 +2463,59 @@ ${getTemplatesKt}
         val disguisedPlaylistRe = Regex("""/(?:playlist|master|index|chunklist)[^/]*\\.txt$""", RegexOption.IGNORE_CASE)
         val linkHost = try { URL(extractorLink.url).host.lowercase() } catch (_: Throwable) { "" }
 
-        return Interceptor { chain ->
-            val orig = chain.request()
-            val reqBuilder = orig.newBuilder()
-            if (linkReferer.isNotBlank()) {
-                reqBuilder.removeHeader("Referer").removeHeader("referer")
-                reqBuilder.header("Referer", linkReferer)
-            }
-            if (linkOrigin.isNotBlank()) {
-                reqBuilder.removeHeader("Origin").removeHeader("origin")
-                reqBuilder.header("Origin", linkOrigin)
-            }
-            val cleanReq = reqBuilder.build()
-            var resp = chain.proceed(cleanReq)
-
-            // Cross-host CDN segments (e.g. tiktokcdn) sometimes reject embed Referer/Origin with 403/400
-            val reqHost = cleanReq.url.host.lowercase()
-            if ((resp.code == 403 || resp.code == 400) &&
-                (linkReferer.isNotBlank() || linkOrigin.isNotBlank()) &&
-                reqHost.isNotBlank() && reqHost != linkHost
-            ) {
-                resp.close()
-                val strippedReq = cleanReq.newBuilder()
-                    .removeHeader("Referer").removeHeader("referer")
-                    .removeHeader("Origin").removeHeader("origin")
-                    .build()
-                resp = chain.proceed(strippedReq)
-            }
-
-            if (resp.isSuccessful) {
-                val path = cleanReq.url.encodedPath
-                val ct = (resp.header("Content-Type") ?: "").lowercase()
-                val isDisguisedPlaylist = disguisedPlaylistRe.containsMatchIn(path) || path.contains("/v/eyJ")
-                val isDisguisedSegment = !isDisguisedPlaylist && (
-                    disguisedSegRe.containsMatchIn(path) ||
-                        ct.startsWith("image/") ||
-                        ct.startsWith("font/")
-                    )
-                if (isDisguisedPlaylist && !ct.contains("mpegurl")) {
-                    return@Interceptor resp.newBuilder()
-                        .removeHeader("Content-Type")
-                        .addHeader("Content-Type", "application/vnd.apple.mpegurl")
-                        .build()
+        return object : Interceptor {
+            override fun intercept(chain: Interceptor.Chain): Response {
+                val orig = chain.request()
+                val reqBuilder = orig.newBuilder()
+                if (linkReferer.isNotBlank()) {
+                    reqBuilder.removeHeader("Referer").removeHeader("referer")
+                    reqBuilder.header("Referer", linkReferer)
                 }
-                if (isDisguisedSegment) {
-                    return@Interceptor resp.newBuilder()
-                        .removeHeader("Content-Type")
-                        .addHeader("Content-Type", "video/mp2t")
-                        .build()
+                if (linkOrigin.isNotBlank()) {
+                    reqBuilder.removeHeader("Origin").removeHeader("origin")
+                    reqBuilder.header("Origin", linkOrigin)
                 }
+                val cleanReq = reqBuilder.build()
+                var resp = chain.proceed(cleanReq)
+
+                // Cross-host CDN segments (e.g. tiktokcdn) sometimes reject embed Referer/Origin with 403/400
+                val reqHost = cleanReq.url.host.lowercase()
+                if ((resp.code == 403 || resp.code == 400) &&
+                    (linkReferer.isNotBlank() || linkOrigin.isNotBlank()) &&
+                    reqHost.isNotBlank() && reqHost != linkHost
+                ) {
+                    resp.close()
+                    val strippedReq = cleanReq.newBuilder()
+                        .removeHeader("Referer").removeHeader("referer")
+                        .removeHeader("Origin").removeHeader("origin")
+                        .build()
+                    resp = chain.proceed(strippedReq)
+                }
+
+                if (resp.isSuccessful) {
+                    val path = cleanReq.url.encodedPath
+                    val ct = (resp.header("Content-Type") ?: "").lowercase()
+                    val isDisguisedPlaylist = disguisedPlaylistRe.containsMatchIn(path) || path.contains("/v/eyJ")
+                    val isDisguisedSegment = !isDisguisedPlaylist && (
+                        disguisedSegRe.containsMatchIn(path) ||
+                            ct.startsWith("image/") ||
+                            ct.startsWith("font/")
+                        )
+                    if (isDisguisedPlaylist && !ct.contains("mpegurl")) {
+                        return resp.newBuilder()
+                            .removeHeader("Content-Type")
+                            .addHeader("Content-Type", "application/vnd.apple.mpegurl")
+                            .build()
+                    }
+                    if (isDisguisedSegment) {
+                        return resp.newBuilder()
+                            .removeHeader("Content-Type")
+                            .addHeader("Content-Type", "video/mp2t")
+                            .build()
+                    }
+                }
+                return resp
             }
-            resp
         }
     }
 

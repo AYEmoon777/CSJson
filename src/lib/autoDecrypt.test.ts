@@ -220,7 +220,10 @@ test('generated Kotlin provider passes strict Android ART ICU regex & multi-decr
 
   // 5. Verify playback fix for obfuscated .txt/.png HLS (ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED 3003) & multi-server backup links
   assert.match(kt, /import okhttp3\.Interceptor/);
+  assert.match(kt, /import okhttp3\.Response/);
   assert.match(kt, /override fun getVideoInterceptor\(extractorLink: ExtractorLink\): Interceptor\?/);
+  assert.match(kt, /return object : Interceptor \{/);
+  assert.doesNotMatch(kt, /return@Interceptor/);
   assert.match(kt, /"Content-Type", "video\/mp2t"/);
   assert.match(kt, /"Content-Type", "application\/vnd\.apple\.mpegurl"/);
   assert.doesNotMatch(kt, /hdrs\["Referer"\] = refererUrl/);
