@@ -1,4 +1,5 @@
 import * as cheerio from 'cheerio';
+import { autoDecryptPlayerPayload, decodeBase64Xor } from './autoDecrypt.ts';
 import {
   analyzeHtmlDocument,
   detectDynamicPlayerConfig,
@@ -495,7 +496,9 @@ export async function runUnifiedSiteExtraction(
 
   let detectedDynamicPlayer: DynamicPlayerConfig | undefined;
   let decryptedPlayerStreamFound = false;
+  let decryptedPlayerMp4Found = false;
   let decryptedIframeHost: string | undefined;
+  const detectedDecryptMethods = new Set<string>();
 
   if (includeDetailProbe && initialProfile.sampleItems.length > 0) {
     const firstItemUrl = initialProfile.sampleItems[0].url;
@@ -562,21 +565,43 @@ export async function runUnifiedSiteExtraction(
         if (dynCfg) {
           detectedDynamicPlayer = dynCfg;
           const filmAttr = dynCfg.filmIdAttr || 'data-source';
+          const epAttr = dynCfg.episodeAttr || 'data-id';
           const filmIdMatch = detailHtml.match(new RegExp(`${filmAttr}=["'](\\d+)["']`, 'i'));
           const tokenVarName = dynCfg.tokenVar || '__pt';
           const keyVarName = dynCfg.keyVar || '__pk';
-          const tokenMatch = detailHtml.match(new RegExp(`window\\.${tokenVarName}\\s*=\\s*["']([^"']+)["']`));
-          const keyMatch = detailHtml.match(new RegExp(`window\\.${keyVarName}\\s*=\\s*["']([^"']+)["']`));
+          let activeToken = detailHtml.match(new RegExp(`window\\.${tokenVarName}\\s*=\\s*["']([^"']+)["']`))?.[1] || '';
+          let activeKey = detailHtml.match(new RegExp(`window\\.${keyVarName}\\s*=\\s*["']([^"']+)["']`))?.[1] || '';
 
+          // Build multi-route server probe list: default episode '0' + first 2 non-VIP server buttons
+          const serverProbes: Array<{ filmId: string; epId: string }> = [];
           if (filmIdMatch?.[1]) {
+            serverProbes.push({ filmId: filmIdMatch[1], epId: '0' });
+          }
+          try {
+            $det(dynCfg.serverButtonSelector || '.switch-source[data-source]').each((_, el) => {
+              if (serverProbes.length >= 3) return;
+              const btn = $det(el);
+              if (btn.hasClass('btn-player-vip')) return;
+              const f = (btn.attr(filmAttr) || '').trim();
+              const e = (btn.attr(epAttr) || btn.attr('data-episode') || '').trim();
+              if (f && e && !e.startsWith('-') && !serverProbes.some((p) => p.filmId === f && p.epId === e)) {
+                serverProbes.push({ filmId: f, epId: e });
+              }
+            });
+          } catch {
+            // ignore selector issues
+          }
+
+          for (const probe of serverProbes) {
+            if (decryptedPlayerStreamFound || decryptedPlayerMp4Found) break;
             try {
               const apiEndpointUrl = `${origin}${dynCfg.endpoint.startsWith('/') ? '' : '/'}${dynCfg.endpoint}`;
               const payload: Record<string, string> = {
-                [dynCfg.episodeParam || 'episode']: '0',
-                [dynCfg.filmIdParam || 'filmId']: filmIdMatch[1],
+                [dynCfg.episodeParam || 'episode']: probe.epId,
+                [dynCfg.filmIdParam || 'filmId']: probe.filmId,
               };
-              if (tokenMatch?.[1]) {
-                payload[dynCfg.tokenParam || 'pt'] = tokenMatch[1];
+              if (activeToken) {
+                payload[dynCfg.tokenParam || 'pt'] = activeToken;
               }
               const pRes = await fetcher(apiEndpointUrl, {
                 method: dynCfg.method,
@@ -587,105 +612,145 @@ export async function runUnifiedSiteExtraction(
                 referer: detailRes.finalUrl || firstItemUrl,
               });
               const pTrim = pRes.body.trim();
-              if (pTrim.startsWith('{')) {
-                const pJson = JSON.parse(pTrim) as Record<string, unknown>;
-                const encRaw =
-                  typeof pJson[dynCfg.encField || 'player_enc'] === 'string'
-                    ? (pJson[dynCfg.encField || 'player_enc'] as string)
-                    : '';
-                const xorKey =
-                  (keyMatch?.[1] as string) ||
-                  (typeof pJson[dynCfg.nextKeyField || 'next_pk'] === 'string'
-                    ? (pJson[dynCfg.nextKeyField || 'next_pk'] as string)
-                    : '');
-                const decrypted =
-                  dynCfg.encryption === 'base64-xor'
-                    ? xorDecryptBase64(encRaw, xorKey)
-                    : dynCfg.encryption === 'base64'
-                      ? xorDecryptBase64(encRaw, '')
-                      : encRaw;
-                const iframeSrc = decrypted.match(/<iframe[^>]+src=["']([^"']+)["']/i)?.[1];
-                if (iframeSrc) {
-                  const fullEmbed = normalizeSafeUrl(iframeSrc, origin);
-                  if (fullEmbed) {
+              if (!pTrim.startsWith('{')) continue;
+              const pJson = JSON.parse(pTrim) as Record<string, unknown>;
+              const nextToken = pJson[dynCfg.nextTokenField || 'next_pt'];
+              if (typeof nextToken === 'string' && nextToken.trim()) {
+                activeToken = nextToken.trim();
+              }
+              const nextKey = pJson[dynCfg.nextKeyField || 'next_pk'];
+              const encRaw =
+                [dynCfg.encField || 'player_enc', 'player_enc', 'embed_enc', 'player', 'embed', 'html', 'url', 'src']
+                  .map((k) => (typeof pJson[k] === 'string' ? (pJson[k] as string).trim() : ''))
+                  .find(Boolean) || '';
+              const xorKey = activeKey || (typeof nextKey === 'string' ? nextKey.trim() : '');
+              if (typeof nextKey === 'string' && nextKey.trim()) {
+                activeKey = nextKey.trim();
+              }
+              const decrypted =
+                dynCfg.encryption === 'base64-xor'
+                  ? decodeBase64Xor(encRaw, xorKey) || xorDecryptBase64(encRaw, xorKey)
+                  : dynCfg.encryption === 'base64'
+                    ? decodeBase64Xor(encRaw, '')
+                    : encRaw;
+              const autoFromDyn = autoDecryptPlayerPayload(decrypted, { baseUrl: origin });
+              const iframeSrc =
+                decrypted.match(/<iframe[^>]+src=["']([^"']+)["']/i)?.[1] ||
+                autoFromDyn.iframeUrls[0] ||
+                autoFromDyn.streamUrls[0];
+              if (!iframeSrc) continue;
+
+              const fullEmbed = normalizeSafeUrl(iframeSrc, origin);
+              if (!fullEmbed) continue;
+
+              try {
+                decryptedIframeHost = decryptedIframeHost || new URL(fullEmbed).hostname;
+                detectedDynamicPlayer = {
+                  ...detectedDynamicPlayer,
+                  embedHostHint: decryptedIframeHost,
+                };
+              } catch {
+                // ignore
+              }
+              detectedDecryptMethods.add(dynCfg.encryption);
+              trace.push(
+                `Stage 3c 动态播放器自动解密成功 (${dynCfg.endpoint} / ${dynCfg.encryption}) -> ${decryptedIframeHost || fullEmbed}`
+              );
+
+              if (/\.m3u8/i.test(fullEmbed)) {
+                decryptedPlayerStreamFound = true;
+                break;
+              }
+              if (/\.mp4/i.test(fullEmbed)) {
+                decryptedPlayerMp4Found = true;
+                break;
+              }
+
+              // Probe embed iframe with full multi-strategy auto-decryption (Packer / StreamTape / atob / fromCharCode / data-api)
+              try {
+                const eRes = await fetcher(fullEmbed, {
+                  timeoutMs: 5000,
+                  profile: 'desktop',
+                  referer: detailRes.finalUrl || firstItemUrl,
+                });
+                const embedAuto = autoDecryptPlayerPayload(eRes.body, { baseUrl: fullEmbed });
+                if (embedAuto.streamUrls.length > 0) {
+                  for (const m of embedAuto.methodsUsed) detectedDecryptMethods.add(m);
+                  if (embedAuto.streamUrls.some((u) => /\.m3u8/i.test(u))) {
+                    decryptedPlayerStreamFound = true;
+                  } else {
+                    decryptedPlayerMp4Found = true;
+                  }
+                  trace.push(
+                    `Stage 3d 嵌入页多路自动解密成功 (${embedAuto.methodsUsed.join(' + ')}) -> ${embedAuto.streamUrls.length} 条可播直链`
+                  );
+                }
+
+                const dataApiMatch = eRes.body.match(/data-api=["'](\/api\/[^"']+)["']/i);
+                if (dataApiMatch?.[1] && !decryptedPlayerStreamFound) {
+                  const embedOrigin = new URL(fullEmbed).origin;
+                  const apiPath = dataApiMatch[1];
+                  detectedDynamicPlayer = {
+                    ...detectedDynamicPlayer,
+                    embedApiAttr: 'data-api',
+                  };
+                  const refQs = encodeURIComponent(detailRes.finalUrl || `${origin}/`);
+                  const tryApi = async (extraQs: string) =>
+                    fetcher(`${embedOrigin}${apiPath}${apiPath.includes('?') ? '&' : '?'}${extraQs}`, {
+                      timeoutMs: 5000,
+                      profile: 'desktop',
+                      acceptJson: true,
+                      referer: fullEmbed,
+                    });
+                  let apiRes: { finalUrl: string; body: string; status?: number } | null = null;
+                  let needsAbZero = false;
+                  try {
+                    apiRes = await tryApi(`r=${refQs}`);
+                  } catch {
+                    apiRes = null;
+                  }
+                  if (!apiRes || apiRes.status === 403 || /"adblock"\s*:\s*true/i.test(apiRes.body)) {
                     try {
-                      decryptedIframeHost = new URL(fullEmbed).hostname;
-                      detectedDynamicPlayer = {
-                        ...detectedDynamicPlayer,
-                        embedHostHint: decryptedIframeHost,
-                      };
-                    } catch {
-                      // ignore
-                    }
-                    trace.push(
-                      `Stage 3c 动态播放器自动解密成功 (${dynCfg.endpoint} / ${dynCfg.encryption}) -> ${decryptedIframeHost || fullEmbed}`
-                    );
-                    // Probe embed iframe for data-api HLS resolver (e.g. f4stream /api/play/{id})
-                    try {
-                      const eRes = await fetcher(fullEmbed, {
-                        timeoutMs: 5000,
-                        profile: 'desktop',
-                        referer: detailRes.finalUrl || firstItemUrl,
-                      });
-                      if (/\.m3u8/i.test(eRes.body)) {
-                        decryptedPlayerStreamFound = true;
-                      }
-                      const dataApiMatch = eRes.body.match(/data-api=["'](\/api\/[^"']+)["']/i);
-                      if (dataApiMatch?.[1]) {
-                        const embedOrigin = new URL(fullEmbed).origin;
-                        const apiPath = dataApiMatch[1];
-                        detectedDynamicPlayer = {
-                          ...detectedDynamicPlayer,
-                          embedApiAttr: 'data-api',
-                        };
-                        const refQs = encodeURIComponent(detailRes.finalUrl || `${origin}/`);
-                        const tryApi = async (extraQs: string) =>
-                          fetcher(`${embedOrigin}${apiPath}${apiPath.includes('?') ? '&' : '?'}${extraQs}`, {
-                            timeoutMs: 5000,
-                            profile: 'desktop',
-                            acceptJson: true,
-                            referer: fullEmbed,
-                          });
-                        let apiRes: { finalUrl: string; body: string; status?: number } | null = null;
-                        let needsAbZero = false;
-                        try {
-                          apiRes = await tryApi(`r=${refQs}`);
-                        } catch {
-                          apiRes = null;
-                        }
-                        if (!apiRes || apiRes.status === 403 || /"adblock"\s*:\s*true/i.test(apiRes.body)) {
-                          try {
-                            apiRes = await tryApi(`r=${refQs}&ab=0`);
-                            if (apiRes && (apiRes.status === 200 || /"src"\s*:\s*"https?:/i.test(apiRes.body))) {
-                              needsAbZero = true;
-                            }
-                          } catch {
-                            // keep null
-                          }
-                        }
-                        if (
-                          apiRes &&
-                          (/"src"\s*:\s*"https?:[^"]*\.m3u8/i.test(apiRes.body) || /"type"\s*:\s*"hls"/i.test(apiRes.body))
-                        ) {
-                          decryptedPlayerStreamFound = true;
-                          detectedDynamicPlayer = {
-                            ...detectedDynamicPlayer,
-                            embedNeedsAbZero: needsAbZero,
-                          };
-                          trace.push(
-                            `Stage 3d 嵌入播放器 API 直链解析成功 (${apiPath}${needsAbZero ? '?ab=0' : ''}) -> HLS (.m3u8)`
-                          );
-                        }
+                      apiRes = await tryApi(`r=${refQs}&ab=0`);
+                      if (apiRes && (apiRes.status === 200 || /"src"\s*:\s*"https?:/i.test(apiRes.body))) {
+                        needsAbZero = true;
                       }
                     } catch {
-                      // Embed probe is best-effort
+                      // keep null
                     }
                   }
+                  if (
+                    apiRes &&
+                    (/"src"\s*:\s*"https?:[^"]*\.m3u8/i.test(apiRes.body) || /"type"\s*:\s*"hls"/i.test(apiRes.body))
+                  ) {
+                    decryptedPlayerStreamFound = true;
+                    detectedDecryptMethods.add('embed-data-api');
+                    detectedDynamicPlayer = {
+                      ...detectedDynamicPlayer,
+                      embedNeedsAbZero: needsAbZero,
+                    };
+                    trace.push(
+                      `Stage 3d 嵌入播放器 API 直链解析成功 (${apiPath}${needsAbZero ? '?ab=0' : ''}) -> HLS (.m3u8)`
+                    );
+                  }
                 }
+              } catch {
+                // Embed probe is best-effort
               }
             } catch {
               // Dynamic player probe is best-effort; config is still preserved for APK
             }
+          }
+        } else {
+          // Also run universal auto-decryptor on inline detail/play HTML (e.g. direct Packer / atob / StreamTape pages)
+          const pageAuto = autoDecryptPlayerPayload(playHtml || detailHtml, {
+            baseUrl: detailRes.finalUrl || firstItemUrl,
+          });
+          if (pageAuto.streamUrls.length > 0 && pageAuto.methodsUsed.some((m) => m !== 'direct-scan')) {
+            for (const m of pageAuto.methodsUsed) detectedDecryptMethods.add(m);
+            if (pageAuto.streamUrls.some((u) => /\.m3u8/i.test(u))) decryptedPlayerStreamFound = true;
+            else decryptedPlayerMp4Found = true;
+            trace.push(`Stage 3c 页面脚本多路自动解密命中 (${pageAuto.methodsUsed.join(' + ')})`);
           }
         }
       }
@@ -704,21 +769,34 @@ export async function runUnifiedSiteExtraction(
       : initialProfile;
 
   if (detectedDynamicPlayer) {
+    const methodSummary = Array.from(detectedDecryptMethods).join(' + ') || detectedDynamicPlayer.encryption;
     finalProfile = {
       ...finalProfile,
       dynamicPlayer: detectedDynamicPlayer,
       extractionStrategy:
         finalProfile.extractionStrategy ||
-        `HTML DOM + 动态加密播放器自动解密 (${detectedDynamicPlayer.encryption})`,
+        `HTML DOM + 自动化多路加密播放器解密 (${methodSummary})`,
       streamHints: {
         ...finalProfile.streamHints,
         hasM3u8: finalProfile.streamHints.hasM3u8 || decryptedPlayerStreamFound,
+        hasMp4: finalProfile.streamHints.hasMp4 || decryptedPlayerMp4Found,
         iframeHosts: decryptedIframeHost
           ? Array.from(new Set([decryptedIframeHost, ...finalProfile.streamHints.iframeHosts])).slice(0, 5)
           : finalProfile.streamHints.iframeHosts,
-        playerPattern: decryptedPlayerStreamFound
-          ? `多路动态解密 (${detectedDynamicPlayer.endpoint} → ${detectedDynamicPlayer.encryption} → HLS 直链)`
-          : `多路动态解密 (${detectedDynamicPlayer.endpoint} → ${detectedDynamicPlayer.encryption} → ${decryptedIframeHost || 'Iframe'})`,
+        playerPattern:
+          decryptedPlayerStreamFound || decryptedPlayerMp4Found
+            ? `自动化多路解密 (${detectedDynamicPlayer.endpoint} → ${methodSummary} → 直链播放)`
+            : `自动化多路解密 (${detectedDynamicPlayer.endpoint} → ${detectedDynamicPlayer.encryption} → ${decryptedIframeHost || 'Iframe'})`,
+      },
+    };
+  } else if (decryptedPlayerStreamFound || decryptedPlayerMp4Found) {
+    finalProfile = {
+      ...finalProfile,
+      streamHints: {
+        ...finalProfile.streamHints,
+        hasM3u8: finalProfile.streamHints.hasM3u8 || decryptedPlayerStreamFound,
+        hasMp4: finalProfile.streamHints.hasMp4 || decryptedPlayerMp4Found,
+        playerPattern: `自动化多路解密 (${Array.from(detectedDecryptMethods).join(' + ')})`,
       },
     };
   }

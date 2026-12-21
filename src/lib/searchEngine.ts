@@ -1440,7 +1440,19 @@ function resolveDetailUrlFromJsonItem(
     }
   }
 
-  const rawId = obj['vod_id'] ?? obj['id'] ?? obj['code'] ?? obj['slug'];
+  const codeOrSlug =
+    (typeof obj['code'] === 'string' && obj['code'].trim()) ||
+    (typeof obj['slug'] === 'string' && obj['slug'].trim()) ||
+    '';
+  const preferCode =
+    Boolean(codeOrSlug) &&
+    Boolean(
+      rootUrlPattern &&
+        (/^\/v\//i.test(rootUrlPattern) ||
+          rootUrlPattern.includes('{code}') ||
+          rootUrlPattern.includes('{slug}'))
+    );
+  const rawId = preferCode ? codeOrSlug : (obj['vod_id'] ?? obj['id'] ?? obj['code'] ?? obj['slug']);
   if (rawId !== undefined && rawId !== null && String(rawId).trim()) {
     const idStr = encodeURIComponent(String(rawId).trim());
     const rawSource = typeof obj['source'] === 'string' ? obj['source'].trim() : '';
@@ -1454,11 +1466,19 @@ function resolveDetailUrlFromJsonItem(
     if (rawSource && (!rootUrlPattern || rootUrlPattern.includes('proxy.php'))) {
       return `${origin}/api/proxy.php?action=detail&source=${encodeURIComponent(rawSource)}&id=${idStr}`;
     }
-    if (rootUrlPattern && rootUrlPattern.includes('{id}')) {
-      return normalizeSafeUrl(rootUrlPattern.replace(/\{id\}/g, idStr), baseUrl);
+    if (
+      rootUrlPattern &&
+      (rootUrlPattern.includes('{id}') ||
+        rootUrlPattern.includes('{code}') ||
+        rootUrlPattern.includes('{slug}'))
+    ) {
+      return normalizeSafeUrl(
+        rootUrlPattern.replace(/\{(?:id|code|slug)\}/g, idStr),
+        baseUrl
+      );
     }
-    if (typeof obj['code'] === 'string' && obj['code'].trim()) {
-      return `${origin}/v/${encodeURIComponent(obj['code'].trim())}`;
+    if (codeOrSlug) {
+      return `${origin}/v/${encodeURIComponent(codeOrSlug)}`;
     }
     return `${origin}/index.php/vod/detail/id/${idStr}.html`;
   }
@@ -1533,10 +1553,23 @@ function parseJsonSearchBody(
         root['data'],
         root['results'],
         root['items'],
+        root['records'],
+        root['videos'],
+        root['movies'],
+        root['posts'],
       ];
       if (root['data'] && typeof root['data'] === 'object' && !Array.isArray(root['data'])) {
         const nested = root['data'] as Record<string, unknown>;
-        candidateArrays.push(nested['hits'], nested['list'], nested['items'], nested['results']);
+        candidateArrays.push(
+          nested['hits'],
+          nested['list'],
+          nested['items'],
+          nested['results'],
+          nested['records'],
+          nested['videos'],
+          nested['movies'],
+          nested['posts']
+        );
       }
       for (const arr of candidateArrays) {
         if (!Array.isArray(arr)) continue;

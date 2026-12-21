@@ -259,16 +259,16 @@ const CATEGORY_NOISE_EXACT_RE =
  * Strong non-category URL paths (auth, history, downloads, legal, detail/player pages, assets).
  */
 const NON_CATEGORY_PATH_RE =
-  /(\/(login|signin|sign-?in|signup|sign-?up|register|logout|signout|auth|oauth|account|user|member|profile|my|mine|center|ucenter|settings?|prefs?|preferences|history|watch-?history|play-?history|recent|continue|favorites?|favourites?|bookmark|collect|likes?|playlist|downloads?|app|apps|client|desktop|mobile|apk|ios|android|windows|mac|qrcode|qr|vip|pay|payment|checkout|order|recharge|subscribe|subscription|pricing|plan|billing|sponsor|donate|ad|ads|promo|help|faq|support|service|feedback|contact|about|privacy|policy|terms|tos|dmca|copyright|disclaimer|legal|sitemap|robots|rss|feed|news|blog|notice|announcement|gbook|guestbook|comment|message|msg|share|invite|referral|lang|language|search|vodsearch|voddetail|vodplay|detail|play|watch|video|episode|ep|player|embed|static|assets|api|cdn)(\/|$|\?|[-_.]|\.html)|\.(m3u8|mp4|mpd|flv|mkv|avi|apk|exe|dmg|zip|rar|7z|pdf|jpg|jpeg|png|webp|gif|svg|css|js|ico|woff2?|ttf)(\?|$))/i;
+  /(\/(login|signin|sign-?in|signup|sign-?up|register|logout|signout|auth|oauth|account|user|member|profile|my|mine|center|ucenter|settings?|prefs?|preferences|history|watch-?history|play-?history|recent|continue|favorites?|favourites?|bookmark|collect|likes?|playlist|downloads?|app|apps|client|desktop|mobile|apk|ios|android|windows|mac|qrcode|qr|vip|pay|payment|checkout|order|recharge|subscribe|subscription|pricing|plan|billing|sponsor|donate|ad|ads|promo|help|faq|support|service|feedback|contact|about|privacy|policy|terms|tos|dmca|copyright|disclaimer|legal|sitemap|robots|rss|feed|news|blog|notice|announcement|gbook|guestbook|comment|message|msg|share|invite|referral|lang|language|search|vodsearch|voddetail|vodplay|detail|play|watch|video|episode|ep|player|embed|static|assets|api|cdn)(\/|$|\?|[-_.]|\.html)|^\/(?:categories|models|actress|actresses|actors|studios|labels|directors|tags|genres|stars|pornstars|cast|channels)\/?$|\.(m3u8|mp4|mpd|flv|mkv|avi|apk|exe|dmg|zip|rar|7z|pdf|jpg|jpeg|png|webp|gif|svg|css|js|ico|woff2?|ttf)(\?|$))/i;
 
 const CATEGORY_URL_PATTERN_RE =
-  /(\/(vodtype|vodshow|type|show|cat|category|categories|genre|genres|channel|channels|list|label|tag|tags|area|region|sort|class|frim|videos?|c|series|movies?|films?|tv|drama|anime|dongman|variety|documentary|short|dianying|dianshiju|zongyi|jilupian|duanju|guocanju|meiju|hanju|riju|gangju|taiju|oumeiju|korean|japanese|chinese|western)(\/|$|\?|[-_]\d|\.html)|\/index\.php\/vod\/(type|show)\/)/i;
+  /(\/(vodtype|vodshow|type|show|cat|category|genre|channel|list|label|tag|area|region|sort|class|frim|videos?|c|series|movies?|films?|tv|drama|anime|dongman|variety|documentary|short|dianying|dianshiju|zongyi|jilupian|duanju|guocanju|meiju|hanju|riju|gangju|taiju|oumeiju|korean|japanese|chinese|western|amateur|censored|uncensored|subtitle|subbed)(\/|$|\?|[-_]\d|\.html)|\/index\.php\/vod\/(type|show)\/)/i;
 
 const CATEGORY_QUERY_PATTERN_RE =
   /[?&](t|type|type_id|tid|cat|category|genre|channel|class|area|cid|m=vod-type)=/i;
 
 const EXTRA_CATEGORY_HINT_RE =
-  /(奈飞|netflix|hbo|disney|迪士尼|漫威|marvel|dc|apple\s*tv|prime\s*video|豆瓣|高分|经典|冷门|合集|系列|剧场|午夜|热播剧|新番|里番|解说|体育|足球|篮球|音乐|演唱会|mv|搞笑|萌宠|美食|科技|游戏|财经|教育|公开课|有声|相声|小品|戏曲|曲艺|脱口秀|纪录|短片|微电影|4k专区|蓝光专区|欧美|日韩|港台|华语|内地|大陆|韩国|日本|泰国|美国|英国|香港|台湾|法国|德国|印度|\b(amateur|censored|uncensored|subtitle|subbed|english\s*sub|chinese\s*sub|asian|jav|vr|categories|models|studios|labels|directors)\b)/i;
+  /(奈飞|netflix|hbo|disney|迪士尼|漫威|marvel|dc|apple\s*tv|prime\s*video|豆瓣|高分|经典|冷门|合集|系列|剧场|午夜|热播剧|新番|里番|解说|体育|足球|篮球|音乐|演唱会|mv|搞笑|萌宠|美食|科技|游戏|财经|教育|公开课|有声|相声|小品|戏曲|曲艺|脱口秀|纪录|短片|微电影|4k专区|蓝光专区|欧美|日韩|港台|华语|内地|大陆|韩国|日本|泰国|美国|英国|香港|台湾|法国|德国|印度|\b(amateur|censored|uncensored|subtitle|subbed|english\s*sub|chinese\s*sub|asian|jav|vr)\b)/i;
 
 const EXCLUDED_CATEGORY_ANCESTOR_RE =
   /(logo|brand|navbar-brand|site-logo|site-name|site-title|header-logo|user-menu|user-box|user-info|account|profile|avatar|login|auth|history|watch-?history|play-?history|download|app-?down|qrcode|footer|copyright|friend-?link|flink|social|share|comment|pagination|pager|breadcrumb|banner|swiper|carousel|notice|announcement|search-?box|search-?bar|lang-?switch|theme-?switch)/i;
@@ -1239,10 +1239,10 @@ export function detectDynamicPlayerConfig(
   if (!detailHtml && !extraScriptText) return undefined;
   const combined = `${detailHtml}\n${extraScriptText}`;
 
-  // 1. Match dynamic player API endpoint (e.g. `url: '/ajax/player'` or `url: '/api/player'`)
+  // 1. Match dynamic player API endpoint (e.g. `url: '/ajax/player'`, `'/api/embed'`, `'/ajax/source'`)
   const endpointMatch =
     combined.match(
-      /(?:url\s*:\s*|fetch\s*\(\s*|\$\.(?:post|ajax|get)\s*\(\s*)['"](\/(?:ajax|api)\/(?:v\d+\/)?(?:player|play|video|embed|source|stream)[a-z0-9/_-]*)['"]/i
+      /(?:url\s*:\s*|fetch\s*\(\s*|\$\.(?:post|ajax|get)\s*\(\s*)['"](\/(?:ajax|api|player)\/(?:v\d+\/)?(?:get_?)?(?:player|play|video|embed|source|stream|server)[a-z0-9/_-]*)['"]/i
     );
   if (!endpointMatch?.[1]) return undefined;
 

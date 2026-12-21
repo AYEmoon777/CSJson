@@ -104,14 +104,15 @@ function buildClientHeaders(
   opts?: PipelineFetchOptions,
   extra?: OptionalExtractHeaders
 ): Record<string, string> {
-  const isAjax = Boolean(opts?.acceptJson || opts?.acceptJsonOrXml);
+  const isAjax = Boolean(opts?.acceptJson || opts?.acceptJsonOrXml || opts?.method === 'POST');
   const headers: Record<string, string> = {
     'User-Agent':
       extra?.customUserAgent?.trim() ||
       (opts?.profile === 'desktop' ? DESKTOP_UA : MOBILE_UA),
-    Accept: isAjax
-      ? 'application/json, text/javascript, */*; q=0.01'
-      : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    Accept:
+      opts?.acceptJson || opts?.acceptJsonOrXml
+        ? 'application/json, text/javascript, */*; q=0.01'
+        : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
   };
   const referer = opts?.referer || extra?.customReferer?.trim();
@@ -139,24 +140,25 @@ async function fetchDirectly(
   const timeoutMs = opts?.timeoutMs ?? 12000;
   const method = opts?.method || 'GET';
   const headers = buildClientHeaders(targetUrl, opts, extraHeaders);
-  const encodedBody =
-    method === 'POST' && opts?.body ? new URLSearchParams(opts.body).toString() : undefined;
-  if (encodedBody) {
-    headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
-  }
+  const hasFormBody = Boolean(method === 'POST' && opts?.body && Object.keys(opts.body).length > 0);
+  const encodedBody = hasFormBody && opts?.body ? new URLSearchParams(opts.body).toString() : undefined;
 
   const cap = getCapacitorBridge();
   const nativeHttp = cap?.Plugins?.CapacitorHttp;
 
   // Prefer Capacitor's native Android HTTP plugin when running inside the APK (no CORS restrictions)
   if (isNativeAndroidApp() && nativeHttp) {
+    if (hasFormBody) {
+      // Capacitor 6 Android CapacitorHttp expects a plain JS object when Content-Type is application/x-www-form-urlencoded
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    }
     const reqOpts: CapacitorHttpRequestOptions = {
       url: targetUrl,
       headers,
       connectTimeout: timeoutMs,
       readTimeout: timeoutMs,
       responseType: 'text',
-      ...(encodedBody ? { data: encodedBody } : {}),
+      ...(hasFormBody && opts?.body ? { data: opts.body } : {}),
     };
 
     const res =
@@ -176,6 +178,10 @@ async function fetchDirectly(
       body: body.slice(0, 2 * 1024 * 1024),
       status: res.status,
     };
+  }
+
+  if (encodedBody) {
+    headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
   }
 
   const controller = new AbortController();

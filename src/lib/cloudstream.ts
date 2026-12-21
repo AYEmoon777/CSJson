@@ -173,11 +173,25 @@ export function generateKotlinProvider(site: ExtractedSiteProfile, config: RepoC
     .map((t) => `TvType.${t}`)
     .join(', ');
 
-  const mainPageEntries = (
-    site.categories.length > 0
-      ? site.categories
-      : [{ name: '最新推荐', path: '/', tvType: 'Movie' as const }]
-  )
+  const nonVideoIndexPathRe =
+    /^\/(?:categories|models|actress|actresses|actors|studios|labels|directors|tags|genres|stars|pornstars|cast|channels)\/?$/i;
+  const filteredCats = site.categories.filter((cat) => {
+    const p = (cat.path || '').split('?')[0].trim();
+    return p && !nonVideoIndexPathRe.test(p);
+  });
+  const effectiveCategories = [...filteredCats];
+  if (
+    !effectiveCategories.some((c) => c.path.trim() === '/' || c.path.trim() === '') &&
+    (site.sampleItems.length >= 4 || effectiveCategories.length === 0)
+  ) {
+    effectiveCategories.unshift({
+      name: effectiveCategories.length > 0 ? '最新更新' : '最新推荐',
+      path: '/',
+      tvType: 'Movie' as const,
+    });
+  }
+  const mainPageEntries = effectiveCategories
+    .slice(0, 8)
     .map((cat) => `        "${escapeKt(cat.path)}" to "${escapeKt(cat.name)}"`)
     .join(',\n');
 
@@ -197,6 +211,7 @@ export function generateKotlinProvider(site: ExtractedSiteProfile, config: RepoC
   const escapedSearchTemplate = escapeKt(site.searchUrlTemplate || '/search?q={query}');
   const searchMethodKt = site.searchConfig?.method === 'POST' ? 'POST' : 'GET';
   const searchParamKt = escapeKt(site.searchConfig?.paramName || 'wd');
+  const searchIdFieldKt = escapeKt(site.searchConfig?.idField || '');
   const verifiedSearchSelectorKt = escapeKt(site.searchConfig?.listItemSelector || '');
   const searchVerified = Boolean(site.searchConfig?.verified);
   const linkSelectorKt = escapeKt(site.selectors.link?.trim() || 'a[href]');
@@ -350,6 +365,9 @@ import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Auto-generated CloudStream 3 MainAPI Provider (Zero-CAPTCHA Search + 7-Stage Playback Resolver)
@@ -621,6 +639,7 @@ class ${className} : MainAPI() {
 
     private val cardFallbackSelectors = listOf(
         "${escapeKt(site.selectors.listItem)}",
+        ".card",
         ".module-item",
         ".module-card-item",
         ".hl-list-item",
@@ -643,6 +662,8 @@ class ${className} : MainAPI() {
 
     private val searchCardSelectors = listOf(
         "${verifiedSearchSelectorKt}",
+        "${escapeKt(site.selectors.listItem)}",
+        ".card",
         ".module-search-item",
         ".module-card-item",
         ".search-item",
@@ -668,7 +689,6 @@ class ${className} : MainAPI() {
         ".TPostMv",
         ".ml-item",
         ".flw-item",
-        "${escapeKt(site.selectors.listItem)}",
         ".module-item",
         ".stui-vodlist__box",
         ".myui-vodlist__box",
@@ -714,7 +734,7 @@ class ${className} : MainAPI() {
     )
 
     private val nonDetailLinkRegex = Regex(
-        """/(?:vodtype|vodshow|vodsearch|type|show|cat|category|categories|genre|genres|tag|tags|actor|actors|director|directors|area|region|year|lang|login|signin|signup|register|logout|user|member|account|history|download|app|about|contact|privacy|terms|feedback|gbook|comment|search)(?:/|\\?|[-_.]|$)""",
+        """/(?:vodtype|vodshow|vodsearch|type|show|cat|category|categories|genre|genres|tag|tags|actor|actors|actress|actresses|model|models|studio|studios|label|labels|star|stars|pornstar|pornstars|cast|channel|channels|maker|makers|director|directors|area|region|year|lang|login|signin|signup|register|logout|user|member|account|history|download|app|about|contact|privacy|terms|feedback|gbook|comment|search)(?:/|\\?|[-_.]|$)""",
         RegexOption.IGNORE_CASE
     )
 
@@ -753,7 +773,7 @@ ${mainPageEntries}
             if (hits > bestMatches) {
                 bestMatches = hits
                 bestItems = mapped
-                if (hits > 0 && selectors.indexOf(selector) < 22) {
+                if (hits > 0 && selectors.indexOf(selector) < 30) {
                     return mapped
                 }
             }
@@ -762,7 +782,7 @@ ${mainPageEntries}
     }
 
     private fun extractVideoLinksFallback(document: Document): List<SearchResponse> {
-        val detailPathRegex = Regex("""/(?:voddetail|vod/detail|detail|vodplay|play|watch|movie|film|tv|series|drama|anime|bangumi|video)/""", RegexOption.IGNORE_CASE)
+        val detailPathRegex = Regex("""/(?:v|voddetail|vod/detail|detail|vodplay|play|watch|movie|film|tv|series|drama|anime|bangumi|video)/""", RegexOption.IGNORE_CASE)
         val results = mutableListOf<SearchResponse>()
         val seen = mutableSetOf<String>()
 
@@ -841,7 +861,11 @@ ${mainPageEntries}
     }
 
     private fun normalizeSearchText(text: String): String {
-        return text.lowercase().replace(Regex("""[\\s\\p{Punct}：:，,。！!？?·•—–_\\-()（）【】\\[\\]'"]+"""), "")
+        return try {
+            text.lowercase().replace(Regex("""[^a-z0-9\\u4e00-\\u9fff\\u3040-\\u30ff\\uac00-\\ud7af]+"""), "")
+        } catch (_: Throwable) {
+            text.lowercase().filter { it.isLetterOrDigit() }
+        }
     }
 
     private fun matchesQuery(title: String, rawQuery: String): Boolean {
@@ -869,6 +893,8 @@ ${mainPageEntries}
         val pattern = patternOverride?.takeIf { it.isNotBlank() } ?: "${detailPatternKt}"
         val replaced = when {
             pattern.contains("{id}") -> pattern.replace("{id}", vodId)
+            pattern.contains("{code}") -> pattern.replace("{code}", vodId)
+            pattern.contains("{slug}") -> pattern.replace("{slug}", vodId)
             Regex("""/id(?:\\.html?)?$""", RegexOption.IGNORE_CASE).containsMatchIn(pattern) ->
                 Regex("""/id(\\.html?)?$""", RegexOption.IGNORE_CASE).replace(pattern) { m -> "/\$vodId\${m.groupValues[1]}" }
             else -> "/index.php/vod/detail/id/\$vodId.html"
@@ -928,17 +954,30 @@ ${mainPageEntries}
             .map { it.trim() }
             .firstOrNull { it.isNotEmpty() && !it.startsWith("javascript:", ignoreCase = true) }
 
-        val codeField = obj.optString("code", "").trim()
+        val codeField = obj.optString("code", "").ifBlank { obj.optString("slug", "") }.trim()
         val displayTitle = if (codeField.isNotBlank() && !rawTitle.contains(codeField, ignoreCase = true)) {
             "[\${codeField.uppercase()}] \$rawTitle".take(160)
         } else {
             rawTitle
         }
         val hasCustomDetailPattern = !"${detailPatternKt}".equals("/index.php/vod/detail/id/{id}.html", ignoreCase = true)
+        val preferCodeAsId = codeField.isNotBlank() && (
+            "${detailPatternKt}".startsWith("/v/", ignoreCase = true) ||
+                "${detailPatternKt}".contains("{code}", ignoreCase = true) ||
+                "${detailPatternKt}".contains("{slug}", ignoreCase = true) ||
+                "${searchIdFieldKt}".equals("code", ignoreCase = true) ||
+                "${searchIdFieldKt}".equals("slug", ignoreCase = true)
+            )
+        val effectiveId = if (preferCodeAsId) codeField else vodId
         val finalUrl = when {
             !rawUrl.isNullOrBlank() -> fixUrl(rawUrl)
+            preferCodeAsId -> buildDetailUrlFromPattern(codeField, rootUrlPattern)
             codeField.isNotBlank() && !hasCustomDetailPattern -> fixUrl("/v/\$codeField")
-            vodId.isNotBlank() && "${detailPatternKt}".contains("{id}") -> buildDetailUrlFromPattern(vodId, rootUrlPattern)
+            effectiveId.isNotBlank() && (
+                "${detailPatternKt}".contains("{id}") ||
+                    "${detailPatternKt}".contains("{code}") ||
+                    "${detailPatternKt}".contains("{slug}")
+                ) -> buildDetailUrlFromPattern(effectiveId, rootUrlPattern)
             codeField.isNotBlank() -> fixUrl("/v/\$codeField")
             vodId.isNotBlank() -> buildDetailUrlFromPattern(vodId, rootUrlPattern)
             else -> return null
@@ -999,15 +1038,13 @@ ${mainPageEntries}
                     rootUrlPattern = rawRootUrl
                 }
                 collectFromArray(root.optJSONArray("hits"))
-                collectFromArray(root.optJSONArray("list"))
-                collectFromArray(root.optJSONArray("data"))
-                collectFromArray(root.optJSONArray("results"))
-                collectFromArray(root.optJSONArray("items"))
+                for (arrKey in listOf("list", "data", "results", "items", "records", "videos", "movies", "posts")) {
+                    collectFromArray(root.optJSONArray(arrKey))
+                }
                 root.optJSONObject("data")?.let { nested ->
-                    collectFromArray(nested.optJSONArray("hits"))
-                    collectFromArray(nested.optJSONArray("list"))
-                    collectFromArray(nested.optJSONArray("items"))
-                    collectFromArray(nested.optJSONArray("results"))
+                    for (arrKey in listOf("hits", "list", "items", "results", "records", "videos", "movies", "posts")) {
+                        collectFromArray(nested.optJSONArray(arrKey))
+                    }
                 }
             }
             results.distinctBy { it.url.trimEnd('/') }
@@ -1242,7 +1279,7 @@ ${mainPageEntries}
             .maxByOrNull { a ->
                 val h = a.attr("href")
                 var s = 1
-                if (Regex("""/(?:voddetail|vod/detail|detail)/""", RegexOption.IGNORE_CASE).containsMatchIn(h)) s += 6
+                if (Regex("""/(?:v|voddetail|vod/detail|detail)/""", RegexOption.IGNORE_CASE).containsMatchIn(h)) s += 6
                 else if (Regex("""/(?:vodplay|player|play|watch|movie|video|tv|series|anime)/""", RegexOption.IGNORE_CASE).containsMatchIn(h)) s += 3
                 val t = a.attr("title").trim()
                 if (t.isNotBlank() && !actionTitleNoiseRegex.matches(t)) s += 2
@@ -1543,8 +1580,13 @@ ${mainPageEntries}
     }
 
     private suspend fun tryPostSearch(rawQuery: String, customEndpoint: String? = null): List<SearchResponse> {
+        val normalizedCustom = customEndpoint
+            ?.takeIf { it.isNotBlank() && !it.contains("{slug}") }
+            ?.let { fixUrl(it.substringBefore("?")) }
         val postEndpoints = listOfNotNull(
-            customEndpoint?.takeIf { it.isNotBlank() && !it.contains("{slug}") }?.let { fixUrl(it.substringBefore("?")) },
+            normalizedCustom,
+            "\$mainUrl/ajax/search",
+            "\$mainUrl/api/search",
             "\$mainUrl/search/-------------.html",
             "\$mainUrl/index.php/vod/search.html",
             "\$mainUrl/search.php",
@@ -1558,17 +1600,41 @@ ${mainPageEntries}
                 } else {
                     buildRequestHeaders()
                 }
-                val reqData = if (isJsonEndpoint) {
-                    mapOf("${searchParamKt}" to rawQuery)
-                } else {
-                    linkedMapOf(
-                        "wd" to rawQuery,
-                        "searchword" to rawQuery,
-                        "keyword" to rawQuery,
-                        "q" to rawQuery,
-                        "${searchParamKt}" to rawQuery
-                    )
+                if (isJsonEndpoint) {
+                    val isCustom = normalizedCustom != null && endpoint == normalizedCustom
+                    val primaryParam = if (isCustom && "${searchParamKt}".isNotBlank()) "${searchParamKt}" else "q"
+                    val paramCandidates = linkedSetOf(primaryParam, "q", "keyword", "wd").take(2)
+                    var gotValidJson = false
+                    for (paramKey in paramCandidates) {
+                        val response = app.post(
+                            endpoint,
+                            headers = reqHeaders,
+                            referer = "\$mainUrl/",
+                            timeout = 8L,
+                            data = mapOf(paramKey to rawQuery)
+                        )
+                        val rawText = response.text.trim()
+                        if (isSearchCaptchaHtml(rawText)) break
+                        if (rawText.startsWith("{") || rawText.startsWith("[")) {
+                            gotValidJson = true
+                            val items = parseJsonSearchResults(rawText)
+                            if (items.isNotEmpty()) return rankSearchResults(items, rawQuery)
+                            if (paramKey == "q") break
+                        }
+                    }
+                    // If the dedicated AJAX/API JSON endpoint responded cleanly with 0 hits, continue to HTML fallback in search()
+                    if (isCustom && gotValidJson) {
+                        return emptyList()
+                    }
+                    continue
                 }
+                val reqData = linkedMapOf(
+                    "wd" to rawQuery,
+                    "searchword" to rawQuery,
+                    "keyword" to rawQuery,
+                    "q" to rawQuery,
+                    "${searchParamKt}" to rawQuery
+                )
                 val response = app.post(
                     endpoint,
                     headers = reqHeaders,
@@ -1586,10 +1652,6 @@ ${mainPageEntries}
                         .ifEmpty { extractVideoLinksFallback(response.document) }
                 }
                 if (items.isNotEmpty()) return rankSearchResults(items, rawQuery)
-                // If the dedicated AJAX/API JSON endpoint responded cleanly with 0 hits, don't waste time POSTing to unrelated CMS paths
-                if (isJsonEndpoint && (rawText.startsWith("{") || rawText.startsWith("["))) {
-                    return emptyList()
-                }
             } catch (_: Throwable) {
                 // continue
             }
@@ -2428,6 +2490,194 @@ ${getTemplatesKt}
         return null
     }
 
+    private fun resolveAgainstBase(rawUrl: String, baseUrl: String): String {
+        val clean = rawUrl
+            .replace("\\\\/", "/")
+            .replace("\\\\u002F", "/")
+            .replace("\\\\u002f", "/")
+            .trim()
+        if (clean.isBlank()) return ""
+        if (clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true)) {
+            return clean
+        }
+        if (clean.startsWith("//")) return "https:\$clean"
+        return try {
+            URL(URL(baseUrl), clean).toString()
+        } catch (_: Throwable) {
+            fixUrl(clean)
+        }
+    }
+
+    private fun encodeBaseRadix(num: Int, radix: Int): String {
+        val alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        if (radix <= 36) return num.toString(radix)
+        if (num == 0) return "0"
+        var value = num
+        val sb = StringBuilder()
+        while (value > 0) {
+            sb.append(alphabet[value % radix])
+            value /= radix
+        }
+        return sb.reverse().toString()
+    }
+
+    /**
+     * Pure-Kotlin Dean Edwards p,a,c,k,e,d unpacker (base 2..62).
+     * Automatically decrypts RyderJet, VidHide, StreamWish, FileLions, MixDrop, DoodStream embeds.
+     */
+    private fun unpackDeanEdwardsPacker(html: String): List<String> {
+        if (!html.contains("function(p,a,c,k,e,")) return emptyList()
+        val results = mutableListOf<String>()
+        val packerRegex = Regex(
+            """eval\\s*\\(\\s*function\\s*\\(\\s*p\\s*,\\s*a\\s*,\\s*c\\s*,\\s*k\\s*,\\s*e\\s*,\\s*[dr]\\s*\\)\\s*\\{[\\s\\S]*?\\}\\s*\\(\\s*(['"])([\\s\\S]*?)\\1\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(['"])([\\s\\S]*?)\\5\\.split\\(\\s*['"]\\|['"]\\s*\\)""",
+            RegexOption.IGNORE_CASE
+        )
+        val wordRegex = Regex("""\\b[0-9a-zA-Z]+\\b""")
+        for (m in packerRegex.findAll(html)) {
+            try {
+                val quote = m.groupValues[1]
+                val rawPayload = m.groupValues[2]
+                val radix = m.groupValues[3].toIntOrNull() ?: continue
+                val count = m.groupValues[4].toIntOrNull() ?: continue
+                val dict = m.groupValues[6].split("|")
+                if (radix !in 2..62 || count <= 0 || count > 20000) continue
+                val unescaped = rawPayload
+                    .replace("\\\\\$quote", quote)
+                    .replace("\\\\\\\\", "\\\\")
+                val lookup = HashMap<String, String>(count)
+                for (i in 0 until count) {
+                    val key = encodeBaseRadix(i, radix)
+                    val value = dict.getOrNull(i).orEmpty()
+                    lookup[key] = value.ifEmpty { key }
+                }
+                val unpacked = wordRegex.replace(unescaped) { tok -> lookup[tok.value] ?: tok.value }
+                if (unpacked.isNotBlank()) results.add(unpacked)
+            } catch (_: Throwable) {
+                // Skip malformed packer block
+            }
+        }
+        return results
+    }
+
+    private fun decodeEscapedJsText(text: String): String {
+        if (text.isBlank()) return ""
+        var out = text.replace("\\\\/", "/")
+        if (out.contains("\\\\x")) {
+            out = Regex("""\\\\x([0-9a-fA-F]{2})""").replace(out) { m ->
+                val code = m.groupValues[1].toIntOrNull(16)
+                if (code != null) code.toChar().toString() else m.value
+            }
+        }
+        if (out.contains("\\\\u")) {
+            out = Regex("""\\\\u([0-9a-fA-F]{4})""").replace(out) { m ->
+                val code = m.groupValues[1].toIntOrNull(16)
+                if (code != null) code.toChar().toString() else m.value
+            }
+        }
+        return out
+    }
+
+    private fun decodeFromCharCodeBlocks(html: String): List<String> {
+        if (!html.contains("fromCharCode", ignoreCase = true)) return emptyList()
+        val out = mutableListOf<String>()
+        val re = Regex("""String\\.fromCharCode\\s*\\(\\s*([\\d\\s,]+)\\s*\\)""", RegexOption.IGNORE_CASE)
+        for (m in re.findAll(html)) {
+            try {
+                val nums = m.groupValues[1].split(",").mapNotNull { it.trim().toIntOrNull() }.filter { it in 9..65535 }
+                if (nums.size >= 8) {
+                    val sb = StringBuilder(nums.size)
+                    for (n in nums) sb.append(n.toChar())
+                    out.add(sb.toString())
+                }
+            } catch (_: Throwable) {
+                // ignore
+            }
+        }
+        return out
+    }
+
+    private fun decodeInlineAtobBlocks(html: String): List<String> {
+        if (!html.contains("atob")) return emptyList()
+        val out = mutableListOf<String>()
+        val re = Regex("""atob\\s*\\(\\s*['"]([A-Za-z0-9+/=_-]{12,4000})['"]\\s*\\)""")
+        val mediaHint = Regex("""https?://|\\.m3u8|\\.mp4|<iframe""", RegexOption.IGNORE_CASE)
+        for (m in re.findAll(html)) {
+            val raw = m.groupValues[1]
+            val normal = xorDecryptBase64(raw, "")
+            if (normal.isNotBlank() && mediaHint.containsMatchIn(normal)) out.add(normal)
+            val rev = xorDecryptBase64(raw.reversed(), "")
+            if (rev.isNotBlank() && mediaHint.containsMatchIn(rev)) out.add(rev)
+        }
+        return out
+    }
+
+    private fun tryDecryptAesCbcBase64(cipherB64: String, keyStr: String, ivStr: String): String? {
+        if (cipherB64.isBlank() || keyStr.isBlank()) return null
+        return try {
+            val keyBytes = keyStr.toByteArray(Charsets.UTF_8)
+            if (keyBytes.size != 16 && keyBytes.size != 24 && keyBytes.size != 32) return null
+            val ivBytes = if (ivStr.isNotBlank()) ivStr.toByteArray(Charsets.UTF_8) else ByteArray(16)
+            if (ivBytes.size != 16) return null
+            val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(ivBytes))
+            val plain = cipher.doFinal(Base64.decode(cipherB64.trim(), Base64.DEFAULT))
+            String(plain, Charsets.UTF_8).trim().takeIf { it.isNotBlank() }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun extractCryptoJsAesBlocks(html: String): List<String> {
+        if (!html.contains("CryptoJS", ignoreCase = true) || !html.contains("AES", ignoreCase = true)) return emptyList()
+        val out = mutableListOf<String>()
+        try {
+            val directRe = Regex(
+                """CryptoJS\\.AES\\.decrypt\\s*\\(\\s*['"]([A-Za-z0-9+/=]{16,4000})['"]\\s*,\\s*CryptoJS\\.enc\\.Utf8\\.parse\\s*\\(\\s*['"]([^'"]{16,32})['"]\\s*\\)(?:[\\s\\S]{0,120}?iv\\s*:\\s*CryptoJS\\.enc\\.Utf8\\.parse\\s*\\(\\s*['"]([^'"]{16})['"]\\s*\\))?""",
+                RegexOption.IGNORE_CASE
+            )
+            for (m in directRe.findAll(html)) {
+                tryDecryptAesCbcBase64(m.groupValues[1], m.groupValues[2], m.groupValues[3])?.let { out.add(it) }
+            }
+        } catch (_: Throwable) {
+            // ignore
+        }
+        return out
+    }
+
+    /**
+     * Resolves StreamTape / strtape.cloud obfuscated robotlink / norobotlink / ideoolink token assembly.
+     */
+    private fun extractStreamTapeDirectUrl(html: String): String? {
+        if (!html.contains("robotlink", ignoreCase = true) && !html.contains("ideoolink", ignoreCase = true)) return null
+        val re = Regex(
+            """getElementById\\s*\\(\\s*['"](?:robotlink|norobotlink|ideoolink)['"]\\s*\\)\\.innerHTML\\s*=\\s*['"]([^'"]+)['"]\\s*\\+\\s*\\(\\s*['"]([^'"]+)['"]\\s*\\)\\.substring\\(\\s*(\\d+)\\s*\\)(?:\\.substring\\(\\s*(\\d+)\\s*\\))?""",
+            RegexOption.IGNORE_CASE
+        )
+        var best: String? = null
+        for (m in re.findAll(html)) {
+            val prefix = m.groupValues[1]
+            val rawSuffix = m.groupValues[2]
+            val cut1 = m.groupValues[3].toIntOrNull() ?: continue
+            if (cut1 > rawSuffix.length) continue
+            var suffix = rawSuffix.substring(cut1)
+            val cut2 = m.groupValues[4].toIntOrNull()
+            if (cut2 != null && cut2 <= suffix.length) {
+                suffix = suffix.substring(cut2)
+            }
+            val combined = (prefix + suffix).trim()
+            if (combined.contains("get_video") || combined.contains("token=")) {
+                val normalized = when {
+                    combined.startsWith("//") -> "https:\$combined"
+                    combined.startsWith("http") -> combined
+                    else -> "https://" + combined.trimStart('/')
+                }
+                best = if (normalized.contains("stream=1")) normalized
+                else normalized + (if (normalized.contains("?")) "&stream=1" else "?stream=1")
+            }
+        }
+        return best
+    }
+
     private suspend fun extractStreamsFromHtml(
         html: String,
         document: Document,
@@ -2465,7 +2715,7 @@ ${getTemplatesKt}
         if (!found) {
             val videoSrc = document.selectFirst("video source[src], video[src]")?.attr("src")?.trim()
             if (!videoSrc.isNullOrBlank()) {
-                emitStream(fixUrl(videoSrc), pageUrl, "\$labelPrefix Video", callback)
+                emitStream(resolveAgainstBase(videoSrc, pageUrl), pageUrl, "\$labelPrefix Video", callback)
                 found = true
             }
         }
@@ -2485,15 +2735,70 @@ ${getTemplatesKt}
             }
         }
 
-        // Stage 3: Common JSON player config fields (playUrl / streamUrl / hls / file / url)
+        // Stage 3: Common JSON player config fields (playUrl / streamUrl / hls / hls2 / hls4 / file / url)
         if (!found) {
-            val keyRegex = Regex("""["'](?:playUrl|play_url|streamUrl|stream_url|hls|hlsUrl|m3u8|file|videoUrl|video_url|source)["']\\s*:\\s*["'](https?:[^"']+)["']""")
+            val keyRegex = Regex("""["'](?:playUrl|play_url|streamUrl|stream_url|hls|hls2|hls3|hls4|hlsUrl|m3u8|file|videoUrl|video_url|source)["']\\s*:\\s*["']((?:https?:|/)[^"']+)["']""")
             keyRegex.find(html)?.groupValues?.getOrNull(1)?.let { jsonUrl ->
-                if (isDirectMediaUrl(jsonUrl)) {
-                    emitStream(jsonUrl, pageUrl, "\$labelPrefix Config", callback)
+                val resolved = resolveAgainstBase(jsonUrl, pageUrl)
+                if (isDirectMediaUrl(resolved)) {
+                    emitStream(resolved, pageUrl, "\$labelPrefix Config", callback)
                     found = true
-                } else if (embedCandidate == null) {
-                    embedCandidate = jsonUrl
+                } else if (embedCandidate == null && resolved.startsWith("http")) {
+                    embedCandidate = resolved
+                }
+            }
+        }
+
+        // Stage 3b: Automated Multi-Scheme Decryption (StreamTape + Dean Edwards Packer + atob + fromCharCode + AES-CBC + Hex/Unicode)
+        if (!found) {
+            extractStreamTapeDirectUrl(html)?.let { stUrl ->
+                emitStream(stUrl, pageUrl, "\$labelPrefix StreamTape", callback)
+                found = true
+            }
+        }
+        if (!found) {
+            val decodedBlocks = mutableListOf<String>()
+            decodedBlocks.addAll(unpackDeanEdwardsPacker(html))
+            decodedBlocks.addAll(decodeInlineAtobBlocks(html))
+            decodedBlocks.addAll(decodeFromCharCodeBlocks(html))
+            decodedBlocks.addAll(extractCryptoJsAesBlocks(html))
+            if (html.contains("\\\\x") || html.contains("\\\\u00")) {
+                decodedBlocks.add(decodeEscapedJsText(html))
+            }
+            if (decodedBlocks.isNotEmpty()) {
+                val absMediaRegex = Regex("""https?://[^"'\\s<>\\\\]+\\.(?:m3u8|mp4|mpd)(?:\\?[^"'\\s<>\\\\]*)?""", RegexOption.IGNORE_CASE)
+                val relMediaRegex = Regex("""['"](/[^"'\\s<>\\\\]+\\.(?:m3u8|mp4|mpd)(?:\\?[^"'\\s<>\\\\]*)?)['"]""", RegexOption.IGNORE_CASE)
+                val iframeRegex = Regex("""<iframe[^>]+src=['"]([^'"]+)['"]""", RegexOption.IGNORE_CASE)
+                val emitted = mutableSetOf<String>()
+                for (rawBlock in decodedBlocks) {
+                    val block = decodeEscapedJsText(rawBlock)
+                    for (m in absMediaRegex.findAll(block)) {
+                        if (emitted.size >= 3) break
+                        val u = m.value.trim()
+                        if (u !in emitted && !u.contains("preview", ignoreCase = true) && !u.contains("thumb", ignoreCase = true)) {
+                            emitted.add(u)
+                            emitStream(u, pageUrl, "\$labelPrefix Unpacked", callback)
+                            found = true
+                        }
+                    }
+                    if (emitted.size < 3) {
+                        for (m in relMediaRegex.findAll(block)) {
+                            if (emitted.size >= 3) break
+                            val resolved = resolveAgainstBase(m.groupValues[1], pageUrl)
+                            if (resolved.startsWith("http") && resolved !in emitted && !resolved.contains("preview", ignoreCase = true)) {
+                                emitted.add(resolved)
+                                emitStream(resolved, pageUrl, "\$labelPrefix Unpacked", callback)
+                                found = true
+                            }
+                        }
+                    }
+                    if (!found && embedCandidate == null) {
+                        iframeRegex.find(block)?.groupValues?.getOrNull(1)?.let { src ->
+                            val resolved = resolveAgainstBase(src, pageUrl)
+                            if (resolved.startsWith("http")) embedCandidate = resolved
+                        }
+                    }
+                    if (found) break
                 }
             }
         }
@@ -2502,11 +2807,16 @@ ${getTemplatesKt}
     }
 
     private fun xorDecryptBase64(encoded: String, key: String): String {
-        if (encoded.isBlank()) return ""
+        val cleaned = encoded
+            .trim()
+            .replace("-", "+")
+            .replace("_", "/")
+            .replace(Regex("""\\s+"""), "")
+        if (cleaned.isBlank()) return ""
         return try {
-            val decodedBytes = Base64.decode(encoded, Base64.DEFAULT)
+            val decodedBytes = Base64.decode(cleaned, Base64.DEFAULT)
             if (key.isBlank()) {
-                String(decodedBytes, Charsets.ISO_8859_1)
+                String(decodedBytes, Charsets.UTF_8)
             } else {
                 val keyBytes = key.toByteArray(Charsets.ISO_8859_1)
                 val out = ByteArray(decodedBytes.size)
@@ -2564,17 +2874,54 @@ ${getTemplatesKt}
             }
             if (!respText.startsWith("{")) return null
             val json = JSONObject(respText)
-            val encRaw = json.optString("${dynEncFieldKt}", "").trim()
-            if (encRaw.isBlank()) return null
-            val activeKey = key.ifBlank { json.optString("${dynNextKeyFieldKt}", "").trim() }
-            val decrypted = when ("${dynEncryptionKt}") {
-                "base64-xor" -> xorDecryptBase64(encRaw, activeKey)
-                "base64" -> xorDecryptBase64(encRaw, "")
-                else -> encRaw
+            val encRaw = sequenceOf(
+                json.optString("${dynEncFieldKt}", ""),
+                json.optString("player_enc", ""),
+                json.optString("embed_enc", ""),
+                json.optString("player", ""),
+                json.optString("embed", ""),
+                json.optString("iframe", ""),
+                json.optString("html", ""),
+                json.optString("url", ""),
+                json.optString("src", "")
+            ).map { it.trim() }.firstOrNull { it.isNotBlank() } ?: return null
+            val activeKey = key
+                .ifBlank { json.optString("${dynNextKeyFieldKt}", "").trim() }
+                .ifBlank { json.optString("key", "").trim() }
+            val candidates = mutableListOf<String>()
+            when ("${dynEncryptionKt}") {
+                "base64-xor" -> {
+                    if (activeKey.isNotBlank()) candidates.add(xorDecryptBase64(encRaw, activeKey))
+                    candidates.add(xorDecryptBase64(encRaw, ""))
+                    candidates.add(encRaw)
+                }
+                "base64" -> {
+                    candidates.add(xorDecryptBase64(encRaw, ""))
+                    candidates.add(xorDecryptBase64(encRaw.reversed(), ""))
+                    candidates.add(encRaw)
+                }
+                else -> {
+                    candidates.add(encRaw)
+                    if (activeKey.isNotBlank()) candidates.add(xorDecryptBase64(encRaw, activeKey))
+                    candidates.add(xorDecryptBase64(encRaw, ""))
+                }
             }
-            val iframeSrc = Regex("""<iframe[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-                .find(decrypted)?.groupValues?.getOrNull(1)
-            iframeSrc?.let { fixUrl(it) }
+            val iframeRe = Regex("""<iframe[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            val directUrlRe = Regex("""https?://[^"'\\s<>]+""")
+            for (decrypted in candidates) {
+                if (decrypted.isBlank()) continue
+                val clean = decodeEscapedJsText(decrypted)
+                iframeRe.find(clean)?.groupValues?.getOrNull(1)?.let { return resolveAgainstBase(it, pageUrl) }
+                if (clean.trim().startsWith("http") || clean.trim().startsWith("//")) {
+                    return resolveAgainstBase(clean.trim(), pageUrl)
+                }
+                directUrlRe.find(clean)?.value?.let { u ->
+                    if (isDirectMediaUrl(u) || u.contains("/e/") || u.contains("/v/") || u.contains("embed")) {
+                        return u
+                    }
+                }
+            }
+            null
         } catch (_: Throwable) {
             null
         }
@@ -2636,7 +2983,7 @@ ${getTemplatesKt}
             emitStream(embedUrl, refererUrl, "EmbedDirect", callback)
             return true
         }
-        // Fetch embed iframe HTML first to resolve data-api JSON HLS endpoints (e.g. f4stream)
+        // Fetch embed iframe HTML first to run data-api HLS resolver + multi-scheme auto-decryption (Packer/StreamTape/atob/AES)
         val iframeResp = try {
             safeGet(
                 embedUrl,
@@ -2650,8 +2997,16 @@ ${getTemplatesKt}
             if (tryResolveEmbedDataApi(embedUrl, iframeResp.text, refererUrl, callback)) {
                 return true
             }
-            val (ok, _) = extractStreamsFromHtml(iframeResp.text, iframeResp.document, embedUrl, "Iframe", callback)
+            val (ok, nestedEmbed) = extractStreamsFromHtml(iframeResp.text, iframeResp.document, embedUrl, "Iframe", callback)
             if (ok) return true
+            if (!nestedEmbed.isNullOrBlank() && nestedEmbed != embedUrl) {
+                val nestedBuiltIn = try {
+                    loadExtractor(nestedEmbed, embedUrl, subtitleCallback, callback)
+                } catch (_: Throwable) {
+                    false
+                }
+                if (nestedBuiltIn) return true
+            }
         }
         val builtInOk = try {
             loadExtractor(embedUrl, refererUrl, subtitleCallback, callback)
@@ -2697,7 +3052,7 @@ ${getTemplatesKt}
             if (emittedAny) return true
         }
 
-        // Stage 0d: Dynamic AJAX player XOR-decryption payload from load()
+        // Stage 0d: Dynamic AJAX player XOR-decryption payload from load() with automatic multi-server failover
         if (data.startsWith("dynplay::")) {
             try {
                 val payload = JSONObject(data.removePrefix("dynplay::"))
@@ -2709,6 +3064,25 @@ ${getTemplatesKt}
                     val embed = tryResolveDynamicPlayerEmbed(pageUrl, pageResp.text, filmId, epId)
                     if (!embed.isNullOrBlank() && inspectEmbedUrl(embed, pageUrl, subtitleCallback, callback)) {
                         return true
+                    }
+                    // Automatic multi-route failover across remaining non-VIP server buttons on the same page
+                    val altButtons = try {
+                        pageResp.document.select("${dynServerBtnSelKt}").filter { btn ->
+                            val f = btn.attr("${dynFilmIdAttrKt}").trim()
+                            val e = btn.attr("${dynEpisodeAttrKt}").ifBlank { btn.attr("data-episode") }.ifBlank { "0" }.trim()
+                            f.isNotBlank() && !e.startsWith("-") && !btn.hasClass("btn-player-vip") && e != epId
+                        }
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+                    for (altBtn in altButtons.take(3)) {
+                        val altFilm = altBtn.attr("${dynFilmIdAttrKt}").trim()
+                        val altEp = altBtn.attr("${dynEpisodeAttrKt}").ifBlank { altBtn.attr("data-episode") }.ifBlank { "0" }.trim()
+                        val freshPage = try { safeGet(pageUrl, timeout = 10L) } catch (_: Throwable) { pageResp }
+                        val altEmbed = tryResolveDynamicPlayerEmbed(pageUrl, freshPage.text, altFilm, altEp)
+                        if (!altEmbed.isNullOrBlank() && inspectEmbedUrl(altEmbed, pageUrl, subtitleCallback, callback)) {
+                            return true
+                        }
                     }
                 }
             } catch (_: Throwable) {
