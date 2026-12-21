@@ -803,7 +803,15 @@ ${mainPageEntries}
     }
 
     private fun buildSearchUrl(template: String, rawQuery: String): String {
-        val encodedQuery = URLEncoder.encode(rawQuery, "UTF-8")
+        val effectiveQuery = if (Regex("""^/(?:vodsearch|vsearch|search|so)/\{query\}$""", RegexOption.IGNORE_CASE).matches(template.trim())) {
+            rawQuery.trim().lowercase()
+                .replace(Regex("""[\\s.:;=+]+"""), "-")
+                .replace(Regex("""-+"""), "-")
+                .trim('-')
+        } else {
+            rawQuery
+        }
+        val encodedQuery = URLEncoder.encode(effectiveQuery, "UTF-8")
         val encodedPath = encodedQuery.replace("+", "%20")
         val qIdx = template.indexOf('?')
         val replaced = if (qIdx >= 0) {
@@ -847,7 +855,7 @@ ${mainPageEntries}
 
     private fun rankSearchResults(items: List<SearchResponse>, rawQuery: String): List<SearchResponse> {
         val deduped = items.distinctBy { it.url.trimEnd('/') }
-        val (matched, others) = deduped.partition { matchesQuery(it.name, rawQuery) }
+        val (matched, others) = deduped.partition { matchesQuery(it.name, rawQuery) || matchesQuery(it.url, rawQuery) }
         return matched + others
     }
 
@@ -890,8 +898,18 @@ ${mainPageEntries}
             obj.optString("name", ""),
             obj.optString("videoName", "")
         )
-            .mapNotNull { it?.replace(Regex("<[^>]+>"), "")?.replace(Regex("""\\s+"""), " ")?.trim() }
-            .firstOrNull { it.isNotEmpty() && it.length <= 120 }
+            .mapNotNull {
+                it?.replace(Regex("<[^>]+>"), "")
+                    ?.replace(Regex("&#39;|&#x27;|&apos;", RegexOption.IGNORE_CASE), "'")
+                    ?.replace("&quot;", "\\"")
+                    ?.replace("&amp;", "&")
+                    ?.replace("&lt;", "<")
+                    ?.replace("&gt;", ">")
+                    ?.replace(Regex("""\\s+"""), " ")
+                    ?.trim()
+            }
+            .firstOrNull { it.isNotEmpty() }
+            ?.take(160)
             ?: return null
 
         val rawUrl = sequenceOf(
@@ -905,8 +923,10 @@ ${mainPageEntries}
             .firstOrNull { it.isNotEmpty() && !it.startsWith("javascript:", ignoreCase = true) }
 
         val codeField = obj.optString("code", "").trim()
+        val hasCustomDetailPattern = !"${detailPatternKt}".equals("/index.php/vod/detail/id/{id}.html", ignoreCase = true)
         val finalUrl = when {
             !rawUrl.isNullOrBlank() -> fixUrl(rawUrl)
+            codeField.isNotBlank() && !hasCustomDetailPattern -> fixUrl("/v/\$codeField")
             vodId.isNotBlank() && "${detailPatternKt}".contains("{id}") -> buildDetailUrlFromPattern(vodId, rootUrlPattern)
             codeField.isNotBlank() -> fixUrl("/v/\$codeField")
             vodId.isNotBlank() -> buildDetailUrlFromPattern(vodId, rootUrlPattern)
@@ -1233,10 +1253,10 @@ ${mainPageEntries}
             .mapNotNull { it?.replace(Regex("""\\s+"""), " ")?.trim() }
             .firstOrNull {
                 it.isNotEmpty() &&
-                    it.length <= 120 &&
                     !actionTitleNoiseRegex.matches(it) &&
                     !Regex("""^(trailer|watch the trailer|preview|预告|预告片)$""", RegexOption.IGNORE_CASE).matches(it)
             }
+            ?.take(160)
             ?: return null
 
         val posterEl = selectFirst("${posterSelectorKt}")
@@ -1319,10 +1339,11 @@ ${mainPageEntries}
 
     private fun isSearchCaptchaHtml(rawText: String): Boolean {
         if (rawText.startsWith("{") || rawText.startsWith("[")) return false
+        val stripped = rawText.replace("cf-turnstile-lazy", "", ignoreCase = true)
         return Regex(
             """(?:/(?:index\\.php/)?verify/index\\.html|mac_verify|verify_img|search_verify|请输入验证码|搜索验证码|输入验证码|图形验证码|安全验证|系统安全验证|人机验证|滑块验证|cf-turnstile|g-recaptcha|h-captcha|geetest)""",
             RegexOption.IGNORE_CASE
-        ).containsMatchIn(rawText)
+        ).containsMatchIn(stripped)
     }
 
     @SuppressLint("NewApi")
@@ -1514,16 +1535,20 @@ ${mainPageEntries}
         for (endpoint in postEndpoints) {
             try {
                 val isJsonEndpoint = endpoint.contains("/ajax/", ignoreCase = true) || endpoint.contains("/api/", ignoreCase = true)
-                val reqHeaders = if (isJsonEndpoint) buildRequestHeaders(ajaxHeaders) else buildRequestHeaders()
+                val reqHeaders = if (isJsonEndpoint) {
+                    buildRequestHeaders(ajaxHeaders + mapOf("Origin" to mainUrl))
+                } else {
+                    buildRequestHeaders()
+                }
                 val reqData = if (isJsonEndpoint) {
                     mapOf("${searchParamKt}" to rawQuery)
                 } else {
-                    mapOf(
-                        "${searchParamKt}" to rawQuery,
+                    linkedMapOf(
                         "wd" to rawQuery,
                         "searchword" to rawQuery,
                         "keyword" to rawQuery,
-                        "q" to rawQuery
+                        "q" to rawQuery,
+                        "${searchParamKt}" to rawQuery
                     )
                 }
                 val response = app.post(
@@ -1721,30 +1746,30 @@ ${mainPageEntries}
             if (combined.isNotEmpty()) return combined
         }
 
-        // Stage 0b: Fast CAPTCHA-free JSON APIs first for MacCMS / JSON-verified sites
+        // Stage 0b: Fast CAPTCHA-free JSON APIs first for MacCMS / GET JSON-verified sites
         ${
-          isMacCms || (searchVerified && site.searchConfig?.responseType === 'json')
+          isMacCms || (searchVerified && site.searchConfig?.responseType === 'json' && searchMethodKt !== 'POST')
             ? `val primarySuggestHits = trySearchMacCmsSuggest(encoded)
         if (primarySuggestHits.isNotEmpty()) {
             val ranked = rankSearchResults(primarySuggestHits, trimmed)
-            if (ranked.any { matchesQuery(it.name, trimmed) }) return ranked
+            if (ranked.any { matchesQuery(it.name, trimmed) || matchesQuery(it.url, trimmed) }) return ranked
             fallbackResults = ranked
         }
         val primaryJsonHits = trySearchMacCmsJson(encoded)
         if (primaryJsonHits.isNotEmpty()) {
             val ranked = rankSearchResults(primaryJsonHits, trimmed)
-            if (ranked.any { matchesQuery(it.name, trimmed) }) return ranked
+            if (ranked.any { matchesQuery(it.name, trimmed) || matchesQuery(it.url, trimmed) }) return ranked
             if (fallbackResults.isEmpty()) fallbackResults = ranked
         }`
-            : `// HTML-first site; JSON APIs run as fallback below.`
+            : `// HTML/POST-first site; MacCMS JSON APIs run as fallback below.`
         }
 
         ${
           searchMethodKt === 'POST'
-            ? `// Priority 0c: Extraction detected a POST search form
+            ? `// Priority 0c: Extraction detected a POST search form or JS AJAX live-search endpoint
         val primaryPostHits = tryPostSearch(trimmed, "${escapedSearchTemplate}")
         if (primaryPostHits.isNotEmpty()) {
-            if (primaryPostHits.any { matchesQuery(it.name, trimmed) }) return primaryPostHits
+            if (primaryPostHits.any { matchesQuery(it.name, trimmed) || matchesQuery(it.url, trimmed) }) return primaryPostHits
             if (fallbackResults.isEmpty()) fallbackResults = primaryPostHits
         }`
             : ''
@@ -1756,6 +1781,7 @@ ${getTemplatesKt}
         ).distinct()
 
         for (template in candidateTemplates) {
+            if ("${searchMethodKt}" == "POST" && template == "${escapedSearchTemplate}") continue
             val searchUrl = buildSearchUrl(template, trimmed)
             try {
                 val page = safeGet(searchUrl, timeout = 8L)
@@ -1774,7 +1800,7 @@ ${getTemplatesKt}
                 }
                 if (items.isNotEmpty()) {
                     val ranked = rankSearchResults(items, trimmed)
-                    val hasDirectMatch = ranked.any { matchesQuery(it.name, trimmed) }
+                    val hasDirectMatch = ranked.any { matchesQuery(it.name, trimmed) || matchesQuery(it.url, trimmed) }
                     if (hasDirectMatch) {
                         return ranked
                     }

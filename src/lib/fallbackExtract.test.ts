@@ -314,5 +314,36 @@ test('generateKotlinProvider emits zero-coroutines dynamic XOR player + embed da
   assert.ok(kt.includes('root.optJSONArray("hits")'));
   assert.ok(kt.includes('Regex("""data-api=["\'](/api/[^"\']+)["\']"""'));
   assert.ok(kt.includes('ab=0'));
+  assert.ok(kt.includes('rawText.replace("cf-turnstile-lazy"'));
+  assert.ok(kt.includes('"Origin" to mainUrl'));
+  assert.ok(kt.includes('matchesQuery(it.name, rawQuery) || matchesQuery(it.url, rawQuery)'));
+  assert.ok(kt.includes('rawQuery.trim().lowercase()'));
+  assert.ok(kt.includes('?.take(160)'));
+  assert.ok(!kt.includes('it.length <= 120'));
 });
 
+test('parseSearchResponse preserves >120-char titles, decodes entities, and infers slug detailUrlPattern', async () => {
+  const { parseSearchResponse, inferDetailUrlPatternFromSamples } = await import('./searchEngine.ts');
+  const longTitle = `Don&#39;t Miss &quot;Special&quot; ${'Very Long Subtitle '.repeat(12)}FTAV-003`;
+  const json = JSON.stringify({
+    hits: [
+      {
+        code: 'ftav-003-rm',
+        title: longTitle,
+        poster: 'https://img.example.com/ftav.jpg',
+      },
+    ],
+  });
+  const parsed = parseSearchResponse(json, 'https://javct.example.com/ajax/search', 'https://javct.example.com', 'ftav-003');
+  assert.equal(parsed.items.length, 1);
+  assert.ok(parsed.items[0].title.startsWith("Don't Miss \"Special\""));
+  assert.ok(parsed.items[0].title.length <= 140);
+  assert.equal(parsed.items[0].url, 'https://javct.example.com/v/ftav-003-rm');
+  assert.equal(
+    inferDetailUrlPatternFromSamples(
+      [{ title: 'FTAV-003', url: 'https://javct.example.com/v/ftav-003-rm', posterUrl: '', badge: '' }],
+      'https://javct.example.com'
+    ),
+    '/v/{id}'
+  );
+});

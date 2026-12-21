@@ -711,6 +711,10 @@ export function inferDetailUrlPatternFromSamples(
     if (vodDetailMatch) {
       return `${vodDetailMatch[1]}{id}${vodDetailMatch[3] || ''}`;
     }
+    const slugDetailMatch = pathname.match(/^(\/(?:v|video|watch|movie)\/)([a-z0-9][a-z0-9_-]{2,})(\.html?)?$/i);
+    if (slugDetailMatch) {
+      return `${slugDetailMatch[1]}{id}${slugDetailMatch[3] || ''}`;
+    }
   }
   return undefined;
 }
@@ -1556,9 +1560,17 @@ function parseJsonSearchBody(
         rec['videoName'];
       const title =
         typeof titleField === 'string'
-          ? titleField.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()
+          ? titleField
+              .replace(/<[^>]+>/g, '')
+              .replace(/&#39;|&#x27;|&apos;/gi, "'")
+              .replace(/&quot;/gi, '"')
+              .replace(/&amp;/gi, '&')
+              .replace(/&lt;/gi, '<')
+              .replace(/&gt;/gi, '>')
+              .replace(/\s+/g, ' ')
+              .trim()
           : '';
-      if (!title || title.length > 120) continue;
+      if (!title) continue;
 
       const url = resolveDetailUrlFromJsonItem(rec, baseUrl, detailUrlPattern);
       if (!url || seen.has(url)) continue;
@@ -1594,7 +1606,7 @@ function parseJsonSearchBody(
         !/官采|官方源/.test(sourceName);
 
       items.push({
-        title: title.slice(0, 100),
+        title: title.slice(0, 140),
         url,
         posterUrl,
         badge,
@@ -1801,7 +1813,9 @@ export function parseSearchResponse(
     });
 
     if (extracted.length === 0) continue;
-    const directMatches = extracted.filter((item) => matchesSearchQuery(item.title, query)).length;
+    const directMatches = extracted.filter(
+      (item) => matchesSearchQuery(item.title, query) || matchesSearchQuery(item.url, query)
+    ).length;
 
     // Prefer selector with direct matches; tie-break on earlier dedicated search selector
     if (directMatches > bestDirectMatches || (bestDirectMatches === -1 && extracted.length > 0)) {

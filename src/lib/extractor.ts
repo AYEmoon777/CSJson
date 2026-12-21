@@ -1332,7 +1332,11 @@ export function analyzeHtmlDocument(
   const cleanTitle = pageTitle.split(/[-_|｜—–·•:：]/)[0]?.trim() || '';
   const domainHost = parsedUrl.hostname.replace(/^www\./, '');
   const domainSlug = domainHost.split('.')[0] || 'CustomSite';
-  const displayName = (ogSiteName || cleanTitle || domainHost).slice(0, 40);
+  const isGenericSeoTitle =
+    /^(?:watch\s+(?:online|free)|free\s+(?:online|hd|jav|movies?|videos?)|stream\s+(?:online|free)|download\s+free)/i.test(cleanTitle) ||
+    cleanTitle.split(/\s+/).length >= 5;
+  const preferredTitle = ogSiteName || (!isGenericSeoTitle ? cleanTitle : '') || domainHost;
+  const displayName = preferredTitle.slice(0, 40);
 
   const description = (
     $('meta[name="description"]').attr('content') ||
