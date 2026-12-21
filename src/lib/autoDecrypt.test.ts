@@ -232,7 +232,11 @@ test('generated Kotlin provider passes strict Android ART ICU regex & multi-decr
   assert.match(kt, /forceType: ExtractorLinkType\? = null/);
   assert.match(kt, /declaredType == "hls" \|\| declaredType == "m3u8" -> ExtractorLinkType\.M3U8/);
   assert.match(kt, /"Origin" to embedOrigin/);
-  assert.match(kt, /HLS-Proxy/);
+  assert.match(kt, /if \(!emitted && proxyUrl\.startsWith\("http"\)/);
+  assert.match(kt, /isSameHostProxy = hasExternalM3u8/);
+  assert.match(kt, /when \(lbl\) \{\s*"fl" -> 0/);
+  assert.match(kt, /val isHtmlBody = ct\.contains\("text\/html"\)/);
+  assert.match(kt, /encodedData = formData\.mapValues \{ URLEncoder\.encode\(it\.value, "UTF-8"\) \}/);
   assert.match(kt, /for \(altBtn in altButtons\.take\(2\)\)/);
   assert.match(kt, /for \(btn in pageDynButtons\.take\(3\)\)/);
 

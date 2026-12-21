@@ -357,7 +357,9 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.asResponseBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Document
@@ -2323,10 +2325,24 @@ ${getTemplatesKt}
 
         // Dynamic AJAX player server buttons (e.g. .switch-source[data-source][data-id]) — always auto-detected at runtime
         val serverButtons = try {
-            document.select("${dynServerBtnSelKt}").filter { btn ->
+            val rawButtons = document.select("${dynServerBtnSelKt}").filter { btn ->
                 val filmId = btn.attr("${dynFilmIdAttrKt}").trim()
                 val epId = btn.attr("${dynEpisodeAttrKt}").ifBlank { btn.attr("data-episode") }.ifBlank { "0" }.trim()
                 filmId.isNotBlank() && !epId.startsWith("-") && !btn.hasClass("btn-player-vip")
+            }
+            // Prefer clean standard HLS/MP4 server mirrors (FL, ST, etc.) before disguised .txt/.png hosts (F4)
+            if (rawButtons.size > 1 && rawButtons.any { !it.text().trim().equals("F4", ignoreCase = true) }) {
+                rawButtons.sortedBy { btn ->
+                    val lbl = btn.text().replace(Regex("""\\s+"""), " ").trim().lowercase()
+                    when (lbl) {
+                        "fl" -> 0
+                        "st" -> 1
+                        "f4" -> 3
+                        else -> 2
+                    }
+                }
+            } else {
+                rawButtons
             }
         } catch (_: Throwable) {
             emptyList()
@@ -2493,24 +2509,33 @@ ${getTemplatesKt}
                 }
 
                 if (resp.isSuccessful) {
-                    val path = cleanReq.url.encodedPath
+                    val path = resp.request.url.encodedPath.ifBlank { cleanReq.url.encodedPath }
                     val ct = (resp.header("Content-Type") ?: "").lowercase()
-                    val isDisguisedPlaylist = disguisedPlaylistRe.containsMatchIn(path) || path.contains("/v/eyJ")
-                    val isDisguisedSegment = !isDisguisedPlaylist && (
+                    val isHtmlBody = ct.contains("text/html") || ct.contains("xhtml")
+                    val isDisguisedPlaylist = !isHtmlBody && (disguisedPlaylistRe.containsMatchIn(path) || path.contains("/v/eyJ"))
+                    val isDisguisedSegment = !isHtmlBody && !isDisguisedPlaylist && (
                         disguisedSegRe.containsMatchIn(path) ||
                             ct.startsWith("image/") ||
                             ct.startsWith("font/")
                         )
                     if (isDisguisedPlaylist && !ct.contains("mpegurl")) {
+                        val origBody = resp.body
+                        val wrappedBody = origBody.source()
+                            .asResponseBody("application/vnd.apple.mpegurl".toMediaTypeOrNull(), origBody.contentLength())
                         return resp.newBuilder()
                             .removeHeader("Content-Type")
                             .addHeader("Content-Type", "application/vnd.apple.mpegurl")
+                            .body(wrappedBody)
                             .build()
                     }
                     if (isDisguisedSegment) {
+                        val origBody = resp.body
+                        val wrappedBody = origBody.source()
+                            .asResponseBody("video/mp2t".toMediaTypeOrNull(), origBody.contentLength())
                         return resp.newBuilder()
                             .removeHeader("Content-Type")
                             .addHeader("Content-Type", "video/mp2t")
+                            .body(wrappedBody)
                             .build()
                     }
                 }
@@ -2746,12 +2771,15 @@ ${getTemplatesKt}
     }
 
     /**
-     * Resolves StreamTape / strtape.cloud obfuscated robotlink / norobotlink / ideoolink token assembly.
+     * Resolves StreamTape / strtape.cloud obfuscated robotlink / norobotlink / botlink / ideoolink token assembly.
      */
     private fun extractStreamTapeDirectUrl(html: String): String? {
-        if (!html.contains("robotlink", ignoreCase = true) && !html.contains("ideoolink", ignoreCase = true)) return null
+        if (!html.contains("robotlink", ignoreCase = true) &&
+            !html.contains("botlink", ignoreCase = true) &&
+            !html.contains("ideoolink", ignoreCase = true)
+        ) return null
         val re = Regex(
-            """getElementById\\s*\\(\\s*['"](robotlink|norobotlink|ideoolink)['"]\\s*\\)\\.innerHTML\\s*=\\s*['"]([^'"]+)['"](?:\\s*\\+\\s*['"]{2})*\\s*\\+\\s*\\(\\s*['"]([^'"]+)['"]\\s*\\)\\.substring\\(\\s*(\\d+)\\s*\\)(?:\\.substring\\(\\s*(\\d+)\\s*\\))?""",
+            """getElementById\\s*\\(\\s*['"](robotlink|norobotlink|botlink|ideoolink)['"]\\s*\\)\\.innerHTML\\s*=\\s*['"]([^'"]+)['"](?:\\s*\\+\\s*['"]{2})*\\s*\\+\\s*\\(\\s*['"]([^'"]+)['"]\\s*\\)\\.substring\\(\\s*(\\d+)\\s*\\)(?:\\.substring\\(\\s*(\\d+)\\s*\\))?""",
             RegexOption.IGNORE_CASE
         )
         var best: String? = null
@@ -2768,16 +2796,14 @@ ${getTemplatesKt}
                 suffix = suffix.substring(cut2)
             }
             val combined = (prefix + suffix).trim()
-            if (combined.contains("get_video") || combined.contains("token=")) {
-                val normalized = when {
-                    combined.startsWith("//") -> "https:\$combined"
-                    combined.startsWith("http") -> combined
-                    else -> "https://" + combined.trimStart('/')
-                }
+            if ((combined.contains("get_video") || combined.contains("token=")) &&
+                (combined.startsWith("//") || combined.startsWith("http"))
+            ) {
+                val normalized = if (combined.startsWith("//")) "https:\$combined" else combined
                 val withStream = if (normalized.contains("stream=1")) normalized
                 else normalized + (if (normalized.contains("?")) "&stream=1" else "?stream=1")
                 val isRobot = idName == "robotlink" || idName == "norobotlink"
-                if (best == null || isRobot || !bestIsRobot) {
+                if (best == null || isRobot || (!bestIsRobot && idName == "botlink")) {
                     best = withStream
                     bestIsRobot = isRobot
                 }
@@ -2899,16 +2925,23 @@ ${getTemplatesKt}
                         }
                     }
                 }
-                // Prefer external-CDN standard .m3u8 before same-host proxy .m3u8 / .mp4 / obfuscated .txt
+                // Prefer external-CDN standard .m3u8; exclude same-host /stream/ proxies (often BMP-wrapped) when external CDN exists
                 val embedHost = try { URL(pageUrl).host.lowercase() } catch (_: Throwable) { "" }
                 val hasStandardMedia = candidates.any { u ->
                     val low = u.lowercase()
                     low.contains(".m3u8") || low.contains(".mp4") || low.contains(".mpd")
                 }
-                val filtered = if (hasStandardMedia) {
-                    candidates.filter { u -> !u.lowercase().substringBefore("?").endsWith(".txt") }
-                } else {
-                    candidates.toList()
+                val hasExternalM3u8 = candidates.any { u ->
+                    val low = u.lowercase()
+                    val uHost = try { URL(u).host.lowercase() } catch (_: Throwable) { "" }
+                    low.contains(".m3u8") && uHost.isNotBlank() && uHost != embedHost
+                }
+                val filtered = candidates.filter { u ->
+                    val low = u.lowercase()
+                    val uHost = try { URL(u).host.lowercase() } catch (_: Throwable) { "" }
+                    val isTxt = low.substringBefore("?").endsWith(".txt")
+                    val isSameHostProxy = hasExternalM3u8 && low.contains(".m3u8") && (uHost == embedHost || low.contains("/stream/"))
+                    (!hasStandardMedia || !isTxt) && !isSameHostProxy
                 }
                 val ordered = filtered.sortedBy { u ->
                     val low = u.lowercase()
@@ -2989,13 +3022,19 @@ ${getTemplatesKt}
                 }
                 safeGetText("\$apiUrl?\$qs", extraHeaders = ajaxHeaders + mapOf("Referer" to pageUrl), timeout = 10L).trim()
             } else {
-                app.post(
+                // NiceHttp FormBody.Builder uses addEncoded; pre-encode values so tokens with + or = are preserved
+                val encodedData = formData.mapValues { URLEncoder.encode(it.value, "UTF-8") }
+                val postResp = app.post(
                     apiUrl,
                     headers = buildRequestHeaders(ajaxHeaders + mapOf("Referer" to pageUrl, "Origin" to mainUrl)),
                     referer = pageUrl,
-                    data = formData,
+                    data = encodedData,
                     timeout = 10L
-                ).text.trim()
+                )
+                if (postResp.cookies.isNotEmpty()) {
+                    gateCookie = mergeCookiePairs(gateCookie, postResp.cookies.entries.map { "\${it.key}=\${it.value}" })
+                }
+                postResp.text.trim()
             }
             if (!respText.startsWith("{")) return null
             val json = JSONObject(respText)
@@ -3106,7 +3145,8 @@ ${getTemplatesKt}
                 emitStream(directSrc, embedUrl, "\${prefix}HLS-API", callback, forceType = effectiveType, extraHeaders = streamHeaders)
                 emitted = true
             }
-            if (proxyUrl.startsWith("http") && proxyUrl != directSrc) {
+            // Only fall back to same-host HLS-Proxy when directSrc is absent (f4scdn /v/eyJ... relative 720p/index.txt returns 404 HTML)
+            if (!emitted && proxyUrl.startsWith("http") && proxyUrl != directSrc) {
                 val effectiveType = forcedType ?: ExtractorLinkType.M3U8
                 emitStream(proxyUrl, embedUrl, "\${prefix}HLS-Proxy", callback, forceType = effectiveType, extraHeaders = streamHeaders)
                 emitted = true
@@ -3209,16 +3249,27 @@ ${getTemplatesKt}
                 val primaryLabel = payload.optString("label", "").trim()
                 if (pageUrl.startsWith("http")) {
                     val pageResp = safeGet(pageUrl, timeout = 12L)
-                    val embed = tryResolveDynamicPlayerEmbed(pageUrl, pageResp.text, filmId, epId)
+                    var embed = tryResolveDynamicPlayerEmbed(pageUrl, pageResp.text, filmId, epId)
+                    if (embed.isNullOrBlank()) {
+                        val freshPage = try { safeGet(pageUrl, timeout = 8L) } catch (_: Throwable) { pageResp }
+                        embed = tryResolveDynamicPlayerEmbed(pageUrl, freshPage.text, filmId, epId)
+                    }
                     if (!embed.isNullOrBlank() && inspectEmbedUrl(embed, pageUrl, subtitleCallback, callback, primaryLabel)) {
                         emittedAny = true
                     }
-                    // Also resolve up to 2 backup non-VIP servers on the same page so CloudStream has automatic failover & source switching
+                    // Also resolve up to 2 backup non-VIP servers on the same page, preferring clean FL/ST ahead of F4
                     val altButtons = try {
                         pageResp.document.select("${dynServerBtnSelKt}").filter { btn ->
                             val f = btn.attr("${dynFilmIdAttrKt}").trim()
                             val e = btn.attr("${dynEpisodeAttrKt}").ifBlank { btn.attr("data-episode") }.ifBlank { "0" }.trim()
                             f.isNotBlank() && !e.startsWith("-") && !btn.hasClass("btn-player-vip") && e != epId
+                        }.sortedBy { btn ->
+                            when (btn.text().replace(Regex("""\\s+"""), " ").trim().lowercase()) {
+                                "fl" -> 0
+                                "st" -> 1
+                                "f4" -> 3
+                                else -> 2
+                            }
                         }
                     } catch (_: Throwable) {
                         emptyList()
@@ -3269,6 +3320,13 @@ ${getTemplatesKt}
                     val f = btn.attr("${dynFilmIdAttrKt}").trim()
                     val e = btn.attr("${dynEpisodeAttrKt}").ifBlank { btn.attr("data-episode") }.ifBlank { "0" }.trim()
                     f.isNotBlank() && !e.startsWith("-") && !btn.hasClass("btn-player-vip")
+                }.sortedBy { btn ->
+                    when (btn.text().replace(Regex("""\\s+"""), " ").trim().lowercase()) {
+                        "fl" -> 0
+                        "st" -> 1
+                        "f4" -> 3
+                        else -> 2
+                    }
                 }
             } catch (_: Throwable) {
                 emptyList()
