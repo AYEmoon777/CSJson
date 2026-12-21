@@ -24,6 +24,7 @@ import {
 import type {
   DynamicPlayerConfig,
   ExtractedSiteProfile,
+  ExtractionToolStep,
   TvType,
 } from '../types/cloudstream.ts';
 
@@ -868,8 +869,124 @@ export async function runUnifiedSiteExtraction(
     };
   }
 
+  const toolSteps: ExtractionToolStep[] = [];
+
+  // 1. Page Fetch + DOM/CMS Extraction
+  toolSteps.push({
+    id: 'fetch-dom',
+    tool: '网页抓取与列表解析',
+    status: finalProfile.matchedCardCount > 0 ? 'success' : 'failed',
+    detail:
+      finalProfile.matchedCardCount > 0
+        ? `已解析 ${finalProfile.matchedCardCount} 张影片卡片、${finalProfile.categories.length} 个有效分类${autoCookie ? `（自动解锁 Cookie：${autoCookie}）` : ''} · 识别类型：${finalProfile.cmsType}`
+        : `未从首页提取到影片卡片，已尝试降级探测（${finalProfile.extractionStrategy || '常规 DOM'}）`,
+  });
+
+  // 2. Detail & Play Page Probe
+  if (!includeDetailProbe) {
+    toolSteps.push({
+      id: 'detail-probe',
+      tool: '详情页与播放器深度探测',
+      status: 'skipped',
+      detail: '未勾选「深度探测详情页」，本次跳过动态播放器解密探测（勾选后可自动探测加密接口）',
+    });
+  } else if (detailHtml) {
+    toolSteps.push({
+      id: 'detail-probe',
+      tool: '详情页与播放器深度探测',
+      status: 'success',
+      detail: playHtml
+        ? `已完成详情页与播放页双重探测（规则：${finalProfile.streamHints.playerPattern}）`
+        : `已完成详情页结构与脚本探测（规则：${finalProfile.streamHints.playerPattern}）`,
+    });
+  } else {
+    toolSteps.push({
+      id: 'detail-probe',
+      tool: '详情页与播放器深度探测',
+      status: 'partial',
+      detail: '详情页请求未返回有效源码，扩展将使用内置多路解析与 WebView 嗅探兜底',
+    });
+  }
+
+  // 3. Automated Multi-Scheme Decryption Engine
+  const methodLabels: Record<string, string> = {
+    'base64-xor': 'Base64-XOR 异或解密',
+    base64: 'Base64 解码',
+    'dean-edwards-packer': 'Dean Edwards Packer 解包',
+    'streamtape-token': 'StreamTape 令牌拼接',
+    'embed-data-api': '嵌入页 data-api 直链解析',
+    'inline-atob': 'atob / 反转 Base64 解码',
+    fromCharCode: 'fromCharCode 还原',
+    'direct-scan': '直链正则扫描',
+  };
+  const readableMethods = Array.from(detectedDecryptMethods).map((m) => methodLabels[m] || m);
+  if (detectedDynamicPlayer) {
+    const streamOk = decryptedPlayerStreamFound || decryptedPlayerMp4Found;
+    toolSteps.push({
+      id: 'auto-decrypt',
+      tool: '多路动态播放器自动解密',
+      status: streamOk ? 'success' : 'partial',
+      detail: streamOk
+        ? `命中 ${detectedDynamicPlayer.method} ${detectedDynamicPlayer.endpoint} → ${readableMethods.join(' + ')} → 已验证可播直链（${decryptedIframeHost || '直链'}）`
+        : `已识别动态接口 ${detectedDynamicPlayer.method} ${detectedDynamicPlayer.endpoint}（${detectedDynamicPlayer.encryption}）${decryptedIframeHost ? ` → ${decryptedIframeHost}` : ''}，播放时由扩展端实时解密`,
+    });
+  } else if (readableMethods.length > 0) {
+    toolSteps.push({
+      id: 'auto-decrypt',
+      tool: '多路脚本自动解密',
+      status: 'success',
+      detail: `已自动解包命中：${readableMethods.join(' + ')}`,
+    });
+  } else {
+    toolSteps.push({
+      id: 'auto-decrypt',
+      tool: '多路脚本自动解密',
+      status: 'skipped',
+      detail: finalProfile.streamHints.hasM3u8 || finalProfile.streamHints.hasMp4
+        ? '页面已直接暴露明文视频流，无需额外解密'
+        : '未触发前端动态加密接口（已自动在扩展中预装全套多路解密引擎）',
+    });
+  }
+
+  // 4. Search Verification Tool
+  if (!includeSearchProbe) {
+    toolSteps.push({
+      id: 'search-probe',
+      tool: '搜索接口自动嗅探与实测',
+      status: 'skipped',
+      detail: '本次未执行搜索接口自动实测，可在下方点击「自动嗅探目录」验证',
+    });
+  } else if (finalProfile.searchConfig?.verified) {
+    const sc = finalProfile.searchConfig;
+    toolSteps.push({
+      id: 'search-probe',
+      tool: '搜索接口自动嗅探与实测',
+      status: 'success',
+      detail: `${sc.method} ${finalProfile.searchUrlTemplate}${sc.paramName ? ` (${sc.paramName})` : ''} 实测通过 · 关键词「${sc.verifiedQuery || ''}」命中 ${sc.verifiedCount ?? 1} 条（${sc.responseType.toUpperCase()}）`,
+    });
+  } else {
+    const lastSearchTrace = [...trace]
+      .reverse()
+      .find((t) => /搜索|验证码|嗅探|Live Search/i.test(t));
+    toolSteps.push({
+      id: 'search-probe',
+      tool: '搜索接口自动嗅探与实测',
+      status: 'failed',
+      detail: lastSearchTrace || `默认模板 ${finalProfile.searchUrlTemplate} 暂未直接命中，请点下方「自动嗅探目录」换片名重试`,
+    });
+  }
+
+  // 5. Built-in CloudStream Extension Decryption Template
+  toolSteps.push({
+    id: 'cs3-template',
+    tool: '扩展端全套多路解密模板',
+    status: 'success',
+    detail: '已内置写入 .cs3：Base64-XOR · Packer 解包 · StreamTape · atob/fromCharCode · AES-CBC · data-api · 多线路故障切换 · WebView 兜底',
+  });
+
   return {
     ...finalProfile,
     fallbackTrace: trace,
+    toolSteps,
   };
 }

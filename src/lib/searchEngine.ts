@@ -181,7 +181,7 @@ export function isSearchCaptchaPage(rawText: string): boolean {
     );
   const strippedTurnstile = trimmed.replace(/cf-turnstile-lazy/gi, '');
   const hasThirdPartyCaptcha =
-    /(?:cf-turnstile|challenges\.cloudflare\.com\/turnstile|g-recaptcha|h-captcha|geetest|captcha-box|id=["']captcha["'])/i.test(
+    /(?:(?<![a-z0-9_-])(?:cf-turnstile|g-recaptcha|h-captcha)(?![a-z0-9_-])|challenges\.cloudflare\.com\/turnstile|js\.hcaptcha\.com|geetest|captcha-box|id=["']captcha["'])/i.test(
       strippedTurnstile
     );
   return hasMacVerify || hasCaptchaPrompt || hasThirdPartyCaptcha;
@@ -659,6 +659,57 @@ export function isRootOnlyUrl(rawUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+function extractHtmlTitle(html: string): string {
+  const m = (html || '').match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  return m ? m[1].replace(/\s+/g, ' ').trim().toLowerCase() : '';
+}
+
+/**
+ * Detects when a candidate search URL (most commonly `/?s={query}` on non-WordPress sites)
+ * silently ignores the query string and echoes the unmodified homepage HTML.
+ * Without this guard, searching for a keyword that happens to appear in homepage titles
+ * would falsely validate `/?s={query}` as a working search directory.
+ */
+function isHomepageEchoResponse(
+  body: string,
+  finalUrl: string,
+  parsed: ParsedSearchResult,
+  query: string,
+  homeTitle: string,
+  homeItemUrls: Set<string>
+): boolean {
+  if (parsed.responseType !== 'html' || parsed.items.length === 0) return false;
+  const respTitle = extractHtmlTitle(body);
+  const qLower = query.trim().toLowerCase();
+  const titleMentionsSearch =
+    (qLower.length >= 2 && respTitle.includes(qLower)) ||
+    /search\s*results?|搜索|查询结果|检索/i.test(respTitle);
+  if (titleMentionsSearch) return false;
+
+  const sampleSlice = parsed.items.slice(0, 12);
+  let overlap = 0;
+  if (homeItemUrls.size > 0) {
+    for (const item of sampleSlice) {
+      const norm = item.url.replace(/\/+$/, '').toLowerCase();
+      if (homeItemUrls.has(norm)) overlap += 1;
+    }
+  }
+  const overlapRatio = sampleSlice.length > 0 ? overlap / sampleSlice.length : 0;
+  const matchRatio = parsed.directMatchCount / Math.max(1, parsed.items.length);
+  const sameHomeTitle = Boolean(homeTitle && respTitle && respTitle === homeTitle);
+
+  // Case 1: Response <title> is identical to homepage and shares most homepage video links
+  if (sameHomeTitle && homeItemUrls.size >= 3 && overlapRatio >= 0.6 && matchRatio < 0.85) {
+    return true;
+  }
+  // Case 2: Root query URL (e.g. /?s=...) echoes homepage title or homepage cards with low precision
+  if (isRootOnlyUrl(finalUrl)) {
+    if (sameHomeTitle && matchRatio < 0.85) return true;
+    if (homeItemUrls.size >= 4 && overlapRatio >= 0.7 && matchRatio < 0.75) return true;
+  }
+  return false;
 }
 
 /**
@@ -1399,10 +1450,12 @@ export function buildSearchCandidates(
 
   // 6. Universal Chinese & English video-site search directories
   const universal: SearchCandidate[] = [
+    { template: '/ajax/search', method: 'POST', paramName: 'q', kind: 'json', label: 'AJAX POST /ajax/search JSON 探测', source: 'universal' },
+    { template: '/api/search', method: 'POST', paramName: 'q', kind: 'json', label: 'AJAX POST /api/search JSON 探测', source: 'universal' },
+    { template: '/search/{query}', method: 'GET', kind: 'html', label: '通用 /search/{query} 目录', source: 'universal' },
     { template: '/search?q={query}', method: 'GET', kind: 'html', label: '通用 /search?q= 目录', source: 'universal' },
     { template: '/search?wd={query}', method: 'GET', kind: 'html', label: '通用 /search?wd= 目录', source: 'universal' },
     { template: '/search?keyword={query}', method: 'GET', kind: 'html', label: '通用 /search?keyword= 目录', source: 'universal' },
-    { template: '/search/{query}', method: 'GET', kind: 'html', label: '通用 /search/{query} 目录', source: 'universal' },
     { template: '/search/{query}.html', method: 'GET', kind: 'html', label: '静态 /search/{query}.html 目录', source: 'universal' },
     { template: '/search.html?wd={query}', method: 'GET', kind: 'html', label: '静态 /search.html?wd= 目录', source: 'universal' },
     { template: '/?s={query}', method: 'GET', kind: 'html', label: '通用 /?s= 目录', source: 'universal' },
@@ -1787,6 +1840,7 @@ export function parseSearchResponse(
       [
         ...SEARCH_CARD_SELECTORS,
         ...(siteSelectors?.listItem ? [siteSelectors.listItem] : []),
+        '.card',
       ].filter(Boolean)
     )
   );
@@ -2117,6 +2171,10 @@ export async function probeWorkingSearchRule(
     profile.searchConfig?.slugDetailPattern ||
     inferSlugDetailPatternFromSamples(profile.sampleItems, profile.mainUrl, options?.html);
 
+  const homeTitle = options?.html ? extractHtmlTitle(options.html) : '';
+  const homeItemUrls = new Set(
+    profile.sampleItems.map((it) => it.url.replace(/\/+$/, '').toLowerCase()).filter(Boolean)
+  );
   let captchaBlockedAny = false;
   let bestPartial: {
     candidate: SearchCandidate;
@@ -2155,11 +2213,6 @@ export async function probeWorkingSearchRule(
         timeoutMs
       );
 
-      if (isSearchCaptchaPage(res.body)) {
-        captchaBlockedAny = true;
-        continue;
-      }
-
       const parsed = parseSearchResponse(
         res.body,
         res.finalUrl || targetUrl,
@@ -2168,6 +2221,15 @@ export async function probeWorkingSearchRule(
         profile.selectors,
         samplePattern
       );
+
+      if (parsed.items.length === 0 && isSearchCaptchaPage(res.body)) {
+        captchaBlockedAny = true;
+        continue;
+      }
+
+      if (isHomepageEchoResponse(res.body, res.finalUrl || targetUrl, parsed, probeQuery, homeTitle, homeItemUrls)) {
+        continue;
+      }
 
       if (parsed.directMatchCount > 0) {
         trace.push(
@@ -2467,11 +2529,6 @@ export async function liveSearchSite(
         trace.push(`${candidate.label} 自动完成算术验证码并重试成功`);
       }
 
-      if (isSearchCaptchaPage(res.body)) {
-        trace.push(`${candidate.label} 触发搜索验证码，跳过`);
-        continue;
-      }
-
       const parsed = parseSearchResponse(
         res.body,
         res.finalUrl || targetUrl,
@@ -2480,6 +2537,19 @@ export async function liveSearchSite(
         profile.selectors,
         samplePattern
       );
+
+      if (parsed.items.length === 0 && isSearchCaptchaPage(res.body)) {
+        trace.push(`${candidate.label} 触发搜索验证码，跳过`);
+        continue;
+      }
+
+      const liveHomeUrls = new Set(
+        profile.sampleItems.map((it) => it.url.replace(/\/+$/, '').toLowerCase()).filter(Boolean)
+      );
+      if (isHomepageEchoResponse(res.body, res.finalUrl || targetUrl, parsed, query, '', liveHomeUrls)) {
+        trace.push(`${candidate.label} 忽略搜索参数并返回首页内容，已排除`);
+        continue;
+      }
 
       if (parsed.directMatchCount > 0) {
         trace.push(`命中 ${candidate.label} (${candidate.template})：精确匹配 ${parsed.directMatchCount} 条`);
@@ -2695,6 +2765,10 @@ export async function sniffAndVerifySearchDirectories(
       );
       for (const settled of scriptResults) {
         if (settled.status !== 'fulfilled' || !settled.value.body) continue;
+        const jsDirectCandidates = extractJsSearchCandidates(settled.value.body);
+        for (const cand of jsDirectCandidates) {
+          extraScriptCandidates.push(cand);
+        }
         const jsTemplates = extractInlineSearchTemplates(settled.value.body);
         for (const tpl of jsTemplates) {
           const isJsonTpl = /api\.php\/provide\/vod|ajax\/suggest|\/api\//i.test(tpl);
@@ -2732,6 +2806,11 @@ export async function sniffAndVerifySearchDirectories(
     profile.searchConfig?.slugDetailPattern ||
     inferSlugDetailPatternFromSamples(profile.sampleItems, profile.mainUrl, liveHtml || undefined);
 
+  const homeTitle = liveHtml ? extractHtmlTitle(liveHtml) : '';
+  const homeItemUrls = new Set(
+    profile.sampleItems.map((it) => it.url.replace(/\/+$/, '').toLowerCase()).filter(Boolean)
+  );
+
   const attempts: SearchDirectoryProbeAttempt[] = [];
   let verifiedCount = 0;
 
@@ -2743,18 +2822,21 @@ export async function sniffAndVerifySearchDirectories(
         : buildEncodedSearchUrl(candidate.template, query, profile.mainUrl);
 
     try {
-      const rawRes = await fetcher(targetUrl, {
-        method: candidate.method,
-        body:
-          candidate.method === 'POST'
-            ? {
+      const postBody =
+        candidate.method === 'POST'
+          ? candidate.kind === 'json'
+            ? { [candidate.paramName || 'q']: query }
+            : {
                 [candidate.paramName || 'wd']: query,
                 wd: query,
                 searchword: query,
                 keyword: query,
                 q: query,
               }
-            : undefined,
+          : undefined;
+      const rawRes = await fetcher(targetUrl, {
+        method: candidate.method,
+        body: postBody,
         timeoutMs,
         acceptJson: candidate.kind === 'json',
         referer: `${profile.mainUrl}/`,
@@ -2769,7 +2851,15 @@ export async function sniffAndVerifySearchDirectories(
         autoCookie || undefined
       );
 
-      const captchaBlocked = isSearchCaptchaPage(res.body);
+      const parsed = parseSearchResponse(
+        res.body,
+        res.finalUrl || targetUrl,
+        profile.mainUrl,
+        query,
+        profile.selectors,
+        samplePattern
+      );
+      const captchaBlocked = parsed.items.length === 0 && isSearchCaptchaPage(res.body);
       if (captchaBlocked) {
         return {
           template: candidate.template,
@@ -2788,16 +2878,32 @@ export async function sniffAndVerifySearchDirectories(
           durationMs: Date.now() - start,
         };
       }
-
-      const parsed = parseSearchResponse(
+      const durationMs = Date.now() - start;
+      const homepageEcho = isHomepageEchoResponse(
         res.body,
         res.finalUrl || targetUrl,
-        profile.mainUrl,
+        parsed,
         query,
-        profile.selectors,
-        samplePattern
+        homeTitle,
+        homeItemUrls
       );
-      const durationMs = Date.now() - start;
+      if (homepageEcho) {
+        return {
+          template: candidate.template,
+          method: candidate.method,
+          paramName: candidate.paramName,
+          kind: candidate.kind,
+          source: candidate.source || 'universal',
+          label: candidate.label,
+          status: 'empty',
+          directMatchCount: 0,
+          totalCount: 0,
+          responseType: parsed.responseType,
+          sampleItems: [],
+          reason: '该目录忽略了搜索参数并返回首页内容，已自动排除',
+          durationMs,
+        };
+      }
       const redirectedToRoot = isRootOnlyUrl(res.finalUrl || targetUrl) && !isRootOnlyUrl(targetUrl);
       const detailUrlPattern = parsed.detailUrlPattern || samplePattern;
       const isProxyHit =
@@ -3048,12 +3154,36 @@ export async function sniffAndVerifySearchDirectories(
     failed: 3,
   };
 
+  const sourcePriority = (src: SearchDirectoryProbeAttempt['source']): number => {
+    if (src === 'current' || src === 'html-form' || src === 'script' || src === 'cms-preset') return 2;
+    if (src === 'html-link' || src === 'slug-direct') return 1;
+    return 0;
+  };
+
   attempts.sort((a, b) => {
     const rankDiff = statusRank[a.status] - statusRank[b.status];
     if (rankDiff !== 0) return rankDiff;
     // Prefer direct slug over RSS if both verified when CAPTCHA was hit
     if (a.source === 'slug-direct' && b.source === 'rss') return -1;
     if (b.source === 'slug-direct' && a.source === 'rss') return 1;
+
+    if (a.status === 'verified' && b.status === 'verified') {
+      const precA = a.directMatchCount / Math.max(1, a.totalCount);
+      const precB = b.directMatchCount / Math.max(1, b.totalCount);
+      const highPrecA = precA >= 0.75 ? 1 : 0;
+      const highPrecB = precB >= 0.75 ? 1 : 0;
+      if (highPrecB !== highPrecA) return highPrecB - highPrecA;
+
+      const jsonA = a.responseType === 'json' ? 1 : 0;
+      const jsonB = b.responseType === 'json' ? 1 : 0;
+      if (jsonB !== jsonA) return jsonB - jsonA;
+
+      const srcDiff = sourcePriority(b.source) - sourcePriority(a.source);
+      if (srcDiff !== 0) return srcDiff;
+
+      if (Math.abs(precB - precA) > 0.15) return precB - precA;
+    }
+
     if (b.directMatchCount !== a.directMatchCount) return b.directMatchCount - a.directMatchCount;
     if (b.totalCount !== a.totalCount) return b.totalCount - a.totalCount;
     return a.durationMs - b.durationMs;

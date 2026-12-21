@@ -216,4 +216,17 @@ test('generated Kotlin provider passes strict Android ART ICU regex & multi-decr
   assert.match(kt, /"\/" to "最新更新"/);
   assert.doesNotMatch(kt, /"\/categories" to/);
   assert.doesNotMatch(kt, /"\/models" to/);
+  assert.match(kt, /\(\?<!\[a-zA-Z0-9_-\]\)\(\?:cf-turnstile\|g-recaptcha\|h-captcha\)/);
+});
+
+test('isSearchCaptchaPage ignores benign jc-auth-captcha class while still detecting real h-captcha / cf-turnstile', async () => {
+  const { isSearchCaptchaPage } = await import('./searchEngine.ts');
+  const benignHtml = `<html><body><div class="jc-auth-captcha"><div class="cf-turnstile-lazy"></div></div><div class="card"><a href="/v/ssis-206-us">SSIS-206</a></div></body></html>`;
+  assert.equal(isSearchCaptchaPage(benignHtml), false);
+
+  const realHCaptcha = `<html><body><form><div class="h-captcha" data-sitekey="abc"></div></form></body></html>`;
+  assert.equal(isSearchCaptchaPage(realHCaptcha), true);
+
+  const realTurnstile = `<html><body><div class="cf-turnstile" data-sitekey="xyz"></div></body></html>`;
+  assert.equal(isSearchCaptchaPage(realTurnstile), true);
 });

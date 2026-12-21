@@ -91,6 +91,13 @@ export interface DynamicPlayerConfig {
   embedNeedsAbZero?: boolean;
 }
 
+export interface ExtractionToolStep {
+  id: string;
+  tool: string;
+  status: 'success' | 'partial' | 'skipped' | 'failed';
+  detail: string;
+}
+
 export interface ExtractedSiteProfile {
   id: string;
   enabled: boolean;
@@ -116,6 +123,7 @@ export interface ExtractedSiteProfile {
   apiEndpoint?: string;
   extractionStrategy?: string;
   fallbackTrace?: string[];
+  toolSteps?: ExtractionToolStep[];
   requiresWebView?: boolean;
   searchConfig?: SearchRuleConfig;
   dynamicPlayer?: DynamicPlayerConfig;

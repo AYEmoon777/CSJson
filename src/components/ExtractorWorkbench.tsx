@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   ClipboardPaste,
@@ -14,16 +15,20 @@ import {
   Globe,
   Info,
   Loader2,
+  MinusCircle,
   Plus,
   Search,
   ShieldCheck,
   Trash2,
+  Wrench,
   X,
+  XCircle,
 } from 'lucide-react';
 import {
   ALL_TV_TYPES,
   type ExtractedSiteProfile,
   type ExtractionErrorItem,
+  type ExtractionToolStep,
   type TvType,
 } from '../types/cloudstream';
 import { apiUrl } from '../lib/api';
@@ -37,6 +42,7 @@ import {
 } from '../lib/clientExtract';
 import {
   matchesSearchQuery,
+  pickProbeKeywords,
   type LiveSearchTestResult,
   type SearchDirectoryProbeAttempt,
   type SniffSearchDirectoriesResult,
@@ -127,6 +133,69 @@ export function ExtractorWorkbench({
     setShowFailedSniffAttempts(false);
   }, [selectedSite?.id]);
 
+  function upsertSearchToolStep(
+    steps: ExtractionToolStep[] | undefined,
+    status: ExtractionToolStep['status'],
+    detail: string
+  ): ExtractionToolStep[] {
+    const nextStep: ExtractionToolStep = {
+      id: 'search-probe',
+      tool: '搜索接口自动嗅探与实测',
+      status,
+      detail,
+    };
+    const list = steps && steps.length > 0 ? [...steps] : [];
+    const idx = list.findIndex((s) => s.id === 'search-probe');
+    if (idx >= 0) {
+      list[idx] = nextStep;
+      return list;
+    }
+    return [...list, nextStep];
+  }
+
+  function buildDisplayToolSteps(site: ExtractedSiteProfile): ExtractionToolStep[] {
+    if (site.toolSteps && site.toolSteps.length > 0) return site.toolSteps;
+    const steps: ExtractionToolStep[] = [
+      {
+        id: 'fetch-dom',
+        tool: '网页抓取与列表解析',
+        status: site.matchedCardCount > 0 ? 'success' : 'failed',
+        detail:
+          site.matchedCardCount > 0
+            ? `已解析 ${site.matchedCardCount} 张影片卡片、${site.categories.length} 个有效分类 · 类型：${site.cmsType}`
+            : '首页未匹配到影片卡片，请重新提取或使用源码粘贴模式',
+      },
+      {
+        id: 'auto-decrypt',
+        tool: '多路动态播放器自动解密',
+        status: site.dynamicPlayer
+          ? site.streamHints.hasM3u8 || site.streamHints.hasMp4
+            ? 'success'
+            : 'partial'
+          : 'skipped',
+        detail: site.dynamicPlayer
+          ? `${site.dynamicPlayer.method} ${site.dynamicPlayer.endpoint}（${site.dynamicPlayer.encryption}）${site.dynamicPlayer.embedHostHint ? ` → ${site.dynamicPlayer.embedHostHint}` : ''} · ${site.streamHints.playerPattern}`
+          : `当前解析方式：${site.streamHints.playerPattern || '常规直链/Iframe'}`,
+      },
+      {
+        id: 'search-probe',
+        tool: '搜索接口自动嗅探与实测',
+        status: site.searchConfig?.verified ? 'success' : 'failed',
+        detail: site.searchConfig?.verified
+          ? `${site.searchConfig.method} ${site.searchUrlTemplate}${site.searchConfig.paramName ? ` (${site.searchConfig.paramName})` : ''} 实测通过（命中 ${site.searchConfig.verifiedCount ?? 1} 条）`
+          : `当前为默认模板 ${site.searchUrlTemplate}（待实测，点击下方「自动嗅探目录」验证）`,
+      },
+      {
+        id: 'cs3-template',
+        tool: '扩展端全套多路解密模板',
+        status: 'success',
+        detail:
+          '已内置写入 .cs3：Base64-XOR · Packer 解包 · StreamTape · atob/fromCharCode · AES-CBC · data-api · 多线路故障切换 · WebView 兜底',
+      },
+    ];
+    return steps;
+  }
+
   function applySearchAttemptToSite(attempt: SearchDirectoryProbeAttempt, queryUsed: string) {
     if (!selectedSite) return;
     onUpdateSite(selectedSite.id, (prev) => ({
@@ -145,6 +214,11 @@ export function ExtractorWorkbench({
         verifiedCount: attempt.directMatchCount,
         detailUrlPattern: attempt.detailUrlPattern || prev.searchConfig?.detailUrlPattern,
       },
+      toolSteps: upsertSearchToolStep(
+        prev.toolSteps,
+        attempt.status === 'verified' ? 'success' : 'partial',
+        `${attempt.method} ${attempt.template}${attempt.paramName ? ` (${attempt.paramName})` : ''} ${attempt.status === 'verified' ? '实测通过' : '部分匹配'} · 关键词「${queryUsed}」命中 ${attempt.directMatchCount}/${attempt.totalCount} 条`
+      ),
     }));
   }
 
@@ -171,6 +245,15 @@ export function ExtractorWorkbench({
       if (result.bestAttempt && result.bestAttempt.status === 'verified') {
         applySearchAttemptToSite(result.bestAttempt, result.query);
         setSniffAutoSwitched(result.bestAttempt.template);
+      } else {
+        onUpdateSite(selectedSite.id, (prev) => ({
+          ...prev,
+          toolSteps: upsertSearchToolStep(
+            prev.toolSteps,
+            'failed',
+            `已探测 ${result.testedCount} 个目录，暂未直接命中「${result.query}」`
+          ),
+        }));
       }
     } catch (err) {
       setSniffResult(null);
@@ -1053,6 +1136,17 @@ export function ExtractorWorkbench({
                   )}
                 </button>
               </div>
+              {isExtracting && (
+                <div className="rounded-lg border border-blue-200 bg-blue-50/80 px-3.5 py-2.5 text-xs text-blue-900 flex items-start gap-2">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="space-y-0.5">
+                    <div className="font-medium">正在执行自动化多路提取与解密工具...</div>
+                    <div className="text-[11px] text-blue-800/90">
+                      依次运行：网页多路抓取 → 分类去噪 → 详情页动态播放器解密（Base64-XOR / Packer / StreamTape / data-api）→ JS/HTML 搜索接口自动嗅探实测
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           </form>
         ) : (
@@ -1454,56 +1548,101 @@ export function ExtractorWorkbench({
                 </div>
               </div>
 
-              {(selectedSite.extractionStrategy ||
-                selectedSite.apiEndpoint ||
-                selectedSite.requiresWebView ||
-                (selectedSite.fallbackTrace && selectedSite.fallbackTrace.length > 0)) && (
-                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 space-y-2 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-700">
-                      {selectedSite.extractionStrategy && (
-                        <span>
-                          提取策略：
-                          <strong className="font-semibold text-slate-900">
-                            {selectedSite.extractionStrategy}
-                          </strong>
+              {/* Always-Visible Multi-Tool Extraction & Decryption Execution Report */}
+              {(() => {
+                const steps = buildDisplayToolSteps(selectedSite);
+                const okCount = steps.filter((s) => s.status === 'success').length;
+                const failCount = steps.filter((s) => s.status === 'failed').length;
+                return (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50/90 px-3.5 py-3 space-y-2.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 text-slate-800">
+                        <Wrench className="w-3.5 h-3.5 text-blue-600 shrink-0" aria-hidden="true" />
+                        <span className="font-semibold text-slate-900">提取过程与多路解密工具状态</span>
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-medium text-[11px]">
+                          {okCount} 项成功
                         </span>
-                      )}
-                      {selectedSite.apiEndpoint && (
-                        <span className="font-mono text-blue-700">
-                          接口：{selectedSite.apiEndpoint}
-                        </span>
-                      )}
-                      {selectedSite.requiresWebView && (
-                        <span className="text-amber-800">
-                          播放解析：已内置 WebViewResolver 嗅探兜底
-                        </span>
+                        {failCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 font-medium text-[11px]">
+                            {failCount} 项待处理
+                          </span>
+                        )}
+                      </div>
+                      {selectedSite.fallbackTrace && selectedSite.fallbackTrace.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowTrace((v) => !v)}
+                          className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 whitespace-nowrap shrink-0"
+                        >
+                          {showTrace ? (
+                            <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                          )}
+                          <span>原始日志 ({selectedSite.fallbackTrace.length})</span>
+                        </button>
                       )}
                     </div>
-                    {selectedSite.fallbackTrace && selectedSite.fallbackTrace.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setShowTrace((v) => !v)}
-                        className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 whitespace-nowrap shrink-0"
-                      >
-                        {showTrace ? (
-                          <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
-                        ) : (
-                          <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
-                        )}
-                        <span>降级轨迹 ({selectedSite.fallbackTrace.length})</span>
-                      </button>
+
+                    <div className="space-y-1.5">
+                      {steps.map((step) => {
+                        const isOk = step.status === 'success';
+                        const isFail = step.status === 'failed';
+                        const isPartial = step.status === 'partial';
+                        return (
+                          <div
+                            key={step.id}
+                            className={`flex items-start gap-2 rounded-md border px-2.5 py-1.5 ${
+                              isOk
+                                ? 'border-emerald-200/80 bg-white'
+                                : isFail
+                                  ? 'border-red-200 bg-red-50/70'
+                                  : isPartial
+                                    ? 'border-amber-200 bg-amber-50/60'
+                                    : 'border-slate-200/80 bg-white/70'
+                            }`}
+                          >
+                            {isOk ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" aria-hidden="true" />
+                            ) : isFail ? (
+                              <XCircle className="w-3.5 h-3.5 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+                            ) : isPartial ? (
+                              <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
+                            ) : (
+                              <MinusCircle className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" aria-hidden="true" />
+                            )}
+                            <div className="min-w-0 flex-1 leading-relaxed">
+                              <span className="font-medium text-slate-900 mr-1.5">{step.tool}</span>
+                              <span
+                                className={`inline-block px-1 py-0 rounded text-[10px] font-medium mr-1.5 ${
+                                  isOk
+                                    ? 'bg-emerald-50 text-emerald-700'
+                                    : isFail
+                                      ? 'bg-red-100 text-red-700'
+                                      : isPartial
+                                        ? 'bg-amber-100 text-amber-800'
+                                        : 'bg-slate-100 text-slate-600'
+                                }`}
+                              >
+                                {isOk ? '成功' : isFail ? '失败' : isPartial ? '部分' : '跳过'}
+                              </span>
+                              <span className="text-slate-600 break-words">{step.detail}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {showTrace && selectedSite.fallbackTrace && selectedSite.fallbackTrace.length > 0 && (
+                      <ol className="list-decimal list-inside space-y-0.5 text-[11px] text-slate-500 pt-1.5 border-t border-slate-200/80">
+                        {selectedSite.fallbackTrace.map((step, idx) => (
+                          <li key={idx}>{step}</li>
+                        ))}
+                      </ol>
                     )}
                   </div>
-                  {showTrace && selectedSite.fallbackTrace && selectedSite.fallbackTrace.length > 0 && (
-                    <ol className="list-decimal list-inside space-y-0.5 text-slate-600 pt-1 border-t border-slate-200/80">
-                      {selectedSite.fallbackTrace.map((step, idx) => (
-                        <li key={idx}>{step}</li>
-                      ))}
-                    </ol>
-                  )}
-                </div>
-              )}
+                );
+              })()}
 
               {selectedSite.warnings.length > 0 && (
                 <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 space-y-1">
@@ -1722,16 +1861,21 @@ export function ExtractorWorkbench({
                         <Search className="h-3.5 w-3.5 text-blue-600" />
                         搜索目录自动嗅探与中英文片名实测
                       </span>
-                      {selectedSite.sampleItems[0]?.title && (
-                        <button
-                          type="button"
-                          onClick={() => handleSniffSearchDirectories(selectedSite.sampleItems[0].title)}
-                          disabled={isTestingSearch || isSniffingSearch}
-                          className="text-[11px] text-blue-700 hover:underline disabled:opacity-50"
-                        >
-                          用本站片名「{selectedSite.sampleItems[0].title.slice(0, 14)}」嗅探验证
-                        </button>
-                      )}
+                      {(() => {
+                        const suggestedKeyword =
+                          pickProbeKeywords(selectedSite)[0] || selectedSite.sampleItems[0]?.title || '';
+                        if (!suggestedKeyword) return null;
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => handleSniffSearchDirectories(suggestedKeyword)}
+                            disabled={isTestingSearch || isSniffingSearch}
+                            className="text-[11px] text-blue-700 hover:underline disabled:opacity-50"
+                          >
+                            用本站片名「{suggestedKeyword.slice(0, 14)}」嗅探验证
+                          </button>
+                        );
+                      })()}
                     </div>
 
                     <div className="flex flex-col sm:flex-row gap-2">
@@ -1788,6 +1932,13 @@ export function ExtractorWorkbench({
                         </button>
                       </div>
                     </div>
+
+                    {isSniffingSearch && (
+                      <div className="rounded border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] text-blue-800 flex items-center gap-1.5">
+                        <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+                        <span>正在并发探测页面表单、外链 JS 搜索脚本（POST /ajax/search）与通用搜索目录...</span>
+                      </div>
+                    )}
 
                     {searchTestError && (
                       <div className="rounded border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs text-red-700">

@@ -1396,7 +1396,7 @@ ${mainPageEntries}
         if (rawText.startsWith("{") || rawText.startsWith("[")) return false
         val stripped = rawText.replace("cf-turnstile-lazy", "", ignoreCase = true)
         return Regex(
-            """(?:/(?:index\\.php/)?verify/index\\.html|mac_verify|verify_img|search_verify|请输入验证码|搜索验证码|输入验证码|图形验证码|安全验证|系统安全验证|人机验证|滑块验证|cf-turnstile|g-recaptcha|h-captcha|geetest)""",
+            """(?:/(?:index\\.php/)?verify/index\\.html|mac_verify|verify_img|search_verify|请输入验证码|搜索验证码|输入验证码|图形验证码|安全验证|系统安全验证|人机验证|滑块验证|(?<![a-zA-Z0-9_-])(?:cf-turnstile|g-recaptcha|h-captcha)(?![a-zA-Z0-9_-])|challenges\\.cloudflare\\.com/turnstile|js\\.hcaptcha\\.com|geetest)""",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(stripped)
     }
@@ -1874,10 +1874,6 @@ ${getTemplatesKt}
                 val searchUrl = buildSearchUrl(template, trimmed)
                 val page = safeGet(searchUrl, timeout = 8L)
                 val rawText = page.text.trim()
-                if (isSearchCaptchaHtml(rawText)) {
-                    captchaHit = true
-                    continue
-                }
                 val items = if (rawText.startsWith("{") || rawText.startsWith("[")) {
                     parseJsonSearchResults(rawText)
                 } else {
@@ -1885,6 +1881,10 @@ ${getTemplatesKt}
                     extractCardsFromDocument(doc, true, trimmed)
                         .ifEmpty { extractEmbeddedJsonSearchResults(doc) }
                         .ifEmpty { extractVideoLinksFallback(doc) }
+                }
+                if (items.isEmpty() && isSearchCaptchaHtml(rawText)) {
+                    captchaHit = true
+                    continue
                 }
                 if (items.isNotEmpty()) {
                     val ranked = rankSearchResults(items, trimmed)
