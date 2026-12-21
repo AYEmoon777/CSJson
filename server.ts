@@ -899,8 +899,8 @@ async function createServer(): Promise<void> {
         );
       }
 
-      const [existingVersions, existingHashes] = createdNewRepo
-        ? [{}, null]
+      const [existingVersions, existingBuildsHashes, existingMainHashes] = createdNewRepo
+        ? [{}, null, null]
         : await Promise.all([
             fetchExistingPluginVersions({
               token: accessToken,
@@ -913,6 +913,15 @@ async function createServer(): Promise<void> {
                   token: accessToken,
                   owner,
                   repoName,
+                  ref: 'builds',
+                })
+              : Promise.resolve(null),
+            includeKotlinProviders
+              ? fetchExistingModuleHashes({
+                  token: accessToken,
+                  owner,
+                  repoName,
+                  ref: branch,
                 })
               : Promise.resolve(null),
           ]);
@@ -925,21 +934,75 @@ async function createServer(): Promise<void> {
         sites: enabledSites,
         includeKotlinProviders,
         existingVersions,
-        existingHashes,
+        existingHashes: existingBuildsHashes,
       });
 
-      const syncedFiles: string[] = [];
       const commitTime = new Date().toISOString();
-      const atomicOk = await commitFilesAtomically({
+
+      if (
+        !createdNewRepo &&
+        includeKotlinProviders &&
+        existingMainHashes?.syncHash &&
+        existingMainHashes.syncHash === prepared.syncHash
+      ) {
+        const skippedResult: GitHubSyncResult = {
+          owner,
+          repoName,
+          branch,
+          createdNewRepo: false,
+          repoUrl: prepared.urls.repoUrl,
+          actionsUrl: prepared.urls.actionsUrl,
+          repoJsonUrl: prepared.urls.repoJsonUrl,
+          pluginsJsonUrl: prepared.urls.pluginsJsonUrl,
+          sourcesJsonUrl: prepared.urls.sourcesJsonUrl,
+          deepLink: prepared.urls.deepLink,
+          syncedFiles: [],
+          syncedAt: commitTime,
+          changedModules: [],
+          unchangedModules: Object.keys(prepared.moduleHashes?.modules || {}),
+          skippedNoChanges: true,
+        };
+        res.json(skippedResult);
+        return;
+      }
+
+      const syncedFiles: string[] = [];
+      const atomicOutcome = await commitFilesAtomically({
         token: accessToken,
         owner,
         repoName,
         branch,
         files: prepared.files,
         message: `Sync ${enabledSites.length} CloudStream provider(s) via CloudStream Source Forge (${commitTime})`,
-      }).catch(() => false);
+      }).catch(() => 'failed' as const);
 
-      if (atomicOk) {
+      if (atomicOutcome === 'unchanged') {
+        const skippedResult: GitHubSyncResult = {
+          owner,
+          repoName,
+          branch,
+          createdNewRepo,
+          repoUrl: prepared.urls.repoUrl,
+          actionsUrl: prepared.urls.actionsUrl,
+          repoJsonUrl: prepared.urls.repoJsonUrl,
+          pluginsJsonUrl: prepared.urls.pluginsJsonUrl,
+          sourcesJsonUrl: prepared.urls.sourcesJsonUrl,
+          deepLink: prepared.urls.deepLink,
+          syncedFiles: [],
+          syncedAt: commitTime,
+          ...(includeKotlinProviders
+            ? {
+                changedModules: [],
+                unchangedModules: Object.keys(prepared.moduleHashes?.modules || {}),
+              }
+            : {}),
+          skippedNoChanges: true,
+        };
+        res.json(skippedResult);
+        return;
+      }
+
+      if (atomicOutcome === 'committed') {
         for (const f of prepared.files) syncedFiles.push(f.path);
       } else {
         for (const file of prepared.files) {

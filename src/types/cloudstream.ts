@@ -235,6 +235,8 @@ export interface ModuleHashesManifest {
   schemaVersion: 1;
   rootHash: string;
   modules: Record<string, string>;
+  /** Deterministic SHA-256 over the full normalized sync snapshot (excluding volatile timestamps) to prevent duplicate commits & Actions builds */
+  syncHash?: string;
 }
 
 export interface GitHubSyncResult {
@@ -252,6 +254,8 @@ export interface GitHubSyncResult {
   syncedAt: string;
   changedModules?: string[];
   unchangedModules?: string[];
+  /** True when remote branch already matches the exact synced snapshot and commit was skipped to avoid queuing a duplicate Actions build */
+  skippedNoChanges?: boolean;
 }
 
 export interface RepoWorkspace {

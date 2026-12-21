@@ -443,21 +443,22 @@ export async function fetchExistingPluginVersions(params: {
 }
 
 /**
- * Reads existing remote `module-hashes.json` from the `builds` branch so unchanged
- * modules keep their version number and skip recompilation in GitHub Actions.
+ * Reads existing remote `module-hashes.json` from the given ref (default `builds`,
+ * or the default branch like `main` to detect identical re-syncs before Actions finishes).
  */
 export async function fetchExistingModuleHashes(params: {
   token: string;
   owner: string;
   repoName: string;
+  ref?: string;
   fetchImpl?: typeof fetch;
 }): Promise<ModuleHashesManifest | null> {
-  const { token, owner, repoName, fetchImpl = fetch } = params;
+  const { token, owner, repoName, ref = 'builds', fetchImpl = fetch } = params;
   try {
     const resp = await fetchImpl(
       `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(
         repoName
-      )}/contents/module-hashes.json?ref=builds`,
+      )}/contents/module-hashes.json?ref=${encodeURIComponent(ref)}`,
       { headers: directGitHubHeaders(token) }
     );
     if (!resp.ok) return null;
@@ -480,10 +481,13 @@ export async function fetchExistingModuleHashes(params: {
   }
 }
 
+export type AtomicCommitOutcome = 'committed' | 'unchanged' | 'failed';
+
 /**
  * Commits all generated repository files in ONE SINGLE ATOMIC COMMIT via GitHub Git Data API.
  * Prevents GitHub Actions push-burst throttling that otherwise compiles stale `.kt` files
- * before all files finish uploading. Returns `true` if atomic commit succeeded, `false` to fall back.
+ * before all files finish uploading. If the resulting Git tree SHA matches HEAD's tree SHA,
+ * skips creating a commit entirely (`'unchanged'`) so no duplicate Actions run is triggered.
  */
 export async function commitFilesAtomically(params: {
   token: string;
@@ -494,7 +498,7 @@ export async function commitFilesAtomically(params: {
   message: string;
   onProgress?: (current: number, total: number, filePath: string) => void;
   fetchImpl?: typeof fetch;
-}): Promise<boolean> {
+}): Promise<AtomicCommitOutcome> {
   const { token, owner, repoName, branch, files, message, onProgress, fetchImpl = fetch } = params;
   const baseApi = `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(
     repoName
@@ -504,18 +508,18 @@ export async function commitFilesAtomically(params: {
   const refResp = await fetchImpl(`${baseApi}/git/ref/heads/${encodeURIComponent(branch)}`, {
     headers,
   });
-  if (!refResp.ok) return false;
+  if (!refResp.ok) return 'failed';
   const refData = (await refResp.json().catch(() => null)) as { object?: { sha?: string } } | null;
   const headCommitSha = refData?.object?.sha;
-  if (!headCommitSha) return false;
+  if (!headCommitSha) return 'failed';
 
   const commitResp = await fetchImpl(`${baseApi}/git/commits/${headCommitSha}`, { headers });
-  if (!commitResp.ok) return false;
+  if (!commitResp.ok) return 'failed';
   const commitData = (await commitResp.json().catch(() => null)) as {
     tree?: { sha?: string };
   } | null;
   const baseTreeSha = commitData?.tree?.sha;
-  if (!baseTreeSha) return false;
+  if (!baseTreeSha) return 'failed';
 
   onProgress?.(Math.max(1, Math.floor(files.length * 0.4)), files.length, '打包单次原子提交树...');
 
@@ -532,10 +536,15 @@ export async function commitFilesAtomically(params: {
       })),
     }),
   });
-  if (!treeResp.ok) return false;
+  if (!treeResp.ok) return 'failed';
   const treeData = (await treeResp.json().catch(() => null)) as { sha?: string } | null;
   const newTreeSha = treeData?.sha;
-  if (!newTreeSha) return false;
+  if (!newTreeSha) return 'failed';
+
+  if (newTreeSha === baseTreeSha) {
+    onProgress?.(files.length, files.length, '文件内容与上次同步一致，已跳过重复提交');
+    return 'unchanged';
+  }
 
   onProgress?.(Math.max(1, Math.floor(files.length * 0.75)), files.length, '创建 Git 原子提交...');
 
@@ -548,20 +557,20 @@ export async function commitFilesAtomically(params: {
       parents: [headCommitSha],
     }),
   });
-  if (!newCommitResp.ok) return false;
+  if (!newCommitResp.ok) return 'failed';
   const newCommitData = (await newCommitResp.json().catch(() => null)) as { sha?: string } | null;
   const newCommitSha = newCommitData?.sha;
-  if (!newCommitSha) return false;
+  if (!newCommitSha) return 'failed';
 
   const patchResp = await fetchImpl(`${baseApi}/git/refs/heads/${encodeURIComponent(branch)}`, {
     method: 'PATCH',
     headers: { ...headers, 'Content-Type': 'application/json' },
     body: JSON.stringify({ sha: newCommitSha, force: false }),
   });
-  if (!patchResp.ok) return false;
+  if (!patchResp.ok) return 'failed';
 
   onProgress?.(files.length, files.length, files[files.length - 1]?.path || 'done');
-  return true;
+  return 'committed';
 }
 
 /**
@@ -666,12 +675,15 @@ export async function syncToGitHubDirect(params: {
     );
   }
 
-  const [existingVersions, existingHashes] = createdNewRepo
-    ? [{}, null]
+  const [existingVersions, existingBuildsHashes, existingMainHashes] = createdNewRepo
+    ? [{}, null, null]
     : await Promise.all([
         fetchExistingPluginVersions({ token, owner, repoName, branch, fetchImpl }),
         includeKotlinProviders
-          ? fetchExistingModuleHashes({ token, owner, repoName, fetchImpl })
+          ? fetchExistingModuleHashes({ token, owner, repoName, ref: 'builds', fetchImpl })
+          : Promise.resolve(null),
+        includeKotlinProviders
+          ? fetchExistingModuleHashes({ token, owner, repoName, ref: branch, fetchImpl })
           : Promise.resolve(null),
       ]);
 
@@ -683,13 +695,43 @@ export async function syncToGitHubDirect(params: {
     sites: enabledSites,
     includeKotlinProviders,
     existingVersions,
-    existingHashes,
+    existingHashes: existingBuildsHashes,
   });
 
   const commitTime = new Date().toISOString();
+
+  // Deduplication guard: if the remote default branch already holds the exact same sync snapshot
+  // (including when the previous GitHub Actions build is still in progress and `builds` hasn't updated yet),
+  // skip committing entirely so GitHub Actions will NOT queue or start a duplicate build run.
+  if (
+    !createdNewRepo &&
+    includeKotlinProviders &&
+    existingMainHashes?.syncHash &&
+    existingMainHashes.syncHash === prepared.syncHash
+  ) {
+    onProgress?.(prepared.files.length, prepared.files.length, '文件内容与上次同步一致，已跳过重复提交');
+    return {
+      owner,
+      repoName,
+      branch,
+      createdNewRepo: false,
+      repoUrl: prepared.urls.repoUrl,
+      actionsUrl: prepared.urls.actionsUrl,
+      repoJsonUrl: prepared.urls.repoJsonUrl,
+      pluginsJsonUrl: prepared.urls.pluginsJsonUrl,
+      sourcesJsonUrl: prepared.urls.sourcesJsonUrl,
+      deepLink: prepared.urls.deepLink,
+      syncedFiles: [],
+      syncedAt: commitTime,
+      changedModules: [],
+      unchangedModules: Object.keys(prepared.moduleHashes?.modules || {}),
+      skippedNoChanges: true,
+    };
+  }
+
   const syncedFiles: string[] = [];
 
-  const atomicOk = await commitFilesAtomically({
+  const atomicOutcome = await commitFilesAtomically({
     token,
     owner,
     repoName,
@@ -698,9 +740,33 @@ export async function syncToGitHubDirect(params: {
     message: `Sync ${enabledSites.length} CloudStream provider(s) via CloudStream Source Forge (${commitTime})`,
     onProgress,
     fetchImpl,
-  }).catch(() => false);
+  }).catch(() => 'failed' as const);
 
-  if (atomicOk) {
+  if (atomicOutcome === 'unchanged') {
+    return {
+      owner,
+      repoName,
+      branch,
+      createdNewRepo,
+      repoUrl: prepared.urls.repoUrl,
+      actionsUrl: prepared.urls.actionsUrl,
+      repoJsonUrl: prepared.urls.repoJsonUrl,
+      pluginsJsonUrl: prepared.urls.pluginsJsonUrl,
+      sourcesJsonUrl: prepared.urls.sourcesJsonUrl,
+      deepLink: prepared.urls.deepLink,
+      syncedFiles: [],
+      syncedAt: commitTime,
+      ...(includeKotlinProviders
+        ? {
+            changedModules: [],
+            unchangedModules: Object.keys(prepared.moduleHashes?.modules || {}),
+          }
+        : {}),
+      skippedNoChanges: true,
+    };
+  }
+
+  if (atomicOutcome === 'committed') {
     for (const f of prepared.files) syncedFiles.push(f.path);
   } else {
     for (let i = 0; i < prepared.files.length; i++) {

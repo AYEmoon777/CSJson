@@ -44,6 +44,7 @@ export interface PreparedGitHubSync {
   changedModules: string[];
   unchangedModules: string[];
   moduleHashes?: ModuleHashesManifest;
+  syncHash: string;
 }
 
 const SHA256_K = new Uint32Array([
@@ -323,11 +324,9 @@ export function prepareGitHubSyncFiles(params: {
   });
 
   const normalizedEnabledSites = bundles.map((b) => b.site);
-  const moduleHashes: ModuleHashesManifest = {
-    schemaVersion: 1,
-    rootHash,
-    modules: moduleHashMap,
-  };
+  const activeModules = normalizedEnabledSites.map((s) => s.internalName);
+  const settingsGradle = includeKotlinProviders ? generateRootSettingsGradle(activeModules) : '';
+  const workflowYaml = includeKotlinProviders ? generateGitHubWorkflow() : '';
 
   const repoJson = buildRepoJson(effectiveConfig, urls.pluginsJsonUrl);
   const pluginsJson = buildPluginsJson(
@@ -336,6 +335,35 @@ export function prepareGitHubSyncFiles(params: {
     effectiveConfig.baseRawUrl
   );
   const sourcesJson = buildSourcesJson(effectiveConfig, normalizedEnabledSites);
+
+  const normalizedSourcesForHash = {
+    ...sourcesJson,
+    generatedAt: '',
+    sources: sourcesJson.sources.map((s) => ({ ...s, version: 0 })),
+  };
+  const sortedModuleEntries = Object.keys(moduleHashMap)
+    .sort()
+    .map((k) => [k, moduleHashMap[k]] as const);
+
+  const syncHash = computeContentHash(
+    JSON.stringify({
+      v: 1,
+      includeKotlinProviders,
+      repoJson,
+      sources: normalizedSourcesForHash,
+      rootHash: includeKotlinProviders ? rootHash : '',
+      modules: includeKotlinProviders ? sortedModuleEntries : [],
+      settingsGradle,
+      workflowYaml,
+    })
+  );
+
+  const moduleHashes: ModuleHashesManifest = {
+    schemaVersion: 1,
+    rootHash,
+    modules: moduleHashMap,
+    syncHash,
+  };
 
   const readme = `# ${repoJson.name}
 
@@ -370,13 +398,12 @@ ${normalizedEnabledSites.map((s) => `- **${s.name}** (\`${s.internalName}\` v${s
   ];
 
   if (includeKotlinProviders) {
-    const activeModules = normalizedEnabledSites.map((s) => s.internalName);
     files.push(
       { path: 'module-hashes.json', content: `${JSON.stringify(moduleHashes, null, 2)}\n` },
-      { path: 'settings.gradle.kts', content: generateRootSettingsGradle(activeModules) },
+      { path: 'settings.gradle.kts', content: settingsGradle },
       { path: 'build.gradle.kts', content: rootBuildGradle },
       { path: 'gradle.properties', content: gradleProperties },
-      { path: '.github/workflows/build.yml', content: generateGitHubWorkflow() }
+      { path: '.github/workflows/build.yml', content: workflowYaml }
     );
 
     for (const bundle of bundles) {
@@ -409,6 +436,7 @@ ${normalizedEnabledSites.map((s) => `- **${s.name}** (\`${s.internalName}\` v${s
     effectiveConfig,
     changedModules,
     unchangedModules,
+    syncHash,
     ...(includeKotlinProviders ? { moduleHashes } : {}),
   };
 }

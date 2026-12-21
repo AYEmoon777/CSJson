@@ -352,5 +352,88 @@ test('computeContentHash matches Node.js SHA-256 and incremental sync skips bump
   assert.ok(betaGradle?.content.includes('version = 3'));
 });
 
+test('syncToGitHubDirect skips committing and avoids queuing duplicate Actions build when remote main matches syncHash', async () => {
+  const { prepareGitHubSyncFiles } = await import('./githubSync.ts');
+  const site = {
+    ...analyzeHtmlDocument(SAMPLE_SITE_FIXTURES[0].html, SAMPLE_SITE_FIXTURES[0].url, {
+      sourceMode: 'sample',
+    }),
+    internalName: 'DemoSiteProvider',
+    version: 1,
+  };
+
+  // Simulate what Sync #1 pushed to `main` (while Actions is STILL running, so `builds` returns 404)
+  const firstPrepared = prepareGitHubSyncFiles({
+    owner: 'alice',
+    repoName: 'my-repo',
+    branch: 'main',
+    config: baseConfig,
+    sites: [site],
+    includeKotlinProviders: true,
+  });
+  assert.ok(firstPrepared.syncHash);
+  assert.equal(firstPrepared.moduleHashes?.syncHash, firstPrepared.syncHash);
+
+  const mainHashesB64 = utf8ToBase64(JSON.stringify(firstPrepared.moduleHashes));
+  const mainPluginsB64 = utf8ToBase64(
+    JSON.stringify([{ internalName: 'DemoSiteProvider', version: 1 }])
+  );
+
+  const writeCalls: { url: string; method: string }[] = [];
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method || 'GET';
+    if (method !== 'GET') {
+      writeCalls.push({ url, method });
+    }
+    if (url.endsWith('/repos/alice/my-repo') && method === 'GET') {
+      return new Response(JSON.stringify({ private: false, default_branch: 'main' }), { status: 200 });
+    }
+    if (url.includes('/contents/module-hashes.json?ref=main')) {
+      return new Response(JSON.stringify({ content: mainHashesB64 }), { status: 200 });
+    }
+    if (url.includes('/contents/plugins.json?ref=main')) {
+      return new Response(JSON.stringify({ content: mainPluginsB64 }), { status: 200 });
+    }
+    // `builds` branch not ready yet (first Actions build is still in progress)
+    if (url.includes('ref=builds')) {
+      return new Response(null, { status: 404 });
+    }
+    return new Response(null, { status: 404 });
+  }) as typeof fetch;
+
+  // Sync #2 immediately with identical sites & config -> MUST skip commit completely
+  const duplicateResult = await syncToGitHubDirect({
+    token: 'ghp_test',
+    owner: 'alice',
+    repoName: 'my-repo',
+    config: baseConfig,
+    sites: [site],
+    includeKotlinProviders: true,
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(duplicateResult.skippedNoChanges, true);
+  assert.deepEqual(duplicateResult.syncedFiles, []);
+  assert.deepEqual(duplicateResult.changedModules, []);
+  assert.deepEqual(duplicateResult.unchangedModules, ['DemoSiteProvider']);
+  assert.equal(writeCalls.length, 0);
+
+  // If the site is actually modified, syncHash changes so Sync #3 DOES commit
+  const modifiedSite = {
+    ...site,
+    searchUrlTemplate: `${site.mainUrl}/custom-search?q={query}`,
+  };
+  const modifiedPrepared = prepareGitHubSyncFiles({
+    owner: 'alice',
+    repoName: 'my-repo',
+    branch: 'main',
+    config: baseConfig,
+    sites: [modifiedSite],
+    includeKotlinProviders: true,
+  });
+  assert.notEqual(modifiedPrepared.syncHash, firstPrepared.syncHash);
+});
+
 
 

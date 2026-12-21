@@ -1614,11 +1614,22 @@ export function AndroidImportGuide({
                   <div className="flex items-center gap-2 text-sm font-medium text-emerald-800">
                     <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
                     <span>
-                      已{githubSyncResult.createdNewRepo ? '自动创建公开库并' : ''}同步{' '}
-                      {githubSyncResult.syncedFiles.length} 个文件到{' '}
-                      <span className="font-mono">
-                        {githubSyncResult.owner}/{githubSyncResult.repoName}
-                      </span>
+                      {githubSyncResult.skippedNoChanges ? (
+                        <>
+                          内容与上次同步完全一致，已跳过重复提交（未新增扩展编译任务） ·{' '}
+                          <span className="font-mono">
+                            {githubSyncResult.owner}/{githubSyncResult.repoName}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          已{githubSyncResult.createdNewRepo ? '自动创建公开库并' : ''}同步{' '}
+                          {githubSyncResult.syncedFiles.length} 个文件到{' '}
+                          <span className="font-mono">
+                            {githubSyncResult.owner}/{githubSyncResult.repoName}
+                          </span>
+                        </>
+                      )}
                     </span>
                   </div>
                   <div className="flex items-center gap-3">
@@ -1652,32 +1663,41 @@ export function AndroidImportGuide({
                   </div>
                 </div>
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  提示：已同步官方 Gradle 模板与增量编译脚本，GitHub Actions 仅重新编译有改动的站点模块并复用未改动站点的 <span className="font-mono">.cs3</span> 缓存；等 Actions 变绿后再用下方 <span className="font-mono">repo.json</span> 链接导入 CloudStream 即可直接安装使用。
+                  {githubSyncResult.skippedNoChanges ? (
+                    <>
+                      检测到本次待同步文件与远端仓库最新提交完全一致，已自动跳过 Git 推送，<strong>不会在 GitHub Actions 中新增或排队新的扩展编译任务</strong>；若上一次编译仍在进行中，也不会被打断。
+                    </>
+                  ) : (
+                    <>
+                      提示：已同步官方 Gradle 模板与增量编译脚本，GitHub Actions 仅重新编译有改动的站点模块并复用未改动站点的 <span className="font-mono">.cs3</span> 缓存；等 Actions 变绿后再用下方 <span className="font-mono">repo.json</span> 链接导入 CloudStream 即可直接安装使用。
+                    </>
+                  )}
                 </p>
-                {(githubSyncResult.changedModules || githubSyncResult.unchangedModules) && (
-                  <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-900">
-                    {githubSyncResult.changedModules && githubSyncResult.changedModules.length > 0 ? (
-                      <span>
-                        增量编译：本次有{' '}
-                        <strong>{githubSyncResult.changedModules.length}</strong> 个站点改动将重新编译（
-                        <span className="font-mono">
-                          {githubSyncResult.changedModules.join(', ')}
+                {!githubSyncResult.skippedNoChanges &&
+                  (githubSyncResult.changedModules || githubSyncResult.unchangedModules) && (
+                    <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-900">
+                      {githubSyncResult.changedModules && githubSyncResult.changedModules.length > 0 ? (
+                        <span>
+                          增量编译：本次有{' '}
+                          <strong>{githubSyncResult.changedModules.length}</strong> 个站点改动将重新编译（
+                          <span className="font-mono">
+                            {githubSyncResult.changedModules.join(', ')}
+                          </span>
+                          ）
+                          {githubSyncResult.unchangedModules &&
+                          githubSyncResult.unchangedModules.length > 0
+                            ? `；另有 ${githubSyncResult.unchangedModules.length} 个未改动站点跳过编译并保留原版本号。`
+                            : '。'}
                         </span>
-                        ）
-                        {githubSyncResult.unchangedModules &&
-                        githubSyncResult.unchangedModules.length > 0
-                          ? `；另有 ${githubSyncResult.unchangedModules.length} 个未改动站点跳过编译并保留原版本号。`
-                          : '。'}
-                      </span>
-                    ) : (
-                      <span>
-                        增量编译：所有{' '}
-                        <strong>{githubSyncResult.unchangedModules?.length || 0}</strong>{' '}
-                        个站点规则均无改动，GitHub Actions 将直接跳过 Gradle 编译并复用已有缓存。
-                      </span>
-                    )}
-                  </div>
-                )}
+                      ) : (
+                        <span>
+                          增量编译：所有{' '}
+                          <strong>{githubSyncResult.unchangedModules?.length || 0}</strong>{' '}
+                          个站点规则均无改动，GitHub Actions 将直接跳过 Gradle 编译并复用已有缓存。
+                        </span>
+                      )}
+                    </div>
+                  )}
 
                 {(
                   [
