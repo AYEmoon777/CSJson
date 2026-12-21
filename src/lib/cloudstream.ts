@@ -2334,12 +2334,13 @@ ${getTemplatesKt}
                 val episodes = serverButtons.mapIndexed { idx, btn ->
                     val filmId = btn.attr("${dynFilmIdAttrKt}").trim()
                     val epId = btn.attr("${dynEpisodeAttrKt}").ifBlank { btn.attr("data-episode") }.ifBlank { "0" }.trim()
+                    val epLabel = btn.text().replace(Regex("""\\s+"""), " ").trim().ifBlank { "线路 \${idx + 1}" }
                     val payload = JSONObject().apply {
                         put("pageUrl", url)
                         put("filmId", filmId)
                         put("episodeId", epId)
+                        put("label", epLabel)
                     }.toString()
-                    val epLabel = btn.text().replace(Regex("""\\s+"""), " ").trim().ifBlank { "线路 \${idx + 1}" }
                     newEpisode("dynplay::\$payload") {
                         this.name = epLabel
                         this.episode = idx + 1
@@ -2368,20 +2369,31 @@ ${getTemplatesKt}
         }
     }
 
+    private fun isHlsLikeUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        if (lower.contains(".m3u8") || lower.contains("type=hls") || lower.contains("format=hls")) return true
+        if (Regex("""/hls\\d*/""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) return true
+        if (Regex("""/(?:playlist|master|index|chunklist)[^/?#]*\\.txt(?:\\?|$)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) return true
+        if (lower.contains("f4splay.") || url.contains("/v/eyJ")) return true
+        return false
+    }
+
     private fun isDirectMediaUrl(url: String): Boolean {
         val lower = url.lowercase()
-        return lower.contains(".m3u8") ||
+        return isHlsLikeUrl(url) ||
             lower.contains(".mp4") ||
             lower.contains(".mpd") ||
             lower.contains(".flv") ||
-            lower.contains("/hls/")
+            lower.contains("get_video?")
     }
 
     private suspend fun emitStream(
         streamUrl: String,
         refererUrl: String,
         label: String,
-        callback: (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit,
+        forceType: ExtractorLinkType? = null,
+        extraHeaders: Map<String, String> = emptyMap()
     ) {
         val cleaned = streamUrl
             .replace("\\\\/", "/")
@@ -2389,20 +2401,22 @@ ${getTemplatesKt}
             .replace("\\\\u002f", "/")
             .trim()
         if (!cleaned.startsWith("http")) return
-        val type = when {
-            cleaned.contains(".m3u8", ignoreCase = true) || cleaned.contains("/hls/", ignoreCase = true) -> ExtractorLinkType.M3U8
+        val type = forceType ?: when {
+            isHlsLikeUrl(cleaned) -> ExtractorLinkType.M3U8
             cleaned.contains(".mpd", ignoreCase = true) -> ExtractorLinkType.DASH
             else -> ExtractorLinkType.VIDEO
         }
+        val cleanLabel = label.replace(Regex("""\\s+"""), " ").trim()
         callback.invoke(
             newExtractorLink(
                 source = name,
-                name = "\$name \$label",
+                name = if (cleanLabel.isNotBlank()) "\$name \$cleanLabel" else name,
                 url = cleaned,
                 type = type
             ) {
                 val hdrs = LinkedHashMap<String, String>()
                 hdrs["User-Agent"] = defaultHeaders["User-Agent"] ?: ""
+                hdrs["Accept"] = "*/*"
                 if (refererUrl.isNotBlank()) {
                     this.referer = refererUrl
                     hdrs["Referer"] = refererUrl
@@ -2412,6 +2426,9 @@ ${getTemplatesKt}
                     } catch (_: Throwable) {
                         // ignore invalid referer URL
                     }
+                }
+                for ((k, v) in extraHeaders) {
+                    if (v.isNotBlank()) hdrs[k] = v
                 }
                 this.headers = hdrs
             }
@@ -2650,17 +2667,19 @@ ${getTemplatesKt}
     private fun extractStreamTapeDirectUrl(html: String): String? {
         if (!html.contains("robotlink", ignoreCase = true) && !html.contains("ideoolink", ignoreCase = true)) return null
         val re = Regex(
-            """getElementById\\s*\\(\\s*['"](?:robotlink|norobotlink|ideoolink)['"]\\s*\\)\\.innerHTML\\s*=\\s*['"]([^'"]+)['"]\\s*\\+\\s*\\(\\s*['"]([^'"]+)['"]\\s*\\)\\.substring\\(\\s*(\\d+)\\s*\\)(?:\\.substring\\(\\s*(\\d+)\\s*\\))?""",
+            """getElementById\\s*\\(\\s*['"](robotlink|norobotlink|ideoolink)['"]\\s*\\)\\.innerHTML\\s*=\\s*['"]([^'"]+)['"](?:\\s*\\+\\s*['"]{2})*\\s*\\+\\s*\\(\\s*['"]([^'"]+)['"]\\s*\\)\\.substring\\(\\s*(\\d+)\\s*\\)(?:\\.substring\\(\\s*(\\d+)\\s*\\))?""",
             RegexOption.IGNORE_CASE
         )
         var best: String? = null
+        var bestIsRobot = false
         for (m in re.findAll(html)) {
-            val prefix = m.groupValues[1]
-            val rawSuffix = m.groupValues[2]
-            val cut1 = m.groupValues[3].toIntOrNull() ?: continue
+            val idName = m.groupValues[1].lowercase()
+            val prefix = m.groupValues[2]
+            val rawSuffix = m.groupValues[3]
+            val cut1 = m.groupValues[4].toIntOrNull() ?: continue
             if (cut1 > rawSuffix.length) continue
             var suffix = rawSuffix.substring(cut1)
-            val cut2 = m.groupValues[4].toIntOrNull()
+            val cut2 = m.groupValues[5].toIntOrNull()
             if (cut2 != null && cut2 <= suffix.length) {
                 suffix = suffix.substring(cut2)
             }
@@ -2671,8 +2690,13 @@ ${getTemplatesKt}
                     combined.startsWith("http") -> combined
                     else -> "https://" + combined.trimStart('/')
                 }
-                best = if (normalized.contains("stream=1")) normalized
+                val withStream = if (normalized.contains("stream=1")) normalized
                 else normalized + (if (normalized.contains("?")) "&stream=1" else "?stream=1")
+                val isRobot = idName == "robotlink" || idName == "norobotlink"
+                if (best == null || isRobot || !bestIsRobot) {
+                    best = withStream
+                    bestIsRobot = isRobot
+                }
             }
         }
         return best
@@ -2766,39 +2790,44 @@ ${getTemplatesKt}
                 decodedBlocks.add(decodeEscapedJsText(html))
             }
             if (decodedBlocks.isNotEmpty()) {
-                val absMediaRegex = Regex("""https?://[^"'\\s<>\\\\]+\\.(?:m3u8|mp4|mpd)(?:\\?[^"'\\s<>\\\\]*)?""", RegexOption.IGNORE_CASE)
-                val relMediaRegex = Regex("""['"](/[^"'\\s<>\\\\]+\\.(?:m3u8|mp4|mpd)(?:\\?[^"'\\s<>\\\\]*)?)['"]""", RegexOption.IGNORE_CASE)
+                val absMediaRegex = Regex("""https?://[^"'\\s<>\\\\]+(?:\\.(?:m3u8|mp4|mpd)|/(?:playlist|master|index|chunklist)[^"'\\s<>\\\\/]*\\.txt)(?:\\?[^"'\\s<>\\\\]*)?""", RegexOption.IGNORE_CASE)
+                val relMediaRegex = Regex("""['"](/[^"'\\s<>\\\\]+(?:\\.(?:m3u8|mp4|mpd)|/(?:playlist|master|index|chunklist)[^"'\\s<>\\\\/]*\\.txt)(?:\\?[^"'\\s<>\\\\]*)?)['"]""", RegexOption.IGNORE_CASE)
                 val iframeRegex = Regex("""<iframe[^>]+src=['"]([^'"]+)['"]""", RegexOption.IGNORE_CASE)
-                val emitted = mutableSetOf<String>()
+                val candidates = linkedSetOf<String>()
                 for (rawBlock in decodedBlocks) {
                     val block = decodeEscapedJsText(rawBlock)
                     for (m in absMediaRegex.findAll(block)) {
-                        if (emitted.size >= 3) break
                         val u = m.value.trim()
-                        if (u !in emitted && !u.contains("preview", ignoreCase = true) && !u.contains("thumb", ignoreCase = true)) {
-                            emitted.add(u)
-                            emitStream(u, pageUrl, "\$labelPrefix Unpacked", callback)
-                            found = true
+                        if (!u.contains("preview", ignoreCase = true) && !u.contains("thumb", ignoreCase = true)) {
+                            candidates.add(u)
                         }
                     }
-                    if (emitted.size < 3) {
-                        for (m in relMediaRegex.findAll(block)) {
-                            if (emitted.size >= 3) break
-                            val resolved = resolveAgainstBase(m.groupValues[1], pageUrl)
-                            if (resolved.startsWith("http") && resolved !in emitted && !resolved.contains("preview", ignoreCase = true)) {
-                                emitted.add(resolved)
-                                emitStream(resolved, pageUrl, "\$labelPrefix Unpacked", callback)
-                                found = true
-                            }
+                    for (m in relMediaRegex.findAll(block)) {
+                        val resolved = resolveAgainstBase(m.groupValues[1], pageUrl)
+                        if (resolved.startsWith("http") && !resolved.contains("preview", ignoreCase = true) && !resolved.contains("thumb", ignoreCase = true)) {
+                            candidates.add(resolved)
                         }
                     }
-                    if (!found && embedCandidate == null) {
+                    if (candidates.isEmpty() && embedCandidate == null) {
                         iframeRegex.find(block)?.groupValues?.getOrNull(1)?.let { src ->
                             val resolved = resolveAgainstBase(src, pageUrl)
                             if (resolved.startsWith("http")) embedCandidate = resolved
                         }
                     }
-                    if (found) break
+                }
+                // Prefer standard .m3u8 / .mp4 before obfuscated .txt HLS playlists for maximum ExoPlayer compatibility
+                val ordered = candidates.sortedBy { u ->
+                    val low = u.lowercase()
+                    when {
+                        low.contains(".m3u8") -> 0
+                        low.contains(".mp4") -> 1
+                        low.contains(".mpd") -> 2
+                        else -> 3
+                    }
+                }
+                for (u in ordered.take(3)) {
+                    emitStream(u, pageUrl, "\$labelPrefix Unpacked", callback)
+                    found = true
                 }
             }
         }
@@ -2931,7 +2960,8 @@ ${getTemplatesKt}
         embedUrl: String,
         embedHtml: String,
         refererUrl: String,
-        callback: (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit,
+        sourceLabel: String = ""
     ): Boolean {
         val dataApi = Regex("""data-api=["'](/api/[^"']+)["']""", RegexOption.IGNORE_CASE)
             .find(embedHtml)?.groupValues?.getOrNull(1)
@@ -2957,17 +2987,37 @@ ${getTemplatesKt}
             }
             if (!text.startsWith("{")) return false
             val json = JSONObject(text)
-            val streamSrc = json.optString("src", "").trim()
-                .ifBlank {
-                    val rel = json.optString("url", "").trim()
-                    if (rel.startsWith("http")) rel else if (rel.startsWith("/")) "\$embedOrigin\$rel" else ""
-                }
-            if (streamSrc.startsWith("http")) {
-                emitStream(streamSrc, embedUrl, "HLS-API", callback)
-                true
-            } else {
-                false
+            val declaredType = json.optString("type", "").trim().lowercase()
+            val forcedType = when {
+                declaredType == "hls" || declaredType == "m3u8" -> ExtractorLinkType.M3U8
+                declaredType == "dash" || declaredType == "mpd" -> ExtractorLinkType.DASH
+                declaredType == "mp4" || declaredType == "video" -> ExtractorLinkType.VIDEO
+                else -> null
             }
+            val directSrc = json.optString("src", "").trim()
+            val relUrl = json.optString("url", "").trim()
+            val proxyUrl = when {
+                relUrl.startsWith("http") -> relUrl
+                relUrl.startsWith("/") -> "\$embedOrigin\$relUrl"
+                else -> ""
+            }
+            val streamHeaders = mapOf(
+                "Origin" to embedOrigin,
+                "Referer" to embedUrl
+            )
+            val prefix = if (sourceLabel.isNotBlank()) "\$sourceLabel " else ""
+            var emitted = false
+            if (directSrc.startsWith("http")) {
+                val effectiveType = forcedType ?: if (isHlsLikeUrl(directSrc)) ExtractorLinkType.M3U8 else null
+                emitStream(directSrc, embedUrl, "\${prefix}HLS-API", callback, forceType = effectiveType, extraHeaders = streamHeaders)
+                emitted = true
+            }
+            if (proxyUrl.startsWith("http") && proxyUrl != directSrc) {
+                val effectiveType = forcedType ?: ExtractorLinkType.M3U8
+                emitStream(proxyUrl, embedUrl, "\${prefix}HLS-Proxy", callback, forceType = effectiveType, extraHeaders = streamHeaders)
+                emitted = true
+            }
+            emitted
         } catch (_: Throwable) {
             false
         }
@@ -2977,10 +3027,12 @@ ${getTemplatesKt}
         embedUrl: String,
         refererUrl: String,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit,
+        sourceLabel: String = ""
     ): Boolean {
+        val labelBase = sourceLabel.trim().ifBlank { "Iframe" }
         if (isDirectMediaUrl(embedUrl)) {
-            emitStream(embedUrl, refererUrl, "EmbedDirect", callback)
+            emitStream(embedUrl, refererUrl, "\$labelBase Direct", callback)
             return true
         }
         // Fetch embed iframe HTML first to run data-api HLS resolver + multi-scheme auto-decryption (Packer/StreamTape/atob/AES)
@@ -2994,10 +3046,10 @@ ${getTemplatesKt}
             null
         }
         if (iframeResp != null) {
-            if (tryResolveEmbedDataApi(embedUrl, iframeResp.text, refererUrl, callback)) {
+            if (tryResolveEmbedDataApi(embedUrl, iframeResp.text, refererUrl, callback, sourceLabel)) {
                 return true
             }
-            val (ok, nestedEmbed) = extractStreamsFromHtml(iframeResp.text, iframeResp.document, embedUrl, "Iframe", callback)
+            val (ok, nestedEmbed) = extractStreamsFromHtml(iframeResp.text, iframeResp.document, embedUrl, labelBase, callback)
             if (ok) return true
             if (!nestedEmbed.isNullOrBlank() && nestedEmbed != embedUrl) {
                 val nestedBuiltIn = try {
@@ -3052,20 +3104,22 @@ ${getTemplatesKt}
             if (emittedAny) return true
         }
 
-        // Stage 0d: Dynamic AJAX player XOR-decryption payload from load() with automatic multi-server failover
+        // Stage 0d: Dynamic AJAX player XOR-decryption payload from load() with multi-server link collection
         if (data.startsWith("dynplay::")) {
+            var emittedAny = false
             try {
                 val payload = JSONObject(data.removePrefix("dynplay::"))
                 val pageUrl = payload.optString("pageUrl", "").trim()
                 val filmId = payload.optString("filmId", "").trim()
                 val epId = payload.optString("episodeId", "0").trim()
+                val primaryLabel = payload.optString("label", "").trim()
                 if (pageUrl.startsWith("http")) {
                     val pageResp = safeGet(pageUrl, timeout = 12L)
                     val embed = tryResolveDynamicPlayerEmbed(pageUrl, pageResp.text, filmId, epId)
-                    if (!embed.isNullOrBlank() && inspectEmbedUrl(embed, pageUrl, subtitleCallback, callback)) {
-                        return true
+                    if (!embed.isNullOrBlank() && inspectEmbedUrl(embed, pageUrl, subtitleCallback, callback, primaryLabel)) {
+                        emittedAny = true
                     }
-                    // Automatic multi-route failover across remaining non-VIP server buttons on the same page
+                    // Also resolve up to 2 backup non-VIP servers on the same page so CloudStream has automatic failover & source switching
                     val altButtons = try {
                         pageResp.document.select("${dynServerBtnSelKt}").filter { btn ->
                             val f = btn.attr("${dynFilmIdAttrKt}").trim()
@@ -3075,19 +3129,29 @@ ${getTemplatesKt}
                     } catch (_: Throwable) {
                         emptyList()
                     }
-                    for (altBtn in altButtons.take(3)) {
-                        val altFilm = altBtn.attr("${dynFilmIdAttrKt}").trim()
-                        val altEp = altBtn.attr("${dynEpisodeAttrKt}").ifBlank { altBtn.attr("data-episode") }.ifBlank { "0" }.trim()
-                        val freshPage = try { safeGet(pageUrl, timeout = 10L) } catch (_: Throwable) { pageResp }
-                        val altEmbed = tryResolveDynamicPlayerEmbed(pageUrl, freshPage.text, altFilm, altEp)
-                        if (!altEmbed.isNullOrBlank() && inspectEmbedUrl(altEmbed, pageUrl, subtitleCallback, callback)) {
-                            return true
+                    for (altBtn in altButtons.take(2)) {
+                        try {
+                            val altFilm = altBtn.attr("${dynFilmIdAttrKt}").trim()
+                            val altEp = altBtn.attr("${dynEpisodeAttrKt}").ifBlank { altBtn.attr("data-episode") }.ifBlank { "0" }.trim()
+                            val altLabel = altBtn.text().replace(Regex("""\\s+"""), " ").trim()
+                            // Try reusing page token first; only refetch page if site rotates one-time tokens
+                            var altEmbed = tryResolveDynamicPlayerEmbed(pageUrl, pageResp.text, altFilm, altEp)
+                            if (altEmbed.isNullOrBlank()) {
+                                val freshPage = try { safeGet(pageUrl, timeout = 8L) } catch (_: Throwable) { pageResp }
+                                altEmbed = tryResolveDynamicPlayerEmbed(pageUrl, freshPage.text, altFilm, altEp)
+                            }
+                            if (!altEmbed.isNullOrBlank() && inspectEmbedUrl(altEmbed, pageUrl, subtitleCallback, callback, altLabel)) {
+                                emittedAny = true
+                            }
+                        } catch (_: Throwable) {
+                            // Continue collecting remaining backup servers
                         }
                     }
                 }
             } catch (_: Throwable) {
                 // Fall through if payload malformed
             }
+            if (emittedAny) return true
         }
 
         // Stage 0: Short-circuit if data is already a direct .m3u8 / .mp4 / .mpd stream URL
@@ -3170,9 +3234,9 @@ ${getTemplatesKt}
         if (!found) {
             val sniffTargets = (embedUrls.take(1) + listOf(data)).distinct()
             val webViewResolver = WebViewResolver(
-                interceptUrl = Regex("""https?://.*(?:\\.(?:m3u8|mp4|mpd)(?:\\?.*)?|/hls/.*|playlist\\.m3u8.*)""", RegexOption.IGNORE_CASE),
+                interceptUrl = Regex("""https?://.*(?:\\.(?:m3u8|mp4|mpd)(?:\\?.*)?|/hls\\d*/.*|/(?:playlist|master|index|chunklist)[^/?#]*\\.txt(?:\\?.*)?|playlist\\.m3u8.*)""", RegexOption.IGNORE_CASE),
                 additionalUrls = listOf(
-                    Regex("""https?://.*(?:playlist|index|master|chunklist).*\\.m3u8.*""", RegexOption.IGNORE_CASE)
+                    Regex("""https?://.*(?:playlist|index|master|chunklist).*(?:\\.m3u8|\\.txt).*""", RegexOption.IGNORE_CASE)
                 )
             )
             for (target in sniffTargets) {

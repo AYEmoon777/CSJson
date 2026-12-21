@@ -217,6 +217,39 @@ test('generated Kotlin provider passes strict Android ART ICU regex & multi-decr
   assert.doesNotMatch(kt, /"\/categories" to/);
   assert.doesNotMatch(kt, /"\/models" to/);
   assert.match(kt, /\(\?<!\[a-zA-Z0-9_-\]\)\(\?:cf-turnstile\|g-recaptcha\|h-captcha\)/);
+
+  // 5. Verify playback fix for obfuscated .txt HLS (ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED 3003) & multi-server backup links
+  assert.match(kt, /private fun isHlsLikeUrl/);
+  assert.match(kt, /playlist\|master\|index\|chunklist/);
+  assert.match(kt, /forceType: ExtractorLinkType\? = null/);
+  assert.match(kt, /declaredType == "hls" \|\| declaredType == "m3u8" -> ExtractorLinkType\.M3U8/);
+  assert.match(kt, /"Origin" to embedOrigin/);
+  assert.match(kt, /HLS-Proxy/);
+  assert.match(kt, /for \(altBtn in altButtons\.take\(2\)\)/);
+});
+
+test('extractStreamTapeUrl handles ideoolink empty-string concatenation and prefers robotlink', () => {
+  const html = `
+    <script>
+      document.getElementById('ideoolink').innerHTML = "/strtape.c" + ''+ ('xcdbloud/get_video?id=90Ko1De7bxSaKVj&expires=1797944332&token=aaa').substring(1).substring(2);
+      document.getElementById('robotlink').innerHTML = '//strtape.'+ ('xcdcloud/get_video?id=90Ko1De7bxSaKVj&expires=1797944332&token=bbb').substring(2).substring(1);
+    </script>
+  `;
+  const url = extractStreamTapeUrl(html);
+  assert.equal(
+    url,
+    'https://strtape.cloud/get_video?id=90Ko1De7bxSaKVj&expires=1797944332&token=bbb&stream=1'
+  );
+
+  const ideoolinkOnly = `
+    <script>
+      document.getElementById('ideoolink').innerHTML = "//strtape." + ''+ ('xnftbloud/get_video?id=90Ko1De7bxSaKVj&expires=1797944332&token=ccc').substring(3).substring(1);
+    </script>
+  `;
+  assert.equal(
+    extractStreamTapeUrl(ideoolinkOnly),
+    'https://strtape.bloud/get_video?id=90Ko1De7bxSaKVj&expires=1797944332&token=ccc&stream=1'
+  );
 });
 
 test('isSearchCaptchaPage ignores benign jc-auth-captcha class while still detecting real h-captcha / cf-turnstile', async () => {

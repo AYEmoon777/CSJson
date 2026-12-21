@@ -155,14 +155,16 @@ export function decodeInlineAtobBlocks(code: string): string[] {
 export function extractStreamTapeUrl(html: string): string | null {
   if (!html) return null;
   const lineRe =
-    /getElementById\s*\(\s*['"](?:robotlink|norobotlink|ideoolink)['"]\s*\)\.innerHTML\s*=\s*['"]([^'"]+)['"]\s*\+\s*\(\s*['"]([^'"]+)['"]\s*\)\.substring\(\s*(\d+)\s*\)(?:\.substring\(\s*(\d+)\s*\))?/gi;
+    /getElementById\s*\(\s*['"](robotlink|norobotlink|ideoolink)['"]\s*\)\.innerHTML\s*=\s*['"]([^'"]+)['"](?:\s*\+\s*['"]{2})*\s*\+\s*\(\s*['"]([^'"]+)['"]\s*\)\.substring\(\s*(\d+)\s*\)(?:\.substring\(\s*(\d+)\s*\))?/gi;
   let m: RegExpExecArray | null;
   let bestUrl: string | null = null;
+  let bestIsRobot = false;
   while ((m = lineRe.exec(html)) !== null) {
-    const prefix = m[1];
-    let suffix = m[2].substring(Number.parseInt(m[3], 10));
-    if (m[4]) {
-      suffix = suffix.substring(Number.parseInt(m[4], 10));
+    const idName = m[1].toLowerCase();
+    const prefix = m[2];
+    let suffix = m[3].substring(Number.parseInt(m[4], 10));
+    if (m[5]) {
+      suffix = suffix.substring(Number.parseInt(m[5], 10));
     }
     const combined = `${prefix}${suffix}`.trim();
     if (combined.includes('get_video') || combined.includes('token=')) {
@@ -171,9 +173,14 @@ export function extractStreamTapeUrl(html: string): string | null {
         : combined.startsWith('http')
           ? combined
           : `https://${combined.replace(/^\/+/, '')}`;
-      bestUrl = normalized.includes('stream=1')
+      const withStream = normalized.includes('stream=1')
         ? normalized
         : `${normalized}${normalized.includes('?') ? '&' : '?'}stream=1`;
+      const isRobot = idName === 'robotlink' || idName === 'norobotlink';
+      if (!bestUrl || isRobot || !bestIsRobot) {
+        bestUrl = withStream;
+        bestIsRobot = isRobot;
+      }
     }
   }
   return bestUrl;
@@ -209,17 +216,17 @@ function collectMediaUrlsFromText(
   if (!text) return;
   const normalized = decodeEscapedJsText(text);
 
-  // Absolute .m3u8 / .mp4 / .mpd URLs
-  for (const m of normalized.matchAll(/https?:\/\/[^"'\s<>\\]+\.(?:m3u8|mp4|mpd)(?:\?[^"'\s<>\\]*)?/gi)) {
+  // Absolute .m3u8 / .mp4 / .mpd and obfuscated .txt HLS playlists (playlist.txt / master.txt / index.txt)
+  for (const m of normalized.matchAll(/https?:\/\/[^"'\s<>\\]+(?:\.(?:m3u8|mp4|mpd)|\/(?:playlist|master|index|chunklist)[^"'\s<>\\/]*\.txt)(?:\?[^"'\s<>\\]*)?/gi)) {
     const u = m[0].trim();
     if (!/preview|thumb|sprite|banner/i.test(u)) {
       streams.add(u);
     }
   }
 
-  // Relative .m3u8 / .mp4 paths inside JS objects (e.g. `"hls4":"/stream/.../master.m3u8"`)
+  // Relative .m3u8 / .mp4 / .txt HLS paths inside JS objects (e.g. `"hls4":"/stream/.../master.m3u8"`)
   if (baseUrl) {
-    for (const m of normalized.matchAll(/['"](\/[^"'\s<>\\]+\.(?:m3u8|mp4|mpd)(?:\?[^"'\s<>\\]*)?)['"]/gi)) {
+    for (const m of normalized.matchAll(/['"](\/[^"'\s<>\\]+(?:\.(?:m3u8|mp4|mpd)|\/(?:playlist|master|index|chunklist)[^"'\s<>\\/]*\.txt)(?:\?[^"'\s<>\\]*)?)['"]/gi)) {
       const resolved = resolveMaybeRelative(m[1], baseUrl);
       if (resolved && !/preview|thumb|sprite/i.test(resolved)) {
         streams.add(resolved);
