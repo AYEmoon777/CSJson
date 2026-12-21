@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { TopBar, type WorkspaceTab } from './components/TopBar';
+import { RepoSwitcherBar } from './components/RepoSwitcherBar';
 import { ExtractorWorkbench } from './components/ExtractorWorkbench';
 import { RepoStudio } from './components/RepoStudio';
 import { AndroidImportGuide } from './components/AndroidImportGuide';
@@ -10,126 +11,53 @@ import {
   validateCloudStreamRepo,
 } from './lib/cloudstream';
 import { downloadRepositoryZip } from './lib/exporter';
+import {
+  createWorkspace,
+  loadInitialWorkspaces,
+  saveWorkspaces,
+  transferSiteBetweenWorkspaces,
+} from './lib/workspaces';
 import type {
   ExtractedSiteProfile,
   GitHubSyncResult,
   HostedRepoResult,
   RepoConfig,
+  RepoWorkspace,
 } from './types/cloudstream';
 
-const STORAGE_SITES_KEY = 'cloudstream_forge_sites_v1';
-const STORAGE_CONFIG_KEY = 'cloudstream_forge_config_v1';
-const STORAGE_HOSTED_KEY = 'cloudstream_forge_hosted_v1';
-const STORAGE_GITHUB_SYNC_KEY = 'cloudstream_forge_github_sync_v1';
-
-const DEFAULT_REPO_CONFIG: RepoConfig = {
-  name: '我的云流自建影视仓库',
-  description: '通过云流源工坊自动提取并生成的自定义视频站点仓库',
-  author: 'StreamForge',
-  repositoryUrl: 'https://github.com/your-username/cloudstream-custom-repo',
-  baseRawUrl: 'https://raw.githubusercontent.com/your-username/cloudstream-custom-repo/builds',
-  manifestVersion: 1,
-  apiVersion: 1,
-};
-
-function loadInitialSites(): ExtractedSiteProfile[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_SITES_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function loadInitialConfig(): RepoConfig {
-  try {
-    const raw = localStorage.getItem(STORAGE_CONFIG_KEY);
-    if (!raw) return DEFAULT_REPO_CONFIG;
-    const parsed = JSON.parse(raw);
-    return { ...DEFAULT_REPO_CONFIG, ...parsed };
-  } catch {
-    return DEFAULT_REPO_CONFIG;
-  }
-}
-
-function loadInitialHosted(): HostedRepoResult | null {
-  try {
-    const raw = localStorage.getItem(STORAGE_HOSTED_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed.repoJsonUrl === 'string' ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function loadInitialGitHubSync(): GitHubSyncResult | null {
-  try {
-    const raw = localStorage.getItem(STORAGE_GITHUB_SYNC_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed.repoJsonUrl === 'string' ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
 export default function App() {
+  const [initialState] = useState(() => loadInitialWorkspaces());
+  const [workspaces, setWorkspaces] = useState<RepoWorkspace[]>(initialState.workspaces);
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>(initialState.activeId);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('extractor');
-  const [sites, setSites] = useState<ExtractedSiteProfile[]>(loadInitialSites);
-  const [config, setConfig] = useState<RepoConfig>(loadInitialConfig);
   const [selectedSiteId, setSelectedSiteId] = useState<string | null>(() => {
-    const initial = loadInitialSites();
-    return initial[0]?.id || null;
+    const active =
+      initialState.workspaces.find((w) => w.id === initialState.activeId) ||
+      initialState.workspaces[0];
+    return active?.sites[0]?.id || null;
   });
-  const [hostedResult, setHostedResult] = useState<HostedRepoResult | null>(loadInitialHosted);
-  const [githubSyncResult, setGithubSyncResult] = useState<GitHubSyncResult | null>(
-    loadInitialGitHubSync
-  );
   const [isExporting, setIsExporting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
-  useEffect(() => {
-    try {
-      if (githubSyncResult) {
-        localStorage.setItem(STORAGE_GITHUB_SYNC_KEY, JSON.stringify(githubSyncResult));
-      } else {
-        localStorage.removeItem(STORAGE_GITHUB_SYNC_KEY);
-      }
-    } catch {
-      // ignore storage errors
-    }
-  }, [githubSyncResult]);
+  const activeWorkspace = useMemo(
+    () => workspaces.find((w) => w.id === activeWorkspaceId) || workspaces[0],
+    [workspaces, activeWorkspaceId]
+  );
+
+  const sites = activeWorkspace.sites;
+  const config = activeWorkspace.config;
+  const hostedResult = activeWorkspace.hostedResult;
+  const githubSyncResult = activeWorkspace.githubSyncResult;
 
   useEffect(() => {
-    try {
-      if (hostedResult) {
-        localStorage.setItem(STORAGE_HOSTED_KEY, JSON.stringify(hostedResult));
-      } else {
-        localStorage.removeItem(STORAGE_HOSTED_KEY);
-      }
-    } catch {
-      // ignore storage errors
-    }
-  }, [hostedResult]);
+    saveWorkspaces(workspaces, activeWorkspace.id);
+  }, [workspaces, activeWorkspace.id]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_SITES_KEY, JSON.stringify(sites));
-    } catch {
-      // ignore storage quota errors
+    if (!sites.some((s) => s.id === selectedSiteId)) {
+      setSelectedSiteId(sites[0]?.id || null);
     }
-  }, [sites]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(config));
-    } catch {
-      // ignore storage quota errors
-    }
-  }, [config]);
+  }, [activeWorkspace.id, sites, selectedSiteId]);
 
   const repoJson = useMemo(() => buildRepoJson(config), [config]);
   const pluginsJson = useMemo(() => buildPluginsJson(config, sites), [config, sites]);
@@ -148,34 +76,198 @@ export default function App() {
     }
   }
 
+  function updateActiveWorkspace(updater: (ws: RepoWorkspace) => RepoWorkspace) {
+    setWorkspaces((prev) =>
+      prev.map((ws) => (ws.id === activeWorkspace.id ? updater(ws) : ws))
+    );
+  }
+
+  function handleSelectWorkspace(id: string) {
+    const target = workspaces.find((w) => w.id === id);
+    if (!target) return;
+    setActiveWorkspaceId(target.id);
+    setSelectedSiteId(target.sites[0]?.id || null);
+  }
+
+  function handleCreateWorkspace(input: {
+    label: string;
+    category: string;
+    githubRepoName: string;
+  }) {
+    const created = createWorkspace({
+      label: input.label,
+      category: input.category,
+      githubRepoName: input.githubRepoName,
+      author: activeWorkspace.config.author,
+      existingWorkspaces: workspaces,
+    });
+    setWorkspaces((prev) => [...prev, created]);
+    setActiveWorkspaceId(created.id);
+    setSelectedSiteId(null);
+    showNotice(`已新建分类仓库「${created.label}」（对应 GitHub 库 ${created.githubRepoName}）`);
+  }
+
+  function handleUpdateWorkspace(
+    id: string,
+    updates: { label: string; category: string; githubRepoName: string }
+  ) {
+    setWorkspaces((prev) =>
+      prev.map((ws) => {
+        if (ws.id !== id) return ws;
+        const repoChanged = ws.githubRepoName !== updates.githubRepoName;
+        const owner = ws.githubSyncResult?.owner || ws.config.author || 'your-username';
+        const ownerSegment = owner === 'StreamForge' ? 'your-username' : owner;
+        return {
+          ...ws,
+          label: updates.label,
+          category: updates.category,
+          githubRepoName: updates.githubRepoName,
+          config: {
+            ...ws.config,
+            name: updates.label,
+            repositoryUrl: repoChanged
+              ? `https://github.com/${ownerSegment}/${updates.githubRepoName}`
+              : ws.config.repositoryUrl,
+            baseRawUrl: repoChanged
+              ? `https://raw.githubusercontent.com/${ownerSegment}/${updates.githubRepoName}/builds`
+              : ws.config.baseRawUrl,
+          },
+          githubSyncResult: repoChanged ? null : ws.githubSyncResult,
+        };
+      })
+    );
+    showNotice(`已更新仓库「${updates.label}」配置`);
+  }
+
+  function handleDeleteWorkspace(id: string) {
+    if (workspaces.length <= 1) return;
+    const removed = workspaces.find((w) => w.id === id);
+    const remaining = workspaces.filter((w) => w.id !== id);
+    setWorkspaces(remaining);
+    if (activeWorkspaceId === id) {
+      const nextActive = remaining[0];
+      setActiveWorkspaceId(nextActive.id);
+      setSelectedSiteId(nextActive.sites[0]?.id || null);
+    }
+    if (removed) {
+      showNotice(`已删除本地分类仓库「${removed.label}」（不影响 GitHub 远端已有仓库）`);
+    }
+  }
+
+  function handleTransferSite(siteId: string, targetWorkspaceId: string, mode: 'move' | 'copy') {
+    const targetWs = workspaces.find((w) => w.id === targetWorkspaceId);
+    const { workspaces: nextWorkspaces, transferredSiteName } = transferSiteBetweenWorkspaces({
+      workspaces,
+      fromWorkspaceId: activeWorkspace.id,
+      toWorkspaceId: targetWorkspaceId,
+      siteId,
+      mode,
+    });
+    if (!transferredSiteName || !targetWs) return;
+    setWorkspaces(nextWorkspaces);
+    showNotice(
+      `已将「${transferredSiteName}」${mode === 'move' ? '移动' : '复制'}到仓库「${targetWs.label}」`
+    );
+  }
+
+  function handleChangeConfig(nextConfig: RepoConfig) {
+    updateActiveWorkspace((ws) => ({
+      ...ws,
+      label: nextConfig.name.trim() || ws.label,
+      config: nextConfig,
+    }));
+  }
+
+  function handleChangeRepoName(nextName: string) {
+    updateActiveWorkspace((ws) => ({
+      ...ws,
+      githubRepoName: nextName,
+    }));
+  }
+
   function handleAddSites(newSites: ExtractedSiteProfile[]) {
     if (newSites.length === 0) return;
-    setSites((prev) => {
-      const byOrigin = new Map(prev.map((item) => [item.mainUrl, item]));
+    updateActiveWorkspace((ws) => {
+      const byOrigin = new Map(ws.sites.map((item) => [item.mainUrl, item]));
       for (const item of newSites) {
         byOrigin.set(item.mainUrl, item);
       }
-      return Array.from(byOrigin.values());
+      return {
+        ...ws,
+        sites: Array.from(byOrigin.values()),
+      };
     });
     setSelectedSiteId(newSites[0].id);
-    showNotice(`成功自动提取 ${newSites.length} 个视频站点，已同步更新 JSON 仓库`);
+    showNotice(
+      `成功自动提取 ${newSites.length} 个视频站点，已加入当前仓库「${activeWorkspace.label}」`
+    );
   }
 
   function handleUpdateSite(
     id: string,
     updater: (site: ExtractedSiteProfile) => ExtractedSiteProfile
   ) {
-    setSites((prev) => prev.map((item) => (item.id === id ? updater(item) : item)));
+    updateActiveWorkspace((ws) => ({
+      ...ws,
+      sites: ws.sites.map((item) => (item.id === id ? updater(item) : item)),
+    }));
   }
 
   function handleDeleteSite(id: string) {
-    setSites((prev) => {
-      const next = prev.filter((item) => item.id !== id);
+    updateActiveWorkspace((ws) => {
+      const next = ws.sites.filter((item) => item.id !== id);
       if (selectedSiteId === id) {
         setSelectedSiteId(next[0]?.id || null);
       }
-      return next;
+      return { ...ws, sites: next };
     });
+  }
+
+  function handleGitHubSynced(res: GitHubSyncResult) {
+    const rawBase = res.pluginsJsonUrl.includes('/builds/plugins.json')
+      ? `https://raw.githubusercontent.com/${encodeURIComponent(res.owner)}/${encodeURIComponent(
+          res.repoName
+        )}/builds`
+      : `https://raw.githubusercontent.com/${encodeURIComponent(res.owner)}/${encodeURIComponent(
+          res.repoName
+        )}/${encodeURIComponent(res.branch)}`;
+
+    updateActiveWorkspace((ws) => ({
+      ...ws,
+      githubRepoName: res.repoName,
+      githubSyncResult: res,
+      config: {
+        ...ws.config,
+        author:
+          !ws.config.author.trim() || ws.config.author.trim() === 'StreamForge'
+            ? res.owner
+            : ws.config.author,
+        repositoryUrl: res.repoUrl,
+        baseRawUrl: rawBase,
+      },
+    }));
+
+    const changedCount = res.changedModules?.length ?? 0;
+    const unchangedCount = res.unchangedModules?.length ?? 0;
+    const incrementalNote =
+      res.changedModules || res.unchangedModules
+        ? changedCount > 0
+          ? `（增量编译：${changedCount} 个改动，${unchangedCount} 个未改动跳过）`
+          : `（全部 ${unchangedCount} 个站点无改动，将跳过编译复用缓存）`
+        : '';
+
+    showNotice(
+      `已自动${res.createdNewRepo ? '创建公开库并' : ''}同步到 GitHub (${res.owner}/${res.repoName})${incrementalNote}`,
+      true
+    );
+  }
+
+  function handleHostedCreated(res: HostedRepoResult) {
+    updateActiveWorkspace((ws) => ({
+      ...ws,
+      hostedResult: res,
+    }));
+    showNotice('临时在线托管 JSON 链接已生成，可直接扫码或复制导入 CloudStream');
   }
 
   async function handleExportZip() {
@@ -201,6 +293,13 @@ export default function App() {
   }
 
   const enabledSiteCount = sites.filter((s) => s.enabled).length;
+  const otherWorkspaces = useMemo(
+    () =>
+      workspaces
+        .filter((w) => w.id !== activeWorkspace.id)
+        .map((w) => ({ id: w.id, label: w.label, category: w.category })),
+    [workspaces, activeWorkspace.id]
+  );
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
@@ -230,7 +329,16 @@ export default function App() {
         </div>
       )}
 
-      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8">
+      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-5 sm:py-7">
+        <RepoSwitcherBar
+          workspaces={workspaces}
+          activeWorkspaceId={activeWorkspace.id}
+          onSelectWorkspace={handleSelectWorkspace}
+          onCreateWorkspace={handleCreateWorkspace}
+          onUpdateWorkspace={handleUpdateWorkspace}
+          onDeleteWorkspace={handleDeleteWorkspace}
+        />
+
         {activeTab === 'extractor' && (
           <ExtractorWorkbench
             sites={sites}
@@ -240,13 +348,15 @@ export default function App() {
             onUpdateSite={handleUpdateSite}
             onDeleteSite={handleDeleteSite}
             onGoToRepo={() => setActiveTab('repo')}
+            otherWorkspaces={otherWorkspaces}
+            onTransferSite={handleTransferSite}
           />
         )}
 
         {activeTab === 'repo' && (
           <RepoStudio
             config={config}
-            onChangeConfig={setConfig}
+            onChangeConfig={handleChangeConfig}
             sites={sites}
             repoJson={repoJson}
             pluginsJson={pluginsJson}
@@ -270,35 +380,12 @@ export default function App() {
             repoJson={repoJson}
             pluginsJson={pluginsJson}
             sourcesJson={sourcesJson}
+            repoName={activeWorkspace.githubRepoName}
+            onRepoNameChange={handleChangeRepoName}
             githubSyncResult={githubSyncResult}
-            onGitHubSynced={(res) => {
-              setGithubSyncResult(res);
-              const rawBase = res.pluginsJsonUrl.includes('/builds/plugins.json')
-                ? `https://raw.githubusercontent.com/${encodeURIComponent(
-                    res.owner
-                  )}/${encodeURIComponent(res.repoName)}/builds`
-                : `https://raw.githubusercontent.com/${encodeURIComponent(
-                    res.owner
-                  )}/${encodeURIComponent(res.repoName)}/${encodeURIComponent(res.branch)}`;
-              setConfig((prev) => ({
-                ...prev,
-                author:
-                  !prev.author.trim() || prev.author.trim() === 'StreamForge'
-                    ? res.owner
-                    : prev.author,
-                repositoryUrl: res.repoUrl,
-                baseRawUrl: rawBase,
-              }));
-              showNotice(
-                `已自动${res.createdNewRepo ? '创建公开库并' : ''}同步到 GitHub (${res.owner}/${res.repoName})，repo.json 永久直链已生成`,
-                true
-              );
-            }}
+            onGitHubSynced={handleGitHubSynced}
             hostedResult={hostedResult}
-            onHostedCreated={(res) => {
-              setHostedResult(res);
-              showNotice('临时在线托管 JSON 链接已生成，可直接扫码或复制导入 CloudStream');
-            }}
+            onHostedCreated={handleHostedCreated}
             onExportZip={handleExportZip}
             isExporting={isExporting}
           />
@@ -330,3 +417,4 @@ export default function App() {
     </div>
   );
 }
+

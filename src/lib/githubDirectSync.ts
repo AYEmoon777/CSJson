@@ -3,6 +3,7 @@ import type {
   ExtractedSiteProfile,
   GitHubSyncResult,
   GitHubUserInfo,
+  ModuleHashesManifest,
   RepoConfig,
 } from '../types/cloudstream.ts';
 
@@ -392,6 +393,178 @@ export async function pollGitHubDeviceFlowDirect(params: {
 }
 
 /**
+ * Reads existing remote `plugins.json` (preferring `builds` branch, falling back to `main`)
+ * so each re-sync automatically increments provider `version` and triggers CloudStream 3 updates.
+ */
+export async function fetchExistingPluginVersions(params: {
+  token: string;
+  owner: string;
+  repoName: string;
+  branch: string;
+  fetchImpl?: typeof fetch;
+}): Promise<Record<string, number>> {
+  const { token, owner, repoName, branch, fetchImpl = fetch } = params;
+  const versions: Record<string, number> = {};
+  const refsToCheck = Array.from(new Set(['builds', branch]));
+
+  for (const ref of refsToCheck) {
+    try {
+      const resp = await fetchImpl(
+        `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(
+          repoName
+        )}/contents/plugins.json?ref=${encodeURIComponent(ref)}`,
+        { headers: directGitHubHeaders(token) }
+      );
+      if (!resp.ok) continue;
+      const meta = (await resp.json().catch(() => null)) as { content?: string } | null;
+      if (!meta?.content) continue;
+      const decoded = atob(meta.content.replace(/\s+/g, ''));
+      const parsed = JSON.parse(decoded) as unknown;
+      if (!Array.isArray(parsed)) continue;
+      for (const entry of parsed) {
+        if (
+          entry &&
+          typeof entry === 'object' &&
+          typeof (entry as { internalName?: unknown }).internalName === 'string' &&
+          typeof (entry as { version?: unknown }).version === 'number'
+        ) {
+          const name = (entry as { internalName: string }).internalName;
+          const ver = Math.floor((entry as { version: number }).version);
+          if (ver > (versions[name] || 0)) {
+            versions[name] = ver;
+          }
+        }
+      }
+    } catch {
+      // Best-effort version lookup
+    }
+  }
+  return versions;
+}
+
+/**
+ * Reads existing remote `module-hashes.json` from the `builds` branch so unchanged
+ * modules keep their version number and skip recompilation in GitHub Actions.
+ */
+export async function fetchExistingModuleHashes(params: {
+  token: string;
+  owner: string;
+  repoName: string;
+  fetchImpl?: typeof fetch;
+}): Promise<ModuleHashesManifest | null> {
+  const { token, owner, repoName, fetchImpl = fetch } = params;
+  try {
+    const resp = await fetchImpl(
+      `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(
+        repoName
+      )}/contents/module-hashes.json?ref=builds`,
+      { headers: directGitHubHeaders(token) }
+    );
+    if (!resp.ok) return null;
+    const meta = (await resp.json().catch(() => null)) as { content?: string } | null;
+    if (!meta?.content) return null;
+    const decoded = atob(meta.content.replace(/\s+/g, ''));
+    const parsed = JSON.parse(decoded) as Partial<ModuleHashesManifest> | null;
+    if (
+      parsed &&
+      parsed.schemaVersion === 1 &&
+      typeof parsed.rootHash === 'string' &&
+      parsed.modules &&
+      typeof parsed.modules === 'object'
+    ) {
+      return parsed as ModuleHashesManifest;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Commits all generated repository files in ONE SINGLE ATOMIC COMMIT via GitHub Git Data API.
+ * Prevents GitHub Actions push-burst throttling that otherwise compiles stale `.kt` files
+ * before all files finish uploading. Returns `true` if atomic commit succeeded, `false` to fall back.
+ */
+export async function commitFilesAtomically(params: {
+  token: string;
+  owner: string;
+  repoName: string;
+  branch: string;
+  files: Array<{ path: string; content: string }>;
+  message: string;
+  onProgress?: (current: number, total: number, filePath: string) => void;
+  fetchImpl?: typeof fetch;
+}): Promise<boolean> {
+  const { token, owner, repoName, branch, files, message, onProgress, fetchImpl = fetch } = params;
+  const baseApi = `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(
+    repoName
+  )}`;
+  const headers = directGitHubHeaders(token);
+
+  const refResp = await fetchImpl(`${baseApi}/git/ref/heads/${encodeURIComponent(branch)}`, {
+    headers,
+  });
+  if (!refResp.ok) return false;
+  const refData = (await refResp.json().catch(() => null)) as { object?: { sha?: string } } | null;
+  const headCommitSha = refData?.object?.sha;
+  if (!headCommitSha) return false;
+
+  const commitResp = await fetchImpl(`${baseApi}/git/commits/${headCommitSha}`, { headers });
+  if (!commitResp.ok) return false;
+  const commitData = (await commitResp.json().catch(() => null)) as {
+    tree?: { sha?: string };
+  } | null;
+  const baseTreeSha = commitData?.tree?.sha;
+  if (!baseTreeSha) return false;
+
+  onProgress?.(Math.max(1, Math.floor(files.length * 0.4)), files.length, '打包单次原子提交树...');
+
+  const treeResp = await fetchImpl(`${baseApi}/git/trees`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      base_tree: baseTreeSha,
+      tree: files.map((f) => ({
+        path: f.path,
+        mode: '100644',
+        type: 'blob',
+        content: f.content,
+      })),
+    }),
+  });
+  if (!treeResp.ok) return false;
+  const treeData = (await treeResp.json().catch(() => null)) as { sha?: string } | null;
+  const newTreeSha = treeData?.sha;
+  if (!newTreeSha) return false;
+
+  onProgress?.(Math.max(1, Math.floor(files.length * 0.75)), files.length, '创建 Git 原子提交...');
+
+  const newCommitResp = await fetchImpl(`${baseApi}/git/commits`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      message,
+      tree: newTreeSha,
+      parents: [headCommitSha],
+    }),
+  });
+  if (!newCommitResp.ok) return false;
+  const newCommitData = (await newCommitResp.json().catch(() => null)) as { sha?: string } | null;
+  const newCommitSha = newCommitData?.sha;
+  if (!newCommitSha) return false;
+
+  const patchResp = await fetchImpl(`${baseApi}/git/refs/heads/${encodeURIComponent(branch)}`, {
+    method: 'PATCH',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sha: newCommitSha, force: false }),
+  });
+  if (!patchResp.ok) return false;
+
+  onProgress?.(files.length, files.length, files[files.length - 1]?.path || 'done');
+  return true;
+}
+
+/**
  * Syncs repository JSON, Gradle `.cs3` template, and GitHub Actions workflow
  * directly from the browser / offline Android APK to GitHub's REST API
  * (no backend server or `API_BASE_URL` required).
@@ -493,6 +666,15 @@ export async function syncToGitHubDirect(params: {
     );
   }
 
+  const [existingVersions, existingHashes] = createdNewRepo
+    ? [{}, null]
+    : await Promise.all([
+        fetchExistingPluginVersions({ token, owner, repoName, branch, fetchImpl }),
+        includeKotlinProviders
+          ? fetchExistingModuleHashes({ token, owner, repoName, fetchImpl })
+          : Promise.resolve(null),
+      ]);
+
   const prepared = prepareGitHubSyncFiles({
     owner,
     repoName,
@@ -500,24 +682,42 @@ export async function syncToGitHubDirect(params: {
     config,
     sites: enabledSites,
     includeKotlinProviders,
+    existingVersions,
+    existingHashes,
   });
 
   const commitTime = new Date().toISOString();
   const syncedFiles: string[] = [];
-  for (let i = 0; i < prepared.files.length; i++) {
-    const file = prepared.files[i];
-    onProgress?.(i + 1, prepared.files.length, file.path);
-    await upsertFileDirect({
-      token,
-      owner,
-      repoName,
-      branch,
-      filePath: file.path,
-      content: file.content,
-      message: `Sync ${file.path} via CloudStream Source Forge (${commitTime})`,
-      fetchImpl,
-    });
-    syncedFiles.push(file.path);
+
+  const atomicOk = await commitFilesAtomically({
+    token,
+    owner,
+    repoName,
+    branch,
+    files: prepared.files,
+    message: `Sync ${enabledSites.length} CloudStream provider(s) via CloudStream Source Forge (${commitTime})`,
+    onProgress,
+    fetchImpl,
+  }).catch(() => false);
+
+  if (atomicOk) {
+    for (const f of prepared.files) syncedFiles.push(f.path);
+  } else {
+    for (let i = 0; i < prepared.files.length; i++) {
+      const file = prepared.files[i];
+      onProgress?.(i + 1, prepared.files.length, file.path);
+      await upsertFileDirect({
+        token,
+        owner,
+        repoName,
+        branch,
+        filePath: file.path,
+        content: file.content,
+        message: `Sync ${file.path} via CloudStream Source Forge (${commitTime})`,
+        fetchImpl,
+      });
+      syncedFiles.push(file.path);
+    }
   }
 
   return {
@@ -533,5 +733,11 @@ export async function syncToGitHubDirect(params: {
     deepLink: prepared.urls.deepLink,
     syncedFiles,
     syncedAt: commitTime,
+    ...(includeKotlinProviders
+      ? {
+          changedModules: prepared.changedModules,
+          unchangedModules: prepared.unchangedModules,
+        }
+      : {}),
   };
 }

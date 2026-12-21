@@ -223,6 +223,12 @@ export interface GitHubAuthStatus {
   clientId?: string;
 }
 
+export interface ModuleHashesManifest {
+  schemaVersion: 1;
+  rootHash: string;
+  modules: Record<string, string>;
+}
+
 export interface GitHubSyncResult {
   owner: string;
   repoName: string;
@@ -236,5 +242,18 @@ export interface GitHubSyncResult {
   deepLink: string;
   syncedFiles: string[];
   syncedAt: string;
+  changedModules?: string[];
+  unchangedModules?: string[];
 }
 
+export interface RepoWorkspace {
+  id: string;
+  label: string;
+  category: string;
+  githubRepoName: string;
+  config: RepoConfig;
+  sites: ExtractedSiteProfile[];
+  hostedResult: HostedRepoResult | null;
+  githubSyncResult: GitHubSyncResult | null;
+  createdAt: string;
+}

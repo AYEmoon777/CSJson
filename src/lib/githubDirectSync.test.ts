@@ -214,4 +214,143 @@ test('normalizeDeviceUserCode strips hyphens for pasting and buildDeviceVerifica
   assert.equal(url, 'https://github.com/login/device?user_code=WXYZ-1234');
 });
 
+test('syncToGitHubDirect performs single atomic Git Data commit and auto-bumps existing plugin versions', async () => {
+  const calls: { url: string; method: string; body?: string }[] = [];
+  const existingPluginsB64 = utf8ToBase64(
+    JSON.stringify([{ internalName: 'DemoSiteProvider', version: 2 }])
+  );
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method || 'GET';
+    const body = typeof init?.body === 'string' ? init.body : undefined;
+    calls.push({ url, method, body });
+
+    if (url.endsWith('/repos/alice/my-repo') && method === 'GET') {
+      return new Response(JSON.stringify({ private: false, default_branch: 'main' }), { status: 200 });
+    }
+    if (url.includes('/contents/plugins.json?ref=builds')) {
+      return new Response(JSON.stringify({ content: existingPluginsB64 }), { status: 200 });
+    }
+    if (url.includes('/git/ref/heads/main') && method === 'GET') {
+      return new Response(JSON.stringify({ object: { sha: 'head111' } }), { status: 200 });
+    }
+    if (url.includes('/git/commits/head111') && method === 'GET') {
+      return new Response(JSON.stringify({ tree: { sha: 'tree111' } }), { status: 200 });
+    }
+    if (url.endsWith('/git/trees') && method === 'POST') {
+      return new Response(JSON.stringify({ sha: 'tree222' }), { status: 200 });
+    }
+    if (url.endsWith('/git/commits') && method === 'POST') {
+      return new Response(JSON.stringify({ sha: 'commit222' }), { status: 200 });
+    }
+    if (url.includes('/git/refs/heads/main') && method === 'PATCH') {
+      return new Response(JSON.stringify({ object: { sha: 'commit222' } }), { status: 200 });
+    }
+    return new Response(null, { status: 404 });
+  }) as typeof fetch;
+
+  const site = {
+    ...analyzeHtmlDocument(SAMPLE_SITE_FIXTURES[0].html, SAMPLE_SITE_FIXTURES[0].url, {
+      sourceMode: 'sample',
+    }),
+    internalName: 'DemoSiteProvider',
+    version: 1,
+  };
+
+  const result = await syncToGitHubDirect({
+    token: 'ghp_test',
+    owner: 'alice',
+    repoName: 'my-repo',
+    config: baseConfig,
+    sites: [site],
+    includeKotlinProviders: true,
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(result.createdNewRepo, false);
+  // Zero individual PUT /contents calls — single atomic PATCH /git/refs!
+  assert.equal(calls.filter((c) => c.method === 'PUT').length, 0);
+  assert.equal(calls.filter((c) => c.method === 'PATCH' && c.url.includes('/git/refs/heads/main')).length, 1);
+
+  const treeCall = calls.find((c) => c.method === 'POST' && c.url.endsWith('/git/trees'));
+  assert.ok(treeCall?.body);
+  const treePayload = JSON.parse(treeCall.body) as { tree: Array<{ path: string; content: string }> };
+  const gradleFile = treePayload.tree.find((f) => f.path === 'DemoSiteProvider/build.gradle.kts');
+  assert.ok(gradleFile?.content.includes('version = 3'));
+  const settingsFile = treePayload.tree.find((f) => f.path === 'settings.gradle.kts');
+  assert.ok(settingsFile?.content.includes('"DemoSiteProvider"'));
+  assert.ok(settingsFile?.content.includes('providers.gradleProperty("onlyModules")'));
+});
+
+test('computeContentHash matches Node.js SHA-256 and incremental sync skips bumping unchanged sites', async () => {
+  const { createHash } = await import('node:crypto');
+  const { computeContentHash, prepareGitHubSyncFiles } = await import('./githubSync.ts');
+
+  const sampleInput = '云流源工坊 CloudStream Incremental Build 测试 12345';
+  assert.equal(
+    computeContentHash(sampleInput),
+    createHash('sha256').update(sampleInput, 'utf8').digest('hex')
+  );
+
+  const siteA = {
+    ...analyzeHtmlDocument(SAMPLE_SITE_FIXTURES[0].html, SAMPLE_SITE_FIXTURES[0].url, {
+      sourceMode: 'sample',
+    }),
+    internalName: 'AlphaSite',
+    version: 1,
+  };
+  const siteB = {
+    ...analyzeHtmlDocument(SAMPLE_SITE_FIXTURES[1].html, SAMPLE_SITE_FIXTURES[1].url, {
+      sourceMode: 'sample',
+    }),
+    internalName: 'BetaSite',
+    version: 1,
+  };
+
+  // Initial build produces module-hashes.json
+  const first = prepareGitHubSyncFiles({
+    owner: 'alice',
+    repoName: 'my-repo',
+    branch: 'main',
+    config: baseConfig,
+    sites: [siteA, siteB],
+    includeKotlinProviders: true,
+  });
+  assert.deepEqual(first.changedModules, ['AlphaSite', 'BetaSite']);
+  assert.deepEqual(first.unchangedModules, []);
+  assert.ok(first.moduleHashes);
+
+  const workflowFile = first.files.find((f) => f.path === '.github/workflows/build.yml');
+  assert.ok(workflowFile?.content.includes('prev-builds'));
+  assert.ok(workflowFile?.content.includes('module-hashes.json'));
+  assert.ok(workflowFile?.content.includes('-PonlyModules='));
+  assert.ok(workflowFile?.content.includes("steps.plan.outputs.has_changes == 'true'"));
+
+  // Second build: AlphaSite unchanged, BetaSite search URL modified
+  const modifiedSiteB = {
+    ...siteB,
+    searchUrlTemplate: `${siteB.mainUrl}/new-search?q={query}`,
+  };
+  const second = prepareGitHubSyncFiles({
+    owner: 'alice',
+    repoName: 'my-repo',
+    branch: 'main',
+    config: baseConfig,
+    sites: [siteA, modifiedSiteB],
+    includeKotlinProviders: true,
+    existingVersions: { AlphaSite: 4, BetaSite: 2 },
+    existingHashes: first.moduleHashes,
+  });
+
+  assert.deepEqual(second.unchangedModules, ['AlphaSite']);
+  assert.deepEqual(second.changedModules, ['BetaSite']);
+
+  const alphaGradle = second.files.find((f) => f.path === 'AlphaSite/build.gradle.kts');
+  const betaGradle = second.files.find((f) => f.path === 'BetaSite/build.gradle.kts');
+  // AlphaSite stays at v4; BetaSite bumps from v2 -> v3
+  assert.ok(alphaGradle?.content.includes('version = 4'));
+  assert.ok(betaGradle?.content.includes('version = 3'));
+});
+
+
 

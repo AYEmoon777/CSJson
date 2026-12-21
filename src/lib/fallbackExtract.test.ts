@@ -320,6 +320,11 @@ test('generateKotlinProvider emits zero-coroutines dynamic XOR player + embed da
   assert.ok(kt.includes('rawQuery.trim().lowercase()'));
   assert.ok(kt.includes('?.take(160)'));
   assert.ok(!kt.includes('it.length <= 120'));
+  assert.ok(!kt.includes('/{query}$"""'));
+  assert.ok(kt.includes('normTpl == "/search/{query}"'));
+  assert.ok(kt.includes('if (true || primaryPostHits.any'));
+  assert.ok(kt.includes('hdrs["Origin"] ='));
+  assert.ok(kt.includes('sextb.net'));
 });
 
 test('parseSearchResponse preserves >120-char titles, decodes entities, and infers slug detailUrlPattern', async () => {

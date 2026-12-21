@@ -61,6 +61,8 @@ interface ExtractorWorkbenchProps {
   onUpdateSite: (id: string, updater: (site: ExtractedSiteProfile) => ExtractedSiteProfile) => void;
   onDeleteSite: (id: string) => void;
   onGoToRepo: () => void;
+  otherWorkspaces?: Array<{ id: string; label: string; category: string }>;
+  onTransferSite?: (siteId: string, targetWorkspaceId: string, mode: 'move' | 'copy') => void;
 }
 
 type InputMode = 'url' | 'html';
@@ -73,6 +75,8 @@ export function ExtractorWorkbench({
   onUpdateSite,
   onDeleteSite,
   onGoToRepo,
+  otherWorkspaces = [],
+  onTransferSite,
 }: ExtractorWorkbenchProps) {
   const [newCatName, setNewCatName] = useState('');
   const [newCatPath, setNewCatPath] = useState('');
@@ -1423,10 +1427,30 @@ export function ExtractorWorkbench({
                     {selectedSite.mainUrl}
                   </p>
                 </div>
-                <div className="text-xs text-slate-600 tabular-nums">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 tabular-nums">
                   <span>{selectedSite.cmsType}</span>
                   <span aria-hidden="true"> · </span>
                   <span>{selectedSite.streamHints.playerPattern}</span>
+                  {onTransferSite && otherWorkspaces.length > 0 && (
+                    <select
+                      aria-label={`将 ${selectedSite.name} 移动到其他分类仓库`}
+                      defaultValue=""
+                      onChange={(e) => {
+                        const targetId = e.target.value;
+                        if (!targetId) return;
+                        onTransferSite(selectedSite.id, targetId, 'move');
+                        e.target.value = '';
+                      }}
+                      className="ml-1 px-2 py-1 text-xs rounded-md border border-slate-200 bg-slate-50 text-slate-700 hover:border-blue-300 focus:outline-none focus:border-blue-600"
+                    >
+                      <option value="">移动到其他仓库...</option>
+                      {otherWorkspaces.map((ws) => (
+                        <option key={ws.id} value={ws.id}>
+                          移至「{ws.label}」({ws.category})
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
               </div>
 

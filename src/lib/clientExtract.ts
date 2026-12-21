@@ -100,14 +100,16 @@ const DESKTOP_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 function buildClientHeaders(
+  targetUrl: string,
   opts?: PipelineFetchOptions,
   extra?: OptionalExtractHeaders
 ): Record<string, string> {
+  const isAjax = Boolean(opts?.acceptJson || opts?.acceptJsonOrXml);
   const headers: Record<string, string> = {
     'User-Agent':
       extra?.customUserAgent?.trim() ||
       (opts?.profile === 'desktop' ? DESKTOP_UA : MOBILE_UA),
-    Accept: opts?.acceptJson
+    Accept: isAjax
       ? 'application/json, text/javascript, */*; q=0.01'
       : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
@@ -118,7 +120,14 @@ function buildClientHeaders(
     .filter(Boolean)
     .join('; ');
   if (mergedCookie) headers['Cookie'] = mergedCookie;
-  if (opts?.acceptJson) headers['X-Requested-With'] = 'XMLHttpRequest';
+  if (isAjax) headers['X-Requested-With'] = 'XMLHttpRequest';
+  if (opts?.method === 'POST' || isAjax) {
+    try {
+      headers['Origin'] = new URL(targetUrl).origin;
+    } catch {
+      // ignore invalid URL
+    }
+  }
   return headers;
 }
 
@@ -129,7 +138,7 @@ async function fetchDirectly(
 ): Promise<{ finalUrl: string; body: string; status: number }> {
   const timeoutMs = opts?.timeoutMs ?? 12000;
   const method = opts?.method || 'GET';
-  const headers = buildClientHeaders(opts, extraHeaders);
+  const headers = buildClientHeaders(targetUrl, opts, extraHeaders);
   const encodedBody =
     method === 'POST' && opts?.body ? new URLSearchParams(opts.body).toString() : undefined;
   if (encodedBody) {

@@ -4,6 +4,7 @@ import type {
   CloudStreamRepoJson,
   CloudStreamSourcesJson,
   ExtractedSiteProfile,
+  ModuleHashesManifest,
   RepoConfig,
 } from '../types/cloudstream';
 import {
@@ -17,6 +18,7 @@ import {
   generateRootSettingsGradle,
   sanitizeInternalName,
 } from './cloudstream';
+import { computeContentHash } from './githubSync';
 
 export interface ExportResult {
   ok: boolean;
@@ -232,17 +234,23 @@ export async function downloadRepositoryZip(params: {
   const { config, sites, repoJson, pluginsJson, sourcesJson } = params;
   const zip = new JSZip();
 
+  const rootBuildGradle = generateRootBuildGradle();
+  const gradleProperties = generateGradleProperties();
+  const rootHash = computeContentHash(`${rootBuildGradle}\n---\n${gradleProperties}`);
+
   zip.file('repo.json', JSON.stringify(repoJson, null, 2));
   zip.file('plugins.json', JSON.stringify(pluginsJson, null, 2));
   zip.file('sources.json', JSON.stringify(sourcesJson, null, 2));
   zip.file('README_CLOUDSTREAM.md', buildReadme(config, sites));
-  zip.file('settings.gradle.kts', generateRootSettingsGradle());
-  zip.file('build.gradle.kts', generateRootBuildGradle());
-  zip.file('gradle.properties', generateGradleProperties());
+  zip.file('build.gradle.kts', rootBuildGradle);
+  zip.file('gradle.properties', gradleProperties);
   zip.file('.github/workflows/build.yml', generateGitHubWorkflow());
 
   const enabledSites = sites.filter((s) => s.enabled);
   const usedFolders = new Set<string>();
+  const activeModules: string[] = [];
+  const moduleHashMap: Record<string, string> = {};
+
   for (const [idx, site] of enabledSites.entries()) {
     let folderName = sanitizeInternalName(site.internalName || site.name, `Site${idx + 1}`);
     if (usedFolders.has(folderName)) {
@@ -251,20 +259,39 @@ export async function downloadRepositoryZip(params: {
       folderName = `${folderName}${suffix}`;
     }
     usedFolders.add(folderName);
+    activeModules.push(folderName);
+
     const safeSite: ExtractedSiteProfile = { ...site, internalName: folderName };
     const pkgSlug = folderName.toLowerCase();
 
-    zip.file(`${folderName}/build.gradle.kts`, generateBuildGradle(safeSite, config));
-    zip.file(`${folderName}/src/main/AndroidManifest.xml`, generateProviderManifest());
+    const buildGradle = generateBuildGradle(safeSite, config);
+    const manifest = generateProviderManifest();
+    const kotlinProvider = generateKotlinProvider(safeSite, config);
+    const kotlinPlugin = generateKotlinPluginEntry(safeSite);
+    const normalizedBuildGradle = buildGradle.replace(/^version\s*=\s*\d+/m, 'version = 0');
+    moduleHashMap[folderName] = computeContentHash(
+      [manifest, kotlinProvider, kotlinPlugin, normalizedBuildGradle].join('\n===\n')
+    );
+
+    zip.file(`${folderName}/build.gradle.kts`, buildGradle);
+    zip.file(`${folderName}/src/main/AndroidManifest.xml`, manifest);
     zip.file(
       `${folderName}/src/main/kotlin/com/cloudstream/custom/${pkgSlug}/${folderName}.kt`,
-      generateKotlinProvider(safeSite, config)
+      kotlinProvider
     );
     zip.file(
       `${folderName}/src/main/kotlin/com/cloudstream/custom/${pkgSlug}/${folderName}Plugin.kt`,
-      generateKotlinPluginEntry(safeSite)
+      kotlinPlugin
     );
   }
+
+  const manifestObj: ModuleHashesManifest = {
+    schemaVersion: 1,
+    rootHash,
+    modules: moduleHashMap,
+  };
+  zip.file('module-hashes.json', `${JSON.stringify(manifestObj, null, 2)}\n`);
+  zip.file('settings.gradle.kts', generateRootSettingsGradle(activeModules));
 
   const blob = await zip.generateAsync({ type: 'blob' });
   const filename = `cloudstream-repo-${Date.now().toString(36)}.zip`;

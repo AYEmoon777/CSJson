@@ -749,7 +749,7 @@ ${mainPageEntries}
                 return mapped
             }
 
-            val hits = mapped.count { matchesQuery(it.name, queryHint) }
+            val hits = mapped.count { matchesQuery(it.name, queryHint) || matchesQuery(it.url, queryHint) }
             if (hits > bestMatches) {
                 bestMatches = hits
                 bestItems = mapped
@@ -803,7 +803,13 @@ ${mainPageEntries}
     }
 
     private fun buildSearchUrl(template: String, rawQuery: String): String {
-        val effectiveQuery = if (Regex("""^/(?:vodsearch|vsearch|search|so)/\{query\}$""", RegexOption.IGNORE_CASE).matches(template.trim())) {
+        val normTpl = template.trim().lowercase()
+        val isSlugSearchPath =
+            normTpl == "/search/{query}" ||
+                normTpl == "/vodsearch/{query}" ||
+                normTpl == "/vsearch/{query}" ||
+                normTpl == "/so/{query}"
+        val effectiveQuery = if (isSlugSearchPath) {
             rawQuery.trim().lowercase()
                 .replace(Regex("""[\\s.:;=+]+"""), "-")
                 .replace(Regex("""-+"""), "-")
@@ -923,6 +929,11 @@ ${mainPageEntries}
             .firstOrNull { it.isNotEmpty() && !it.startsWith("javascript:", ignoreCase = true) }
 
         val codeField = obj.optString("code", "").trim()
+        val displayTitle = if (codeField.isNotBlank() && !rawTitle.contains(codeField, ignoreCase = true)) {
+            "[\${codeField.uppercase()}] \$rawTitle".take(160)
+        } else {
+            rawTitle
+        }
         val hasCustomDetailPattern = !"${detailPatternKt}".equals("/index.php/vod/detail/id/{id}.html", ignoreCase = true)
         val finalUrl = when {
             !rawUrl.isNullOrBlank() -> fixUrl(rawUrl)
@@ -937,13 +948,20 @@ ${mainPageEntries}
             ?.optJSONArray("wp:featuredmedia")
             ?.optJSONObject(0)
             ?.optString("source_url", "")
+        val posterField = obj.optString("poster", "").trim()
+        val thumbField = obj.optString("thumb", "").trim()
+        val preferThumb = thumbField.isNotBlank() && (
+            posterField.isBlank() ||
+                posterField.contains("sextb.net", ignoreCase = true) ||
+                thumbField.contains("/poster/", ignoreCase = true)
+            )
         val posterRaw = sequenceOf(
             obj.optString("vod_pic", ""),
             obj.optString("pic", ""),
-            obj.optString("poster", ""),
+            if (preferThumb) thumbField else posterField,
+            if (preferThumb) posterField else thumbField,
             obj.optString("cover", ""),
             obj.optString("image", ""),
-            obj.optString("thumb", ""),
             embeddedPic ?: ""
         ).firstOrNull { it.isNotBlank() }
 
@@ -951,10 +969,10 @@ ${mainPageEntries}
             obj.optString("type_name", ""),
             obj.optString("vod_remarks", ""),
             obj.optString("@type", ""),
-            rawTitle
+            displayTitle
         ).joinToString(" ")
         val tvType = inferTvTypeFromHint(typeHint)
-        return newMovieSearchResponse(rawTitle, finalUrl, tvType) {
+        return newMovieSearchResponse(displayTitle, finalUrl, tvType) {
             this.posterUrl = fixUrlNull(posterRaw)
         }
     }
@@ -1554,6 +1572,7 @@ ${mainPageEntries}
                 val response = app.post(
                     endpoint,
                     headers = reqHeaders,
+                    referer = "\$mainUrl/",
                     timeout = 8L,
                     data = reqData
                 )
@@ -1567,6 +1586,10 @@ ${mainPageEntries}
                         .ifEmpty { extractVideoLinksFallback(response.document) }
                 }
                 if (items.isNotEmpty()) return rankSearchResults(items, rawQuery)
+                // If the dedicated AJAX/API JSON endpoint responded cleanly with 0 hits, don't waste time POSTing to unrelated CMS paths
+                if (isJsonEndpoint && (rawText.startsWith("{") || rawText.startsWith("["))) {
+                    return emptyList()
+                }
             } catch (_: Throwable) {
                 // continue
             }
@@ -1590,7 +1613,7 @@ ${mainPageEntries}
                         val allHomeItems = parseProxyHomeCategory(rawJson, "", homeSource)
                         for (item in allHomeItems) {
                             val key = item.url.trimEnd('/')
-                            if (key !in seen && matchesQuery(item.name, rawQuery)) {
+                            if (key !in seen && (matchesQuery(item.name, rawQuery) || matchesQuery(item.url, rawQuery))) {
                                 seen.add(key)
                                 matched.add(item)
                             }
@@ -1604,7 +1627,7 @@ ${mainPageEntries}
                     .ifEmpty { extractEmbeddedJsonSearchResults(page.document) }
                 for (item in cards) {
                     val key = item.url.trimEnd('/')
-                    if (key !in seen && matchesQuery(item.name, rawQuery)) {
+                    if (key !in seen && (matchesQuery(item.name, rawQuery) || matchesQuery(item.url, rawQuery))) {
                         seen.add(key)
                         matched.add(item)
                     }
@@ -1769,7 +1792,10 @@ ${mainPageEntries}
             ? `// Priority 0c: Extraction detected a POST search form or JS AJAX live-search endpoint
         val primaryPostHits = tryPostSearch(trimmed, "${escapedSearchTemplate}")
         if (primaryPostHits.isNotEmpty()) {
-            if (primaryPostHits.any { matchesQuery(it.name, trimmed) || matchesQuery(it.url, trimmed) }) return primaryPostHits
+            // Dedicated verified JSON search endpoints (e.g. Meilisearch /ajax/search) match multi-language titles, actors & tags server-side
+            if (${searchVerified && site.searchConfig?.responseType === 'json' ? 'true' : 'false'} || primaryPostHits.any { matchesQuery(it.name, trimmed) || matchesQuery(it.url, trimmed) }) {
+                return primaryPostHits
+            }
             if (fallbackResults.isEmpty()) fallbackResults = primaryPostHits
         }`
             : ''
@@ -1782,8 +1808,8 @@ ${getTemplatesKt}
 
         for (template in candidateTemplates) {
             if ("${searchMethodKt}" == "POST" && template == "${escapedSearchTemplate}") continue
-            val searchUrl = buildSearchUrl(template, trimmed)
             try {
+                val searchUrl = buildSearchUrl(template, trimmed)
                 val page = safeGet(searchUrl, timeout = 8L)
                 val rawText = page.text.trim()
                 if (isSearchCaptchaHtml(rawText)) {
@@ -1821,13 +1847,13 @@ ${getTemplatesKt}
             : `val suggestHits = trySearchMacCmsSuggest(encoded)
         if (suggestHits.isNotEmpty()) {
             val ranked = rankSearchResults(suggestHits, trimmed)
-            if (ranked.any { matchesQuery(it.name, trimmed) }) return ranked
+            if (ranked.any { matchesQuery(it.name, trimmed) || matchesQuery(it.url, trimmed) }) return ranked
             if (fallbackResults.isEmpty()) fallbackResults = ranked
         }
         val jsonHits = trySearchMacCmsJson(encoded)
         if (jsonHits.isNotEmpty()) {
             val ranked = rankSearchResults(jsonHits, trimmed)
-            if (ranked.any { matchesQuery(it.name, trimmed) }) return ranked
+            if (ranked.any { matchesQuery(it.name, trimmed) || matchesQuery(it.url, trimmed) }) return ranked
             if (fallbackResults.isEmpty()) fallbackResults = ranked
         }`
         }
@@ -1836,7 +1862,7 @@ ${getTemplatesKt}
         val wpHits = trySearchWordPressJson(encoded)
         if (wpHits.isNotEmpty()) {
             val ranked = rankSearchResults(wpHits, trimmed)
-            if (ranked.any { matchesQuery(it.name, trimmed) }) return ranked
+            if (ranked.any { matchesQuery(it.name, trimmed) || matchesQuery(it.url, trimmed) }) return ranked
             if (fallbackResults.isEmpty()) fallbackResults = ranked
         }
 
@@ -1846,7 +1872,7 @@ ${getTemplatesKt}
             ? `// POST search already attempted in Priority 0c.`
             : `val postHits = tryPostSearch(trimmed)
         if (postHits.isNotEmpty()) {
-            if (postHits.any { matchesQuery(it.name, trimmed) }) return postHits
+            if (postHits.any { matchesQuery(it.name, trimmed) || matchesQuery(it.url, trimmed) }) return postHits
             if (fallbackResults.isEmpty()) fallbackResults = postHits
         }`
         }
@@ -2318,6 +2344,12 @@ ${getTemplatesKt}
                 if (refererUrl.isNotBlank()) {
                     this.referer = refererUrl
                     hdrs["Referer"] = refererUrl
+                    try {
+                        val refParsed = URL(refererUrl)
+                        hdrs["Origin"] = "\${refParsed.protocol}://\${refParsed.host}"
+                    } catch (_: Throwable) {
+                        // ignore invalid referer URL
+                    }
                 }
                 this.headers = hdrs
             }
@@ -2524,7 +2556,8 @@ ${getTemplatesKt}
             } else {
                 app.post(
                     apiUrl,
-                    headers = buildRequestHeaders(ajaxHeaders + mapOf("Referer" to pageUrl)),
+                    headers = buildRequestHeaders(ajaxHeaders + mapOf("Referer" to pageUrl, "Origin" to mainUrl)),
+                    referer = pageUrl,
                     data = formData,
                     timeout = 10L
                 ).text.trim()
@@ -2829,13 +2862,48 @@ export function generateProviderManifest(): string {
  * Generates the official CloudStream `settings.gradle.kts` that auto-discovers
  * all root-level provider directories containing `build.gradle.kts`.
  */
-export function generateRootSettingsGradle(): string {
+export function generateRootSettingsGradle(activeModules?: string[]): string {
+  const cleanModules = Array.from(
+    new Set((activeModules || []).map((m) => m.trim()).filter((m) => /^[A-Za-z][A-Za-z0-9_]*$/.test(m)))
+  );
+  if (cleanModules.length > 0) {
+    const allowedList = cleanModules.map((m) => `"${m}"`).join(', ');
+    return `rootProject.name = "CloudstreamPlugins"
+
+val activeModules = setOf(${allowedList})
+val onlyModules = providers.gradleProperty("onlyModules").orNull
+    ?.split(",")
+    ?.map { it.trim() }
+    ?.filter { it.isNotEmpty() }
+    ?.toSet()
+    ?.takeIf { it.isNotEmpty() }
+
+File(rootDir, ".").eachDir { dir ->
+    val isActive = activeModules.contains(dir.name)
+    val isSelected = onlyModules == null || onlyModules.contains(dir.name)
+    if (isActive && isSelected && File(dir, "build.gradle.kts").exists()) {
+        include(dir.name)
+    }
+}
+
+fun File.eachDir(block: (File) -> Unit) {
+    listFiles()?.filter { it.isDirectory }?.forEach { block(it) }
+}
+`;
+  }
   return `rootProject.name = "CloudstreamPlugins"
 
 val disabled = listOf<String>()
+val onlyModules = providers.gradleProperty("onlyModules").orNull
+    ?.split(",")
+    ?.map { it.trim() }
+    ?.filter { it.isNotEmpty() }
+    ?.toSet()
+    ?.takeIf { it.isNotEmpty() }
 
 File(rootDir, ".").eachDir { dir ->
-    if (!disabled.contains(dir.name) && File(dir, "build.gradle.kts").exists()) {
+    val isSelected = onlyModules == null || onlyModules.contains(dir.name)
+    if (!disabled.contains(dir.name) && isSelected && File(dir, "build.gradle.kts").exists()) {
         include(dir.name)
     }
 }
@@ -2988,6 +3056,12 @@ on:
     paths-ignore:
       - '*.md'
   workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: '强制全量重新编译所有站点（忽略增量缓存）'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -2999,37 +3073,193 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Compute incremental build plan
+        id: plan
+        env:
+          FORCE_REBUILD: \${{ inputs.force_rebuild == true }}
+        run: |
+          set -euo pipefail
+          mkdir -p ./prev-builds ./builds
+          if git fetch --depth=1 origin builds:refs/remotes/origin/builds 2>/dev/null; then
+            git archive refs/remotes/origin/builds | tar -x -C ./prev-builds 2>/dev/null || true
+          fi
+
+          node - <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+
+          const forceRebuild = process.env.FORCE_REBUILD === 'true';
+          const outFile = process.env.GITHUB_OUTPUT;
+          const setOut = (k, v) => {
+            if (outFile) fs.appendFileSync(outFile, k + '=' + v + '\\n');
+          };
+
+          const readJson = (p) => {
+            try {
+              return fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : null;
+            } catch {
+              return null;
+            }
+          };
+
+          const currHashes = readJson('module-hashes.json');
+          const prevHashes = readJson(path.join('prev-builds', 'module-hashes.json'));
+          const prevPlugins = readJson(path.join('prev-builds', 'plugins.json'));
+
+          if (!currHashes || !currHashes.modules || typeof currHashes.modules !== 'object') {
+            console.log('No module-hashes.json found -> running full build.');
+            setOut('mode', 'full');
+            setOut('has_changes', 'true');
+            setOut('changed_csv', '');
+            setOut('reused_csv', '');
+            process.exit(0);
+          }
+
+          const prevPluginMap = new Map();
+          if (Array.isArray(prevPlugins)) {
+            for (const item of prevPlugins) {
+              if (item && typeof item.internalName === 'string') {
+                prevPluginMap.set(item.internalName, item);
+              }
+            }
+          }
+
+          const rootSame = Boolean(
+            !forceRebuild &&
+            prevHashes &&
+            prevHashes.rootHash &&
+            prevHashes.rootHash === currHashes.rootHash
+          );
+
+          const changed = [];
+          const reused = [];
+
+          for (const [mod, hash] of Object.entries(currHashes.modules)) {
+            const prevCs3 = path.join('prev-builds', mod + '.cs3');
+            const canReuse =
+              rootSame &&
+              prevHashes.modules &&
+              prevHashes.modules[mod] === hash &&
+              fs.existsSync(prevCs3) &&
+              prevPluginMap.has(mod);
+
+            if (canReuse) {
+              reused.push(mod);
+              fs.copyFileSync(prevCs3, path.join('builds', mod + '.cs3'));
+            } else {
+              changed.push(mod);
+            }
+          }
+
+          console.log('Incremental plan -> changed:', changed.join(',') || '(none)', '| reused:', reused.join(',') || '(none)');
+          setOut('mode', 'incremental');
+          setOut('has_changes', changed.length > 0 ? 'true' : 'false');
+          setOut('changed_csv', changed.join(','));
+          setOut('reused_csv', reused.join(','));
+          NODE
+
       - name: Setup Java 17 (Temurin)
+        if: steps.plan.outputs.has_changes == 'true'
         uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: Setup Android SDK
+        if: steps.plan.outputs.has_changes == 'true'
         uses: android-actions/setup-android@v4
         with:
           accept-android-sdk-licenses: true
           packages: ''
 
       - name: Install Android SDK 35 & Build Tools
+        if: steps.plan.outputs.has_changes == 'true'
         run: sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Setup Gradle 8.12
+        if: steps.plan.outputs.has_changes == 'true'
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.12'
 
-      - name: Build .cs3 plugins and plugins.json
+      - name: Build changed .cs3 plugins and merge plugins.json
+        env:
+          BUILD_MODE: \${{ steps.plan.outputs.mode }}
+          HAS_CHANGES: \${{ steps.plan.outputs.has_changes }}
+          CHANGED_CSV: \${{ steps.plan.outputs.changed_csv }}
+          REUSED_CSV: \${{ steps.plan.outputs.reused_csv }}
         run: |
           set -euo pipefail
-          gradle make makePluginsJson --no-daemon --stacktrace
           mkdir -p ./builds
-          find . -path "*/build/*.cs3" -exec cp -f {} ./builds/ \\;
-          if [ -f "build/plugins.json" ]; then
-            cp -f build/plugins.json ./builds/plugins.json
-          elif [ -f "plugins.json" ]; then
-            cp -f plugins.json ./builds/plugins.json
+
+          if [ "\$HAS_CHANGES" = "true" ]; then
+            if [ -n "\$CHANGED_CSV" ]; then
+              echo "Compiling only changed module(s): \$CHANGED_CSV"
+              gradle make makePluginsJson -PonlyModules="\$CHANGED_CSV" --no-daemon --stacktrace
+            else
+              echo "Compiling all active modules"
+              gradle make makePluginsJson --no-daemon --stacktrace
+            fi
+            find . -path "*/build/*.cs3" -exec cp -f {} ./builds/ \\;
+          else
+            echo "No module source changed — reusing all prebuilt .cs3 plugins from builds branch!"
           fi
+
+          node - <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+
+          const readJson = (p) => {
+            try {
+              return fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : null;
+            } catch {
+              return null;
+            }
+          };
+
+          const currHashes = readJson('module-hashes.json');
+          const prevPlugins = readJson(path.join('prev-builds', 'plugins.json'));
+          const freshPlugins = readJson(path.join('build', 'plugins.json'));
+
+          const prevMap = new Map();
+          if (Array.isArray(prevPlugins)) {
+            for (const item of prevPlugins) {
+              if (item && typeof item.internalName === 'string') {
+                prevMap.set(item.internalName, item);
+              }
+            }
+          }
+
+          const freshMap = new Map();
+          if (Array.isArray(freshPlugins)) {
+            for (const item of freshPlugins) {
+              if (item && typeof item.internalName === 'string') {
+                freshMap.set(item.internalName, item);
+              }
+            }
+          }
+
+          let merged = [];
+          if (currHashes && currHashes.modules && typeof currHashes.modules === 'object') {
+            for (const mod of Object.keys(currHashes.modules)) {
+              if (freshMap.has(mod)) {
+                merged.push(freshMap.get(mod));
+              } else if (prevMap.has(mod)) {
+                merged.push(prevMap.get(mod));
+              }
+            }
+          } else if (Array.isArray(freshPlugins)) {
+            merged = freshPlugins;
+          }
+
+          if (merged.length > 0) {
+            fs.writeFileSync(path.join('builds', 'plugins.json'), JSON.stringify(merged, null, 2) + '\\n');
+          } else if (fs.existsSync('plugins.json')) {
+            fs.copyFileSync('plugins.json', path.join('builds', 'plugins.json'));
+          }
+          NODE
+
+          cp -f module-hashes.json ./builds/module-hashes.json 2>/dev/null || true
           cp -f repo.json ./builds/repo.json 2>/dev/null || true
           echo "Generated build artifacts:"
           ls -la ./builds

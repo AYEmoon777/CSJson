@@ -40,6 +40,9 @@ import {
 } from './src/lib/githubSync.ts';
 import {
   GitHubAuthError,
+  commitFilesAtomically,
+  fetchExistingModuleHashes,
+  fetchExistingPluginVersions,
   getTokenFormatHint,
   normalizeGitHubToken,
   startGitHubDeviceFlow,
@@ -896,6 +899,24 @@ async function createServer(): Promise<void> {
         );
       }
 
+      const [existingVersions, existingHashes] = createdNewRepo
+        ? [{}, null]
+        : await Promise.all([
+            fetchExistingPluginVersions({
+              token: accessToken,
+              owner,
+              repoName,
+              branch,
+            }),
+            includeKotlinProviders
+              ? fetchExistingModuleHashes({
+                  token: accessToken,
+                  owner,
+                  repoName,
+                })
+              : Promise.resolve(null),
+          ]);
+
       const prepared = prepareGitHubSyncFiles({
         owner,
         repoName,
@@ -903,21 +924,36 @@ async function createServer(): Promise<void> {
         config,
         sites: enabledSites,
         includeKotlinProviders,
+        existingVersions,
+        existingHashes,
       });
 
       const syncedFiles: string[] = [];
       const commitTime = new Date().toISOString();
-      for (const file of prepared.files) {
-        await upsertGitHubFile({
-          accessToken,
-          owner,
-          repoName,
-          branch,
-          filePath: file.path,
-          content: file.content,
-          message: `Sync ${file.path} via CloudStream Source Forge (${commitTime})`,
-        });
-        syncedFiles.push(file.path);
+      const atomicOk = await commitFilesAtomically({
+        token: accessToken,
+        owner,
+        repoName,
+        branch,
+        files: prepared.files,
+        message: `Sync ${enabledSites.length} CloudStream provider(s) via CloudStream Source Forge (${commitTime})`,
+      }).catch(() => false);
+
+      if (atomicOk) {
+        for (const f of prepared.files) syncedFiles.push(f.path);
+      } else {
+        for (const file of prepared.files) {
+          await upsertGitHubFile({
+            accessToken,
+            owner,
+            repoName,
+            branch,
+            filePath: file.path,
+            content: file.content,
+            message: `Sync ${file.path} via CloudStream Source Forge (${commitTime})`,
+          });
+          syncedFiles.push(file.path);
+        }
       }
 
       const result: GitHubSyncResult = {
@@ -933,6 +969,12 @@ async function createServer(): Promise<void> {
         deepLink: prepared.urls.deepLink,
         syncedFiles,
         syncedAt: commitTime,
+        ...(includeKotlinProviders
+          ? {
+              changedModules: prepared.changedModules,
+              unchangedModules: prepared.unchangedModules,
+            }
+          : {}),
       };
 
       res.json(result);

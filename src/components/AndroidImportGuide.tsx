@@ -123,6 +123,8 @@ interface AndroidImportGuideProps {
   repoJson: CloudStreamRepoJson;
   pluginsJson: CloudStreamPluginEntry[];
   sourcesJson: CloudStreamSourcesJson;
+  repoName?: string;
+  onRepoNameChange?: (name: string) => void;
   githubSyncResult: GitHubSyncResult | null;
   onGitHubSynced: (result: GitHubSyncResult) => void;
   hostedResult: HostedRepoResult | null;
@@ -146,6 +148,8 @@ export function AndroidImportGuide({
   repoJson,
   pluginsJson,
   sourcesJson,
+  repoName: controlledRepoName,
+  onRepoNameChange,
   githubSyncResult,
   onGitHubSynced,
   hostedResult,
@@ -158,7 +162,14 @@ export function AndroidImportGuide({
   const [authLoading, setAuthLoading] = useState(true);
   const [connecting, setConnecting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
-  const [repoName, setRepoName] = useState<string>(loadSavedRepoName);
+  const [localRepoName, setLocalRepoName] = useState<string>(
+    () => controlledRepoName || loadSavedRepoName()
+  );
+  const repoName = controlledRepoName !== undefined ? controlledRepoName : localRepoName;
+  const setRepoName = (next: string) => {
+    setLocalRepoName(next);
+    onRepoNameChange?.(next);
+  };
   const [includeKotlinProviders, setIncludeKotlinProviders] = useState<boolean>(true);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -1641,8 +1652,32 @@ export function AndroidImportGuide({
                   </div>
                 </div>
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  提示：已同步官方 Gradle 模板与自动编译脚本，GitHub Actions 通常会在 1～2 分钟内将编译好的 <span className="font-mono">.cs3</span> 插件和 <span className="font-mono">plugins.json</span> 发布到 <span className="font-mono">builds</span> 分支；等 Actions 变绿后再用下方 <span className="font-mono">repo.json</span> 链接导入 CloudStream 即可直接安装使用。
+                  提示：已同步官方 Gradle 模板与增量编译脚本，GitHub Actions 仅重新编译有改动的站点模块并复用未改动站点的 <span className="font-mono">.cs3</span> 缓存；等 Actions 变绿后再用下方 <span className="font-mono">repo.json</span> 链接导入 CloudStream 即可直接安装使用。
                 </p>
+                {(githubSyncResult.changedModules || githubSyncResult.unchangedModules) && (
+                  <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-900">
+                    {githubSyncResult.changedModules && githubSyncResult.changedModules.length > 0 ? (
+                      <span>
+                        增量编译：本次有{' '}
+                        <strong>{githubSyncResult.changedModules.length}</strong> 个站点改动将重新编译（
+                        <span className="font-mono">
+                          {githubSyncResult.changedModules.join(', ')}
+                        </span>
+                        ）
+                        {githubSyncResult.unchangedModules &&
+                        githubSyncResult.unchangedModules.length > 0
+                          ? `；另有 ${githubSyncResult.unchangedModules.length} 个未改动站点跳过编译并保留原版本号。`
+                          : '。'}
+                      </span>
+                    ) : (
+                      <span>
+                        增量编译：所有{' '}
+                        <strong>{githubSyncResult.unchangedModules?.length || 0}</strong>{' '}
+                        个站点规则均无改动，GitHub Actions 将直接跳过 Gradle 编译并复用已有缓存。
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 {(
                   [
