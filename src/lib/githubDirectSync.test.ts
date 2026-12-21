@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  fetchGitHubBuildStatus,
+  formatBuildDuration,
   getTokenFormatHint,
   pollGitHubDeviceFlowDirect,
   startGitHubDeviceFlow,
@@ -433,6 +435,102 @@ test('syncToGitHubDirect skips committing and avoids queuing duplicate Actions b
     includeKotlinProviders: true,
   });
   assert.notEqual(modifiedPrepared.syncHash, firstPrepared.syncHash);
+});
+
+test('formatBuildDuration and fetchGitHubBuildStatus report success duration, active step, and failure step', async () => {
+  assert.equal(formatBuildDuration(42), '42 秒');
+  assert.equal(formatBuildDuration(105), '1 分 45 秒');
+  assert.equal(formatBuildDuration(3665), '1 小时 01 分 05 秒');
+
+  const successFetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes('/actions/workflows/build.yml/runs')) {
+      return new Response(
+        JSON.stringify({
+          workflow_runs: [
+            {
+              id: 901,
+              run_number: 14,
+              status: 'completed',
+              conclusion: 'success',
+              html_url: 'https://github.com/alice/my-repo/actions/runs/901',
+              created_at: '2026-12-21T10:00:00Z',
+              run_started_at: '2026-12-21T10:00:10Z',
+              updated_at: '2026-12-21T10:01:52Z',
+              head_commit: { message: 'Sync 1 CloudStream provider(s)' },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(null, { status: 404 });
+  }) as typeof fetch;
+
+  const okStatus = await fetchGitHubBuildStatus({
+    owner: 'alice',
+    repoName: 'my-repo',
+    fetchImpl: successFetch,
+  });
+  assert.equal(okStatus.found, true);
+  assert.equal(okStatus.status, 'completed');
+  assert.equal(okStatus.conclusion, 'success');
+  assert.equal(okStatus.runNumber, 14);
+  assert.equal(okStatus.durationSec, 102);
+
+  const failFetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes('/actions/workflows/build.yml/runs')) {
+      return new Response(
+        JSON.stringify({
+          workflow_runs: [
+            {
+              id: 902,
+              run_number: 15,
+              status: 'completed',
+              conclusion: 'failure',
+              html_url: 'https://github.com/alice/my-repo/actions/runs/902',
+              created_at: '2026-12-21T10:05:00Z',
+              run_started_at: '2026-12-21T10:05:05Z',
+              updated_at: '2026-12-21T10:06:15Z',
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.includes('/actions/runs/902/jobs')) {
+      return new Response(
+        JSON.stringify({
+          jobs: [
+            {
+              steps: [
+                { name: 'Checkout repository', status: 'completed', conclusion: 'success' },
+                {
+                  name: 'Build changed .cs3 plugins and merge plugins.json',
+                  status: 'completed',
+                  conclusion: 'failure',
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(null, { status: 404 });
+  }) as typeof fetch;
+
+  const failStatus = await fetchGitHubBuildStatus({
+    owner: 'alice',
+    repoName: 'my-repo',
+    token: 'ghp_test',
+    fetchImpl: failFetch,
+  });
+  assert.equal(failStatus.status, 'completed');
+  assert.equal(failStatus.conclusion, 'failure');
+  assert.equal(failStatus.durationSec, 70);
+  assert.equal(failStatus.stepName, 'Build changed .cs3 plugins and merge plugins.json');
 });
 
 

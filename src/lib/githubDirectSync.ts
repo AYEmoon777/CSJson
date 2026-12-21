@@ -1,6 +1,7 @@
 import { prepareGitHubSyncFiles, validateGitHubRepoName } from './githubSync.ts';
 import type {
   ExtractedSiteProfile,
+  GitHubBuildStatus,
   GitHubSyncResult,
   GitHubUserInfo,
   ModuleHashesManifest,
@@ -805,5 +806,184 @@ export async function syncToGitHubDirect(params: {
           unchangedModules: prepared.unchangedModules,
         }
       : {}),
+  };
+}
+
+/**
+ * Formats compile duration in Chinese (e.g. `38 秒`, `1 分 42 秒`).
+ */
+export function formatBuildDuration(totalSeconds: number): string {
+  const sec = Math.max(0, Math.round(totalSeconds));
+  if (sec < 60) return `${sec} 秒`;
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  if (mins < 60) {
+    return `${mins} 分 ${String(rem).padStart(2, '0')} 秒`;
+  }
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hours} 小时 ${String(remMins).padStart(2, '0')} 分 ${String(rem).padStart(2, '0')} 秒`;
+}
+
+interface GitHubWorkflowRunRaw {
+  id?: number;
+  run_number?: number;
+  name?: string;
+  path?: string;
+  status?: string;
+  conclusion?: string | null;
+  html_url?: string;
+  created_at?: string;
+  run_started_at?: string;
+  updated_at?: string;
+  head_commit?: { message?: string } | null;
+}
+
+interface GitHubJobStepRaw {
+  name?: string;
+  status?: string;
+  conclusion?: string | null;
+}
+
+interface GitHubJobRaw {
+  steps?: GitHubJobStepRaw[];
+}
+
+/**
+ * Fetches the latest `.github/workflows/build.yml` GitHub Actions run status,
+ * active/failed step name, and exact compile duration for `.cs3` extension builds.
+ * Works both with a Bearer token (higher rate limit) and unauthenticated on public repos.
+ */
+export async function fetchGitHubBuildStatus(params: {
+  owner: string;
+  repoName: string;
+  token?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<GitHubBuildStatus> {
+  const { owner, repoName, token, fetchImpl = fetch } = params;
+  const headers: Record<string, string> = token?.trim()
+    ? directGitHubHeaders(token)
+    : {
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+      };
+  const checkedAt = new Date().toISOString();
+  const baseRepoApi = `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(
+    repoName
+  )}`;
+
+  let runs: GitHubWorkflowRunRaw[] = [];
+  const wfResp = await fetchImpl(
+    `${baseRepoApi}/actions/workflows/build.yml/runs?per_page=3`,
+    { headers }
+  );
+  if (wfResp.ok) {
+    const data = (await wfResp.json().catch(() => ({}))) as {
+      workflow_runs?: GitHubWorkflowRunRaw[];
+    };
+    runs = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
+  } else if (wfResp.status === 404) {
+    const allResp = await fetchImpl(`${baseRepoApi}/actions/runs?per_page=5`, { headers });
+    if (allResp.ok) {
+      const data = (await allResp.json().catch(() => ({}))) as {
+        workflow_runs?: GitHubWorkflowRunRaw[];
+      };
+      const allRuns = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
+      runs = allRuns.filter(
+        (r) =>
+          (r.path && r.path.endsWith('/build.yml')) ||
+          /Build CloudStream Extensions/i.test(r.name || '')
+      );
+      if (runs.length === 0) runs = allRuns;
+    }
+  } else if (wfResp.status === 401) {
+    throw new GitHubAuthError('GitHub 令牌已失效，请重新验证', 401);
+  } else {
+    const errData = (await wfResp.json().catch(() => ({}))) as { message?: string };
+    throw new Error(
+      `查询 .cs3 编译状态失败 (HTTP ${wfResp.status})${
+        errData.message ? `：${errData.message}` : ''
+      }`
+    );
+  }
+
+  const latest = runs[0];
+  if (!latest || typeof latest.id !== 'number') {
+    return {
+      found: false,
+      status: 'none',
+      checkedAt,
+    };
+  }
+
+  const rawStatus = (latest.status || '').toLowerCase();
+  const normalizedStatus: GitHubBuildStatus['status'] =
+    rawStatus === 'completed'
+      ? 'completed'
+      : rawStatus === 'in_progress'
+        ? 'in_progress'
+        : 'queued';
+
+  const allowedConclusions = new Set([
+    'success',
+    'failure',
+    'cancelled',
+    'skipped',
+    'timed_out',
+    'action_required',
+  ]);
+  const conclusion =
+    latest.conclusion && allowedConclusions.has(latest.conclusion)
+      ? (latest.conclusion as GitHubBuildStatus['conclusion'])
+      : null;
+
+  const startIso = latest.run_started_at || latest.created_at;
+  const endIso = normalizedStatus === 'completed' ? latest.updated_at : undefined;
+  let durationSec: number | undefined;
+  if (startIso) {
+    const startMs = Date.parse(startIso);
+    const endMs = endIso ? Date.parse(endIso) : Date.now();
+    if (Number.isFinite(startMs) && Number.isFinite(endMs)) {
+      durationSec = Math.max(0, Math.round((endMs - startMs) / 1000));
+    }
+  }
+
+  let stepName: string | undefined;
+  if (normalizedStatus === 'in_progress' || conclusion === 'failure') {
+    try {
+      const jobsResp = await fetchImpl(
+        `${baseRepoApi}/actions/runs/${latest.id}/jobs?per_page=1`,
+        { headers }
+      );
+      if (jobsResp.ok) {
+        const jobsData = (await jobsResp.json().catch(() => ({}))) as { jobs?: GitHubJobRaw[] };
+        const steps = jobsData.jobs?.[0]?.steps || [];
+        if (conclusion === 'failure') {
+          const failedStep = steps.find((s) => s.conclusion === 'failure');
+          if (failedStep?.name) stepName = failedStep.name;
+        } else {
+          const activeStep = steps.find((s) => s.status === 'in_progress');
+          if (activeStep?.name) stepName = activeStep.name;
+        }
+      }
+    } catch {
+      // Best-effort step lookup
+    }
+  }
+
+  return {
+    found: true,
+    runId: latest.id,
+    runNumber: latest.run_number,
+    status: normalizedStatus,
+    conclusion,
+    htmlUrl: latest.html_url,
+    createdAt: latest.created_at,
+    startedAt: latest.run_started_at,
+    updatedAt: latest.updated_at,
+    durationSec,
+    stepName,
+    commitMessage: latest.head_commit?.message?.split('\n')[0],
+    checkedAt,
   };
 }

@@ -304,6 +304,29 @@ export interface GitHubSyncResult {
   skippedNoChanges?: boolean;
 }
 
+export interface GitHubBuildStatus {
+  found: boolean;
+  runId?: number;
+  runNumber?: number;
+  status: 'none' | 'queued' | 'in_progress' | 'completed';
+  conclusion?:
+    | 'success'
+    | 'failure'
+    | 'cancelled'
+    | 'skipped'
+    | 'timed_out'
+    | 'action_required'
+    | null;
+  htmlUrl?: string;
+  createdAt?: string;
+  startedAt?: string;
+  updatedAt?: string;
+  durationSec?: number;
+  stepName?: string;
+  commitMessage?: string;
+  checkedAt: string;
+}
+
 export interface RepoWorkspace {
   id: string;
   label: string;

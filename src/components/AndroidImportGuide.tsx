@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   CloudUpload,
   Copy,
   ExternalLink,
@@ -18,6 +19,7 @@ import {
   RefreshCw,
   Server,
   Smartphone,
+  XCircle,
 } from 'lucide-react';
 import type {
   CloudStreamPluginEntry,
@@ -25,6 +27,7 @@ import type {
   CloudStreamSourcesJson,
   ExtractedSiteProfile,
   GitHubAuthStatus,
+  GitHubBuildStatus,
   GitHubSyncResult,
   GitHubUserInfo,
   HostedRepoResult,
@@ -36,6 +39,8 @@ import {
   GITHUB_DEVICE_VERIFY_URL,
   GitHubAuthError,
   buildDeviceVerificationUrl,
+  fetchGitHubBuildStatus,
+  formatBuildDuration,
   getTokenFormatHint,
   normalizeDeviceUserCode,
   normalizeGitHubToken,
@@ -213,6 +218,12 @@ export function AndroidImportGuide({
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copiedField, setCopiedField] = useState<string | null>(null);
 
+  // Live .cs3 GitHub Actions build receipt state (auto-polls until completed)
+  const [buildStatus, setBuildStatus] = useState<GitHubBuildStatus | null>(null);
+  const [buildStatusLoading, setBuildStatusLoading] = useState(false);
+  const [buildStatusError, setBuildStatusError] = useState<string | null>(null);
+  const [buildNowMs, setBuildNowMs] = useState<number>(() => Date.now());
+
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
 
@@ -229,6 +240,122 @@ export function AndroidImportGuide({
       pollTimerRef.current = null;
     }
   }, []);
+
+  const checkBuildStatus = useCallback(
+    async (target: { owner: string; repoName: string }) => {
+      setBuildStatusLoading(true);
+      setBuildStatusError(null);
+      try {
+        if (backendOffline) {
+          const status = await fetchGitHubBuildStatus({
+            owner: target.owner,
+            repoName: target.repoName,
+            token: directToken || undefined,
+          });
+          if (!mountedRef.current) return;
+          setBuildStatus(status);
+          return;
+        }
+        const resp = await fetch(
+          apiUrl(
+            `/api/github/build-status?owner=${encodeURIComponent(
+              target.owner
+            )}&repo=${encodeURIComponent(target.repoName)}`
+          ),
+          { credentials: 'include' }
+        );
+        const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+        if (!contentType.includes('application/json')) {
+          const status = await fetchGitHubBuildStatus({
+            owner: target.owner,
+            repoName: target.repoName,
+            token: directToken || undefined,
+          });
+          if (!mountedRef.current) return;
+          setBuildStatus(status);
+          return;
+        }
+        const data = (await resp.json().catch(() => ({}))) as GitHubBuildStatus & {
+          error?: string;
+        };
+        if (!resp.ok || typeof data.status !== 'string') {
+          throw new Error(data.error || `查询 .cs3 编译状态失败 (HTTP ${resp.status})`);
+        }
+        if (!mountedRef.current) return;
+        setBuildStatus(data);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setBuildStatusError(err instanceof Error ? err.message : '查询 .cs3 编译状态失败');
+      } finally {
+        if (mountedRef.current) setBuildStatusLoading(false);
+      }
+    },
+    [backendOffline, directToken]
+  );
+
+  // Determine whether the latest observed run is older than a just-completed non-skipped sync
+  const syncAgeMs = githubSyncResult?.syncedAt
+    ? Math.max(0, buildNowMs - Date.parse(githubSyncResult.syncedAt))
+    : Infinity;
+  const waitingForNewRun = Boolean(
+    githubSyncResult &&
+      !githubSyncResult.skippedNoChanges &&
+      syncAgeMs < 45000 &&
+      (!buildStatus ||
+        !buildStatus.found ||
+        (buildStatus.createdAt &&
+          Date.parse(buildStatus.createdAt) < Date.parse(githubSyncResult.syncedAt) - 10000))
+  );
+  const isBuildActive = Boolean(
+    githubSyncResult &&
+      (waitingForNewRun ||
+        buildStatus?.status === 'queued' ||
+        buildStatus?.status === 'in_progress')
+  );
+
+  // Trigger initial build receipt check whenever githubSyncResult changes
+  useEffect(() => {
+    if (!githubSyncResult?.owner || !githubSyncResult?.repoName) {
+      setBuildStatus(null);
+      setBuildStatusError(null);
+      return;
+    }
+    const target = { owner: githubSyncResult.owner, repoName: githubSyncResult.repoName };
+    const isFreshPush =
+      !githubSyncResult.skippedNoChanges &&
+      Boolean(githubSyncResult.syncedAt) &&
+      Date.now() - Date.parse(githubSyncResult.syncedAt) < 6000;
+    const initialDelay = isFreshPush ? 2500 : 0;
+    const timer = window.setTimeout(() => {
+      void checkBuildStatus(target);
+    }, initialDelay);
+    return () => window.clearTimeout(timer);
+  }, [
+    githubSyncResult?.owner,
+    githubSyncResult?.repoName,
+    githubSyncResult?.syncedAt,
+    githubSyncResult?.skippedNoChanges,
+    checkBuildStatus,
+  ]);
+
+  // Auto-poll GitHub Actions every 6s while queued / in_progress / waiting for new run, and stop automatically once completed
+  useEffect(() => {
+    if (!githubSyncResult?.owner || !githubSyncResult?.repoName || !isBuildActive) return;
+    const target = { owner: githubSyncResult.owner, repoName: githubSyncResult.repoName };
+    const pollId = window.setInterval(() => {
+      void checkBuildStatus(target);
+    }, 6000);
+    return () => window.clearInterval(pollId);
+  }, [githubSyncResult?.owner, githubSyncResult?.repoName, isBuildActive, checkBuildStatus]);
+
+  // Smooth 1s elapsed timer only while compiling/queued
+  useEffect(() => {
+    if (!isBuildActive) return;
+    const tickId = window.setInterval(() => {
+      setBuildNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(tickId);
+  }, [isBuildActive]);
 
   const verifySavedOfflineToken = useCallback(async () => {
     const savedToken = loadSavedDirectToken();
@@ -1698,6 +1825,154 @@ export function AndroidImportGuide({
                       )}
                     </div>
                   )}
+
+                {/* Live .cs3 GitHub Actions Build Status Receipt */}
+                {(() => {
+                  const isSuccess =
+                    !waitingForNewRun &&
+                    buildStatus?.status === 'completed' &&
+                    buildStatus.conclusion === 'success';
+                  const isFailed =
+                    !waitingForNewRun &&
+                    buildStatus?.status === 'completed' &&
+                    (buildStatus.conclusion === 'failure' ||
+                      buildStatus.conclusion === 'timed_out' ||
+                      buildStatus.conclusion === 'action_required');
+                  const isCancelled =
+                    !waitingForNewRun &&
+                    buildStatus?.status === 'completed' &&
+                    (buildStatus.conclusion === 'cancelled' ||
+                      buildStatus.conclusion === 'skipped');
+                  const isRunning = !waitingForNewRun && buildStatus?.status === 'in_progress';
+                  const isQueued = !waitingForNewRun && buildStatus?.status === 'queued';
+
+                  const liveElapsedSec = (() => {
+                    if (waitingForNewRun && githubSyncResult.syncedAt) {
+                      return Math.max(
+                        0,
+                        Math.round((buildNowMs - Date.parse(githubSyncResult.syncedAt)) / 1000)
+                      );
+                    }
+                    if ((isRunning || isQueued) && (buildStatus?.startedAt || buildStatus?.createdAt)) {
+                      const baseIso = buildStatus.startedAt || buildStatus.createdAt!;
+                      return Math.max(0, Math.round((buildNowMs - Date.parse(baseIso)) / 1000));
+                    }
+                    return buildStatus?.durationSec;
+                  })();
+
+                  const finishedTimeStr =
+                    buildStatus?.status === 'completed' && buildStatus.updatedAt
+                      ? new Date(buildStatus.updatedAt).toLocaleTimeString('zh-CN', {
+                          hour12: false,
+                        })
+                      : null;
+
+                  const cardStyle = isSuccess
+                    ? 'border-emerald-200 bg-emerald-50/80 text-emerald-900'
+                    : isFailed
+                      ? 'border-red-200 bg-red-50/80 text-red-900'
+                      : isRunning || waitingForNewRun
+                        ? 'border-blue-200 bg-blue-50/80 text-blue-900'
+                        : isQueued
+                          ? 'border-amber-200 bg-amber-50/80 text-amber-900'
+                          : 'border-slate-200 bg-slate-50 text-slate-700';
+
+                  return (
+                    <div
+                      data-testid="cs3-build-receipt-card"
+                      className={`rounded-lg border px-3 py-2.5 text-xs space-y-1.5 ${cardStyle}`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 font-medium min-w-0">
+                          {isSuccess ? (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                          ) : isFailed ? (
+                            <XCircle className="w-4 h-4 text-red-600 shrink-0" />
+                          ) : isRunning || waitingForNewRun ? (
+                            <Loader2 className="w-4 h-4 text-blue-600 animate-spin shrink-0" />
+                          ) : isQueued ? (
+                            <Clock className="w-4 h-4 text-amber-600 shrink-0" />
+                          ) : (
+                            <Clock className="w-4 h-4 text-slate-500 shrink-0" />
+                          )}
+                          <span className="truncate">
+                            {waitingForNewRun
+                              ? '.cs3 编译回执：已推送，等待 GitHub Actions 启动本次编译...'
+                              : isSuccess
+                                ? `.cs3 编译回执：#${buildStatus?.runNumber ?? ''} 编译成功，可直接导入 CloudStream`
+                                : isFailed
+                                  ? `.cs3 编译回执：#${buildStatus?.runNumber ?? ''} 编译失败`
+                                  : isCancelled
+                                    ? `.cs3 编译回执：#${buildStatus?.runNumber ?? ''} 本次编译已取消`
+                                    : isRunning
+                                      ? `.cs3 编译回执：#${buildStatus?.runNumber ?? ''} 正在云端编译扩展...`
+                                      : isQueued
+                                        ? `.cs3 编译回执：#${buildStatus?.runNumber ?? ''} 排队等待编译节点...`
+                                        : buildStatusLoading && !buildStatus
+                                          ? '.cs3 编译回执：正在查询云端编译状态...'
+                                          : buildStatus && !buildStatus.found
+                                            ? '.cs3 编译回执：暂未检测到编译记录'
+                                            : '.cs3 编译回执：点击右侧刷新查看最新编译状态'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {buildStatus?.htmlUrl && (
+                            <a
+                              href={buildStatus.htmlUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-[11px] font-medium underline underline-offset-2 opacity-85 hover:opacity-100"
+                            >
+                              <span>{isFailed ? '查看失败日志' : '本次记录'}</span>
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void checkBuildStatus({
+                                owner: githubSyncResult.owner,
+                                repoName: githubSyncResult.repoName,
+                              })
+                            }
+                            disabled={buildStatusLoading}
+                            className="inline-flex items-center gap-1 rounded border border-current/20 bg-white/75 px-2 py-0.5 text-[11px] font-medium hover:bg-white disabled:opacity-60"
+                          >
+                            <RefreshCw
+                              className={`w-3 h-3 ${buildStatusLoading ? 'animate-spin' : ''}`}
+                            />
+                            <span>刷新状态</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] opacity-90">
+                        {typeof liveElapsedSec === 'number' && (
+                          <span className="inline-flex items-center gap-1 font-mono">
+                            <Clock className="w-3 h-3 shrink-0" />
+                            {isRunning || waitingForNewRun
+                              ? `已耗时 ${formatBuildDuration(liveElapsedSec)}`
+                              : isQueued
+                                ? `已等待 ${formatBuildDuration(liveElapsedSec)}`
+                                : `编译耗时 ${formatBuildDuration(liveElapsedSec)}`}
+                          </span>
+                        )}
+                        {finishedTimeStr && <span>完成时间：{finishedTimeStr}</span>}
+                        {buildStatus?.stepName && (isRunning || isFailed) && (
+                          <span className="truncate">
+                            {isFailed ? '失败步骤：' : '当前步骤：'}
+                            <span className="font-mono">{buildStatus.stepName}</span>
+                          </span>
+                        )}
+                        {isBuildActive && <span>· 每 6 秒自动刷新，完成后自动停止</span>}
+                      </div>
+
+                      {buildStatusError && (
+                        <div className="text-[11px] text-red-700">{buildStatusError}</div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {(
                   [

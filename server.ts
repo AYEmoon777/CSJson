@@ -43,6 +43,7 @@ import {
   commitFilesAtomically,
   fetchExistingModuleHashes,
   fetchExistingPluginVersions,
+  fetchGitHubBuildStatus,
   getTokenFormatHint,
   normalizeGitHubToken,
   startGitHubDeviceFlow,
@@ -1045,6 +1046,37 @@ async function createServer(): Promise<void> {
       console.error('GitHub sync error:', err);
       const message = err instanceof Error ? err.message : '同步到 GitHub 失败，请稍后重试';
       res.status(500).json({ error: message });
+    }
+  });
+
+  app.get('/api/github/build-status', async (req, res) => {
+    const rawOwner = typeof req.query['owner'] === 'string' ? req.query['owner'].trim() : '';
+    const rawRepo = typeof req.query['repo'] === 'string' ? req.query['repo'].trim() : '';
+    if (!rawOwner || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(rawOwner)) {
+      res.status(400).json({ error: '无效的 GitHub 用户名' });
+      return;
+    }
+    const repoCheck = validateGitHubRepoName(rawRepo);
+    if (!repoCheck.ok || !repoCheck.repoName) {
+      res.status(400).json({ error: repoCheck.error || '无效的仓库名称' });
+      return;
+    }
+
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const session = getSession(sid);
+
+    try {
+      const status = await fetchGitHubBuildStatus({
+        owner: rawOwner,
+        repoName: repoCheck.repoName,
+        token: session?.accessToken,
+      });
+      res.json(status);
+    } catch (err) {
+      const code = err instanceof GitHubAuthError ? err.status : 502;
+      res.status(code).json({
+        error: err instanceof Error ? err.message : '查询 .cs3 编译状态失败',
+      });
     }
   });
 
