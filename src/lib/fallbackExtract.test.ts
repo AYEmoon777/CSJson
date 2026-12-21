@@ -137,3 +137,182 @@ test('buildProfileFromJsonPayload builds complete CloudStream site profile from 
   assert.equal(profile.requiresWebView, false);
   assert.equal(profile.searchUrlTemplate, '/api.php/provide/vod/?ac=videolist&wd={query}');
 });
+
+test('isAntiBotChallengeHtml ignores passive Cloudflare CDN, jsd beacons, and lazy modal turnstile', () => {
+  const realPage = `
+    <html>
+      <head>
+        <script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.5.1/jquery.min.js"></script>
+        <script>var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=abc123';</script>
+      </head>
+      <body>
+        <div class="jc-auth-captcha"><div class="cf-turnstile-lazy" data-sitekey="0x4AAA"></div></div>
+        <div class="card"><h3>Movie A</h3></div>
+      </body>
+    </html>
+  `;
+  assert.equal(isAntiBotChallengeHtml(realPage), false);
+  assert.equal(isAntiBotChallengeHtml('<title>Attention Required! | Cloudflare</title>'), true);
+});
+
+test('detectDynamicPlayerConfig and xorDecryptBase64 decode encrypted AJAX iframe payloads', async () => {
+  const { detectDynamicPlayerConfig, xorDecryptBase64 } = await import('./extractor.ts');
+  const key = 'secretkey123';
+  const expected = '<iframe src="https://embed.example.com/e/xyz123"></iframe>';
+  const xored = Buffer.from(
+    expected
+      .split('')
+      .map((ch, i) => ch.charCodeAt(0) ^ key.charCodeAt(i % key.length))
+  ).toString('base64');
+
+  assert.equal(xorDecryptBase64(xored, key), expected);
+
+  const detailHtml = `
+    <div id="clickfakeplayer" data-source="998877"></div>
+    <button class="switch-source" data-source="998877" data-id="112233">Server 1</button>
+    <script>window.__pt = "tok123"; window.__pk = "${key}";</script>
+  `;
+  const mainJs = `
+    function xorDecrypt(encoded, key) {
+      var decoded = atob(encoded);
+      var out = '';
+      for (var i = 0; i < decoded.length; i++) {
+        out += String.fromCharCode(decoded.charCodeAt(i) ^ key.charCodeAt(i % key.length));
+      }
+      return out;
+    }
+    $.ajax({
+      url: '/ajax/player',
+      type: 'POST',
+      data: { episode: episode, filmId: filmId, pt: window.__pt }
+    }).done(function(item) {
+      if (item.next_pt) window.__pt = item.next_pt;
+      if (item.next_pk) window.__pk = item.next_pk;
+      return xorDecrypt(item.player_enc, window.__pk);
+    });
+  `;
+
+  const cfg = detectDynamicPlayerConfig(detailHtml, mainJs);
+  assert.ok(cfg);
+  assert.equal(cfg.endpoint, '/ajax/player');
+  assert.equal(cfg.method, 'POST');
+  assert.equal(cfg.encryption, 'base64-xor');
+  assert.equal(cfg.tokenVar, '__pt');
+  assert.equal(cfg.keyVar, '__pk');
+  assert.equal(cfg.encField, 'player_enc');
+  assert.equal(cfg.nextTokenField, 'next_pt');
+  assert.equal(cfg.nextKeyField, 'next_pk');
+  assert.equal(cfg.serverButtonSelector, '.switch-source[data-source]');
+});
+
+test('extractJsSearchCandidates and parseSearchResponse handle POST /ajax/search and Meilisearch hits', async () => {
+  const { extractJsSearchCandidates, parseSearchResponse } = await import('./searchEngine.ts');
+  const liveJs = `
+    $.ajax({
+      url: '/ajax/search',
+      method: 'POST',
+      dataType: 'json',
+      data: { q: keyword }
+    }).done(function(res) {
+      var allHref = '/search/' + encodeURIComponent(normalizeSearchKeyword(keyword));
+    });
+  `;
+  const cands = extractJsSearchCandidates(liveJs);
+  assert.ok(cands.some((c) => c.method === 'POST' && c.template === '/ajax/search' && c.paramName === 'q' && c.kind === 'json'));
+  assert.ok(cands.some((c) => c.method === 'GET' && c.template === '/search/{query}'));
+
+  const hitsJson = JSON.stringify({
+    hits: [
+      {
+        code: 'abc-123',
+        name: 'Sample Video ABC-123',
+        poster: 'https://img.example.com/abc-123.jpg',
+      },
+    ],
+  });
+  const parsed = parseSearchResponse(hitsJson, 'https://site.example.com/ajax/search', 'https://site.example.com', 'abc-123');
+  assert.equal(parsed.responseType, 'json');
+  assert.equal(parsed.items.length, 1);
+  assert.equal(parsed.items[0].url, 'https://site.example.com/v/abc-123');
+  assert.equal(parsed.items[0].posterUrl, 'https://img.example.com/abc-123.jpg');
+});
+
+test('generateKotlinProvider emits zero-coroutines dynamic XOR player + embed data-api resolver', async () => {
+  const { generateKotlinProvider } = await import('./cloudstream.ts');
+  const kt = generateKotlinProvider(
+    {
+      id: 'dyn1',
+      enabled: true,
+      sourceMode: 'live',
+      name: 'DynSite',
+      internalName: 'DynSiteProvider',
+      mainUrl: 'https://dynsite.example.com',
+      description: 'Test dynamic site',
+      language: 'en',
+      iconUrl: 'https://dynsite.example.com/favicon.ico',
+      tvTypes: ['Movie'],
+      cmsType: '通用视频站',
+      searchUrlTemplate: '/ajax/search',
+      selectors: {
+        listItem: '.card',
+        title: '.card__title',
+        link: 'a[href]',
+        poster: 'img',
+        posterAttr: 'data-src',
+        badge: '.card__rate',
+        episodeItem: '.switch-source',
+        playerIframe: 'iframe[src]',
+      },
+      categories: [{ name: 'Uncensored', path: '/uncensored', tvType: 'Movie' }],
+      streamHints: { hasM3u8: true, hasMp4: false, iframeHosts: ['f4scdn.com'], playerPattern: 'dynamic' },
+      sampleItems: [],
+      matchedCardCount: 10,
+      version: 1,
+      status: 1,
+      warnings: [],
+      extractedAt: new Date().toISOString(),
+      searchConfig: {
+        method: 'POST',
+        paramName: 'q',
+        responseType: 'json',
+        verified: true,
+        detailUrlPattern: '/v/{id}',
+      },
+      dynamicPlayer: {
+        endpoint: '/ajax/player',
+        method: 'POST',
+        tokenVar: '__pt',
+        tokenParam: 'pt',
+        keyVar: '__pk',
+        filmIdParam: 'filmId',
+        episodeParam: 'episode',
+        filmIdAttr: 'data-source',
+        episodeAttr: 'data-id',
+        encField: 'player_enc',
+        nextTokenField: 'next_pt',
+        nextKeyField: 'next_pk',
+        encryption: 'base64-xor',
+        serverButtonSelector: '.switch-source[data-source]',
+        embedApiAttr: 'data-api',
+        embedNeedsAbZero: true,
+      },
+    },
+    {
+      name: 'TestRepo',
+      description: 'Test',
+      author: 'Test',
+      repositoryUrl: 'https://github.com/test/repo',
+      baseRawUrl: 'https://raw.githubusercontent.com/test/repo/main',
+      manifestVersion: 1,
+      apiVersion: 1,
+    }
+  );
+  assert.ok(!kt.includes('kotlinx.coroutines'));
+  assert.ok(kt.includes('xorDecryptBase64'));
+  assert.ok(kt.includes('tryResolveDynamicPlayerEmbed'));
+  assert.ok(kt.includes('tryResolveEmbedDataApi'));
+  assert.ok(kt.includes('root.optJSONArray("hits")'));
+  assert.ok(kt.includes('Regex("""data-api=["\'](/api/[^"\']+)["\']"""'));
+  assert.ok(kt.includes('ab=0'));
+});
+

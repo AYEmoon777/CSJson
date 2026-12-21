@@ -1,5 +1,11 @@
 import * as cheerio from 'cheerio';
-import { analyzeHtmlDocument, normalizeSafeUrl, proofreadCategories } from './extractor.ts';
+import {
+  analyzeHtmlDocument,
+  detectDynamicPlayerConfig,
+  normalizeSafeUrl,
+  proofreadCategories,
+  xorDecryptBase64,
+} from './extractor.ts';
 import {
   extractEmbeddedStructuredData,
   extractItemsFromGenericJson,
@@ -14,7 +20,11 @@ import {
   type GenericSearchFetcher,
   type SearchFetchOptions,
 } from './searchEngine.ts';
-import type { ExtractedSiteProfile, TvType } from '../types/cloudstream.ts';
+import type {
+  DynamicPlayerConfig,
+  ExtractedSiteProfile,
+  TvType,
+} from '../types/cloudstream.ts';
 
 export interface PipelineFetchOptions extends SearchFetchOptions {
   profile?: 'mobile' | 'desktop';
@@ -483,6 +493,10 @@ export async function runUnifiedSiteExtraction(
     trace.push(`已自动识别并解锁前端 Cookie 访问门禁 (${autoCookie})`);
   }
 
+  let detectedDynamicPlayer: DynamicPlayerConfig | undefined;
+  let decryptedPlayerStreamFound = false;
+  let decryptedIframeHost: string | undefined;
+
   if (includeDetailProbe && initialProfile.sampleItems.length > 0) {
     const firstItemUrl = initialProfile.sampleItems[0].url;
     try {
@@ -495,6 +509,7 @@ export async function runUnifiedSiteExtraction(
         detailHtml = detailRes.body;
         trace.push('Stage 3 详情页探测完成（已提取选集与播放器结构）');
 
+        // Stage 3b: Follow explicit play link when detail page has no inline player/m3u8
         const playUrl = findPlayLinkInDetailHtml(detailHtml, detailRes.finalUrl || firstItemUrl);
         if (playUrl && !/player_aaaa|\.m3u8/i.test(detailHtml)) {
           try {
@@ -507,6 +522,170 @@ export async function runUnifiedSiteExtraction(
             trace.push('Stage 3b 播放页探测完成（已检测视频流与嵌入播放器）');
           } catch {
             // Play page probe is best-effort
+          }
+        }
+
+        // Stage 3c: Generic dynamic AJAX player + token rotation + Base64-XOR decryption probe
+        let playerScriptsText = '';
+        const $det = cheerio.load(detailHtml);
+        const playerScriptUrls: string[] = [];
+        $det('script[src]').each((_, el) => {
+          if (playerScriptUrls.length >= 2) return;
+          const src = ($det(el).attr('src') || '').trim();
+          if (!src || !/(?:main|player|video|play|movie|custom|app|common)/i.test(src)) return;
+          if (/(?:jquery|bootstrap|owl|magnific|photoswipe|scrollbar|nouislider|wnumb|lazyload|plyr|gtag|analytics|ads)/i.test(src)) return;
+          try {
+            const resolved = new URL(src, detailRes.finalUrl || firstItemUrl);
+            if (resolved.origin === origin && !playerScriptUrls.includes(resolved.toString())) {
+              playerScriptUrls.push(resolved.toString());
+            }
+          } catch {
+            // ignore
+          }
+        });
+        for (const sUrl of playerScriptUrls) {
+          try {
+            const sRes = await fetcher(sUrl, {
+              timeoutMs: 4000,
+              profile: 'desktop',
+              referer: detailRes.finalUrl || firstItemUrl,
+            });
+            if (sRes.body && sRes.body.length < 250_000) {
+              playerScriptsText += `\n${sRes.body}`;
+            }
+          } catch {
+            // best-effort
+          }
+        }
+
+        const dynCfg = detectDynamicPlayerConfig(detailHtml, playerScriptsText);
+        if (dynCfg) {
+          detectedDynamicPlayer = dynCfg;
+          const filmAttr = dynCfg.filmIdAttr || 'data-source';
+          const filmIdMatch = detailHtml.match(new RegExp(`${filmAttr}=["'](\\d+)["']`, 'i'));
+          const tokenVarName = dynCfg.tokenVar || '__pt';
+          const keyVarName = dynCfg.keyVar || '__pk';
+          const tokenMatch = detailHtml.match(new RegExp(`window\\.${tokenVarName}\\s*=\\s*["']([^"']+)["']`));
+          const keyMatch = detailHtml.match(new RegExp(`window\\.${keyVarName}\\s*=\\s*["']([^"']+)["']`));
+
+          if (filmIdMatch?.[1]) {
+            try {
+              const apiEndpointUrl = `${origin}${dynCfg.endpoint.startsWith('/') ? '' : '/'}${dynCfg.endpoint}`;
+              const payload: Record<string, string> = {
+                [dynCfg.episodeParam || 'episode']: '0',
+                [dynCfg.filmIdParam || 'filmId']: filmIdMatch[1],
+              };
+              if (tokenMatch?.[1]) {
+                payload[dynCfg.tokenParam || 'pt'] = tokenMatch[1];
+              }
+              const pRes = await fetcher(apiEndpointUrl, {
+                method: dynCfg.method,
+                body: dynCfg.method === 'POST' ? payload : undefined,
+                timeoutMs: 5500,
+                profile: 'desktop',
+                acceptJson: true,
+                referer: detailRes.finalUrl || firstItemUrl,
+              });
+              const pTrim = pRes.body.trim();
+              if (pTrim.startsWith('{')) {
+                const pJson = JSON.parse(pTrim) as Record<string, unknown>;
+                const encRaw =
+                  typeof pJson[dynCfg.encField || 'player_enc'] === 'string'
+                    ? (pJson[dynCfg.encField || 'player_enc'] as string)
+                    : '';
+                const xorKey =
+                  (keyMatch?.[1] as string) ||
+                  (typeof pJson[dynCfg.nextKeyField || 'next_pk'] === 'string'
+                    ? (pJson[dynCfg.nextKeyField || 'next_pk'] as string)
+                    : '');
+                const decrypted =
+                  dynCfg.encryption === 'base64-xor'
+                    ? xorDecryptBase64(encRaw, xorKey)
+                    : dynCfg.encryption === 'base64'
+                      ? xorDecryptBase64(encRaw, '')
+                      : encRaw;
+                const iframeSrc = decrypted.match(/<iframe[^>]+src=["']([^"']+)["']/i)?.[1];
+                if (iframeSrc) {
+                  const fullEmbed = normalizeSafeUrl(iframeSrc, origin);
+                  if (fullEmbed) {
+                    try {
+                      decryptedIframeHost = new URL(fullEmbed).hostname;
+                      detectedDynamicPlayer = {
+                        ...detectedDynamicPlayer,
+                        embedHostHint: decryptedIframeHost,
+                      };
+                    } catch {
+                      // ignore
+                    }
+                    trace.push(
+                      `Stage 3c 动态播放器自动解密成功 (${dynCfg.endpoint} / ${dynCfg.encryption}) -> ${decryptedIframeHost || fullEmbed}`
+                    );
+                    // Probe embed iframe for data-api HLS resolver (e.g. f4stream /api/play/{id})
+                    try {
+                      const eRes = await fetcher(fullEmbed, {
+                        timeoutMs: 5000,
+                        profile: 'desktop',
+                        referer: detailRes.finalUrl || firstItemUrl,
+                      });
+                      if (/\.m3u8/i.test(eRes.body)) {
+                        decryptedPlayerStreamFound = true;
+                      }
+                      const dataApiMatch = eRes.body.match(/data-api=["'](\/api\/[^"']+)["']/i);
+                      if (dataApiMatch?.[1]) {
+                        const embedOrigin = new URL(fullEmbed).origin;
+                        const apiPath = dataApiMatch[1];
+                        detectedDynamicPlayer = {
+                          ...detectedDynamicPlayer,
+                          embedApiAttr: 'data-api',
+                        };
+                        const refQs = encodeURIComponent(detailRes.finalUrl || `${origin}/`);
+                        const tryApi = async (extraQs: string) =>
+                          fetcher(`${embedOrigin}${apiPath}${apiPath.includes('?') ? '&' : '?'}${extraQs}`, {
+                            timeoutMs: 5000,
+                            profile: 'desktop',
+                            acceptJson: true,
+                            referer: fullEmbed,
+                          });
+                        let apiRes: { finalUrl: string; body: string; status?: number } | null = null;
+                        let needsAbZero = false;
+                        try {
+                          apiRes = await tryApi(`r=${refQs}`);
+                        } catch {
+                          apiRes = null;
+                        }
+                        if (!apiRes || apiRes.status === 403 || /"adblock"\s*:\s*true/i.test(apiRes.body)) {
+                          try {
+                            apiRes = await tryApi(`r=${refQs}&ab=0`);
+                            if (apiRes && (apiRes.status === 200 || /"src"\s*:\s*"https?:/i.test(apiRes.body))) {
+                              needsAbZero = true;
+                            }
+                          } catch {
+                            // keep null
+                          }
+                        }
+                        if (
+                          apiRes &&
+                          (/"src"\s*:\s*"https?:[^"]*\.m3u8/i.test(apiRes.body) || /"type"\s*:\s*"hls"/i.test(apiRes.body))
+                        ) {
+                          decryptedPlayerStreamFound = true;
+                          detectedDynamicPlayer = {
+                            ...detectedDynamicPlayer,
+                            embedNeedsAbZero: needsAbZero,
+                          };
+                          trace.push(
+                            `Stage 3d 嵌入播放器 API 直链解析成功 (${apiPath}${needsAbZero ? '?ab=0' : ''}) -> HLS (.m3u8)`
+                          );
+                        }
+                      }
+                    } catch {
+                      // Embed probe is best-effort
+                    }
+                  }
+                }
+              }
+            } catch {
+              // Dynamic player probe is best-effort; config is still preserved for APK
+            }
           }
         }
       }
@@ -524,18 +703,41 @@ export async function runUnifiedSiteExtraction(
         })
       : initialProfile;
 
-  // Stage 4: Fallback CMS JSON API / RSS / Sitemap probe if still 0 cards or anti-bot/SPA
+  if (detectedDynamicPlayer) {
+    finalProfile = {
+      ...finalProfile,
+      dynamicPlayer: detectedDynamicPlayer,
+      extractionStrategy:
+        finalProfile.extractionStrategy ||
+        `HTML DOM + 动态加密播放器自动解密 (${detectedDynamicPlayer.encryption})`,
+      streamHints: {
+        ...finalProfile.streamHints,
+        hasM3u8: finalProfile.streamHints.hasM3u8 || decryptedPlayerStreamFound,
+        iframeHosts: decryptedIframeHost
+          ? Array.from(new Set([decryptedIframeHost, ...finalProfile.streamHints.iframeHosts])).slice(0, 5)
+          : finalProfile.streamHints.iframeHosts,
+        playerPattern: decryptedPlayerStreamFound
+          ? `多路动态解密 (${detectedDynamicPlayer.endpoint} → ${detectedDynamicPlayer.encryption} → HLS 直链)`
+          : `多路动态解密 (${detectedDynamicPlayer.endpoint} → ${detectedDynamicPlayer.encryption} → ${decryptedIframeHost || 'Iframe'})`,
+      },
+    };
+  }
+
+  // Stage 4: Fallback CMS JSON API / RSS / Sitemap probe ONLY when HTML yields no usable cards or is a SPA shell
   if (
     finalProfile.matchedCardCount === 0 ||
-    isAntiBotChallengeHtml(fetched.body) ||
-    isSpaShellHtml(fetched.body)
+    isSpaShellHtml(fetched.body) ||
+    (isAntiBotChallengeHtml(fetched.body) && finalProfile.matchedCardCount < 2)
   ) {
     finalProfile = await runCmsFallbackProbes(origin, finalProfile, trace, fetcher);
   } else {
     finalProfile = {
       ...finalProfile,
       extractionStrategy: finalProfile.extractionStrategy || 'HTML DOM 自动解析',
-      requiresWebView: !finalProfile.streamHints.hasM3u8 && !finalProfile.streamHints.hasMp4,
+      requiresWebView:
+        !finalProfile.streamHints.hasM3u8 &&
+        !finalProfile.streamHints.hasMp4 &&
+        !detectedDynamicPlayer,
     };
   }
 
@@ -562,7 +764,7 @@ export async function runUnifiedSiteExtraction(
 
     const searchResult = await probeWorkingSearchRule(finalProfile, searchFetcher, {
       html: fetched.body,
-      maxCandidates: 6,
+      maxCandidates: 10,
       timeoutMs: searchTimeoutMs,
     });
     trace.push(...searchResult.trace);

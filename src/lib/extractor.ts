@@ -1,6 +1,7 @@
 import * as cheerio from 'cheerio';
 import type {
   CategoryEntry,
+  DynamicPlayerConfig,
   ExtractedSelectors,
   ExtractedSiteProfile,
   SampleVideoItem,
@@ -267,7 +268,7 @@ const CATEGORY_QUERY_PATTERN_RE =
   /[?&](t|type|type_id|tid|cat|category|genre|channel|class|area|cid|m=vod-type)=/i;
 
 const EXTRA_CATEGORY_HINT_RE =
-  /(奈飞|netflix|hbo|disney|迪士尼|漫威|marvel|dc|apple\s*tv|prime\s*video|豆瓣|高分|经典|冷门|合集|系列|剧场|午夜|热播剧|新番|里番|解说|体育|足球|篮球|音乐|演唱会|mv|搞笑|萌宠|美食|科技|游戏|财经|教育|公开课|有声|相声|小品|戏曲|曲艺|脱口秀|纪录|短片|微电影|4k专区|蓝光专区|欧美|日韩|港台|华语|内地|大陆|韩国|日本|泰国|美国|英国|香港|台湾|法国|德国|印度)/i;
+  /(奈飞|netflix|hbo|disney|迪士尼|漫威|marvel|dc|apple\s*tv|prime\s*video|豆瓣|高分|经典|冷门|合集|系列|剧场|午夜|热播剧|新番|里番|解说|体育|足球|篮球|音乐|演唱会|mv|搞笑|萌宠|美食|科技|游戏|财经|教育|公开课|有声|相声|小品|戏曲|曲艺|脱口秀|纪录|短片|微电影|4k专区|蓝光专区|欧美|日韩|港台|华语|内地|大陆|韩国|日本|泰国|美国|英国|香港|台湾|法国|德国|印度|\b(amateur|censored|uncensored|subtitle|subbed|english\s*sub|chinese\s*sub|asian|jav|vr|categories|models|studios|labels|directors)\b)/i;
 
 const EXCLUDED_CATEGORY_ANCESTOR_RE =
   /(logo|brand|navbar-brand|site-logo|site-name|site-title|header-logo|user-menu|user-box|user-info|account|profile|avatar|login|auth|history|watch-?history|play-?history|download|app-?down|qrcode|footer|copyright|friend-?link|flink|social|share|comment|pagination|pager|breadcrumb|banner|swiper|carousel|notice|announcement|search-?box|search-?bar|lang-?switch|theme-?switch)/i;
@@ -694,9 +695,30 @@ function extractCategories(
 
   // Tier 1: Primary navigation & header menus
   const tier1 = $(
-    'header nav a, nav a, .navbar a, .nav a, .menu a, .head-nav a, .nav-menu a, .nav-list a, .main-nav a, .top-nav a, .site-nav a, .pc-nav a, .mobile-nav a, .header-nav a, .stui-header__menu a, .myui-header__menu a, .fed-navs-info a, [role="navigation"] a, [role="tablist"] [role="tab"], [role="tablist"] a'
+    'header nav a, nav a, .navbar a, .nav a, .menu a, .head-nav a, .nav-menu a, .nav-list a, .main-nav a, .top-nav a, .site-nav a, .pc-nav a, .mobile-nav a, .header-nav a, .header__nav a, .stui-header__menu a, .myui-header__menu a, .fed-navs-info a, [role="navigation"] a, [role="tablist"] [role="tab"], [role="tablist"] a'
   );
   tier1.each((_, el) => registerAnchor($(el), 1, 50, false));
+
+  // Tier 1b: Dropdown nav toggles with href="#" paired with their first valid submenu link
+  $('.header__nav-item, li.dropdown, .nav-item, .menu-item').each((_, liEl) => {
+    const item = $(liEl);
+    if (hasExcludedCategoryAncestor(item)) return;
+    const toggle = item.children('a.dropdown-toggle, a[data-toggle="dropdown"], a[data-bs-toggle="dropdown"]').first();
+    if (toggle.length === 0) return;
+    const toggleHref = (toggle.attr('href') || '').trim();
+    if (toggleHref && toggleHref !== '#' && !/^javascript:/i.test(toggleHref)) return;
+    const cloned = toggle.clone();
+    cloned.find('sup, small, .badge, .count, .icon, svg, i').remove();
+    const label = cloned.text() || toggle.attr('aria-label') || toggle.attr('title') || '';
+    const firstChildHref = item
+      .find('.dropdown-menu a[href], .sub-menu a[href], ul a[href]')
+      .toArray()
+      .map((a) => ($(a).attr('href') || '').trim())
+      .find((h) => h && h !== '#' && !/^javascript:/i.test(h));
+    if (label && firstChildHref) {
+      registerCandidate(label, firstChildHref, 1, 50, false);
+    }
+  });
 
   // Tier 2: Sub-nav, dropdowns, filter/sort/tag/channel bars & side menus
   const tier2 = $(
@@ -850,15 +872,22 @@ function detectSearchInfo($: cheerio.CheerioAPI, baseUrl: string): DetectedSearc
   return { template: '/search?q={query}', method: 'GET', paramName: 'q' };
 }
 
+const PLACEHOLDER_IMG_RE = /(?:default[-_]?(?:cover|poster|thumb|image|img)|no[-_]?(?:image|cover|poster)|placeholder|loading\.(?:gif|png|jpg)|blank\.(?:gif|png))/i;
+
 function extractImageFromNode($: cheerio.CheerioAPI, imgEl: cheerio.Cheerio<any>, baseUrl: string): {
   url: string;
   attr: string;
 } {
   const attrs = ['data-original', 'data-src', 'data-lazy-src', 'src'];
+  let fallback: { url: string; attr: string } | null = null;
   for (const attr of attrs) {
     const val = imgEl.attr(attr);
     const safe = normalizeSafeUrl(val, baseUrl);
     if (safe) {
+      if (PLACEHOLDER_IMG_RE.test(safe)) {
+        if (!fallback) fallback = { url: safe, attr };
+        continue;
+      }
       return { url: safe, attr };
     }
   }
@@ -866,9 +895,76 @@ function extractImageFromNode($: cheerio.CheerioAPI, imgEl: cheerio.Cheerio<any>
   const bgMatch = style.match(/url\(['"]?([^'")]+)['"]?\)/i);
   if (bgMatch?.[1]) {
     const safe = normalizeSafeUrl(bgMatch[1], baseUrl);
-    if (safe) return { url: safe, attr: 'style' };
+    if (safe && !PLACEHOLDER_IMG_RE.test(safe)) return { url: safe, attr: 'style' };
   }
-  return { url: '', attr: 'src' };
+  return fallback || { url: '', attr: 'src' };
+}
+
+const CARD_TITLE_NOISE_RE = /^(?:trailer|play|watch|preview|watch\s*(?:now|the\s*trailer)|more|details?|预告|预告片|播放|观看|详情|查看)$/i;
+
+function pickBestCardTitle(
+  item: cheerio.Cheerio<any>,
+  selectorStr: string,
+  linkEl: cheerio.Cheerio<any>,
+  imgEl: cheerio.Cheerio<any>
+): string {
+  const clean = (s?: string) => (s || '').replace(/\s+/g, ' ').trim();
+  const isUsable = (s: string) => s.length >= 2 && !CARD_TITLE_NOISE_RE.test(s);
+
+  // 1. Prefer heading/title class nodes before generic a[title] (avoids matching hover trailer buttons)
+  const headingNodes = item.find('.card__title, .module-poster-item-title, .module-card-item-title, .hl-item-title, .title, .name, h1, h2, h3, h4');
+  for (let i = 0; i < headingNodes.length; i++) {
+    const el = headingNodes.eq(i);
+    const t = clean(el.text()) || clean(el.attr('title'));
+    if (isUsable(t)) return t;
+  }
+
+  // 2. Try pattern-configured title selector nodes while skipping trailer/action links
+  try {
+    const matched = item.find(selectorStr);
+    for (let i = 0; i < matched.length; i++) {
+      const el = matched.eq(i);
+      const cls = el.attr('class') || '';
+      if (/trailer|share|bookmark|fav|like|vote|play-btn/i.test(cls) || el.attr('data-trailer')) continue;
+      const t = clean(el.attr('title')) || clean(el.text());
+      if (isUsable(t)) return t;
+    }
+  } catch {
+    // ignore invalid selector
+  }
+
+  // 3. Fallback to primary detail link or poster alt
+  for (const cand of [
+    clean(linkEl.attr('title')),
+    clean(imgEl.attr('alt')),
+    clean(linkEl.text()),
+  ]) {
+    if (isUsable(cand)) return cand;
+  }
+  return '';
+}
+
+function pickBestCardLink(
+  $: cheerio.CheerioAPI,
+  item: cheerio.Cheerio<any>,
+  linkSelector: string,
+  baseUrl: string
+): { el: cheerio.Cheerio<any>; href: string } {
+  if (item.is('a')) {
+    return { el: item, href: normalizeSafeUrl(item.attr('href'), baseUrl) };
+  }
+  const links = item.find(linkSelector);
+  for (let i = 0; i < links.length; i++) {
+    const el = links.eq(i);
+    const rawHref = (el.attr('href') || '').trim();
+    const cls = el.attr('class') || '';
+    if (!rawHref || rawHref === '#' || /^javascript:/i.test(rawHref)) continue;
+    if (/trailer|share|bookmark|fav|like|vote/i.test(cls) || el.attr('data-trailer')) continue;
+    const href = normalizeSafeUrl(rawHref, baseUrl);
+    if (href) return { el, href };
+  }
+  const first = links.first();
+  return { el: first, href: normalizeSafeUrl(first.attr('href'), baseUrl) };
 }
 
 function detectCardsAndSelectors(
@@ -909,14 +1005,9 @@ function detectCardsAndSelectors(
 
     nodes.each((idx, node) => {
       const item = $(node);
-      const linkEl = item.is('a') ? item : item.find(pattern.link).first();
-      const href = normalizeSafeUrl(linkEl.attr('href'), baseUrl);
-      const titleEl = item.find(pattern.title).first();
-      const rawTitle =
-        (titleEl.attr('title') || titleEl.text() || linkEl.attr('title') || linkEl.text() || '')
-          .replace(/\s+/g, ' ')
-          .trim();
+      const { el: linkEl, href } = pickBestCardLink($, item, pattern.link, baseUrl);
       const imgEl = item.find(pattern.poster).first();
+      const rawTitle = pickBestCardTitle(item, pattern.title, linkEl, imgEl);
       const imgInfo = extractImageFromNode($, imgEl, baseUrl);
       const badgeText = item.find(pattern.badge).first().text().replace(/\s+/g, ' ').trim();
 
@@ -1116,6 +1207,107 @@ function detectEpisodeSelector($: cheerio.CheerioAPI): string | null {
 }
 
 /**
+ * Decodes a Base64 + cycling-key XOR obfuscated HTML/JSON payload commonly used by
+ * AJAX video player endpoints (e.g. `{ player_enc, next_pt, next_pk }` + `window.__pk`).
+ */
+export function xorDecryptBase64(encoded: string, key = ''): string {
+  if (!encoded) return '';
+  try {
+    const binary =
+      typeof Buffer !== 'undefined'
+        ? Buffer.from(encoded, 'base64').toString('binary')
+        : atob(encoded);
+    if (!key) return binary;
+    let out = '';
+    for (let i = 0; i < binary.length; i++) {
+      out += String.fromCharCode(binary.charCodeAt(i) ^ key.charCodeAt(i % key.length));
+    }
+    return out;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Detects generic dynamic AJAX player loaders + optional token rotation & base64-XOR encryption
+ * from detail page HTML and same-origin player/main scripts.
+ */
+export function detectDynamicPlayerConfig(
+  detailHtml: string,
+  extraScriptText = ''
+): DynamicPlayerConfig | undefined {
+  if (!detailHtml && !extraScriptText) return undefined;
+  const combined = `${detailHtml}\n${extraScriptText}`;
+
+  // 1. Match dynamic player API endpoint (e.g. `url: '/ajax/player'` or `url: '/api/player'`)
+  const endpointMatch =
+    combined.match(
+      /(?:url\s*:\s*|fetch\s*\(\s*|\$\.(?:post|ajax|get)\s*\(\s*)['"](\/(?:ajax|api)\/(?:v\d+\/)?(?:player|play|video|embed|source|stream)[a-z0-9/_-]*)['"]/i
+    );
+  if (!endpointMatch?.[1]) return undefined;
+
+  const endpoint = endpointMatch[1];
+  const ctxStart = Math.max(0, (endpointMatch.index || 0) - 200);
+  const ctx = combined.slice(ctxStart, (endpointMatch.index || 0) + 900);
+  const method: 'POST' | 'GET' =
+    /\b(?:type|method)\s*:\s*['"]GET['"]/i.test(ctx) ? 'GET' : 'POST';
+
+  // 2. Detect rotating page token variable (e.g. `window.__pt = "..."`) and param name
+  const tokenParamMatch = ctx.match(/([a-zA-Z0-9_]+)\s*:\s*window\.([a-zA-Z0-9_]+)/);
+  const htmlTokenVarMatch = detailHtml.match(/window\.(__[a-zA-Z0-9_]*pt|__token|__player_token)\s*=\s*['"][^'"]+['"]/);
+  const tokenVar = tokenParamMatch?.[2] || htmlTokenVarMatch?.[1];
+  const tokenParam = tokenParamMatch?.[1] || (tokenVar ? 'pt' : undefined);
+
+  // 3. Detect XOR decryption key variable & encrypted response field
+  const usesXor =
+    /xorDecrypt|charCodeAt\s*\([^)]+\)\s*\^/i.test(combined) &&
+    /atob\s*\(/i.test(combined);
+  const usesBase64 = !usesXor && /atob\s*\(/i.test(ctx);
+  const encFieldMatch =
+    ctx.match(/\b(?:item|res|data|resp|json)\.([a-zA-Z0-9_]*enc[a-zA-Z0-9_]*|player|html|embed)\b/i);
+  const encField = encFieldMatch?.[1] || (usesXor ? 'player_enc' : 'html');
+
+  const keyVarMatch =
+    ctx.match(/window\.([a-zA-Z0-9_]*pk|__key|__player_key)\b/) ||
+    detailHtml.match(/window\.(__[a-zA-Z0-9_]*pk|__key|__player_key)\s*=\s*['"][^'"]+['"]/);
+  const keyVar = keyVarMatch?.[1];
+
+  const nextTokenMatch = ctx.match(/\b(?:item|res|data|resp)\.([a-zA-Z0-9_]*next_?pt[a-zA-Z0-9_]*)\b/i);
+  const nextKeyMatch = ctx.match(/\b(?:item|res|data|resp)\.([a-zA-Z0-9_]*next_?pk[a-zA-Z0-9_]*)\b/i);
+
+  // 4. Detect film/source ID & episode ID attributes on detail page
+  const hasDataSource = /data-source\s*=\s*["']\d+["']/i.test(detailHtml);
+  const filmIdParamMatch = ctx.match(/\b(filmId|film_id|videoId|video_id|movieId|sourceId|id)\s*:/);
+  const episodeParamMatch = ctx.match(/\b(episode|ep|epId|episode_id|server)\s*:/);
+  const hasSwitchSource = /class=["'][^"']*switch-source[^"']*["']/i.test(detailHtml);
+  const hasDataEpisode = /data-episode\s*=\s*["']/i.test(detailHtml);
+  const hasDataId = /data-id\s*=\s*["']-?\d+["']/i.test(detailHtml);
+
+  const serverButtonSelector = hasSwitchSource
+    ? '.switch-source[data-source]'
+    : hasDataSource && (hasDataEpisode || hasDataId)
+      ? 'button[data-source], a[data-source]'
+      : undefined;
+
+  return {
+    endpoint,
+    method,
+    ...(tokenVar ? { tokenVar } : {}),
+    ...(tokenParam ? { tokenParam } : {}),
+    ...(keyVar ? { keyVar } : {}),
+    filmIdParam: filmIdParamMatch?.[1] || 'filmId',
+    episodeParam: episodeParamMatch?.[1] || 'episode',
+    filmIdAttr: hasDataSource ? 'data-source' : 'data-id',
+    episodeAttr: hasDataEpisode ? 'data-episode' : 'data-id',
+    encField,
+    ...(nextTokenMatch?.[1] ? { nextTokenField: nextTokenMatch[1] } : {}),
+    ...(nextKeyMatch?.[1] ? { nextKeyField: nextKeyMatch[1] } : {}),
+    encryption: usesXor ? 'base64-xor' : usesBase64 ? 'base64' : 'plain',
+    ...(serverButtonSelector ? { serverButtonSelector } : {}),
+  };
+}
+
+/**
  * Pure automated DOM extraction engine.
  * Parses HTML from a video website (and optional detail page HTML) to infer
  * CloudStream provider metadata, CSS selectors, categories, search URL, and sample items.
@@ -1218,10 +1410,17 @@ export function analyzeHtmlDocument(
   const tvTypes = rawTvTypes.sort((a, b) => priorityOrder.indexOf(a) - priorityOrder.indexOf(b));
 
   const warnings: string[] = [];
-  const isAntiBotChallenge =
-    /cf-browser-verification|just a moment|cloudflare|\/TSPD\/|bobcmn|__cf_chl_|akamai|_abck|incapsula/i.test(
+  const hasStrongChallenge =
+    /cf-browser-verification|<title>[^<]*just a moment|attention required!\s*\|\s*cloudflare|checking your browser before accessing|\/TSPD\/|bobcmn|__cf_chl_opt|__cf_chl_tk|__cf_chl_rt_tk|_abck|incapsula|cf-error-details|enable javascript and cookies to continue/i.test(
       html
     );
+  const strippedCf = html
+    .replace(/\/cdn-cgi\/challenge-platform\/scripts\/jsd\/[^\s'"<>]*/gi, '')
+    .replace(/cf-turnstile-lazy/gi, '');
+  const hasBlockingTurnstile =
+    cardResult.matchedCardCount === 0 &&
+    /\/cdn-cgi\/challenge-platform\/|class=["'][^"']*cf-turnstile[^"']*["']/i.test(strippedCf);
+  const isAntiBotChallenge = hasStrongChallenge || hasBlockingTurnstile;
   if (isAntiBotChallenge) {
     warnings.push(
       '检测到目标站点启用了反爬虫人机验证（如 Cloudflare / F5 TSPD），直接抓取无法拿到真实影视列表。请在浏览器打开该网站后复制渲染后的完整 HTML，改用“源码提取”模式粘贴提取。'
@@ -1242,7 +1441,7 @@ export function analyzeHtmlDocument(
   const apiMatch = html.match(/(\/api\.php\/provide\/vod\/?[^\s"'<>]*)/i);
   const detectedApiEndpoint = apiMatch?.[1] ? apiMatch[1].split('?')[0] : undefined;
 
-  // Infer detail URL pattern from sample items (e.g. /voddetail/{id}.html)
+  // Infer detail URL pattern from sample items (e.g. /voddetail/{id}.html or /v/{id})
   let detailUrlPattern: string | undefined;
   for (const sItem of cardResult.sampleItems) {
     try {
@@ -1252,10 +1451,19 @@ export function analyzeHtmlDocument(
         detailUrlPattern = `${dm[1]}{id}${dm[3] || ''}`;
         break;
       }
+      const slugDm = p.match(/^(\/(?:v|video|watch|movie)\/)([a-z0-9][a-z0-9_-]{2,})(\.html?)?$/i);
+      if (slugDm) {
+        detailUrlPattern = `${slugDm[1]}{id}${slugDm[3] || ''}`;
+        break;
+      }
     } catch {
       // ignore
     }
   }
+
+  const dynamicPlayer = options?.detailHtml
+    ? detectDynamicPlayerConfig(options.detailHtml)
+    : undefined;
 
   return {
     id: options?.id || `site_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
@@ -1280,6 +1488,7 @@ export function analyzeHtmlDocument(
     warnings,
     extractedAt: new Date().toISOString(),
     ...(detectedApiEndpoint ? { apiEndpoint: detectedApiEndpoint } : {}),
+    ...(dynamicPlayer ? { dynamicPlayer } : {}),
     searchConfig: {
       method: searchInfo.method,
       paramName: searchInfo.paramName,

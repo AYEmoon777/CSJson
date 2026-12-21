@@ -67,6 +67,28 @@ export interface SearchRuleConfig {
   slugDetailPattern?: string;
   rssFeedPath?: string;
   autoCookie?: string;
+  idField?: string;
+  slugNormalize?: boolean;
+}
+
+export interface DynamicPlayerConfig {
+  endpoint: string;
+  method: 'POST' | 'GET';
+  tokenVar?: string;
+  tokenParam?: string;
+  keyVar?: string;
+  filmIdParam?: string;
+  episodeParam?: string;
+  filmIdAttr?: string;
+  episodeAttr?: string;
+  encField?: string;
+  nextTokenField?: string;
+  nextKeyField?: string;
+  encryption: 'base64-xor' | 'base64' | 'plain';
+  serverButtonSelector?: string;
+  embedApiAttr?: string;
+  embedHostHint?: string;
+  embedNeedsAbZero?: boolean;
 }
 
 export interface ExtractedSiteProfile {
@@ -96,6 +118,7 @@ export interface ExtractedSiteProfile {
   fallbackTrace?: string[];
   requiresWebView?: boolean;
   searchConfig?: SearchRuleConfig;
+  dynamicPlayer?: DynamicPlayerConfig;
 }
 
 export interface RepoConfig {
@@ -146,6 +169,7 @@ export interface CloudStreamSourceRule {
   requiresWebView?: boolean;
   extractionStrategy?: string;
   searchConfig?: SearchRuleConfig;
+  dynamicPlayer?: DynamicPlayerConfig;
 }
 
 export interface CloudStreamSourcesJson {

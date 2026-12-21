@@ -165,6 +165,12 @@ async function safeFetchHtml(
         let requestBody: string | undefined;
         if (httpMethod === 'POST' && options.body) {
           headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+          if (options.acceptJsonOrXml) {
+            headers['X-Requested-With'] = 'XMLHttpRequest';
+            if (!headers['Origin']) {
+              headers['Origin'] = validation.url.origin;
+            }
+          }
           requestBody = new URLSearchParams(options.body).toString();
         }
         const response = await fetch(validation.url.toString(), {
@@ -213,8 +219,12 @@ async function safeFetchHtml(
         }
 
         const contentType = (response.headers.get('content-type') || '').toLowerCase();
+        const isJsScript =
+          /\.js$/i.test(validation.url.pathname) &&
+          (contentType.includes('javascript') || contentType.includes('ecmascript'));
         if (
           !options.acceptJsonOrXml &&
+          !isJsScript &&
           contentType &&
           !contentType.includes('text/html') &&
           !contentType.includes('application/xhtml') &&

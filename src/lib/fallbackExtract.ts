@@ -23,9 +23,31 @@ export interface StructuredFallbackData {
 }
 
 export function isAntiBotChallengeHtml(html: string): boolean {
-  return /cf-browser-verification|just a moment|cloudflare|\/TSPD\/|bobcmn|__cf_chl_|akamai|_abck|incapsula|challenge-platform|ray id/i.test(
-    html
-  );
+  if (!html) return false;
+  // Strong real challenge signatures (active interstitials, F5 TSPD, Akamai/Incapsula blocks)
+  if (
+    /cf-browser-verification|<title>[^<]*just a moment|attention required!\s*\|\s*cloudflare|checking your browser before accessing|\/TSPD\/|bobcmn|__cf_chl_opt|__cf_chl_tk|__cf_chl_rt_tk|_abck|incapsula|cf-error-details|enable javascript and cookies to continue/i.test(
+      html
+    )
+  ) {
+    return true;
+  }
+  // Ignore passive /cdn-cgi/challenge-platform/scripts/jsd/ beacons and login-modal cf-turnstile-lazy widgets
+  // that are embedded on normal HTTP 200 content pages.
+  const stripped = html
+    .replace(/\/cdn-cgi\/challenge-platform\/scripts\/jsd\/[^\s'"<>]*/gi, '')
+    .replace(/cf-turnstile-lazy/gi, '');
+  if (/\/cdn-cgi\/challenge-platform\/|class=["'][^"']*cf-turnstile[^"']*["']/i.test(stripped)) {
+    const visibleTextLen = stripped
+      .replace(/<script[\s\S]*?<\/script>/gi, '')
+      .replace(/<style[\s\S]*?<\/style>/gi, '')
+      .replace(/<[^>]+>/g, '')
+      .replace(/\s+/g, '').length;
+    if (visibleTextLen < 1800) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function isSpaShellHtml(html: string): boolean {

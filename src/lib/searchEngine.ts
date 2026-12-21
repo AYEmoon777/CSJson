@@ -179,9 +179,10 @@ export function isSearchCaptchaPage(rawText: string): boolean {
     /(?:请输入验证码|搜索验证码|输入验证码|图形验证码|安全验证|人机验证|滑块验证|验证后继续|系统安全验证)/i.test(
       trimmed
     );
+  const strippedTurnstile = trimmed.replace(/cf-turnstile-lazy/gi, '');
   const hasThirdPartyCaptcha =
     /(?:cf-turnstile|challenges\.cloudflare\.com\/turnstile|g-recaptcha|h-captcha|geetest|captcha-box|id=["']captcha["'])/i.test(
-      trimmed
+      strippedTurnstile
     );
   return hasMacVerify || hasCaptchaPrompt || hasThirdPartyCaptcha;
 }
@@ -779,6 +780,13 @@ export function extractInlineSearchTemplates(html: string): string[] {
     add(`${m[1]}{query}`);
   }
 
+  // Generic path-based JS search routes like `'/search/' + encodeURIComponent(...)`
+  const jsPathConcatRe =
+    /['"](\/(?:vod\/|movie\/|video\/)?(?:vodsearch|vsearch|search|so)\/)['"]\s*\+\s*(?:encodeURIComponent|normalizeSearchKeyword|kw|keyword|query|q|val)/gi;
+  while ((m = jsPathConcatRe.exec(html)) !== null) {
+    add(`${m[1]}{query}`);
+  }
+
   // Template literal search routes like `` `/search/${query}` `` or `` `/vodsearch/${wd}-------------.html` ``
   const tplLiteralRe =
     /`(\/(?:api\/(?:v\d+\/)?)?(?:vod\/)?(?:vodsearch|vsearch|search|so|s)\/)\$\{[^}]+\}([-a-z0-9_.]*)`/gi;
@@ -787,6 +795,78 @@ export function extractInlineSearchTemplates(html: string): string[] {
   }
 
   return found;
+}
+
+/**
+ * Extracts structured AJAX/fetch search candidates (including POST JSON APIs like
+ * `$.ajax({ url: '/ajax/search', method: 'POST', data: { q: keyword } })`) from inline or external JS.
+ */
+export function extractJsSearchCandidates(jsText: string): SearchCandidate[] {
+  const results: SearchCandidate[] = [];
+  const seen = new Set<string>();
+  const push = (c: SearchCandidate) => {
+    const key = `${c.method}:${c.template}`;
+    if (!c.template || seen.has(key)) return;
+    seen.add(key);
+    results.push(c);
+  };
+
+  if (!jsText) return results;
+
+  // 1. $.ajax({ url: '/ajax/search', method/type: 'POST'|'GET', dataType: 'json', data: { q: ... } })
+  const ajaxObjRe =
+    /\$\.ajax\s*\(\s*\{([\s\S]{0,600}?url\s*:\s*['"](\/[^'"]*(?:search|suggest|lookup|find)[^'"]*)['"][\s\S]{0,400}?)\}/gi;
+  let m: RegExpExecArray | null;
+  while ((m = ajaxObjRe.exec(jsText)) !== null) {
+    const block = m[1];
+    const urlPath = m[2].split('?')[0];
+    if (!urlPath || /\.(?:css|js|png|jpg|svg)$/i.test(urlPath)) continue;
+    const isPost = /\b(?:method|type)\s*:\s*['"]POST['"]/i.test(block);
+    const isJson = /dataType\s*:\s*['"]json['"]|\/(?:ajax|api)\//i.test(block + ' ' + urlPath);
+    const dataParamMatch = block.match(/data\s*:\s*\{\s*['"]?([a-zA-Z0-9_]+)['"]?\s*:/);
+    const paramName = dataParamMatch?.[1] || 'q';
+    push({
+      template: isPost ? urlPath : `${urlPath}?${paramName}={query}`,
+      method: isPost ? 'POST' : 'GET',
+      paramName,
+      kind: isJson ? 'json' : 'html',
+      label: `JS Live Search 接口 (${isPost ? 'POST ' : ''}${urlPath})`,
+      source: 'script',
+    });
+  }
+
+  // 2. $.post('/ajax/search', { q: ... }) or $.get('/ajax/search', { q: ... })
+  const jqShortRe =
+    /\$\.(post|get|getJSON)\s*\(\s*['"](\/[^'"]*(?:search|suggest)[^'"]*)['"](?:\s*,\s*\{\s*['"]?([a-zA-Z0-9_]+)['"]?\s*:)?/gi;
+  while ((m = jqShortRe.exec(jsText)) !== null) {
+    const fn = m[1].toLowerCase();
+    const urlPath = m[2].split('?')[0];
+    const paramName = m[3] || 'q';
+    const isPost = fn === 'post';
+    const isJson = fn === 'getjson' || /\/(?:ajax|api)\//i.test(urlPath);
+    push({
+      template: isPost ? urlPath : `${urlPath}?${paramName}={query}`,
+      method: isPost ? 'POST' : 'GET',
+      paramName,
+      kind: isJson ? 'json' : 'html',
+      label: `JS 搜索接口 (${isPost ? 'POST ' : ''}${urlPath})`,
+      source: 'script',
+    });
+  }
+
+  // 3. Path-based & query-based string routes inside JS
+  for (const tpl of extractInlineSearchTemplates(jsText)) {
+    const isJsonTpl = /api\.php\/provide\/vod|ajax\/suggest|ajax\/search|\/api\//i.test(tpl);
+    push({
+      template: tpl,
+      method: 'GET',
+      kind: isJsonTpl ? 'json' : 'html',
+      label: `JS 路由嗅探 (${tpl})`,
+      source: 'script',
+    });
+  }
+
+  return results;
 }
 
 /**
@@ -1013,39 +1093,40 @@ export function sniffSearchCandidatesFromHtml(
     }
   });
 
-  // 3. Inline JS sniffed routes
-  for (const tpl of extractInlineSearchTemplates(html)) {
-    const isJsonTpl = /api\.php\/provide\/vod|ajax\/suggest|\/api\//i.test(tpl);
-    push({
-      template: tpl,
-      method: 'GET',
-      kind: isJsonTpl ? 'json' : 'html',
-      label: '页面脚本嗅探搜索目录',
-      source: 'script',
-    });
+  // 3. Inline JS sniffed routes (including $.ajax POST search)
+  for (const c of extractJsSearchCandidates(html)) {
+    push(c);
   }
 
-  // 4. Collect up to 2 same-origin external JS files that look like site/theme/search scripts
+  // 4. Collect up to 3 same-origin external JS files that look like live-search / site / theme scripts
+  const highPriorityScriptRe = /(?:live[-_]?search|search[-_]?box|autocomplete|suggest|search\.js)/i;
   const likelyScriptRe =
     /(?:search|common|stui|mxpro|conch|hlhtml|mytheme|fed|mac|vod|site|app|main|custom|script|home)/i;
   const ignoreScriptRe =
     /(?:jquery|bootstrap|swiper|lazyload|analytics|hm\.js|gtag|cnzz|baidu|cloudflare|polyfill|chunk-vendors|(?:^|[/_.-])(?:ads|ad|stat|stats|tongji)(?:[/_.-]|$))/i;
 
+  const highScripts: string[] = [];
+  const otherScripts: string[] = [];
   $('script[src]').each((_, sEl) => {
-    if (scriptUrls.length >= 2) return;
     const src = ($(sEl).attr('src') || '').trim();
     if (!src || ignoreScriptRe.test(src)) return;
     if (!likelyScriptRe.test(src)) return;
     try {
       const resolved = new URL(src, baseUrl);
       if (resolved.origin !== origin) return;
-      if (!scriptUrls.includes(resolved.toString())) {
-        scriptUrls.push(resolved.toString());
+      const full = resolved.toString();
+      if (highPriorityScriptRe.test(src)) {
+        if (!highScripts.includes(full)) highScripts.push(full);
+      } else if (!otherScripts.includes(full)) {
+        otherScripts.push(full);
       }
     } catch {
       // Ignore malformed script URL
     }
   });
+  for (const s of [...highScripts, ...otherScripts].slice(0, 3)) {
+    scriptUrls.push(s);
+  }
 
   return { candidates, scriptUrls };
 }
@@ -1355,7 +1436,7 @@ function resolveDetailUrlFromJsonItem(
     }
   }
 
-  const rawId = obj['vod_id'] ?? obj['id'];
+  const rawId = obj['vod_id'] ?? obj['id'] ?? obj['code'] ?? obj['slug'];
   if (rawId !== undefined && rawId !== null && String(rawId).trim()) {
     const idStr = encodeURIComponent(String(rawId).trim());
     const rawSource = typeof obj['source'] === 'string' ? obj['source'].trim() : '';
@@ -1371,6 +1452,9 @@ function resolveDetailUrlFromJsonItem(
     }
     if (rootUrlPattern && rootUrlPattern.includes('{id}')) {
       return normalizeSafeUrl(rootUrlPattern.replace(/\{id\}/g, idStr), baseUrl);
+    }
+    if (typeof obj['code'] === 'string' && obj['code'].trim()) {
+      return `${origin}/v/${encodeURIComponent(obj['code'].trim())}`;
     }
     return `${origin}/index.php/vod/detail/id/${idStr}.html`;
   }
@@ -1440,6 +1524,7 @@ function parseJsonSearchBody(
       }
 
       const candidateArrays: unknown[] = [
+        root['hits'],
         root['list'],
         root['data'],
         root['results'],
@@ -1447,7 +1532,7 @@ function parseJsonSearchBody(
       ];
       if (root['data'] && typeof root['data'] === 'object' && !Array.isArray(root['data'])) {
         const nested = root['data'] as Record<string, unknown>;
-        candidateArrays.push(nested['list'], nested['items'], nested['results']);
+        candidateArrays.push(nested['hits'], nested['list'], nested['items'], nested['results']);
       }
       for (const arr of candidateArrays) {
         if (!Array.isArray(arr)) continue;
@@ -1517,10 +1602,12 @@ function parseJsonSearchBody(
       });
     }
 
-    const directMatchCount = items.filter((item) => matchesSearchQuery(item.title, query)).length;
+    const directMatchCount = items.filter(
+      (item) => matchesSearchQuery(item.title, query) || matchesSearchQuery(item.url, query)
+    ).length;
     const scoreItem = (item: SampleVideoItem & { _directSource?: boolean }): number => {
       let s = 0;
-      if (matchesSearchQuery(item.title, query)) s += 100;
+      if (matchesSearchQuery(item.title, query) || matchesSearchQuery(item.url, query)) s += 100;
       if (item._directSource) s += 20;
       if (item.posterUrl) s += 5;
       return s;
@@ -1812,7 +1899,13 @@ export function pickProbeKeywords(profile: Pick<ExtractedSiteProfile, 'sampleIte
   };
 
   for (const item of profile.sampleItems.slice(0, 4)) {
+    // Prefer catalog codes inside URL slug or title (e.g. /v/venu-971-rm -> venu-971)
+    const slugCodeMatch = (item.url || '').match(/\/(?:v|video|watch|movie)\/([a-z]{2,6}-\d{2,6})(?:-[a-z0-9]+)?\/?$/i);
+    if (slugCodeMatch?.[1]) {
+      add(slugCodeMatch[1]);
+    }
     const raw = (item.title || '')
+      .replace(/^\s*(?:\[[^\]]{1,16}\]|\([^)]{1,16}\)|【[^】]{1,16}】)\s*/g, '')
       .replace(/[《》「」【】()（）\[\]:：·•\-_]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
@@ -1822,7 +1915,9 @@ export function pickProbeKeywords(profile: Pick<ExtractedSiteProfile, 'sampleIte
       add(cjkMatch[0].slice(0, 4));
       continue;
     }
-    const words = raw.split(/\s+/).filter((w) => w.length >= 3 && !/^(the|and|for|season|episode|part)$/i.test(w));
+    const words = raw
+      .split(/\s+/)
+      .filter((w) => w.length >= 3 && /^[a-z0-9]+$/i.test(w) && !/^(the|and|for|with|from|that|this|into|season|episode|part|ltx|hd|uncensored|censored|sub|raw)$/i.test(w));
     if (words.length >= 2) {
       add(`${words[0]} ${words[1]}`);
     } else if (words.length === 1) {
@@ -1933,17 +2028,47 @@ export async function probeWorkingSearchRule(
   trace: string[];
 }> {
   const trace: string[] = [];
-  const candidates = buildSearchCandidates(profile, options?.html).slice(
-    0,
-    options?.maxCandidates ?? 7
-  );
+  const timeoutMs = options?.timeoutMs ?? 4500;
+  const jsDiscovered: SearchCandidate[] = [];
+
+  // Inspect up to 2 high-priority external search scripts (e.g. /js/live-search.js)
+  if (options?.html) {
+    const sniffed = sniffSearchCandidatesFromHtml(options.html, profile.mainUrl);
+    for (const sUrl of sniffed.scriptUrls.slice(0, 2)) {
+      if (!/(?:search|suggest|autocomplete)/i.test(sUrl)) continue;
+      try {
+        const sRes = await fetcher(sUrl, {
+          method: 'GET',
+          timeoutMs: Math.min(timeoutMs, 3500),
+          referer: `${profile.mainUrl}/`,
+        });
+        const extra = extractJsSearchCandidates(sRes.body);
+        if (extra.length > 0) {
+          jsDiscovered.push(...extra);
+          trace.push(`已解析前端搜索脚本 (${sUrl.split('/').pop()?.split('?')[0]})，发现 ${extra.length} 条搜索候选`);
+        }
+      } catch {
+        // best-effort script sniffing
+      }
+    }
+  }
+
+  const baseCandidates = buildSearchCandidates(profile, options?.html);
+  const seenKeys = new Set<string>();
+  const candidates: SearchCandidate[] = [];
+  for (const c of [...jsDiscovered, ...baseCandidates]) {
+    const k = `${c.method}:${c.template}`;
+    if (seenKeys.has(k)) continue;
+    seenKeys.add(k);
+    candidates.push(c);
+  }
+  const cappedCandidates = candidates.slice(0, options?.maxCandidates ?? 8);
   const probeKeywords = pickProbeKeywords(profile);
   const probeQuery = probeKeywords[0] || (profile.language === 'en' ? 'Love' : '爱');
   const samplePattern = inferDetailUrlPatternFromSamples(profile.sampleItems, profile.mainUrl);
   const slugDetailPattern =
     profile.searchConfig?.slugDetailPattern ||
     inferSlugDetailPatternFromSamples(profile.sampleItems, profile.mainUrl, options?.html);
-  const timeoutMs = options?.timeoutMs ?? 4500;
 
   let captchaBlockedAny = false;
   let bestPartial: {
@@ -1951,11 +2076,15 @@ export async function probeWorkingSearchRule(
     parsed: ParsedSearchResult;
   } | null = null;
 
-  for (const candidate of candidates) {
+  for (const candidate of cappedCandidates) {
+    const effectiveQuery =
+      candidate.method === 'GET' && /^\/(?:vodsearch|vsearch|search|so)\/\{query\}$/i.test(candidate.template)
+        ? probeQuery.toLowerCase().replace(/[\s.:;=+]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '')
+        : probeQuery;
     const targetUrl =
       candidate.method === 'POST'
         ? buildEncodedSearchUrl(candidate.template, '', profile.mainUrl).split('?')[0]
-        : buildEncodedSearchUrl(candidate.template, probeQuery, profile.mainUrl);
+        : buildEncodedSearchUrl(candidate.template, effectiveQuery, profile.mainUrl);
 
     try {
       const rawRes = await fetcher(targetUrl, {
@@ -1964,10 +2093,7 @@ export async function probeWorkingSearchRule(
           candidate.method === 'POST'
             ? {
                 [candidate.paramName || 'wd']: probeQuery,
-                wd: probeQuery,
-                searchword: probeQuery,
-                keyword: probeQuery,
-                q: probeQuery,
+                ...(candidate.paramName && candidate.paramName !== 'wd' ? {} : { wd: probeQuery, searchword: probeQuery, keyword: probeQuery, q: probeQuery }),
               }
             : undefined,
         timeoutMs,
