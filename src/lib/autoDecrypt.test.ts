@@ -235,6 +235,13 @@ test('generated Kotlin provider passes strict Android ART ICU regex & multi-decr
   assert.match(kt, /HLS-Proxy/);
   assert.match(kt, /for \(altBtn in altButtons\.take\(2\)\)/);
   assert.match(kt, /for \(btn in pageDynButtons\.take\(3\)\)/);
+
+  // 6. Verify KDoc / block comments never contain nested /* (Kotlin supports nested /* */ comments, so "image/*" inside /** ... */ breaks compilation)
+  const blockCommentBodies = Array.from(kt.matchAll(/^[ \t]*\/\*([\s\S]*?)\*\//gm)).map((m) => m[1]);
+  assert.ok(blockCommentBodies.length >= 4, 'Should inspect all generated Kotlin KDoc/block comments');
+  for (const body of blockCommentBodies) {
+    assert.ok(!body.includes('/*'), `Nested '/*' found inside Kotlin block comment: ${body.slice(0, 120)}`);
+  }
 });
 
 test('extractStreamTapeUrl handles ideoolink empty-string concatenation and prefers robotlink', () => {

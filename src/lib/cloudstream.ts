@@ -2442,7 +2442,7 @@ ${getTemplatesKt}
      * OkHttp video interceptor for CloudStream 3 ExoPlayer/Media3:
      * 1. Forces OkHttpDataSource for HLS streams and guarantees clean single Referer/Origin headers.
      * 2. Rewrites disguised MIME types (playlist.txt -> application/vnd.apple.mpegurl,
-     *    seg_00000.png / .jpg / .webp / .woff2 / image/* -> video/mp2t) so Media3 TsExtractor
+     *    seg_00000.png / .jpg / .webp / .woff2 / image MIME -> video/mp2t) so Media3 TsExtractor
      *    never rejects obfuscated HLS segments with ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED (3003).
      * 3. Automatically retries cross-host CDN segments (e.g. tiktokcdn) without Referer/Origin on 403/400.
      */
