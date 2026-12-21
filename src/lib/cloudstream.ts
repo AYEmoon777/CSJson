@@ -356,6 +356,7 @@ import android.util.Base64
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
+import okhttp3.Interceptor
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Document
@@ -2319,43 +2320,41 @@ ${getTemplatesKt}
             }
         }
 
-        // Dynamic AJAX player server buttons (e.g. .switch-source[data-source][data-id])
-        if (${dynEnabledKt}) {
-            val serverButtons = try {
-                document.select("${dynServerBtnSelKt}").filter { btn ->
-                    val filmId = btn.attr("${dynFilmIdAttrKt}").trim()
-                    val epId = btn.attr("${dynEpisodeAttrKt}").ifBlank { btn.attr("data-episode") }.ifBlank { "0" }.trim()
-                    filmId.isNotBlank() && !epId.startsWith("-") && !btn.hasClass("btn-player-vip")
-                }
-            } catch (_: Throwable) {
-                emptyList()
+        // Dynamic AJAX player server buttons (e.g. .switch-source[data-source][data-id]) — always auto-detected at runtime
+        val serverButtons = try {
+            document.select("${dynServerBtnSelKt}").filter { btn ->
+                val filmId = btn.attr("${dynFilmIdAttrKt}").trim()
+                val epId = btn.attr("${dynEpisodeAttrKt}").ifBlank { btn.attr("data-episode") }.ifBlank { "0" }.trim()
+                filmId.isNotBlank() && !epId.startsWith("-") && !btn.hasClass("btn-player-vip")
             }
-            if (serverButtons.isNotEmpty()) {
-                val episodes = serverButtons.mapIndexed { idx, btn ->
-                    val filmId = btn.attr("${dynFilmIdAttrKt}").trim()
-                    val epId = btn.attr("${dynEpisodeAttrKt}").ifBlank { btn.attr("data-episode") }.ifBlank { "0" }.trim()
-                    val epLabel = btn.text().replace(Regex("""\\s+"""), " ").trim().ifBlank { "线路 \${idx + 1}" }
-                    val payload = JSONObject().apply {
-                        put("pageUrl", url)
-                        put("filmId", filmId)
-                        put("episodeId", epId)
-                        put("label", epLabel)
-                    }.toString()
-                    newEpisode("dynplay::\$payload") {
-                        this.name = epLabel
-                        this.episode = idx + 1
-                    }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        if (serverButtons.isNotEmpty()) {
+            val episodes = serverButtons.mapIndexed { idx, btn ->
+                val filmId = btn.attr("${dynFilmIdAttrKt}").trim()
+                val epId = btn.attr("${dynEpisodeAttrKt}").ifBlank { btn.attr("data-episode") }.ifBlank { "0" }.trim()
+                val epLabel = btn.text().replace(Regex("""\\s+"""), " ").trim().ifBlank { "线路 \${idx + 1}" }
+                val payload = JSONObject().apply {
+                    put("pageUrl", url)
+                    put("filmId", filmId)
+                    put("episodeId", epId)
+                    put("label", epLabel)
+                }.toString()
+                newEpisode("dynplay::\$payload") {
+                    this.name = epLabel
+                    this.episode = idx + 1
                 }
-                return if (episodes.size > 1) {
-                    newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
-                        this.posterUrl = poster
-                        this.plot = plot
-                    }
-                } else {
-                    newMovieLoadResponse(title, url, TvType.Movie, episodes[0].data) {
-                        this.posterUrl = poster
-                        this.plot = plot
-                    }
+            }
+            return if (episodes.size > 1) {
+                newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
+                    this.posterUrl = poster
+                    this.plot = plot
+                }
+            } else {
+                newMovieLoadResponse(title, url, TvType.Movie, episodes[0].data) {
+                    this.posterUrl = poster
+                    this.plot = plot
                 }
             }
         }
@@ -2418,8 +2417,9 @@ ${getTemplatesKt}
                 hdrs["User-Agent"] = defaultHeaders["User-Agent"] ?: ""
                 hdrs["Accept"] = "*/*"
                 if (refererUrl.isNotBlank()) {
+                    // CS3IPlayer automatically injects lowercase "referer" from this.referer;
+                    // do NOT also add capitalized "Referer" to hdrs to avoid duplicate HTTP/2 headers.
                     this.referer = refererUrl
-                    hdrs["Referer"] = refererUrl
                     try {
                         val refParsed = URL(refererUrl)
                         hdrs["Origin"] = "\${refParsed.protocol}://\${refParsed.host}"
@@ -2428,11 +2428,92 @@ ${getTemplatesKt}
                     }
                 }
                 for ((k, v) in extraHeaders) {
-                    if (v.isNotBlank()) hdrs[k] = v
+                    if (v.isBlank()) continue
+                    if (k.equals("referer", ignoreCase = true) && refererUrl.isNotBlank()) continue
+                    hdrs[k] = v
                 }
                 this.headers = hdrs
             }
         )
+    }
+
+    /**
+     * OkHttp video interceptor for CloudStream 3 ExoPlayer/Media3:
+     * 1. Forces OkHttpDataSource for HLS streams and guarantees clean single Referer/Origin headers.
+     * 2. Rewrites disguised MIME types (playlist.txt -> application/vnd.apple.mpegurl,
+     *    seg_00000.png / .jpg / .webp / .woff2 / image/* -> video/mp2t) so Media3 TsExtractor
+     *    never rejects obfuscated HLS segments with ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED (3003).
+     * 3. Automatically retries cross-host CDN segments (e.g. tiktokcdn) without Referer/Origin on 403/400.
+     */
+    override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor? {
+        if (extractorLink.type != ExtractorLinkType.M3U8) return null
+        val linkReferer = extractorLink.referer.trim()
+        val linkOrigin = extractorLink.headers.entries
+            .firstOrNull { it.key.equals("Origin", ignoreCase = true) }?.value?.trim()
+            ?: try {
+                if (linkReferer.startsWith("http")) {
+                    val u = URL(linkReferer)
+                    "\${u.protocol}://\${u.host}"
+                } else ""
+            } catch (_: Throwable) {
+                ""
+            }
+        val disguisedSegRe = Regex("""\\.(?:png|jpe?g|webp|gif|ico|bmp|svg|woff2?|css|js|html?)$""", RegexOption.IGNORE_CASE)
+        val disguisedPlaylistRe = Regex("""/(?:playlist|master|index|chunklist)[^/]*\\.txt$""", RegexOption.IGNORE_CASE)
+        val linkHost = try { URL(extractorLink.url).host.lowercase() } catch (_: Throwable) { "" }
+
+        return Interceptor { chain ->
+            val orig = chain.request()
+            val reqBuilder = orig.newBuilder()
+            if (linkReferer.isNotBlank()) {
+                reqBuilder.removeHeader("Referer").removeHeader("referer")
+                reqBuilder.header("Referer", linkReferer)
+            }
+            if (linkOrigin.isNotBlank()) {
+                reqBuilder.removeHeader("Origin").removeHeader("origin")
+                reqBuilder.header("Origin", linkOrigin)
+            }
+            val cleanReq = reqBuilder.build()
+            var resp = chain.proceed(cleanReq)
+
+            // Cross-host CDN segments (e.g. tiktokcdn) sometimes reject embed Referer/Origin with 403/400
+            val reqHost = cleanReq.url.host.lowercase()
+            if ((resp.code == 403 || resp.code == 400) &&
+                (linkReferer.isNotBlank() || linkOrigin.isNotBlank()) &&
+                reqHost.isNotBlank() && reqHost != linkHost
+            ) {
+                resp.close()
+                val strippedReq = cleanReq.newBuilder()
+                    .removeHeader("Referer").removeHeader("referer")
+                    .removeHeader("Origin").removeHeader("origin")
+                    .build()
+                resp = chain.proceed(strippedReq)
+            }
+
+            if (resp.isSuccessful) {
+                val path = cleanReq.url.encodedPath
+                val ct = (resp.header("Content-Type") ?: "").lowercase()
+                val isDisguisedPlaylist = disguisedPlaylistRe.containsMatchIn(path) || path.contains("/v/eyJ")
+                val isDisguisedSegment = !isDisguisedPlaylist && (
+                    disguisedSegRe.containsMatchIn(path) ||
+                        ct.startsWith("image/") ||
+                        ct.startsWith("font/")
+                    )
+                if (isDisguisedPlaylist && !ct.contains("mpegurl")) {
+                    return@Interceptor resp.newBuilder()
+                        .removeHeader("Content-Type")
+                        .addHeader("Content-Type", "application/vnd.apple.mpegurl")
+                        .build()
+                }
+                if (isDisguisedSegment) {
+                    return@Interceptor resp.newBuilder()
+                        .removeHeader("Content-Type")
+                        .addHeader("Content-Type", "video/mp2t")
+                        .build()
+                }
+            }
+            resp
+        }
     }
 
     private fun extractPlayerAaaaJson(html: String): JSONObject? {
@@ -2815,14 +2896,26 @@ ${getTemplatesKt}
                         }
                     }
                 }
-                // Prefer standard .m3u8 / .mp4 before obfuscated .txt HLS playlists for maximum ExoPlayer compatibility
-                val ordered = candidates.sortedBy { u ->
+                // Prefer external-CDN standard .m3u8 before same-host proxy .m3u8 / .mp4 / obfuscated .txt
+                val embedHost = try { URL(pageUrl).host.lowercase() } catch (_: Throwable) { "" }
+                val hasStandardMedia = candidates.any { u ->
                     val low = u.lowercase()
+                    low.contains(".m3u8") || low.contains(".mp4") || low.contains(".mpd")
+                }
+                val filtered = if (hasStandardMedia) {
+                    candidates.filter { u -> !u.lowercase().substringBefore("?").endsWith(".txt") }
+                } else {
+                    candidates.toList()
+                }
+                val ordered = filtered.sortedBy { u ->
+                    val low = u.lowercase()
+                    val uHost = try { URL(u).host.lowercase() } catch (_: Throwable) { "" }
                     when {
-                        low.contains(".m3u8") -> 0
-                        low.contains(".mp4") -> 1
-                        low.contains(".mpd") -> 2
-                        else -> 3
+                        low.contains(".m3u8") && uHost.isNotBlank() && uHost != embedHost -> 0
+                        low.contains(".m3u8") -> 1
+                        low.contains(".mp4") -> 2
+                        low.contains(".mpd") -> 3
+                        else -> 4
                     }
                 }
                 for (u in ordered.take(3)) {
@@ -2978,10 +3071,11 @@ ${getTemplatesKt}
                     "Accept" to "application/json"
                 )
             )
-            val firstQs = if (${dynEmbedNeedsAbZeroKt}) "r=\$encRef&ab=0" else "r=\$encRef"
+            val sendAbFirst = ${dynEmbedNeedsAbZeroKt} || dataApi.contains("/api/play/", ignoreCase = true)
+            val firstQs = if (sendAbFirst) "r=\$encRef&ab=0" else "r=\$encRef"
             var resp = app.get("\$embedOrigin\$dataApi\$sep\$firstQs", headers = headers, timeout = 10L)
             var text = resp.text.trim()
-            if (!${dynEmbedNeedsAbZeroKt} && (resp.code == 403 || text.contains("\\"adblock\\":true"))) {
+            if (!sendAbFirst && (resp.code == 403 || text.contains("\\"adblock\\":true"))) {
                 resp = app.get("\$embedOrigin\$dataApi\${sep}r=\$encRef&ab=0", headers = headers, timeout = 10L)
                 text = resp.text.trim()
             }
@@ -3001,10 +3095,7 @@ ${getTemplatesKt}
                 relUrl.startsWith("/") -> "\$embedOrigin\$relUrl"
                 else -> ""
             }
-            val streamHeaders = mapOf(
-                "Origin" to embedOrigin,
-                "Referer" to embedUrl
-            )
+            val streamHeaders = mapOf("Origin" to embedOrigin)
             val prefix = if (sourceLabel.isNotBlank()) "\$sourceLabel " else ""
             var emitted = false
             if (directSrc.startsWith("http")) {
@@ -3169,10 +3260,36 @@ ${getTemplatesKt}
             val html = response.text
             val doc = response.document
 
-            // Stage 0e: Auto-detect & decrypt dynamic AJAX player before falling back to trailer iframes
-            val decryptedEmbed = tryResolveDynamicPlayerEmbed(data, html)
-            if (!decryptedEmbed.isNullOrBlank()) {
-                embedUrls.add(0, decryptedEmbed)
+            // Stage 0e: Auto-detect & decrypt dynamic AJAX player (including multi-server buttons) before falling back to trailer iframes
+            val pageDynButtons = try {
+                doc.select("${dynServerBtnSelKt}").filter { btn ->
+                    val f = btn.attr("${dynFilmIdAttrKt}").trim()
+                    val e = btn.attr("${dynEpisodeAttrKt}").ifBlank { btn.attr("data-episode") }.ifBlank { "0" }.trim()
+                    f.isNotBlank() && !e.startsWith("-") && !btn.hasClass("btn-player-vip")
+                }
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            if (pageDynButtons.isNotEmpty()) {
+                for (btn in pageDynButtons.take(3)) {
+                    try {
+                        val f = btn.attr("${dynFilmIdAttrKt}").trim()
+                        val e = btn.attr("${dynEpisodeAttrKt}").ifBlank { btn.attr("data-episode") }.ifBlank { "0" }.trim()
+                        val lbl = btn.text().replace(Regex("""\\s+"""), " ").trim()
+                        val btnEmbed = tryResolveDynamicPlayerEmbed(data, html, f, e)
+                        if (!btnEmbed.isNullOrBlank() && inspectEmbedUrl(btnEmbed, data, subtitleCallback, callback, lbl)) {
+                            found = true
+                        }
+                    } catch (_: Throwable) {
+                        // Continue resolving remaining dynamic servers
+                    }
+                }
+                if (found) return true
+            } else {
+                val decryptedEmbed = tryResolveDynamicPlayerEmbed(data, html)
+                if (!decryptedEmbed.isNullOrBlank()) {
+                    embedUrls.add(0, decryptedEmbed)
+                }
             }
 
             // Stages 1-3: player_aaaa, legacy vars, <video>, direct regex, JSON config

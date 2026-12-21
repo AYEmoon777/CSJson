@@ -218,7 +218,12 @@ test('generated Kotlin provider passes strict Android ART ICU regex & multi-decr
   assert.doesNotMatch(kt, /"\/models" to/);
   assert.match(kt, /\(\?<!\[a-zA-Z0-9_-\]\)\(\?:cf-turnstile\|g-recaptcha\|h-captcha\)/);
 
-  // 5. Verify playback fix for obfuscated .txt HLS (ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED 3003) & multi-server backup links
+  // 5. Verify playback fix for obfuscated .txt/.png HLS (ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED 3003) & multi-server backup links
+  assert.match(kt, /import okhttp3\.Interceptor/);
+  assert.match(kt, /override fun getVideoInterceptor\(extractorLink: ExtractorLink\): Interceptor\?/);
+  assert.match(kt, /"Content-Type", "video\/mp2t"/);
+  assert.match(kt, /"Content-Type", "application\/vnd\.apple\.mpegurl"/);
+  assert.doesNotMatch(kt, /hdrs\["Referer"\] = refererUrl/);
   assert.match(kt, /private fun isHlsLikeUrl/);
   assert.match(kt, /playlist\|master\|index\|chunklist/);
   assert.match(kt, /forceType: ExtractorLinkType\? = null/);
@@ -226,6 +231,7 @@ test('generated Kotlin provider passes strict Android ART ICU regex & multi-decr
   assert.match(kt, /"Origin" to embedOrigin/);
   assert.match(kt, /HLS-Proxy/);
   assert.match(kt, /for \(altBtn in altButtons\.take\(2\)\)/);
+  assert.match(kt, /for \(btn in pageDynButtons\.take\(3\)\)/);
 });
 
 test('extractStreamTapeUrl handles ideoolink empty-string concatenation and prefers robotlink', () => {
