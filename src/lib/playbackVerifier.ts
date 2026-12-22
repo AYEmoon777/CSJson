@@ -327,7 +327,8 @@ export function formatDurationLabel(seconds: number): string {
 
 const MIN_FULL_VIDEO_SECONDS = 180; // 3 minutes threshold to distinguish real features from short clips
 const LIKELY_AD_MAX_SECONDS = 45; // < 45 seconds strongly suggests pre-roll ad / bumper
-const MIN_FULL_MP4_BYTES = 1_500_000; // < 1.5 MB MP4 is almost always a short clip / ad
+const MIN_FULL_MP4_BYTES = 35_000_000; // < 35 MB MP4 is almost always a sample / preview / short clip
+const LIKELY_AD_MP4_BYTES = 15_000_000; // < 15 MB MP4 strongly suggests a short preview/sample clip
 
 function parsePlaylistInfo(playlistText: string): {
   isMaster: boolean;
@@ -850,7 +851,7 @@ export async function verifyStreamPlayability(
     const isShortMp4 = totalBytes !== undefined && totalBytes > 0 && totalBytes < MIN_FULL_MP4_BYTES;
     const isAdSuspect =
       isLikelyAdOrPreviewStreamUrl(candidate.streamUrl) ||
-      (totalBytes !== undefined && totalBytes > 0 && totalBytes < 600_000);
+      (totalBytes !== undefined && totalBytes > 0 && totalBytes < LIKELY_AD_MP4_BYTES);
     const sizeHint =
       totalBytes !== undefined && totalBytes > 0
         ? ` · ${(totalBytes / 1024 / 1024).toFixed(1)} MB`
@@ -1213,9 +1214,9 @@ export async function verifyPlayableStreamsForDetailPage(
       let playerScriptsText = '';
       const scriptUrls: string[] = [];
       $det('script[src]').each((_, el) => {
-        if (scriptUrls.length >= 2) return;
+        if (scriptUrls.length >= 5) return;
         const src = ($det(el).attr('src') || '').trim();
-        if (!src || !/(?:main|player|video|play|movie|custom|app|common)/i.test(src)) return;
+        if (!src || !/(?:main|player|video|play|watch|movie|custom|app|common|theme|bundle|script)/i.test(src)) return;
         if (/(?:jquery|bootstrap|owl|magnific|photoswipe|scrollbar|plyr|gtag|analytics)/i.test(src)) return;
         const abs = normalizeSafeUrl(src, detailUrl);
         if (abs && abs.startsWith(detailOrigin) && !scriptUrls.includes(abs)) {
@@ -1237,12 +1238,64 @@ export async function verifyPlayableStreamsForDetailPage(
       }
 
       const detectedDyn = detectDynamicPlayerConfig(detailHtml, playerScriptsText) || site.dynamicPlayer;
-      if (detectedDyn) {
-        discoveredDynamicPlayer = detectedDyn;
-        const filmAttr = detectedDyn.filmIdAttr || 'data-source';
-        const epAttr = detectedDyn.episodeAttr || 'data-id';
-        const tokenVarName = detectedDyn.tokenVar || '__pt';
-        const keyVarName = detectedDyn.keyVar || '__pk';
+      let isFallbackDynProbe = false;
+      let activeDynConfig: DynamicPlayerConfig | undefined = detectedDyn;
+
+      if (!activeDynConfig) {
+        const hasFallbackButtons =
+          $det(
+            '.switch-source[data-source], .btn-player, .episode-item[data-id], .server-item[data-id], button[data-source], a[data-source], [data-film][data-ep], [data-episode][data-source]'
+          ).length > 0;
+        if (hasFallbackButtons) {
+          isFallbackDynProbe = true;
+          const hasDataSource = $det('[data-source]').length > 0;
+          const hasDataFilm = $det('[data-film]').length > 0;
+          const hasDataMovie = $det('[data-movie]').length > 0;
+          const hasDataVideo = $det('[data-video]').length > 0;
+          const filmIdAttr = hasDataSource
+            ? 'data-source'
+            : hasDataFilm
+              ? 'data-film'
+              : hasDataMovie
+                ? 'data-movie'
+                : hasDataVideo
+                  ? 'data-video'
+                  : 'data-id';
+          const episodeAttr =
+            $det('[data-episode]').length > 0
+              ? 'data-episode'
+              : $det('[data-ep]').length > 0
+                ? 'data-ep'
+                : 'data-id';
+          activeDynConfig = {
+            endpoint: '/ajax/player',
+            method: 'POST',
+            filmIdParam: 'filmId',
+            episodeParam: 'episode',
+            filmIdAttr,
+            episodeAttr,
+            tokenVar: '__pt',
+            tokenParam: 'pt',
+            keyVar: '__pk',
+            encField: 'player_enc',
+            nextTokenField: 'next_pt',
+            nextKeyField: 'next_pk',
+            encryption: 'base64-xor',
+            serverButtonSelector:
+              '.switch-source[data-source], .btn-player, .episode-item[data-id], .server-item[data-id], button[data-source], a[data-source], [data-film][data-ep], [data-episode][data-source]',
+          };
+          logs.push(`未在 ${scriptUrls.length} 个脚本中匹配到配置，启用通用动态按钮探测 (${activeDynConfig.endpoint})`);
+        } else {
+          logs.push(`未检测到动态播放器接口（已扫描 ${scriptUrls.length} 个同源脚本）`);
+        }
+      }
+
+      if (activeDynConfig) {
+        let dynProbeYieldedMedia = false;
+        const filmAttr = activeDynConfig.filmIdAttr || 'data-source';
+        const epAttr = activeDynConfig.episodeAttr || 'data-id';
+        const tokenVarName = activeDynConfig.tokenVar || '__pt';
+        const keyVarName = activeDynConfig.keyVar || '__pk';
 
         let activeToken =
           detailHtml.match(new RegExp(`window\\.${tokenVarName}\\s*=\\s*["']([^"']+)["']`))?.[1] || '';
@@ -1251,11 +1304,24 @@ export async function verifyPlayableStreamsForDetailPage(
 
         const btnProbes: Array<{ label: string; filmId: string; epId: string }> = [];
         try {
-          $det(detectedDyn.serverButtonSelector || '.switch-source[data-source]').each((_, el) => {
+          $det(activeDynConfig.serverButtonSelector || '.switch-source[data-source]').each((_, el) => {
             const btn = $det(el);
             if (btn.hasClass('btn-player-vip')) return;
-            const filmId = (btn.attr(filmAttr) || '').trim();
-            const epId = (btn.attr(epAttr) || btn.attr('data-episode') || '0').trim();
+            const filmId = (
+              btn.attr(filmAttr) ||
+              btn.attr('data-source') ||
+              btn.attr('data-film') ||
+              btn.attr('data-movie') ||
+              btn.attr('data-video') ||
+              ''
+            ).trim();
+            const epId = (
+              btn.attr(epAttr) ||
+              btn.attr('data-episode') ||
+              btn.attr('data-ep') ||
+              btn.attr('data-id') ||
+              '0'
+            ).trim();
             const label = btn.text().replace(/\s+/g, ' ').trim() || `线路${btnProbes.length + 1}`;
             if (filmId && epId && !epId.startsWith('-')) {
               if (!btnProbes.some((b) => b.filmId === filmId && b.epId === epId)) {
@@ -1268,10 +1334,14 @@ export async function verifyPlayableStreamsForDetailPage(
         }
 
         if (btnProbes.length === 0) {
-          const filmMatch = detailHtml.match(new RegExp(`${filmAttr}=["'](\\d+)["']`, 'i'));
+          const filmMatch = detailHtml.match(new RegExp(`${filmAttr}=["']([^"'\\s]+)["']`, 'i'));
           if (filmMatch?.[1]) {
             btnProbes.push({ label: '默认线路', filmId: filmMatch[1], epId: '0' });
           }
+        }
+
+        if (btnProbes.length > 0 && !isFallbackDynProbe) {
+          logs.push(`检测到动态接口 ${activeDynConfig.endpoint}，发现 ${btnProbes.length} 条候选按钮`);
         }
 
         // Prioritize clean FL/ST routes ahead of F4
@@ -1288,18 +1358,18 @@ export async function verifyPlayableStreamsForDetailPage(
 
         for (const probe of btnProbes.slice(0, 4)) {
           try {
-            const apiUrl = `${detailOrigin}${detectedDyn.endpoint.startsWith('/') ? '' : '/'}${detectedDyn.endpoint}`;
+            const apiUrl = `${detailOrigin}${activeDynConfig.endpoint.startsWith('/') ? '' : '/'}${activeDynConfig.endpoint}`;
             const formPayload: Record<string, string> = {
-              [detectedDyn.episodeParam || 'episode']: probe.epId,
-              [detectedDyn.filmIdParam || 'filmId']: probe.filmId,
+              [activeDynConfig.episodeParam || 'episode']: probe.epId,
+              [activeDynConfig.filmIdParam || 'filmId']: probe.filmId,
             };
             const usedPt = activeToken;
             if (activeToken) {
-              formPayload[detectedDyn.tokenParam || 'pt'] = activeToken;
+              formPayload[activeDynConfig.tokenParam || 'pt'] = activeToken;
             }
             const pRes = await session.request(apiUrl, {
-              method: detectedDyn.method,
-              body: detectedDyn.method === 'POST' ? formPayload : undefined,
+              method: activeDynConfig.method,
+              body: activeDynConfig.method === 'POST' ? formPayload : undefined,
               timeoutMs: 6500,
               acceptJson: true,
               headers: {
@@ -1309,58 +1379,98 @@ export async function verifyPlayableStreamsForDetailPage(
               },
             });
             const pTrim = (pRes.text || '').trim();
-            if (!pTrim.startsWith('{')) continue;
-            const pJson = JSON.parse(pTrim) as Record<string, unknown>;
-            const nextToken = pJson[detectedDyn.nextTokenField || 'next_pt'];
-            if (typeof nextToken === 'string' && nextToken.trim()) {
-              activeToken = nextToken.trim();
+            if (pRes.status < 200 || pRes.status >= 400) {
+              logs.push(`动态线路 [${probe.label}] 请求返回 HTTP ${pRes.status}`);
+              continue;
             }
-            const nextKey = pJson[detectedDyn.nextKeyField || 'next_pk'];
-            const usedKey = activeKey || (typeof nextKey === 'string' ? nextKey.trim() : '');
-            if (typeof nextKey === 'string' && nextKey.trim()) {
-              activeKey = nextKey.trim();
+            if (!pTrim) {
+              logs.push(`动态线路 [${probe.label}] 返回空内容`);
+              continue;
             }
 
-            const encRaw =
-              [
-                detectedDyn.encField || 'player_enc',
-                'player_enc',
-                'embed_enc',
-                'player',
-                'embed',
-                'html',
-                'url',
-                'src',
-              ]
-                .map((k) => (typeof pJson[k] === 'string' ? (pJson[k] as string).trim() : ''))
-                .find(Boolean) || '';
+            let decrypted = '';
+            let usedKey = activeKey;
+            if (pTrim.startsWith('{')) {
+              const pJson = JSON.parse(pTrim) as Record<string, unknown>;
+              const nextToken = pJson[activeDynConfig.nextTokenField || 'next_pt'];
+              if (typeof nextToken === 'string' && nextToken.trim()) {
+                activeToken = nextToken.trim();
+              }
+              const nextKey = pJson[activeDynConfig.nextKeyField || 'next_pk'];
+              usedKey = activeKey || (typeof nextKey === 'string' ? nextKey.trim() : '');
+              if (typeof nextKey === 'string' && nextKey.trim()) {
+                activeKey = nextKey.trim();
+              }
 
-            if (!encRaw) continue;
-            const decrypted =
-              detectedDyn.encryption === 'base64-xor'
-                ? decodeBase64Xor(encRaw, usedKey) || xorDecryptBase64(encRaw, usedKey)
-                : detectedDyn.encryption === 'base64'
-                  ? decodeBase64Xor(encRaw, '')
-                  : encRaw;
+              const encRaw =
+                [
+                  activeDynConfig.encField || 'player_enc',
+                  'player_enc',
+                  'embed_enc',
+                  'player',
+                  'embed',
+                  'html',
+                  'url',
+                  'src',
+                ]
+                  .map((k) => (typeof pJson[k] === 'string' ? (pJson[k] as string).trim() : ''))
+                  .find(Boolean) || '';
+
+              if (!encRaw) {
+                logs.push(`动态线路 [${probe.label}] JSON 缺少播放器字段`);
+                continue;
+              }
+              const looksPlain = /^(?:https?:\/\/|\/\/|<iframe|<div|<script|\/[a-z0-9])/i.test(encRaw);
+              if (looksPlain) {
+                decrypted = encRaw;
+              } else if (activeDynConfig.encryption === 'base64-xor') {
+                const candidateDec = decodeBase64Xor(encRaw, usedKey) || xorDecryptBase64(encRaw, usedKey);
+                decrypted =
+                  candidateDec && /(?:https?:\/\/|<iframe|\.m3u8|\.mp4)/i.test(candidateDec)
+                    ? candidateDec
+                    : encRaw;
+              } else if (activeDynConfig.encryption === 'base64') {
+                const candidateDec = decodeBase64Xor(encRaw, '');
+                decrypted =
+                  candidateDec && /(?:https?:\/\/|<iframe|\.m3u8|\.mp4)/i.test(candidateDec)
+                    ? candidateDec
+                    : encRaw;
+              } else {
+                decrypted = encRaw;
+              }
+            } else {
+              // Non-JSON HTML/script response (e.g. raw <iframe> or packed script)
+              decrypted = pTrim;
+              if (!/<iframe|\.m3u8|\.mp4|eval\s*\(/i.test(decrypted)) {
+                logs.push(`动态线路 [${probe.label}] 返回非 JSON 文本 (${pRes.status}，长度 ${pTrim.length})`);
+                continue;
+              }
+            }
 
             const dynAuto = await autoDecryptPlayerPayloadAsync(decrypted, { baseUrl: detailOrigin });
+            const trimmedDec = decrypted.trim();
             const embedTarget =
               decrypted.match(/<iframe[^>]+src=["']([^"']+)["']/i)?.[1] ||
               dynAuto.iframeUrls[0] ||
-              dynAuto.streamUrls[0];
-            if (!embedTarget) continue;
+              dynAuto.streamUrls[0] ||
+              (/^https?:\/\/[^\s"'<>]+$/i.test(trimmedDec) ? trimmedDec : '');
+            if (!embedTarget) {
+              logs.push(`动态线路 [${probe.label}] 未能从响应中解析出嵌入页或视频流`);
+              continue;
+            }
 
             const fullEmbed = normalizeSafeUrl(embedTarget, detailOrigin);
             if (!fullEmbed) continue;
 
+            dynProbeYieldedMedia = true;
             logs.push(
-              `动态接口解密 [${probe.label}] (${detectedDyn.endpoint} · ${detectedDyn.encryption}) → ${fullEmbed}`
+              `动态接口解密 [${probe.label}] (${activeDynConfig.endpoint} · ${pTrim.startsWith('{') ? activeDynConfig.encryption : 'html'}) → ${fullEmbed}`
             );
             await inspectEmbedAndCollect(
               fullEmbed,
               detailUrl,
               probe.label,
-              [`${detectedDyn.method} ${detectedDyn.endpoint} (${detectedDyn.encryption})`],
+              [`${activeDynConfig.method} ${activeDynConfig.endpoint} (${pTrim.startsWith('{') ? activeDynConfig.encryption : 'html'})`],
               { pt: usedPt || undefined, pk: usedKey || undefined }
             );
           } catch (err) {
@@ -1369,13 +1479,22 @@ export async function verifyPlayableStreamsForDetailPage(
             );
           }
         }
+
+        if (!isFallbackDynProbe || dynProbeYieldedMedia) {
+          discoveredDynamicPlayer = isFallbackDynProbe
+            ? { ...activeDynConfig, encryption: activeKey ? 'base64-xor' : 'plain' }
+            : activeDynConfig;
+        }
       }
 
       // Direct & Play-Page static/multi-scheme decryption
+      const hasNonAdCandidate = () =>
+        candidates.some((c) => !isLikelyAdOrPreviewStreamUrl(c.streamUrl));
+
       const pageUrlsToScan: Array<{ url: string; html: string; label: string }> = [
         { url: detailUrl, html: detailHtml, label: '详情页' },
       ];
-      if (candidates.length === 0) {
+      if (!hasNonAdCandidate()) {
         for (const pUrl of findPlayUrlsInDetailHtml(detailHtml, detailUrl).slice(0, 2)) {
           try {
             const pRes = await session.request(pUrl, {
@@ -1394,6 +1513,10 @@ export async function verifyPlayableStreamsForDetailPage(
       for (const page of pageUrlsToScan) {
         const auto = await autoDecryptPlayerPayloadAsync(page.html, { baseUrl: page.url });
         for (const sUrl of auto.streamUrls.slice(0, 3)) {
+          if (isLikelyAdOrPreviewStreamUrl(sUrl)) {
+            logs.push(`已跳过疑似样片/预览流：${sUrl.slice(0, 90)}`);
+            continue;
+          }
           pushCandidate({
             serverLabel: `${page.label}直解`,
             streamUrl: sUrl,
@@ -1425,7 +1548,8 @@ export async function verifyPlayableStreamsForDetailPage(
           if (abs && abs !== page.url) iframes.add(abs);
         });
         for (const ifr of Array.from(iframes).slice(0, 3)) {
-          if (candidates.length >= maxRoutes) break;
+          const nonAdCount = candidates.filter((c) => !isLikelyAdOrPreviewStreamUrl(c.streamUrl)).length;
+          if (nonAdCount >= maxRoutes) break;
           await inspectEmbedAndCollect(ifr, page.url, `${page.label}嵌入`, auto.methodsUsed);
         }
       }
@@ -1434,11 +1558,12 @@ export async function verifyPlayableStreamsForDetailPage(
     }
   }
 
-  // Filter & rank HTTP-decrypted candidates so external CDN .m3u8 precedes same-host proxies
-  const rankedStreamOrder = rankAndFilterExtractedStreams(
-    candidates.map((c) => c.streamUrl),
-    detailOrigin
-  );
+  // Filter & rank HTTP-decrypted candidates so external CDN .m3u8 precedes same-host proxies and sample/ad URLs
+  const rawCandidateUrls = candidates.map((c) => c.streamUrl);
+  const rankedStreamOrder = rankAndFilterExtractedStreams(rawCandidateUrls, detailOrigin);
+  if (rankedStreamOrder.length < rawCandidateUrls.length) {
+    logs.push(`已过滤 ${rawCandidateUrls.length - rankedStreamOrder.length} 条冗余或疑似样片/广告候选流`);
+  }
   const orderedHttpCandidates = rankedStreamOrder
     .map((u) => candidates.find((c) => c.streamUrl === u)!)
     .filter(Boolean);
@@ -1536,10 +1661,10 @@ export async function verifyPlayableStreamsForDetailPage(
   const summaryText = bestPlayable
     ? fullLengthPlayableCount > 0
       ? `实测可播 (${fullLengthPlayableCount} 条正片 / ${sortedRoutes.length} 条线路) · 最佳：${bestPlayable.serverLabel} · ${bestPlayable.statusText}`
-      : `仅捕获到短片/疑似广告 (${playableCount}/${sortedRoutes.length} 条，最长 ${
+      : `仅捕获到样片/短片或疑似广告 (${playableCount}/${sortedRoutes.length} 条，${
           bestPlayable.durationSeconds !== undefined
-            ? formatDurationLabel(bestPlayable.durationSeconds)
-            : '未知时长'
+            ? `最长 ${formatDurationLabel(bestPlayable.durationSeconds)}`
+            : bestPlayable.statusText
         })，建议在内置浏览器播放正片后再回填`
     : sortedRoutes.length > 0
       ? `发现 ${sortedRoutes.length} 条候选流，但分片未通过可播校验（${sortedRoutes[0]?.errorReason || sortedRoutes[0]?.statusText}）`

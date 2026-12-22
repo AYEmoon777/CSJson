@@ -1239,10 +1239,10 @@ export function detectDynamicPlayerConfig(
   if (!detailHtml && !extraScriptText) return undefined;
   const combined = `${detailHtml}\n${extraScriptText}`;
 
-  // 1. Match dynamic player API endpoint (e.g. `url: '/ajax/player'`, `'/api/embed'`, `'/ajax/source'`, `'/ajax/episode'`)
+  // 1. Match dynamic player API endpoint (e.g. `url: '/ajax/player'`, `'/api/embed'`, `'/ajax/source'`, `'/ajax/episode'`, `data-url="/ajax/player"`)
   const endpointMatch =
     combined.match(
-      /(?:url\s*:\s*|fetch\s*\(\s*|\$\.(?:post|ajax|get)\s*\(\s*)['"](\/(?:ajax|api|player)\/(?:v\d+\/)?(?:get_?)?(?:player|play|episode|episodes|server|servers|source|sources|video|embed|stream|link|links)[a-z0-9/_-]*)['"]/i
+      /(?:url\s*:\s*|fetch\s*\(\s*|\$\.(?:post|ajax|get)\s*\(\s*|(?:var|let|const)\s+[a-zA-Z0-9_]*(?:url|api|endpoint)[a-zA-Z0-9_]*\s*=\s*|data-(?:url|api|endpoint)\s*=\s*)['"](\/(?:ajax|api|player)\/(?:v\d+\/)?(?:get_?)?(?:player|play|episode|episodes|server|servers|source|sources|video|embed|stream|link|links)[a-z0-9/_-]*)['"]/i
     );
   if (!endpointMatch?.[1]) return undefined;
 

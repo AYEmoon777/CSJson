@@ -2657,11 +2657,17 @@ export function ExtractorWorkbench({
                                       <span
                                         className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
                                           route.playable
-                                            ? 'bg-emerald-100 text-emerald-800'
+                                            ? route.isAdSuspect || route.isShortClip
+                                              ? 'bg-amber-100 text-amber-800'
+                                              : 'bg-emerald-100 text-emerald-800'
                                             : 'bg-red-100 text-red-700'
                                         }`}
                                       >
-                                        {route.playable ? '可播 PASS' : '失败 FAIL'}
+                                        {route.playable
+                                          ? route.isAdSuspect || route.isShortClip
+                                            ? '样片/短片'
+                                            : '可播 PASS'
+                                          : '失败 FAIL'}
                                       </span>
                                       <span className="font-semibold text-slate-900">
                                         {route.serverLabel}
@@ -2669,7 +2675,7 @@ export function ExtractorWorkbench({
                                       <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 uppercase">
                                         {route.streamType}
                                       </span>
-                                      {route.durationSeconds !== undefined && (
+                                      {route.durationSeconds !== undefined ? (
                                         <span
                                           className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${
                                             route.isAdSuspect || route.isShortClip
@@ -2683,7 +2689,11 @@ export function ExtractorWorkbench({
                                               ? `短片 ${formatDurationLabel(route.durationSeconds)}`
                                               : formatDurationLabel(route.durationSeconds)}
                                         </span>
-                                      )}
+                                      ) : (route.isAdSuspect || route.isShortClip) ? (
+                                        <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                                          {route.isAdSuspect ? '疑似样片/广告' : '短片'}
+                                        </span>
+                                      ) : null}
                                       <span className="text-[11px] text-slate-500">
                                         {route.statusText}
                                       </span>

@@ -11,6 +11,7 @@ import {
 import {
   classifySegmentBytes,
   formatDurationLabel,
+  verifyPlayableStreamsForDetailPage,
   verifySitePlaybackWorkflow,
   verifyStreamPlayability,
   type VerifierFetcher,
@@ -783,4 +784,209 @@ test('verifySitePlaybackWorkflow prefers full-length stream over short pre-roll 
   assert.equal(result.verification.routes[1].isAdSuspect, true);
   assert.match(result.verification.summaryText, /1 条正片/);
 });
+
+test('isLikelyAdOrPreviewStreamUrl catches sample subdomains and preview/litevideo/freepv paths', () => {
+  assert.equal(
+    isLikelyAdOrPreviewStreamUrl('https://sample.example-cdn.com/sample/studio/item-252.mp4'),
+    true
+  );
+  assert.equal(
+    isLikelyAdOrPreviewStreamUrl('https://cc3001.example.com/litevideo/freepv/a/ab/abw252_mhb_w.mp4'),
+    true
+  );
+  assert.equal(
+    isLikelyAdOrPreviewStreamUrl('https://cdn.example.com/previews/clip-01.mp4'),
+    true
+  );
+  assert.equal(
+    isLikelyAdOrPreviewStreamUrl('https://cdn.example.com/trailers/item.m3u8'),
+    true
+  );
+  assert.equal(
+    isLikelyAdOrPreviewStreamUrl('https://media.example.net/hls2/feature-master.m3u8'),
+    false
+  );
+});
+
+test('8.4 MB MP4 is classified as short/sample suspect and does not count as full-length feature', async () => {
+  const ftypBytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+  const res = await verifyStreamPlayability(
+    {
+      serverLabel: '详情页直解',
+      streamUrl: 'https://cdn.example.net/media/clip-8mb.mp4',
+      streamType: 'mp4',
+      decryptionChain: ['direct-scan'],
+      headers: { referer: 'https://mockvod.example.com/item-1' },
+      source: 'http-decrypt',
+    },
+    async (url) => ({
+      finalUrl: url,
+      status: 206,
+      contentType: 'video/mp4',
+      text: '',
+      bytes: ftypBytes,
+      contentLength: 8_400_000,
+    })
+  );
+
+  assert.equal(res.playable, true);
+  assert.equal(res.isShortClip, true);
+  assert.equal(res.isAdSuspect, true);
+  assert.match(res.statusText, /疑似广告\/短片/);
+  assert.match(res.statusText, /8\.0 MB/);
+});
+
+test('verifyPlayableStreamsForDetailPage skips sample MP4, scans >2 scripts, and parses non-JSON HTML AJAX iframe', async () => {
+  const site = createBaseMockSite();
+  const requestedScripts: string[] = [];
+
+  const fetcher: VerifierFetcher = async (url, init) => {
+    if (url === 'https://mockvod.example.com/item-252') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `
+          <html><head><title>ITEM-252</title></head><body>
+            <h1>ITEM-252 Feature</h1>
+            <video src="https://sample.example-cdn.com/sample/studio/item-252.mp4"></video>
+            <button class="switch-source" data-source="252" data-id="1">FL</button>
+            <script src="/js/app.js"></script>
+            <script src="/js/common.js"></script>
+            <script src="/js/custom.js"></script>
+            <script src="/js/watch.js"></script>
+          </body></html>
+        `,
+      };
+    }
+    if (url.includes('/js/')) {
+      requestedScripts.push(url);
+      if (url.endsWith('/js/watch.js')) {
+        return {
+          finalUrl: url,
+          status: 200,
+          contentType: 'application/javascript',
+          text: `function loadPlayer(f, e) { $.post('/ajax/source', { filmId: f, episode: e }); }`,
+        };
+      }
+      return { finalUrl: url, status: 200, contentType: 'application/javascript', text: '// noop' };
+    }
+    if (url === 'https://mockvod.example.com/ajax/source' && init?.method === 'POST') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<iframe src="https://embed.example.net/player/252"></iframe>`,
+      };
+    }
+    if (url === 'https://embed.example.net/player/252') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<script>const hls = "https://cdn-full.example.net/hls/item-252.m3u8";</script>`,
+      };
+    }
+    if (url === 'https://cdn-full.example.net/hls/item-252.m3u8') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: '#EXTM3U\n#EXTINF:420,\nf0.ts\n#EXTINF:420,\nf1.ts\n#EXT-X-ENDLIST\n',
+      };
+    }
+    if (url.endsWith('.ts')) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'video/mp2t',
+        text: '',
+        bytes: new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x01, 0x02, 0x03]),
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+  };
+
+  const { verification, logs } = await verifyPlayableStreamsForDetailPage(
+    site,
+    'https://mockvod.example.com/item-252',
+    fetcher
+  );
+
+  assert.equal(requestedScripts.includes('https://mockvod.example.com/js/watch.js'), true);
+  assert.equal(verification.bestStreamUrl, 'https://cdn-full.example.net/hls/item-252.m3u8');
+  assert.equal(verification.routes[0].isAdSuspect, false);
+  assert.match(verification.summaryText, /1 条正片/);
+  assert.equal(logs.some((l) => l.includes('动态接口解密')), true);
+});
+
+test('verifyPlayableStreamsForDetailPage falls back to probing /ajax/player when buttons exist without static script config', async () => {
+  const site = createBaseMockSite();
+  let ajaxCalled = false;
+
+  const fetcher: VerifierFetcher = async (url, init) => {
+    if (url === 'https://mockvod.example.com/item-999') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `
+          <html><body>
+            <h1>ITEM-999</h1>
+            <button class="switch-source" data-source="999" data-id="2">ST</button>
+          </body></html>
+        `,
+      };
+    }
+    if (url === 'https://mockvod.example.com/ajax/player' && init?.method === 'POST') {
+      ajaxCalled = true;
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/json',
+        text: JSON.stringify({
+          embed: 'https://embed.example.net/e/999',
+        }),
+      };
+    }
+    if (url === 'https://embed.example.net/e/999') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<script>var file = "https://cdn-full.example.net/hls/999.m3u8";</script>`,
+      };
+    }
+    if (url === 'https://cdn-full.example.net/hls/999.m3u8') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: '#EXTM3U\n#EXTINF:600,\ns0.ts\n#EXTINF:600,\ns1.ts\n#EXT-X-ENDLIST\n',
+      };
+    }
+    if (url.endsWith('.ts')) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'video/mp2t',
+        text: '',
+        bytes: new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x01, 0x02, 0x03]),
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+  };
+
+  const { verification } = await verifyPlayableStreamsForDetailPage(
+    site,
+    'https://mockvod.example.com/item-999',
+    fetcher
+  );
+
+  assert.equal(ajaxCalled, true);
+  assert.equal(verification.bestStreamUrl, 'https://cdn-full.example.net/hls/999.m3u8');
+  assert.equal(verification.suggestedSitePatch?.dynamicPlayer?.endpoint, '/ajax/player');
+  assert.match(verification.summaryText, /1 条正片/);
+});
+
 

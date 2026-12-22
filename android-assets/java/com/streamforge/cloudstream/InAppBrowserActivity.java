@@ -71,7 +71,7 @@ public class InAppBrowserActivity extends Activity {
             Pattern.CASE_INSENSITIVE
     );
     private static final Pattern SKIP_STREAM_PATTERN = Pattern.compile(
-            "(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|/thumb|/preview|/sprite|/banner|/preroll|/pre-roll|/vast|/vpaid|/adserver|/ads?/|/sample|/trailer|/teaser|/popunder|/commercial|/bumper|doubleclick|googlesyndication|analytics|[_-](?:preview|trailer|sample|ad)\\.(?:mp4|m3u8|webm))",
+            "(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|://(?:sample|preview|trailer|ads?)\\.|/thumb|/previews?|/samples?|/trailers?|/litevideo/|/freepv/|/dmc/|/short/|/clips?/|/sprite|/banner|/preroll|/pre-roll|/vast|/vpaid|/adserver|/ads?/|/teaser|/popunder|/commercial|/bumper|doubleclick|googlesyndication|analytics|[_-](?:preview|trailer|sample|ad)\\.(?:mp4|m3u8|webm))",
             Pattern.CASE_INSENSITIVE
     );
 

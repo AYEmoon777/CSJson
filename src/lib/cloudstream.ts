@@ -778,6 +778,11 @@ class ${className} : MainAPI() {
         RegexOption.IGNORE_CASE
     )
 
+    private val adOrPreviewStreamRegex = Regex(
+        """(?:https?://(?:sample|preview|trailer|ads?)\\.|preroll|pre-roll|midroll|postroll|vast|vpaid|adbreak|adserver|popunder|commercial|bumper|teaser|sample[-_]?(?:video|clip|mhb)|preview[-_]?video|short[-_]?clip|litevideo|freepv|/(?:ads?|promo|samples?|previews?|trailers?|litevideo|freepv|dmc|short|teaser|clips?)/|[_-](?:preview|trailer|sample|ad|promo)\\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)""",
+        RegexOption.IGNORE_CASE
+    )
+
     override val mainPage = mainPageOf(
 ${mainPageEntries}
     )
@@ -2913,8 +2918,11 @@ ${getTemplatesKt}
         if (!found) {
             val videoSrc = document.selectFirst("video source[src], video[src]")?.attr("src")?.trim()
             if (!videoSrc.isNullOrBlank()) {
-                emitStream(resolveAgainstBase(videoSrc, pageUrl), pageUrl, "\$labelPrefix Video", callback)
-                found = true
+                val resolvedVideo = resolveAgainstBase(videoSrc, pageUrl)
+                if (resolvedVideo.isNotBlank() && !adOrPreviewStreamRegex.containsMatchIn(resolvedVideo)) {
+                    emitStream(resolvedVideo, pageUrl, "\$labelPrefix Video", callback)
+                    found = true
+                }
             }
         }
 
@@ -2925,7 +2933,7 @@ ${getTemplatesKt}
             mediaRegex.findAll(html).forEach { m ->
                 if (emitted.size >= 3) return@forEach
                 val clean = m.value.replace("\\\\/", "/").replace("\\\\u002F", "/").replace("\\\\u002f", "/")
-                if (clean !in emitted && !clean.contains("preview", ignoreCase = true)) {
+                if (clean !in emitted && !clean.contains("preview", ignoreCase = true) && !adOrPreviewStreamRegex.containsMatchIn(clean)) {
                     emitted.add(clean)
                     emitStream(clean, pageUrl, "\$labelPrefix Direct", callback)
                     found = true
@@ -2938,10 +2946,10 @@ ${getTemplatesKt}
             val keyRegex = Regex("""["'](?:playUrl|play_url|streamUrl|stream_url|hls|hls2|hls3|hls4|hlsUrl|m3u8|file|videoUrl|video_url|source)["']\\s*:\\s*["']((?:https?:|/)[^"']+)["']""")
             keyRegex.find(html)?.groupValues?.getOrNull(1)?.let { jsonUrl ->
                 val resolved = resolveAgainstBase(jsonUrl, pageUrl)
-                if (isDirectMediaUrl(resolved)) {
+                if (isDirectMediaUrl(resolved) && !adOrPreviewStreamRegex.containsMatchIn(resolved)) {
                     emitStream(resolved, pageUrl, "\$labelPrefix Config", callback)
                     found = true
-                } else if (embedCandidate == null && resolved.startsWith("http")) {
+                } else if (embedCandidate == null && resolved.startsWith("http") && !adOrPreviewStreamRegex.containsMatchIn(resolved)) {
                     embedCandidate = resolved
                 }
             }
@@ -2972,13 +2980,13 @@ ${getTemplatesKt}
                     val block = decodeEscapedJsText(rawBlock)
                     for (m in absMediaRegex.findAll(block)) {
                         val u = m.value.trim()
-                        if (!u.contains("preview", ignoreCase = true) && !u.contains("thumb", ignoreCase = true)) {
+                        if (!u.contains("preview", ignoreCase = true) && !u.contains("thumb", ignoreCase = true) && !adOrPreviewStreamRegex.containsMatchIn(u)) {
                             candidates.add(u)
                         }
                     }
                     for (m in relMediaRegex.findAll(block)) {
                         val resolved = resolveAgainstBase(m.groupValues[1], pageUrl)
-                        if (resolved.startsWith("http") && !resolved.contains("preview", ignoreCase = true) && !resolved.contains("thumb", ignoreCase = true)) {
+                        if (resolved.startsWith("http") && !resolved.contains("preview", ignoreCase = true) && !resolved.contains("thumb", ignoreCase = true) && !adOrPreviewStreamRegex.containsMatchIn(resolved)) {
                             candidates.add(resolved)
                         }
                     }

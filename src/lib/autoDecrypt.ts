@@ -479,7 +479,7 @@ export async function decryptCryptoJsAesBlocksAsync(html: string): Promise<strin
 }
 
 const AD_OR_PREVIEW_STREAM_RE =
-  /(?:preroll|pre-roll|midroll|postroll|vast|vpaid|adbreak|adserver|popunder|commercial|bumper|teaser|sample[-_]?video|short[-_]?clip|\/ads?\/|\/promo\/|\/preview\/|\/trailer\/|[_-](?:preview|trailer|sample|ad|promo)\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer)=1)/i;
+  /(?:https?:\/\/(?:sample|preview|trailer|ads?)\.|preroll|pre-roll|midroll|postroll|vast|vpaid|adbreak|adserver|popunder|commercial|bumper|teaser|sample[-_]?(?:video|clip|mhb)|preview[-_]?video|short[-_]?clip|litevideo|freepv|\/(?:ads?|promo|samples?|previews?|trailers?|litevideo|freepv|dmc|short|teaser|clips?)\/|[_-](?:preview|trailer|sample|ad|promo)\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)/i;
 
 /**
  * Returns true if a media URL strongly resembles an ad, pre-roll, bumper, teaser, sample, or short preview clip.
@@ -636,7 +636,9 @@ export function autoDecryptPlayerPayload(
   const playerAaaa = extractPlayerAaaaUrl(rawText);
   if (playerAaaa) {
     if (/\.(?:m3u8|mp4|mpd)(?:\?|$)/i.test(playerAaaa.url)) {
-      streams.add(playerAaaa.url);
+      if (!isLikelyAdOrPreviewStreamUrl(playerAaaa.url)) {
+        streams.add(playerAaaa.url);
+      }
     } else {
       iframes.add(playerAaaa.url);
     }
@@ -645,9 +647,18 @@ export function autoDecryptPlayerPayload(
 
   const jsonPlayer = extractJsonPlayerUrls(rawText, opts?.baseUrl);
   if (jsonPlayer.streamUrls.length > 0 || jsonPlayer.embedUrls.length > 0) {
-    for (const s of jsonPlayer.streamUrls) streams.add(s);
-    for (const e of jsonPlayer.embedUrls) iframes.add(e);
-    methods.add('json-player-config');
+    let addedJson = false;
+    for (const s of jsonPlayer.streamUrls) {
+      if (!isLikelyAdOrPreviewStreamUrl(s)) {
+        streams.add(s);
+        addedJson = true;
+      }
+    }
+    for (const e of jsonPlayer.embedUrls) {
+      iframes.add(e);
+      addedJson = true;
+    }
+    if (addedJson) methods.add('json-player-config');
   }
 
   // 1. Direct & escaped scan
