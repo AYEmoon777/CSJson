@@ -828,6 +828,50 @@ test('parseSearchResponse extracts posters from varied JSON keys/objects and HTM
   assert.equal(htmlParsed.items[2].posterUrl, 'https://demo.example.org/uploads/33.jpg');
 });
 
+test('parseSearchResponse infers root-level code slug pattern and extracts nested JSON/HTML-snippet/noscript posters', () => {
+  const jsonPayload = JSON.stringify({
+    list: [
+      { id: 1, title: 'SDMM-248', code: 'sdmm-248-rm', images: ['https://cdn.example.org/sdmm-248.jpg'] },
+      { id: 2, title: 'ABW-252', code: 'abw-252-rm', html: '<img data-src="https://cdn.example.org/abw-252.webp" />' },
+      { id: 3, title: 'SSIS-100', code: 'ssis-100-rm', custom_thumb_ref: '//cdn.example.org/ssis-100.jpg' },
+    ],
+  });
+  const parsedJson = parseSearchResponse(
+    jsonPayload,
+    'https://demo.example.org/ajax/search',
+    'https://demo.example.org',
+    'SDMM',
+    undefined,
+    '/{id}'
+  );
+  assert.equal(parsedJson.items.length, 3);
+  assert.equal(parsedJson.items[0].url, 'https://demo.example.org/sdmm-248-rm');
+  assert.equal(parsedJson.items[0].posterUrl, 'https://cdn.example.org/sdmm-248.jpg');
+  assert.equal(parsedJson.items[1].posterUrl, 'https://cdn.example.org/abw-252.webp');
+  assert.equal(parsedJson.items[2].posterUrl, 'https://cdn.example.org/ssis-100.jpg');
+
+  const htmlNoscript = `
+    <html><body>
+      <div class="movie-card">
+        <a href="/abw-252-rm">
+          <noscript><img src="https://cdn.example.org/ns-252.jpg" /></noscript>
+          <img src="/static/loading.gif" />
+        </a>
+        <h3><a href="/abw-252-rm">ABW-252 Full Title</a></h3>
+      </div>
+    </body></html>
+  `;
+  const parsedHtml = parseSearchResponse(
+    htmlNoscript,
+    'https://demo.example.org/search/abw',
+    'https://demo.example.org',
+    'ABW'
+  );
+  assert.equal(parsedHtml.items.length, 1);
+  assert.equal(parsedHtml.detailUrlPattern, '/{id}');
+  assert.equal(parsedHtml.items[0].posterUrl, 'https://cdn.example.org/ns-252.jpg');
+});
+
 
 
 

@@ -989,4 +989,120 @@ test('verifyPlayableStreamsForDetailPage falls back to probing /ajax/player when
   assert.match(verification.summaryText, /1 条正片/);
 });
 
+test('verifyPlayableStreamsForDetailPage recovers from 404 /v/ URL, extracts full metadata, and defaults to mobile UA', async () => {
+  const { DEFAULT_VERIFIER_UA } = await import('./playbackVerifier');
+  assert.match(DEFAULT_VERIFIER_UA, /Android/i);
+  assert.match(DEFAULT_VERIFIER_UA, /Mobile/i);
+
+  const site = {
+    id: 'sextb-test',
+    enabled: true,
+    sourceMode: 'live' as const,
+    name: 'Demo',
+    internalName: 'Demo',
+    mainUrl: 'https://demo.example.net',
+    description: '',
+    language: 'en',
+    iconUrl: '',
+    tvTypes: ['Movie' as const],
+    cmsType: 'Custom',
+    searchUrlTemplate: '/ajax/search',
+    selectors: {
+      listItem: '',
+      title: '',
+      link: '',
+      poster: '',
+      posterAttr: 'src',
+      badge: '',
+      episodeItem: '',
+      playerIframe: '',
+    },
+    categories: [],
+    streamHints: { hasM3u8: true, hasMp4: false, iframeHosts: [], playerPattern: '' },
+    sampleItems: [],
+    matchedCardCount: 0,
+    version: 1,
+    status: 1 as const,
+    warnings: [],
+    extractedAt: new Date().toISOString(),
+  };
+
+  let requestedUa = '';
+  const fetcher: VerifierFetcher = async (url, opts) => {
+    requestedUa = opts?.headers?.['User-Agent'] || requestedUa;
+    if (url === 'https://demo.example.net/v/sdmm-248-rm') {
+      return {
+        finalUrl: url,
+        status: 404,
+        contentType: 'text/html',
+        text: '<html><body>404 Not Found</body></html>',
+      };
+    }
+    if (url === 'https://demo.example.net/sdmm-248-rm') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `
+          <html>
+            <head>
+              <meta property="og:image" content="https://cdn.example.net/covers/sdmm-248.jpg" />
+              <script type="application/ld+json">
+                {"@context":"https://schema.org","@type":"VideoObject","name":"SDMM-248 Sample Feature","duration":"PT2H5M","datePublished":"2026-08-01","description":"A full length sample description for verifying adaptive synopsis card rendering cleanly on mobile screens."}
+              </script>
+            </head>
+            <body>
+              <h1>SDMM-248 Sample Feature</h1>
+              <table>
+                <tr><th>Director</th><td>Takeshi Yamada</td></tr>
+                <tr><th>Actress</th><td><a href="/a/1">Hana Sato</a>, <a href="/a/2">Mina Ito</a></td></tr>
+                <tr><th>Studio</th><td>SOD Create</td></tr>
+                <tr><th>Genre</th><td>Drama, Comedy</td></tr>
+              </table>
+              <script>var streamUrl = "https://cdn-main.example.net/hls/sdmm248/master.m3u8";</script>
+            </body>
+          </html>
+        `,
+      };
+    }
+    if (url === 'https://cdn-main.example.net/hls/sdmm248/master.m3u8') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: '#EXTM3U\n#EXTINF:600,\ns0.ts\n#EXTINF:600,\ns1.ts\n#EXT-X-ENDLIST\n',
+      };
+    }
+    if (url.endsWith('.ts')) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'video/mp2t',
+        text: '',
+        bytes: new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x01, 0x02, 0x03]),
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+  };
+
+  const { verification, logs } = await verifyPlayableStreamsForDetailPage(
+    site,
+    'https://demo.example.net/v/sdmm-248-rm',
+    fetcher
+  );
+
+  assert.match(requestedUa, /Android/i);
+  assert.equal(verification.testedDetailUrl, 'https://demo.example.net/sdmm-248-rm');
+  assert.equal(verification.playableCount, 1);
+  assert.equal(verification.testedMetadata?.posterUrl, 'https://cdn.example.net/covers/sdmm-248.jpg');
+  assert.equal(verification.testedMetadata?.code, 'SDMM-248');
+  assert.equal(verification.testedMetadata?.duration, '2:05:00');
+  assert.equal(verification.testedMetadata?.director, 'Takeshi Yamada');
+  assert.equal(verification.testedMetadata?.studio, 'SOD Create');
+  assert.deepEqual(verification.testedMetadata?.actors, ['Hana Sato', 'Mina Ito']);
+  assert.deepEqual(verification.testedMetadata?.genres, ['Drama', 'Comedy']);
+  assert.ok(logs.some((l) => l.includes('已自动修正路径')));
+  assert.ok(logs.some((l) => l.includes('总耗时')));
+});
+
 

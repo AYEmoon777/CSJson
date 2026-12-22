@@ -144,11 +144,27 @@ export interface VerifiedStreamRoute {
   source: 'http-decrypt' | 'browser-sniff';
 }
 
+export interface VideoDetailMetadata {
+  posterUrl?: string;
+  code?: string;
+  releaseDate?: string;
+  duration?: string;
+  director?: string;
+  actors?: string[];
+  studio?: string;
+  label?: string;
+  series?: string;
+  genres?: string[];
+  description?: string;
+  rating?: string;
+}
+
 export interface PlaybackVerificationSummary {
   verifiedAt: string;
   status: PlaybackVerificationStatus;
   testedTitle?: string;
   testedDetailUrl?: string;
+  testedMetadata?: VideoDetailMetadata;
   playableCount: number;
   totalRoutesTested: number;
   bestStreamUrl?: string;

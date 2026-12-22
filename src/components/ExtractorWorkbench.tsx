@@ -36,6 +36,7 @@ import {
   type PlaybackVerificationSummary,
   type TvType,
   type VerifiedStreamRoute,
+  type VideoDetailMetadata,
 } from '../types/cloudstream';
 import { apiUrl } from '../lib/api';
 import { classifyTvType, parseUrlBatch, proofreadCategories } from '../lib/extractor';
@@ -67,6 +68,7 @@ import {
 import { isNativeBrowserAvailable, openNativeBrowser } from '../lib/nativeBrowser';
 import { InAppBrowser, type InAppBrowserCapture } from './InAppBrowser';
 import { PlaybackPreviewPlayer } from './PlaybackPreviewPlayer';
+import { SmartPosterImage } from './SmartPosterImage';
 import heroPrismArtwork from '../assets/images/studio_optical_prism_1797802232618.jpg';
 
 const COPY_SOURCE_BOOKMARKLET = `javascript:(function(){var h=document.documentElement.outerHTML;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(h).then(function(){alert('已复制当前网页完整源码，请切回云流源工坊粘贴');}).catch(function(){prompt('请全选复制网页源码：',h);});}else{prompt('请全选复制网页源码：',h);}})();`;
@@ -92,6 +94,7 @@ interface CachedVideoPlayback {
   detailUrl: string;
   title: string;
   posterUrl?: string;
+  metadata?: VideoDetailMetadata;
   verification: PlaybackVerificationSummary;
   logs: string[];
   mediaProxyToken?: string;
@@ -169,7 +172,8 @@ export function ExtractorWorkbench({
   const [videoPlaybackCache, setVideoPlaybackCache] = useState<Record<string, CachedVideoPlayback>>({});
   const [selectedVideoUrl, setSelectedVideoUrl] = useState<string | null>(null);
   const [searchPage, setSearchPage] = useState(1);
-  const [brokenPosters, setBrokenPosters] = useState<Record<string, boolean>>({});
+  const [resolvedPosters, setResolvedPosters] = useState<Record<string, string>>({});
+  const [expandedDescription, setExpandedDescription] = useState(false);
 
   const selectedSite = sites.find((s) => s.id === selectedSiteId) || sites[0] || null;
   const activeSniffResult = sniffResult ?? selectedSite?.savedSniffResult ?? null;
@@ -196,7 +200,8 @@ export function ExtractorWorkbench({
     setMediaProxyToken(undefined);
     setAppliedPlaybackPatch(false);
     setPreviewRoute(null);
-    setBrokenPosters({});
+    setResolvedPosters({});
+    setExpandedDescription(false);
     if (selectedSite?.savedSniffResult?.query) {
       setSearchTestQuery(selectedSite.savedSniffResult.query);
     }
@@ -457,6 +462,7 @@ export function ExtractorWorkbench({
     setPlaybackVerifyError(null);
     setAppliedPlaybackPatch(false);
     setPreviewRoute(null);
+    setExpandedDescription(false);
     onUpdateSite(selectedSite.id, (prev) => ({
       ...prev,
       playbackVerification: entry.verification,
@@ -518,19 +524,32 @@ export function ExtractorWorkbench({
       }
 
       const resolvedDetailUrl = result.verification.testedDetailUrl || effectiveDetailUrl || '';
+      const meta = result.verification.testedMetadata;
       const matchedPoster =
         opts?.posterUrl ||
-        searchTestResult?.items.find((it) => it.url === resolvedDetailUrl)?.posterUrl ||
-        result.searchItems?.find((it) => it.url === resolvedDetailUrl)?.posterUrl ||
+        searchTestResult?.items.find((it) => it.url === resolvedDetailUrl || it.url === effectiveDetailUrl)?.posterUrl ||
+        result.searchItems?.find((it) => it.url === resolvedDetailUrl || it.url === effectiveDetailUrl)?.posterUrl ||
+        meta?.posterUrl ||
         undefined;
 
+      // Backfill poster from detail page into GridView cards (e.g. when search API omitted posters)
+      if (meta?.posterUrl) {
+        setResolvedPosters((prev) => ({
+          ...prev,
+          ...(effectiveDetailUrl ? { [effectiveDetailUrl]: meta.posterUrl! } : {}),
+          ...(resolvedDetailUrl ? { [resolvedDetailUrl]: meta.posterUrl! } : {}),
+        }));
+      }
+
+      setExpandedDescription(false);
       if (resolvedDetailUrl) {
         setSelectedVideoUrl(resolvedDetailUrl);
         const entry: CachedVideoPlayback = {
           siteId: selectedSite.id,
           detailUrl: resolvedDetailUrl,
           title: opts?.query || result.verification.testedTitle || '未命名影片',
-          posterUrl: matchedPoster,
+          posterUrl: matchedPoster || meta?.posterUrl,
+          metadata: meta,
           verification: result.verification,
           logs: result.logs || [],
           mediaProxyToken: result.mediaProxyToken,
@@ -2560,8 +2579,12 @@ export function ExtractorWorkbench({
                                     ? videoPlaybackCache[cacheKeyFor(selectedSite.id, item.url)]
                                     : undefined;
                                   const isSelectedCard = selectedVideoUrl === item.url;
-                                  const posterFailed = Boolean(brokenPosters[item.url]);
-                                  const hasPoster = Boolean(item.posterUrl && !posterFailed);
+                                  const displayPoster =
+                                    resolvedPosters[item.url] ||
+                                    cacheEntry?.posterUrl ||
+                                    cacheEntry?.metadata?.posterUrl ||
+                                    item.posterUrl ||
+                                    '';
                                   const cachedFullCount = cacheEntry
                                     ? cacheEntry.verification.routes.filter(
                                         (r) =>
@@ -2591,32 +2614,18 @@ export function ExtractorWorkbench({
                                             void handleVerifyPlayback({
                                               detailUrl: item.url,
                                               query: item.title,
-                                              posterUrl: item.posterUrl || undefined,
+                                              posterUrl: displayPoster || undefined,
                                             });
                                           }
                                         }}
                                         className="relative aspect-[3/4] w-full bg-slate-100 overflow-hidden text-left disabled:opacity-70"
                                       >
-                                        {hasPoster ? (
-                                          <img
-                                            src={item.posterUrl}
-                                            alt={item.title}
-                                            referrerPolicy="no-referrer"
-                                            loading="lazy"
-                                            onError={() =>
-                                              setBrokenPosters((prev) => ({
-                                                ...prev,
-                                                [item.url]: true,
-                                              }))
-                                            }
-                                            className="h-full w-full object-cover"
-                                          />
-                                        ) : (
-                                          <div className="flex h-full w-full flex-col items-center justify-center gap-1 px-2 text-slate-400">
-                                            <Film className="h-6 w-6 opacity-60" />
-                                            <span className="text-[10px]">暂无封面</span>
-                                          </div>
-                                        )}
+                                        <SmartPosterImage
+                                          src={displayPoster}
+                                          alt={item.title}
+                                          siteUrl={selectedSite?.mainUrl}
+                                          className="h-full w-full object-cover"
+                                        />
                                         <div className="absolute top-1 left-1 flex flex-wrap gap-1">
                                           {isDirect && (
                                             <span className="rounded bg-emerald-600/95 px-1.5 py-0.5 text-[10px] font-medium text-white shadow-sm">
@@ -2825,7 +2834,11 @@ export function ExtractorWorkbench({
                           {siteCachedVideos.map((entry) => {
                             const active =
                               selectedSite.playbackVerification?.testedDetailUrl === entry.detailUrl;
-                            const imgBroken = Boolean(brokenPosters[entry.detailUrl]);
+                            const thumbSrc =
+                              resolvedPosters[entry.detailUrl] ||
+                              entry.posterUrl ||
+                              entry.metadata?.posterUrl ||
+                              '';
                             return (
                               <button
                                 key={entry.detailUrl}
@@ -2837,25 +2850,17 @@ export function ExtractorWorkbench({
                                     : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                                 }`}
                               >
-                                {entry.posterUrl && !imgBroken ? (
-                                  <img
-                                    src={entry.posterUrl}
+                                <div className="h-10 w-7.5 rounded overflow-hidden shrink-0 bg-slate-100 border border-slate-200">
+                                  <SmartPosterImage
+                                    src={thumbSrc}
                                     alt={entry.title}
-                                    referrerPolicy="no-referrer"
-                                    onError={() =>
-                                      setBrokenPosters((prev) => ({
-                                        ...prev,
-                                        [entry.detailUrl]: true,
-                                      }))
-                                    }
-                                    className="h-9 w-7 rounded object-cover shrink-0 bg-slate-100"
+                                    siteUrl={selectedSite.mainUrl}
+                                    showLabel={false}
+                                    className="h-full w-full object-cover"
+                                    fallbackClassName="flex h-full w-full items-center justify-center bg-slate-100 text-slate-400"
                                   />
-                                ) : (
-                                  <div className="flex h-9 w-7 items-center justify-center rounded bg-slate-100 text-slate-400 shrink-0">
-                                    <Film className="h-3.5 w-3.5" />
-                                  </div>
-                                )}
-                                <span className="text-[11px] font-medium line-clamp-2 break-words">
+                                </div>
+                                <span className="text-[11px] font-medium line-clamp-2 break-words min-w-0">
                                   {entry.title}
                                 </span>
                               </button>
@@ -2871,8 +2876,11 @@ export function ExtractorWorkbench({
                       const activeCacheEntry = selectedSite && pvDetailUrl
                         ? videoPlaybackCache[cacheKeyFor(selectedSite.id, pvDetailUrl)]
                         : undefined;
+                      const activeMeta = pv.testedMetadata || activeCacheEntry?.metadata;
                       const activePoster =
+                        resolvedPosters[pvDetailUrl] ||
                         activeCacheEntry?.posterUrl ||
+                        activeMeta?.posterUrl ||
                         searchTestResult?.items.find((it) => it.url === pvDetailUrl)
                           ?.posterUrl ||
                         '';
@@ -2889,107 +2897,220 @@ export function ExtractorWorkbench({
                         ({ route }) => route.playable
                       ).length;
 
+                      const metaFacts: Array<{ label: string; value: string }> = [
+                        activeMeta?.code ? { label: '编号', value: activeMeta.code } : null,
+                        activeMeta?.releaseDate ? { label: '发行', value: activeMeta.releaseDate } : null,
+                        activeMeta?.duration ? { label: '时长', value: activeMeta.duration } : null,
+                        activeMeta?.rating ? { label: '评分', value: activeMeta.rating } : null,
+                        activeMeta?.director ? { label: '导演', value: activeMeta.director } : null,
+                        activeMeta?.studio ? { label: '厂商', value: activeMeta.studio } : null,
+                        activeMeta?.label && activeMeta.label !== activeMeta.studio
+                          ? { label: '厂牌', value: activeMeta.label }
+                          : null,
+                        activeMeta?.series ? { label: '系列', value: activeMeta.series } : null,
+                      ].filter(Boolean) as Array<{ label: string; value: string }>;
+                      const actors = activeMeta?.actors || [];
+                      const genres = activeMeta?.genres || [];
+                      const description = (activeMeta?.description || '').trim();
+                      const isLongDescription = description.length > 140;
+
                       return (
-                        <div className="rounded border border-slate-200 bg-white p-2.5 space-y-2.5 text-xs">
-                          <div className="flex flex-wrap items-start justify-between gap-2.5">
-                            <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                              {activePoster && !brokenPosters[pvDetailUrl] ? (
-                                <img
+                        <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-3 text-xs">
+                          {/* Video Detail Card: adaptive wide poster + full-width readable title & metadata (never squished on mobile) */}
+                          <div className="space-y-3">
+                            <div className="flex flex-row items-start gap-3">
+                              <div className="w-24 sm:w-32 aspect-[3/4] rounded-md overflow-hidden shrink-0 border border-slate-200 bg-slate-100 shadow-sm">
+                                <SmartPosterImage
                                   src={activePoster}
                                   alt={pv.testedTitle || '影片封面'}
-                                  referrerPolicy="no-referrer"
-                                  onError={() => {
-                                    if (!pvDetailUrl) return;
-                                    setBrokenPosters((prev) => ({
-                                      ...prev,
-                                      [pvDetailUrl]: true,
-                                    }));
-                                  }}
-                                  className="h-16 w-12 rounded object-cover shrink-0 border border-slate-200 bg-slate-100"
+                                  siteUrl={selectedSite.mainUrl}
+                                  className="h-full w-full object-cover"
                                 />
-                              ) : (
-                                <div className="flex h-16 w-12 items-center justify-center rounded border border-slate-200 bg-slate-100 text-slate-400 shrink-0">
-                                  <Film className="h-4 w-4" />
+                              </div>
+                              <div className="flex-1 min-w-0 space-y-1.5">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                      visiblePlayableCount > 0
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : 'bg-amber-100 text-amber-800'
+                                    }`}
+                                  >
+                                    {visibleRoutesWithIdx.length === 0 && hiddenAdRouteCount > 0
+                                      ? `已剔除 ${hiddenAdRouteCount} 条疑似广告/短片`
+                                      : visiblePlayableCount > 0
+                                        ? `可用正片 ${visiblePlayableCount}/${visibleRoutesWithIdx.length} 条${hiddenAdRouteCount > 0 ? ` · 已剔除 ${hiddenAdRouteCount} 条广告` : ''}`
+                                        : '暂未捕获正片'}
+                                  </span>
+                                  {activeMeta?.code && (
+                                    <span className="inline-flex items-center rounded bg-slate-100 border border-slate-200 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
+                                      {activeMeta.code}
+                                    </span>
+                                  )}
+                                  {activeMeta?.duration && (
+                                    <span className="inline-flex items-center rounded bg-blue-50 border border-blue-200 px-1.5 py-0.5 text-[10px] font-medium text-blue-700">
+                                      {activeMeta.duration}
+                                    </span>
+                                  )}
                                 </div>
-                              )}
-                              <div className="space-y-0.5 min-w-0">
-                                <div className="font-semibold text-slate-900">
-                                  {visibleRoutesWithIdx.length === 0 && hiddenAdRouteCount > 0
-                                    ? `已自动剔除 ${hiddenAdRouteCount} 条疑似广告/短片/预览线路，当前未捕获到正片`
-                                    : visiblePlayableCount > 0
-                                      ? `可用正片线路 ${visiblePlayableCount} / ${visibleRoutesWithIdx.length} 条${hiddenAdRouteCount > 0 ? `（已剔除 ${hiddenAdRouteCount} 条疑似广告/短片）` : ''}`
-                                      : pv.summaryText}
-                                </div>
-                                <div className="text-[11px] text-slate-700 font-medium break-words">
+
+                                <h4 className="text-[13px] sm:text-sm font-semibold leading-snug text-slate-900 break-words">
                                   {activeCacheEntry?.title || pv.testedTitle || '未命名样本'}
-                                </div>
-                                <div className="text-[10px] font-mono text-slate-400 truncate">
+                                </h4>
+
+                                {visiblePlayableCount === 0 && (
+                                  <p className="text-[11px] leading-relaxed text-slate-600 break-words">
+                                    {pv.summaryText}
+                                  </p>
+                                )}
+
+                                <div className="text-[10px] font-mono text-slate-400 break-all line-clamp-1">
                                   {pv.testedDetailUrl}
                                 </div>
+
+                                {/* Compact facts shown beside poster on wider screens when metadata is present */}
+                                {metaFacts.length > 0 && (
+                                  <div className="hidden sm:grid sm:grid-cols-2 gap-x-4 gap-y-1 pt-1 border-t border-slate-100 text-[11px]">
+                                    {metaFacts.map((fact) => (
+                                      <div key={fact.label} className="flex items-baseline gap-1.5 min-w-0">
+                                        <span className="text-slate-400 shrink-0">{fact.label}:</span>
+                                        <span className="text-slate-800 break-words min-w-0">{fact.value}</span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
                               </div>
                             </div>
 
-                            {(() => {
-                              const patch = pv.suggestedSitePatch;
-                              if (!patch) {
+                            {/* Full-width facts on mobile + actors / genres / adaptive synopsis */}
+                            {(metaFacts.length > 0 || actors.length > 0 || genres.length > 0 || description) && (
+                              <div className="space-y-2 rounded-md border border-slate-100 bg-slate-50/70 p-2.5 text-[11px]">
+                                {metaFacts.length > 0 && (
+                                  <div className="grid grid-cols-1 gap-1 sm:hidden">
+                                    {metaFacts.map((fact) => (
+                                      <div key={fact.label} className="flex items-baseline gap-1.5 min-w-0">
+                                        <span className="text-slate-500 font-medium shrink-0 w-9">{fact.label}</span>
+                                        <span className="text-slate-800 break-words min-w-0 flex-1">{fact.value}</span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+
+                                {actors.length > 0 && (
+                                  <div className="flex flex-wrap items-center gap-1">
+                                    <span className="text-slate-500 font-medium mr-0.5 shrink-0">演员</span>
+                                    {actors.map((actor) => (
+                                      <span
+                                        key={actor}
+                                        className="rounded bg-white border border-slate-200 px-1.5 py-0.5 text-[10px] text-slate-700"
+                                      >
+                                        {actor}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+
+                                {genres.length > 0 && (
+                                  <div className="flex flex-wrap items-center gap-1">
+                                    <span className="text-slate-500 font-medium mr-0.5 shrink-0">类型</span>
+                                    {genres.map((genre) => (
+                                      <span
+                                        key={genre}
+                                        className="rounded bg-blue-50/80 border border-blue-100 px-1.5 py-0.5 text-[10px] text-blue-700"
+                                      >
+                                        {genre}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+
+                                {description && (
+                                  <div className="space-y-1">
+                                    <p
+                                      className={`leading-relaxed text-slate-700 break-words ${
+                                        isLongDescription && !expandedDescription ? 'line-clamp-3' : ''
+                                      }`}
+                                    >
+                                      {description}
+                                    </p>
+                                    {isLongDescription && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setExpandedDescription((prev) => !prev)}
+                                        className="text-[11px] font-medium text-blue-700 hover:underline"
+                                      >
+                                        {expandedDescription ? '收起简介' : '展开完整简介'}
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            {/* Full-width JSON rule action strip — never squeezes cover or title */}
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2">
+                              {(() => {
+                                const patch = pv.suggestedSitePatch;
+                                if (!patch) {
+                                  return (
+                                    <span className="text-[10px] text-slate-400">
+                                      单部视频直链与临时 Cookie 不会写入 JSON
+                                    </span>
+                                  );
+                                }
+                                const dynChanged =
+                                  Boolean(patch.dynamicPlayer) &&
+                                  JSON.stringify(patch.dynamicPlayer) !==
+                                    JSON.stringify(selectedSite.dynamicPlayer);
+                                const webViewChanged =
+                                  patch.requiresWebView !== undefined &&
+                                  Boolean(patch.requiresWebView) !== Boolean(selectedSite.requiresWebView);
+                                const hintsChanged =
+                                  Boolean(patch.streamHints) &&
+                                  ((patch.streamHints?.hasM3u8 !== undefined &&
+                                    patch.streamHints.hasM3u8 !== selectedSite.streamHints.hasM3u8) ||
+                                    (patch.streamHints?.hasMp4 !== undefined &&
+                                      patch.streamHints.hasMp4 !== selectedSite.streamHints.hasMp4));
+                                const hasMeaningfulRulePatch = dynChanged || webViewChanged || hintsChanged;
+
+                                if (!hasMeaningfulRulePatch && !appliedPlaybackPatch) {
+                                  return (
+                                    <span className="text-[10px] text-slate-400">
+                                      站点解密规则已一致（单部视频直链与临时 Cookie 不写入 JSON）
+                                    </span>
+                                  );
+                                }
+
+                                const patchLabels = [
+                                  dynChanged ? '动态播放器解密规则' : '',
+                                  webViewChanged ? 'WebView 标志' : '',
+                                  hintsChanged ? '流格式提示' : '',
+                                ].filter(Boolean);
+
                                 return (
-                                  <span className="text-[10px] text-slate-400 shrink-0 max-w-[200px] text-right">
-                                    单部视频直链与临时 Cookie 不会写入 JSON
-                                  </span>
+                                  <>
+                                    <span className="text-[10px] text-slate-500">
+                                      {patchLabels.length > 0
+                                        ? `仅更新：${patchLabels.join('、')}（不保存视频链接或 Cookie）`
+                                        : '不保存单部视频链接或临时 Cookie'}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      data-testid="apply-playback-patch-btn"
+                                      onClick={handleApplyPlaybackPatch}
+                                      className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium transition-colors shrink-0 ${
+                                        appliedPlaybackPatch
+                                          ? 'bg-emerald-50 border border-emerald-200 text-emerald-700'
+                                          : 'bg-slate-900 text-white hover:bg-slate-800'
+                                      }`}
+                                    >
+                                      <Check className="h-3 w-3" />
+                                      {appliedPlaybackPatch ? '已写入站点解密规则' : '写入站点解密规则到 JSON'}
+                                    </button>
+                                  </>
                                 );
-                              }
-                              const dynChanged =
-                                Boolean(patch.dynamicPlayer) &&
-                                JSON.stringify(patch.dynamicPlayer) !==
-                                  JSON.stringify(selectedSite.dynamicPlayer);
-                              const webViewChanged =
-                                patch.requiresWebView !== undefined &&
-                                Boolean(patch.requiresWebView) !== Boolean(selectedSite.requiresWebView);
-                              const hintsChanged =
-                                Boolean(patch.streamHints) &&
-                                ((patch.streamHints?.hasM3u8 !== undefined &&
-                                  patch.streamHints.hasM3u8 !== selectedSite.streamHints.hasM3u8) ||
-                                  (patch.streamHints?.hasMp4 !== undefined &&
-                                    patch.streamHints.hasMp4 !== selectedSite.streamHints.hasMp4));
-                              const hasMeaningfulRulePatch = dynChanged || webViewChanged || hintsChanged;
-
-                              if (!hasMeaningfulRulePatch && !appliedPlaybackPatch) {
-                                return (
-                                  <span className="text-[10px] text-slate-400 shrink-0 max-w-[220px] text-right">
-                                    站点解密规则已一致（单部视频直链与临时 Cookie 不写入 JSON）
-                                  </span>
-                                );
-                              }
-
-                              const patchLabels = [
-                                dynChanged ? '动态播放器解密规则' : '',
-                                webViewChanged ? 'WebView 标志' : '',
-                                hintsChanged ? '流格式提示' : '',
-                              ].filter(Boolean);
-
-                              return (
-                                <div className="flex flex-col items-end gap-0.5 shrink-0">
-                                  <button
-                                    type="button"
-                                    data-testid="apply-playback-patch-btn"
-                                    onClick={handleApplyPlaybackPatch}
-                                    className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                                      appliedPlaybackPatch
-                                        ? 'bg-emerald-50 border border-emerald-200 text-emerald-700'
-                                        : 'bg-slate-900 text-white hover:bg-slate-800'
-                                    }`}
-                                  >
-                                    <Check className="h-3 w-3" />
-                                    {appliedPlaybackPatch ? '已写入站点解密规则' : '写入站点解密规则到 JSON'}
-                                  </button>
-                                  <span className="text-[10px] text-slate-400 text-right">
-                                    {patchLabels.length > 0
-                                      ? `仅更新：${patchLabels.join('、')}（不保存视频链接或 Cookie）`
-                                      : '不保存单部视频链接或临时 Cookie'}
-                                  </span>
-                                </div>
-                              );
-                            })()}
+                              })()}
+                            </div>
                           </div>
 
                           {(pv.decryptionMethods.length > 0 || pv.capturedCookies || pv.bestHeaders?.referer) && (

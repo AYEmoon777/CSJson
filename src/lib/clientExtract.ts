@@ -221,9 +221,10 @@ async function fetchDirectly(
       ((res.status === 403 || res.status === 503) && isAntiBotChallengeHtml(body));
 
     if (isChallenge && !alreadyRetried && isNativeAutoChallengeAvailable()) {
+      // Always default to mobile UA for homepage anti-bot challenge solving so playback cookies remain valid
       const solved = await solveNativeChallenge({
         url: targetUrl,
-        ua: opts?.profile === 'desktop' ? 'desktop' : 'mobile',
+        ua: 'mobile',
       });
       if (solved.solved) {
         return fetchDirectly(targetUrl, opts, extraHeaders, true);
@@ -447,7 +448,7 @@ export async function testSiteSearchSmart(
         method: opts?.method || 'GET',
         body: opts?.body,
         timeoutMs: opts?.timeoutMs ?? 6000,
-        profile: 'desktop',
+        profile: 'mobile',
         acceptJson: opts?.acceptJson,
         referer: opts?.referer || `${site.mainUrl}/`,
         cookie: opts?.cookie,
@@ -566,7 +567,7 @@ export async function sniffSearchDirectoriesSmart(
         method: opts?.method || 'GET',
         body: opts?.body,
         timeoutMs: opts?.timeoutMs ?? 5000,
-        profile: 'desktop',
+        profile: 'mobile',
         acceptJson: opts?.acceptJson,
         referer: opts?.referer || `${site.mainUrl}/`,
         cookie: opts?.cookie,

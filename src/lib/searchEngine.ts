@@ -768,6 +768,11 @@ export function inferDetailUrlPatternFromSamples(
     if (slugDetailMatch) {
       return `${slugDetailMatch[1]}{id}${slugDetailMatch[3] || ''}`;
     }
+    // Root-level code slug URLs (e.g. sextb.net `/abw-252-rm`, `/sdmm-248-rm`)
+    const rootCodeMatch = pathname.match(/^\/([a-z]{2,8}-\d{2,6}(?:-[a-z0-9]{1,8})?)(\.html?)?\/?$/i);
+    if (rootCodeMatch) {
+      return `/{id}${rootCodeMatch[2] || ''}`;
+    }
   }
   return undefined;
 }
@@ -1504,6 +1509,7 @@ function resolveDetailUrlFromJsonItem(
     Boolean(
       rootUrlPattern &&
         (/^\/v\//i.test(rootUrlPattern) ||
+          /^\/\{id\}(?:\.html?)?$/i.test(rootUrlPattern) ||
           rootUrlPattern.includes('{code}') ||
           rootUrlPattern.includes('{slug}'))
     );
@@ -1669,26 +1675,49 @@ function parseJsonSearchBody(
         ? (embedded?.['wp:featuredmedia']?.[0] as Record<string, unknown> | undefined)?.['source_url']
         : undefined;
       const pickPosterVal = (v: unknown): string => {
-        if (typeof v === 'string') return v.trim();
+        if (typeof v === 'string') {
+          const s = v.trim();
+          if (!s || /^data:image\//i.test(s)) return '';
+          // If the field holds an HTML snippet (e.g. `<img src="...">`), pull the image URL
+          if (s.includes('<img')) {
+            const m = s.match(/(?:data-original|data-src|data-lazy-src|src)=["']([^"']+)["']/i);
+            if (m?.[1] && !/^data:image\//i.test(m[1])) return m[1].trim();
+          }
+          if (/^(?:https?:)?\/\//i.test(s) || s.startsWith('/') || /\.(?:jpe?g|png|webp|avif|gif)(?:[?#]|$)/i.test(s)) {
+            return s;
+          }
+          return '';
+        }
+        if (Array.isArray(v)) {
+          for (const el of v) {
+            const hit = pickPosterVal(el);
+            if (hit) return hit;
+          }
+          return '';
+        }
         if (v && typeof v === 'object') {
           const obj = v as Record<string, unknown>;
-          for (const k of ['url', 'src', 'href', 'large', 'medium', 'thumb', 'default']) {
-            if (typeof obj[k] === 'string' && (obj[k] as string).trim()) {
-              return (obj[k] as string).trim();
-            }
+          for (const k of ['url', 'src', 'href', 'large', 'medium', 'original', 'thumb', 'thumbnail', 'cover', 'poster', 'default', 'path']) {
+            const hit = pickPosterVal(obj[k]);
+            if (hit) return hit;
           }
         }
         return '';
       };
       const posterKeys = [
         'vod_pic',
+        'vod_pic_thumb',
+        'vod_pic_slide',
         'pic',
         'poster',
         'cover',
         'image',
+        'images',
         'thumb',
+        'thumbs',
         'img',
         'thumbnail',
+        'thumbnails',
         'picture',
         'photo',
         'poster_url',
@@ -1698,6 +1727,20 @@ function parseJsonSearchBody(
         'thumbnail_url',
         'pic_url',
         'image_url',
+        'photo_url',
+        'posterUrl',
+        'coverUrl',
+        'imgUrl',
+        'thumbUrl',
+        'picUrl',
+        'imageUrl',
+        'coverImage',
+        'posterImage',
+        'preview_img',
+        'preview_image',
+        'screenshot',
+        'og_image',
+        'media',
         'src',
         'avatar',
         'banner',
@@ -1705,12 +1748,24 @@ function parseJsonSearchBody(
       let posterRaw = '';
       for (const key of posterKeys) {
         const val = pickPosterVal(rec[key]);
-        if (val && !/^data:image\//i.test(val)) {
+        if (val) {
           posterRaw = val;
           break;
         }
       }
       if (!posterRaw) posterRaw = pickPosterVal(featured);
+      // Last-resort JSON scan: inspect any field whose name mentions img/pic/thumb/cover/poster or contains an <img tag
+      if (!posterRaw) {
+        for (const [k, v] of Object.entries(rec)) {
+          const looksHtmlImg = typeof v === 'string' && v.includes('<img');
+          if (!looksHtmlImg && !/(?:pic|img|image|thumb|cover|poster|photo|shot)/i.test(k)) continue;
+          const val = pickPosterVal(v);
+          if (val) {
+            posterRaw = val;
+            break;
+          }
+        }
+      }
       const posterUrl = posterRaw ? normalizeSafeUrl(posterRaw, baseUrl) : '';
 
       const sourceKey = typeof rec['source'] === 'string' ? rec['source'].trim() : '';
@@ -1886,6 +1941,12 @@ function extractCardFromElement(
       firstFromSrcset(srcEl.attr('srcset'))
     );
   });
+  // Some sites (incl. WordPress/video templates) wrap the real <img> inside <noscript>
+  node.find('noscript').each((_, nsNode) => {
+    const nsHtml = $(nsNode).html() || '';
+    const m = nsHtml.match(/(?:data-original|data-src|data-lazy-src|src)=["']([^"']+)["']/i);
+    if (m?.[1]) posterCandidates.push(m[1].trim());
+  });
   const thumbEl = node
     .find(
       '.stui-vodlist__thumb, .lazyload, a[data-original], [data-original], [data-bg], [data-poster], [data-background], [data-background-image], .thumb, .poster'
@@ -1906,6 +1967,9 @@ function extractCardFromElement(
     extractBgUrl(bestAnchor.attr('style')),
     extractBgUrl(node.attr('style'))
   );
+  node.find('[style*="url("]').each((_, styledNode) => {
+    posterCandidates.push(extractBgUrl($(styledNode).attr('style')));
+  });
   const posterRaw = posterCandidates.find((c) => c && !isPlaceholderPoster(c.trim()))?.trim() || '';
   const posterUrl = normalizeSafeUrl(posterRaw, baseUrl);
   const badge = node
