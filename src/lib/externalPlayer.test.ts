@@ -54,6 +54,8 @@ test('mergeDiscoveredExternalPlayers prioritizes installed native players withou
   assert.equal(merged[0].installed, true);
   assert.equal(merged[1].packageName, 'com.custom.player');
   assert.equal(merged.filter((p) => p.packageName === 'org.videolan.vlc').length, 1);
+  assert.ok(merged.some((p) => p.packageName === 'com.lagradost.cloudstream3' && p.label === 'CloudStream'));
+  assert.ok(merged.some((p) => p.packageName === 'com.lagradost.cloudstream3.prerelease'));
   assert.ok(merged.some((p) => p.packageName === SYSTEM_PLAYER_CHOOSER_PKG && p.isChooser));
 });
 

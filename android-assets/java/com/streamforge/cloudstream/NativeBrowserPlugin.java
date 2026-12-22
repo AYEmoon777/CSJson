@@ -340,6 +340,9 @@ public class NativeBrowserPlugin extends Plugin {
         }
 
         String[] knownPackages = new String[] {
+                "com.lagradost.cloudstream3",
+                "com.lagradost.cloudstream3.prerelease",
+                "com.lagradost.cloudstream3.beta",
                 "com.mxtech.videoplayer.ad",
                 "com.mxtech.videoplayer.pro",
                 "com.mxtech.videoplayer.beta",
@@ -394,6 +397,8 @@ public class NativeBrowserPlugin extends Plugin {
             return;
         }
 
+        String trimmedUrl = url.trim();
+        Uri streamUri = Uri.parse(trimmedUrl);
         String packageName = call.getString("packageName", "");
         if (packageName != null) packageName = packageName.trim();
         String title = call.getString("title", "");
@@ -402,7 +407,7 @@ public class NativeBrowserPlugin extends Plugin {
         String userAgent = sanitizeHeaderValue(call.getString("userAgent", ""));
 
         Intent intent = new Intent(Intent.ACTION_VIEW);
-        intent.setDataAndType(Uri.parse(url.trim()), "video/*");
+        intent.setDataAndType(streamUri, "video/*");
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         if (title != null && !title.trim().isEmpty()) {
             intent.putExtra("title", title.trim());
@@ -422,8 +427,9 @@ public class NativeBrowserPlugin extends Plugin {
             headers.add("User-Agent");
             headers.add(userAgent);
         }
-        if (!headers.isEmpty()) {
-            intent.putExtra("headers", headers.toArray(new String[0]));
+        String[] headersArr = !headers.isEmpty() ? headers.toArray(new String[0]) : null;
+        if (headersArr != null) {
+            intent.putExtra("headers", headersArr);
         }
 
         boolean hasSpecificPkg = packageName != null
@@ -432,6 +438,54 @@ public class NativeBrowserPlugin extends Plugin {
 
         JSObject ret = new JSObject();
         if (hasSpecificPkg) {
+            // CloudStream exposes DownloadedPlayerActivity via ACTION_SEND (*/*) and content:// ACTION_VIEW
+            if (packageName.startsWith("com.lagradost.cloudstream3")) {
+                try {
+                    Intent csSend = new Intent(Intent.ACTION_SEND);
+                    csSend.setType("text/plain");
+                    csSend.setPackage(packageName);
+                    csSend.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    csSend.putExtra(Intent.EXTRA_TEXT, trimmedUrl);
+                    csSend.putExtra(Intent.EXTRA_STREAM, streamUri);
+                    if (title != null && !title.trim().isEmpty()) {
+                        csSend.putExtra("title", title.trim());
+                        csSend.putExtra(Intent.EXTRA_SUBJECT, title.trim());
+                        csSend.putExtra(Intent.EXTRA_TITLE, title.trim());
+                    }
+                    if (headersArr != null) {
+                        csSend.putExtra("headers", headersArr);
+                    }
+                    activity.startActivity(csSend);
+                    ret.put("launched", true);
+                    ret.put("packageName", packageName);
+                    ret.put("usedChooser", false);
+                    call.resolve(ret);
+                    return;
+                } catch (Exception ignoredCloudStreamSend) {
+                    try {
+                        Intent csDirect = new Intent(Intent.ACTION_VIEW);
+                        csDirect.setClassName(packageName, "com.lagradost.cloudstream3.ui.player.DownloadedPlayerActivity");
+                        csDirect.setDataAndType(streamUri, "video/*");
+                        csDirect.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        if (title != null && !title.trim().isEmpty()) {
+                            csDirect.putExtra("title", title.trim());
+                            csDirect.putExtra(Intent.EXTRA_TITLE, title.trim());
+                        }
+                        if (headersArr != null) {
+                            csDirect.putExtra("headers", headersArr);
+                        }
+                        activity.startActivity(csDirect);
+                        ret.put("launched", true);
+                        ret.put("packageName", packageName);
+                        ret.put("usedChooser", false);
+                        call.resolve(ret);
+                        return;
+                    } catch (Exception ignoredCloudStreamDirect) {
+                        // continue to standard ACTION_VIEW fallback
+                    }
+                }
+            }
+
             try {
                 intent.setPackage(packageName);
                 activity.startActivity(intent);

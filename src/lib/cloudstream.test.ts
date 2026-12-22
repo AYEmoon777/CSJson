@@ -150,7 +150,6 @@ test('APK GitHub Actions workflow exists and contains Capacitor + Gradle APK bui
   assert.ok(fileYaml.includes('sha256sum'));
   assert.ok(fileYaml.includes('CHANGELOG.md'));
   assert.ok(fileYaml.includes('SHA256SUMS.txt'));
-  assert.ok(fileYaml.includes('/compare/'));
   assert.equal(fileYaml.includes("cache: 'npm'"), false);
 
   const generatedYaml = generateApkGitHubWorkflow();
@@ -182,7 +181,6 @@ test('APK GitHub Actions workflow exists and contains Capacitor + Gradle APK bui
   assert.ok(generatedYaml.includes('sha256sum'));
   assert.ok(generatedYaml.includes('CHANGELOG.md'));
   assert.ok(generatedYaml.includes('SHA256SUMS.txt'));
-  assert.ok(generatedYaml.includes('/compare/'));
   assert.ok(generatedYaml.includes('assembleDebug'));
   assert.ok(generatedYaml.includes('assembleRelease'));
   assert.ok(generatedYaml.includes('npx cap sync android'));
@@ -202,14 +200,15 @@ test('APK GitHub Actions workflow exists and contains Capacitor + Gradle APK bui
     ['generatedYaml', generatedYaml],
   ] as const) {
     assert.ok(yamlText.includes('<queries>'), `${label} missing Android <queries>`);
+    assert.ok(yamlText.includes('com.lagradost.cloudstream3'), `${label} missing CloudStream package query`);
+    assert.ok(yamlText.includes('com.lagradost.cloudstream3.prerelease'), `${label} missing CloudStream prerelease query`);
     assert.ok(yamlText.includes('org.videolan.vlc'), `${label} missing video player query package`);
     assert.ok(yamlText.includes('BEFORE_SHA'), `${label} missing BEFORE_SHA`);
     assert.ok(yamlText.includes('GEMINI_API_KEY'), `${label} missing optional GEMINI_API_KEY`);
     assert.ok(yamlText.includes('✨ 新增功能'), `${label} missing feat category`);
-    assert.ok(yamlText.includes('⚡ 性能与体验优化'), `${label} missing perf category`);
     assert.ok(yamlText.includes('🐛 Bug 修复'), `${label} missing fix category`);
-    assert.ok(yamlText.includes('🎨 界面与交互改进'), `${label} missing ui category`);
-    assert.ok(yamlText.includes('查看涉及文件与原始提交明细'), `${label} missing collapsible details`);
+    assert.ok(yamlText.includes('⚡ 优化与改进'), `${label} missing perf category`);
+    assert.equal(yamlText.includes('查看涉及文件与原始提交明细'), false, `${label} should not include noisy file details dump`);
     const scriptBody = extractChangelogScript(yamlText);
     assert.doesNotThrow(() => new vm.Script(scriptBody), `${label} NODE_CHANGELOG JS syntax invalid`);
   }
@@ -220,7 +219,7 @@ test('APK GitHub Actions workflow exists and contains Capacitor + Gradle APK bui
     'fileYaml and generatedYaml NODE_CHANGELOG script should match'
   );
 
-  // End-to-end check on a temporary git repo simulating a generic push between two tags
+  // End-to-end check on a temporary git repo verifying concise output without code/file/test clutter
   const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'changelog-test-'));
   try {
     const git = (...args: string[]) => execFileSync('git', args, { cwd: tmpRepo, encoding: 'utf8' });
@@ -233,18 +232,18 @@ test('APK GitHub Actions workflow exists and contains Capacitor + Gradle APK bui
     git('commit', '-m', 'chore: init');
     git('tag', 'v1.0.0');
 
-    // Second push with generic commit title adding E_ADBLOCK silent warm-up + fixing cookie truncation + adding test
+    // Second push with generic commit title adding CloudStream external player + fixing cookie truncation + adding test
     fs.writeFileSync(
-      path.join(tmpRepo, 'src/lib/adblockBypass.ts'),
-      '/** Pure HTTP first E_ADBLOCK bypass helper */\nexport function isAdblockErrorPayload(s: string) { return s.includes("E_ADBLOCK"); }\n'
+      path.join(tmpRepo, 'src/lib/externalPlayer.ts'),
+      'export const PLAYERS = [{ packageName: "com.lagradost.cloudstream3", label: "CloudStream" }];\n'
     );
     fs.writeFileSync(
       path.join(tmpRepo, 'src/lib/playbackVerifier.ts'),
-      'export function createCookieSession(c: string) {\n  // Preserve all semicolon-joined cookies instead of truncating\n  return c.split(\';\').map(x => x.trim()).filter(Boolean);\n}\n'
+      'export function createCookieSession(c: string) {\n  return c.split(\';\').map(x => x.trim()).filter(Boolean);\n}\n'
     );
     fs.writeFileSync(
       path.join(tmpRepo, 'src/lib/playbackVerifier.test.ts'),
-      'test(\'auto bypasses E_ADBLOCK and keeps multi-cookie\', () => {});\n'
+      'test(\'internal test title that must not appear\', () => {});\n'
     );
     git('add', '.');
     git('commit', '-m', 'Update');
@@ -266,13 +265,14 @@ test('APK GitHub Actions workflow exists and contains Capacitor + Gradle APK bui
     });
 
     const md = fs.readFileSync(path.join(tmpRepo, 'CHANGELOG.md'), 'utf8');
-    assert.ok(md.includes('#### ✨ 新增功能'));
-    assert.ok(md.includes('1. **新增反广告拦截绕过模块**') || md.includes('1. **纯 HTTP 优先绕过与后台静默预热机制**'));
-    assert.ok(md.includes('纯 HTTP 优先绕过与后台静默预热机制'));
-    assert.ok(md.includes('#### 🐛 Bug 修复'));
-    assert.ok(md.includes('1. **修复多段 Cookie 拼接截断问题**'));
-    assert.ok(md.includes('#### 🧪 自动化测试'));
-    assert.ok(md.includes('auto bypasses E_ADBLOCK and keeps multi-cookie'));
+    assert.ok(md.includes('### ✨ 新增功能'));
+    assert.ok(md.includes('支持第三方播放器与 CloudStream 跳转播放'));
+    assert.ok(md.includes('### 🐛 Bug 修复'));
+    assert.ok(md.includes('修复多段 Cookie 拼接截断问题'));
+    assert.equal(md.includes('playbackVerifier.test.ts'), false);
+    assert.equal(md.includes('internal test title that must not appear'), false);
+    assert.equal(md.includes('<details>'), false);
+    assert.equal(md.includes('src/lib/'), false);
   } finally {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
   }

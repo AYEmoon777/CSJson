@@ -9,6 +9,8 @@ export const SYSTEM_PLAYER_CHOOSER_PKG = '__system_chooser__';
 export const DEFAULT_EXTERNAL_PLAYER_STORAGE_KEY = 'cs_default_external_player_v1';
 
 export const PRESET_EXTERNAL_PLAYERS: ExternalPlayerApp[] = [
+  { packageName: 'com.lagradost.cloudstream3', label: 'CloudStream' },
+  { packageName: 'com.lagradost.cloudstream3.prerelease', label: 'CloudStream Beta' },
   { packageName: 'com.mxtech.videoplayer.ad', label: 'MX Player' },
   { packageName: 'com.mxtech.videoplayer.pro', label: 'MX Player Pro' },
   { packageName: 'org.videolan.vlc', label: 'VLC' },
