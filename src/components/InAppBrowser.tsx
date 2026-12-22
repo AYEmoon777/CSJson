@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiUrl } from '../lib/api';
+import type { CapturedBrowserStream } from '../lib/nativeBrowser';
 
 type UaMode = 'mobile' | 'desktop';
 type ViewportPreset = 'responsive' | 'mobile' | 'tablet';
@@ -30,6 +31,9 @@ export interface InAppBrowserCapture {
   html: string;
   title?: string;
   source: 'dom' | 'fetch';
+  cookies?: string;
+  userAgent?: string;
+  capturedStreams?: CapturedBrowserStream[];
 }
 
 interface InAppBrowserProps {

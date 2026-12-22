@@ -15,6 +15,7 @@ import {
   matchesSearchQuery,
   type GenericSearchFetcher,
 } from './searchEngine.ts';
+import { isAntiBotChallengeHtml } from './fallbackExtract.ts';
 import type {
   CapturedDecryptKeys,
   CapturedStreamHeaders,
@@ -988,6 +989,11 @@ export async function verifyPlayableStreamsForDetailPage(
       });
       detailHtml = detRes.text || '';
       logs.push(`已获取详情页 (${detRes.status})，长度 ${detailHtml.length} 字符`);
+      if (detRes.status === 403 || detRes.status === 503 || isAntiBotChallengeHtml(detailHtml)) {
+        logs.push(
+          `检测到 Cloudflare / 人机验证挑战 (HTTP ${detRes.status})，请先在内置浏览器打开该页面完成验证，自动同步会话 Cookie + UA 或直接播放以捕获流地址`
+        );
+      }
 
       const $det = cheerio.load(detailHtml);
       if (!capturedTitle) {
@@ -1400,6 +1406,14 @@ export async function verifySitePlaybackWorkflow(
       testedTitle = picked.title;
       logs.push(`搜片命中「${picked.title}」→ 开始解密并实测播放 (${origin})`);
     } else {
+      const hitChallenge = searchRes.trace.some((t) =>
+        /Cloudflare|人机验证|cf_clearance|验证码/i.test(t)
+      );
+      if (hitChallenge) {
+        throw new Error(
+          `搜索「${query}」被 Cloudflare / 人机验证拦截，请先在内置浏览器打开站点完成验证（自动同步 Cookie + UA）后再试`
+        );
+      }
       throw new Error(`未能在该站搜索到关键词「${query}」的影片，请更换关键词或直接粘贴影片详情页 URL`);
     }
   }

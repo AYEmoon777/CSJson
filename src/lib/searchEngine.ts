@@ -106,6 +106,15 @@ export const SEARCH_CARD_SELECTORS: string[] = [
   '.video-item',
   '.video-card',
   '.media-card',
+  '.tray-item',
+  '.episode-item',
+  '.item-video',
+  '.video-box',
+  '.thumb-block',
+  '.post-item',
+  '.col-film',
+  '.box-film',
+  '.movie-box',
   // Homepage grid fallbacks (checked after dedicated search layouts)
   '.module-item',
   '.stui-vodlist__box',
@@ -147,7 +156,7 @@ export function isSearchCaptchaPage(rawText: string): boolean {
     );
   const strippedTurnstile = trimmed.replace(/cf-turnstile-lazy/gi, '');
   const hasThirdPartyCaptcha =
-    /(?:(?<![a-z0-9_-])(?:cf-turnstile|g-recaptcha|h-captcha)(?![a-z0-9_-])|challenges\.cloudflare\.com\/turnstile|js\.hcaptcha\.com|geetest|captcha-box|id=["']captcha["'])/i.test(
+    /(?:(?<![a-z0-9_-])(?:cf-turnstile|g-recaptcha|h-captcha)(?![a-z0-9_-])|challenges\.cloudflare\.com\/turnstile|js\.hcaptcha\.com|geetest|captcha-box|id=["']captcha["']|__cf_chl_opt|cf-browser-verification|<title>[^<]*(?:checking your browser|just a moment)|enable javascript and cookies to continue)/i.test(
       strippedTurnstile
     );
   return hasMacVerify || hasCaptchaPrompt || hasThirdPartyCaptcha;
@@ -2505,7 +2514,15 @@ export async function liveSearchSite(
       );
 
       if (parsed.items.length === 0 && isSearchCaptchaPage(res.body)) {
-        trace.push(`${candidate.label} 触发搜索验证码，跳过`);
+        const isCfChallenge =
+          /checking your browser|just a moment|__cf_chl_opt|cf-turnstile|cf-browser-verification/i.test(
+            res.body
+          );
+        trace.push(
+          isCfChallenge
+            ? `${candidate.label} 检测到 Cloudflare 人机验证（cf_clearance），请先在内置浏览器完成验证并同步 Cookie/UA`
+            : `${candidate.label} 触发搜索验证码，跳过`
+        );
         continue;
       }
 
@@ -2827,6 +2844,10 @@ export async function sniffAndVerifySearchDirectories(
       );
       const captchaBlocked = parsed.items.length === 0 && isSearchCaptchaPage(res.body);
       if (captchaBlocked) {
+        const isCfChallenge =
+          /checking your browser|just a moment|__cf_chl_opt|cf-turnstile|cf-browser-verification/i.test(
+            res.body
+          );
         return {
           template: candidate.template,
           method: candidate.method,
@@ -2840,7 +2861,9 @@ export async function sniffAndVerifySearchDirectories(
           responseType: 'html',
           sampleItems: [],
           captchaBlocked: true,
-          reason: '该网页目录触发搜索验证码，无法免验证直搜（已自动探测拼音直达与免验证方案）',
+          reason: isCfChallenge
+            ? '检测到 Cloudflare 人机验证，请先在内置浏览器完成验证并同步 Cookie/UA（或导出插件后由 CloudStream 内置 CloudflareKiller 自动处理）'
+            : '该网页目录触发搜索验证码，无法免验证直搜（已自动探测拼音直达与免验证方案）',
           durationMs: Date.now() - start,
         };
       }

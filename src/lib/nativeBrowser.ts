@@ -1,8 +1,18 @@
+export interface CapturedBrowserStream {
+  url: string;
+  referer?: string;
+  origin?: string;
+  streamType: 'hls' | 'mp4' | 'dash';
+}
+
 export interface NativeBrowserResult {
   url: string;
   title?: string;
   html: string;
   action: 'extract' | 'fill' | 'copy';
+  cookies?: string;
+  userAgent?: string;
+  capturedStreams?: CapturedBrowserStream[];
 }
 
 interface NativeBrowserPluginInterface {

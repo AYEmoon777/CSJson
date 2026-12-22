@@ -18,6 +18,10 @@ import {
   decodeCapacitorBinaryData,
   unwrapBmpDisguisedTs,
 } from './hlsNativeBridge.ts';
+import { isAntiBotChallengeHtml } from './fallbackExtract.ts';
+import { detectDynamicPlayerConfig } from './extractor.ts';
+import { isSearchCaptchaPage, SEARCH_CARD_SELECTORS } from './searchEngine.ts';
+import { generateKotlinProvider } from './cloudstream.ts';
 import type { ExtractedSiteProfile } from '../types/cloudstream.ts';
 
 function createBaseMockSite(overrides?: Partial<ExtractedSiteProfile>): ExtractedSiteProfile {
@@ -562,3 +566,48 @@ test('CapacitorHlsLoader rejects HTML responses instead of passing HTML to hls.j
   assert.equal(errCode, 502);
 });
 
+test('isAntiBotChallengeHtml and isSearchCaptchaPage detect Checking your browser interstitial pages', () => {
+  const cfInterstitial =
+    '<!DOCTYPE html><html><head><title>Checking your browser...</title></head><body><script>window._cf_chl_opt={};</script></body></html>';
+  assert.equal(isAntiBotChallengeHtml(cfInterstitial), true);
+  assert.equal(isSearchCaptchaPage(cfInterstitial), true);
+  assert.equal(isAntiBotChallengeHtml('<html><head><title>Home</title></head><body>Normal content</body></html>'), false);
+});
+
+test('detectDynamicPlayerConfig detects expanded AJAX episode endpoints and attributes', () => {
+  const html = `
+    <div class="btn-player" data-film="9876" data-ep="2">Server 1</div>
+    <script>
+      $.post('/ajax/episode', { filmId: $(this).data('film'), episode: $(this).data('ep') });
+    </script>
+  `;
+  const cfg = detectDynamicPlayerConfig(html);
+  assert.ok(cfg);
+  assert.equal(cfg.endpoint, '/ajax/episode');
+  assert.equal(cfg.filmIdAttr, 'data-film');
+  assert.equal(cfg.episodeAttr, 'data-ep');
+  assert.equal(cfg.serverButtonSelector, '.btn-player, .episode-item, .server-item');
+});
+
+test('SEARCH_CARD_SELECTORS includes expanded CMS card classes', () => {
+  for (const sel of ['.tray-item', '.episode-item', '.item-video', '.thumb-block', '.movie-box']) {
+    assert.ok(SEARCH_CARD_SELECTORS.includes(sel), `missing selector ${sel}`);
+  }
+});
+
+test('generateKotlinProvider emits CloudflareKiller interceptor fallback cleanly', () => {
+  const site = createBaseMockSite();
+  const kt = generateKotlinProvider(site, {
+    name: 'Test Repo',
+    description: 'desc',
+    author: 'Tester',
+    repositoryUrl: 'https://github.com/example/repo',
+    baseRawUrl: 'https://raw.githubusercontent.com/example/repo/main',
+    manifestVersion: 1,
+    apiVersion: 1,
+  });
+  assert.ok(kt.includes('import com.lagradost.cloudstream3.network.CloudflareKiller'));
+  assert.ok(kt.includes('private val cfKiller by lazy { CloudflareKiller() }'));
+  assert.ok(kt.includes('private fun isCloudflareChallenge(code: Int, body: String): Boolean'));
+  assert.ok(kt.includes('interceptor = cfKiller'));
+});

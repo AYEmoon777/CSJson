@@ -880,14 +880,85 @@ export function ExtractorWorkbench({
     }
   }
 
+  function syncBrowserSessionEphemeral(capture: InAppBrowserCapture): string[] {
+    const notes: string[] = [];
+    if (capture.cookies?.trim()) {
+      // Security: Keep user browser session cookies strictly in ephemeral React state, never persisted to localStorage/JSON/GitHub.
+      setCustomCookie(capture.cookies.trim());
+      setShowAdvancedHeaders(true);
+      notes.push('已临时同步会话 Cookie（仅当前页面有效，不写入导出 JSON/GitHub）');
+    }
+    if (capture.userAgent?.trim()) {
+      setCustomUserAgent(capture.userAgent.trim());
+      setShowAdvancedHeaders(true);
+      notes.push('已同步浏览器 UA');
+    }
+    if (capture.capturedStreams && capture.capturedStreams.length > 0) {
+      notes.push(`已捕获 ${capture.capturedStreams.length} 条播放流`);
+    }
+    return notes;
+  }
+
+  function applyCapturedStreamsToSite(
+    site: ExtractedSiteProfile,
+    capture: InAppBrowserCapture
+  ): ExtractedSiteProfile {
+    const rawStreams = capture.capturedStreams || [];
+    if (rawStreams.length === 0) return site;
+    const seen = new Set<string>();
+    const routes = rawStreams
+      .filter((s) => {
+        if (!s?.url || !/^https?:\/\//i.test(s.url) || seen.has(s.url)) return false;
+        seen.add(s.url);
+        return true;
+      })
+      .slice(0, 6)
+      .map((s, idx) => ({
+        serverLabel: `浏览器抓流 ${idx + 1}`,
+        streamUrl: s.url,
+        streamType: s.streamType || ('hls' as const),
+        decryptionChain: ['内置浏览器实时抓流'],
+        capturedHeaders: {
+          referer: s.referer || capture.url,
+          ...(s.origin ? { origin: s.origin } : {}),
+          ...(capture.userAgent ? { userAgent: capture.userAgent } : {}),
+        },
+        playable: true,
+        statusText: '内置浏览器实时捕获（可试播/复制直链）',
+        source: 'browser-sniff' as const,
+      }));
+    if (routes.length === 0) return site;
+    const best = routes[0];
+    return {
+      ...site,
+      playbackVerification: {
+        verifiedAt: new Date().toISOString(),
+        status: 'playable',
+        testedTitle: capture.title || site.name,
+        testedDetailUrl: capture.url,
+        playableCount: routes.length,
+        totalRoutesTested: routes.length,
+        bestStreamUrl: best.streamUrl,
+        bestStreamType: best.streamType,
+        bestHeaders: best.capturedHeaders,
+        decryptionMethods: ['browser-network-sniff'],
+        usedBrowserSniff: true,
+        summaryText: `内置浏览器实时捕获 ${routes.length} 条播放流`,
+        routes,
+      },
+    };
+  }
+
   function handleApplyBrowserFill(capture: InAppBrowserCapture) {
     setInputMode('html');
     setHtmlSiteUrl(capture.url);
     setHtmlSource(capture.html);
+    const notes = syncBrowserSessionEphemeral(capture);
+    const extraHint = notes.length > 0 ? `；${notes.join('，')}` : '';
     setHtmlHint(
       `已从内置浏览器捕获源码（${capture.html.length.toLocaleString()} 字符 · ${
         capture.source === 'dom' ? '实时渲染 DOM' : '服务端抓取'
-      }），点击“智能解析内容”即可生成规则。`
+      }${extraHint}），点击“智能解析内容”即可生成规则。`
     );
   }
 
@@ -896,16 +967,20 @@ export function ExtractorWorkbench({
     setExtractErrors([]);
     setHtmlSiteUrl(capture.url);
     setHtmlSource(capture.html);
-    const site = parseHtmlWithFallback(capture.url, capture.html);
+    const notes = syncBrowserSessionEphemeral(capture);
+    let site = parseHtmlWithFallback(capture.url, capture.html);
+    site = applyCapturedStreamsToSite(site, capture);
     site.fallbackTrace = [
       capture.source === 'dom'
         ? '内置浏览器实时渲染 DOM 一键提取'
         : '内置浏览器当前页面源码抓取提取',
+      ...notes,
       ...(site.fallbackTrace || []),
     ];
     onAddSites([site]);
+    const extraHint = notes.length > 0 ? `（${notes.join(' · ')}）` : '';
     setHtmlHint(
-      `已从内置浏览器一键提取「${site.name}」（匹配 ${site.matchedCardCount} 条影片卡片）。`
+      `已从内置浏览器一键提取「${site.name}」（匹配 ${site.matchedCardCount} 条影片卡片）${extraHint}。`
     );
   }
 
@@ -932,6 +1007,9 @@ export function ExtractorWorkbench({
             html: res.html,
             title: res.title,
             source: 'dom',
+            cookies: res.cookies,
+            userAgent: res.userAgent,
+            capturedStreams: res.capturedStreams,
           };
           if (res.action === 'fill') {
             handleApplyBrowserFill(capture);

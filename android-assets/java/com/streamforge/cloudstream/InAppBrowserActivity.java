@@ -21,6 +21,7 @@ import android.webkit.CookieManager;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -31,17 +32,23 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
 import org.json.JSONTokener;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * Full-featured native Android Chromium WebView browser for CloudStream Source Forge APK.
  * Uses the phone's direct network, real cookies, adaptive mobile viewport, JS engine,
- * Cloudflare/Turnstile compatibility, and 1-tap DOM HTML extraction written safely
- * to app cache (avoiding Binder 1 MB TransactionTooLargeException).
+ * Cloudflare/Turnstile compatibility, live media stream interception, and 1-tap DOM HTML
+ * extraction written safely to app cache (avoiding Binder 1 MB TransactionTooLargeException).
  */
 public class InAppBrowserActivity extends Activity {
     public static final String EXTRA_URL = "extra_url";
@@ -50,6 +57,19 @@ public class InAppBrowserActivity extends Activity {
     public static final String RESULT_TITLE = "result_title";
     public static final String RESULT_FILE_PATH = "result_file_path";
     public static final String RESULT_ACTION = "result_action";
+    public static final String RESULT_COOKIES = "result_cookies";
+    public static final String RESULT_USER_AGENT = "result_user_agent";
+    public static final String RESULT_STREAMS_JSON = "result_streams_json";
+
+    private static final int MAX_CAPTURED_STREAMS = 25;
+    private static final Pattern STREAM_URL_PATTERN = Pattern.compile(
+            "(?:\\.m3u8|\\.mp4|\\.mpd|/hls2?/|playlist\\.txt|index\\.txt|master\\.txt|chunklist)(?:[?#]|$)",
+            Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern SKIP_STREAM_PATTERN = Pattern.compile(
+            "(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|/thumb|/preview|/sprite|/banner|doubleclick|googlesyndication|analytics)",
+            Pattern.CASE_INSENSITIVE
+    );
 
     private static final String MOBILE_UA =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
@@ -60,10 +80,12 @@ public class InAppBrowserActivity extends Activity {
     private EditText urlInput;
     private ProgressBar progressBar;
     private TextView uaToggleBtn;
+    private TextView streamBadgeView;
     private Button backBtn;
     private Button forwardBtn;
     private boolean isDesktopMode = false;
     private String initialUrl = "https://example.com";
+    private final Map<String, JSONObject> capturedStreams = new LinkedHashMap<>();
 
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
@@ -219,6 +241,17 @@ public class InAppBrowserActivity extends Activity {
         });
         toolRow.addView(uaToggleBtn);
 
+        streamBadgeView = new TextView(this);
+        streamBadgeView.setTextSize(11f);
+        streamBadgeView.setTextColor(Color.parseColor("#047857"));
+        streamBadgeView.setBackground(roundedBg(Color.parseColor("#ECFDF5"), Color.parseColor("#A7F3D0"), 6));
+        streamBadgeView.setPadding(dp(8), dp(3), dp(8), dp(3));
+        streamBadgeView.setVisibility(View.GONE);
+        LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        badgeParams.setMargins(dp(6), 0, 0, 0);
+        toolRow.addView(streamBadgeView, badgeParams);
+
         View spacer = new View(this);
         toolRow.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
 
@@ -275,6 +308,12 @@ public class InAppBrowserActivity extends Activity {
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
 
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                recordStreamIfMatch(request);
+                return super.shouldInterceptRequest(view, request);
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
@@ -426,10 +465,111 @@ public class InAppBrowserActivity extends Activity {
         }
     }
 
+    private String sanitizeHeaderValue(String raw) {
+        if (raw == null) return "";
+        return raw.replace('\r', ' ').replace('\n', ' ').trim();
+    }
+
+    private String detectStreamType(String url) {
+        String low = url.toLowerCase(Locale.ROOT);
+        if (low.contains(".mpd")) return "dash";
+        if (low.contains(".mp4") && !low.contains(".m3u8") && !low.contains("/hls")) return "mp4";
+        return "hls";
+    }
+
+    private void recordStreamIfMatch(WebResourceRequest request) {
+        if (request == null || request.getUrl() == null) return;
+        String url = request.getUrl().toString();
+        if (!(url.startsWith("http://") || url.startsWith("https://"))) return;
+        if (SKIP_STREAM_PATTERN.matcher(url).find()) return;
+        if (!STREAM_URL_PATTERN.matcher(url).find()) return;
+
+        Map<String, String> headers = request.getRequestHeaders();
+        String referer = "";
+        String origin = "";
+        if (headers != null) {
+            for (Map.Entry<String, String> entry : headers.entrySet()) {
+                String k = entry.getKey();
+                if (k == null) continue;
+                if ("referer".equalsIgnoreCase(k)) {
+                    referer = sanitizeHeaderValue(entry.getValue());
+                } else if ("origin".equalsIgnoreCase(k)) {
+                    origin = sanitizeHeaderValue(entry.getValue());
+                }
+            }
+        }
+
+        final int count;
+        final boolean isFirst;
+        synchronized (capturedStreams) {
+            if (capturedStreams.containsKey(url) || capturedStreams.size() >= MAX_CAPTURED_STREAMS) {
+                return;
+            }
+            try {
+                JSONObject item = new JSONObject();
+                item.put("url", url);
+                if (!referer.isEmpty()) item.put("referer", referer);
+                if (!origin.isEmpty()) item.put("origin", origin);
+                item.put("streamType", detectStreamType(url));
+                capturedStreams.put(url, item);
+            } catch (Exception ignored) {
+                return;
+            }
+            count = capturedStreams.size();
+            isFirst = count == 1;
+        }
+
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (streamBadgeView != null) {
+                    streamBadgeView.setText("已捕流 " + count);
+                    streamBadgeView.setVisibility(View.VISIBLE);
+                }
+                if (isFirst) {
+                    Toast.makeText(InAppBrowserActivity.this, "已捕获播放流，点底部按钮可一并回填", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+    }
+
+    private String readCookiesForUrl(String url) {
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            cm.flush();
+            String direct = cm.getCookie(url);
+            if (direct != null && !direct.trim().isEmpty()) {
+                return sanitizeHeaderValue(direct);
+            }
+            Uri parsed = Uri.parse(url);
+            if (parsed.getScheme() != null && parsed.getHost() != null) {
+                String origin = parsed.getScheme() + "://" + parsed.getHost();
+                String byOrigin = cm.getCookie(origin);
+                if (byOrigin != null && !byOrigin.trim().isEmpty()) {
+                    return sanitizeHeaderValue(byOrigin);
+                }
+            }
+        } catch (Exception ignored) {
+            // ignore cookie lookup failures
+        }
+        return "";
+    }
+
+    private String serializeCapturedStreams() {
+        JSONArray arr = new JSONArray();
+        synchronized (capturedStreams) {
+            for (JSONObject item : capturedStreams.values()) {
+                arr.put(item);
+            }
+        }
+        return arr.toString();
+    }
+
     private void captureDomAndFinish(final String action) {
         if (webView == null) return;
         final String currentUrl = webView.getUrl() != null ? webView.getUrl() : initialUrl;
         final String currentTitle = webView.getTitle() != null ? webView.getTitle() : "";
+        final String currentUa = sanitizeHeaderValue(webView.getSettings().getUserAgentString());
 
         webView.evaluateJavascript("document.documentElement.outerHTML", new ValueCallback<String>() {
             @Override
@@ -468,11 +608,16 @@ public class InAppBrowserActivity extends Activity {
                     } finally {
                         fos.close();
                     }
+                    String cookies = readCookiesForUrl(currentUrl);
+                    String streamsJson = serializeCapturedStreams();
                     Intent result = new Intent();
                     result.putExtra(RESULT_URL, currentUrl);
                     result.putExtra(RESULT_TITLE, currentTitle);
                     result.putExtra(RESULT_FILE_PATH, outFile.getAbsolutePath());
                     result.putExtra(RESULT_ACTION, action);
+                    result.putExtra(RESULT_COOKIES, cookies);
+                    result.putExtra(RESULT_USER_AGENT, currentUa);
+                    result.putExtra(RESULT_STREAMS_JSON, streamsJson);
                     setResult(RESULT_OK, result);
                     finish();
                 } catch (Exception e) {

@@ -1239,10 +1239,10 @@ export function detectDynamicPlayerConfig(
   if (!detailHtml && !extraScriptText) return undefined;
   const combined = `${detailHtml}\n${extraScriptText}`;
 
-  // 1. Match dynamic player API endpoint (e.g. `url: '/ajax/player'`, `'/api/embed'`, `'/ajax/source'`)
+  // 1. Match dynamic player API endpoint (e.g. `url: '/ajax/player'`, `'/api/embed'`, `'/ajax/source'`, `'/ajax/episode'`)
   const endpointMatch =
     combined.match(
-      /(?:url\s*:\s*|fetch\s*\(\s*|\$\.(?:post|ajax|get)\s*\(\s*)['"](\/(?:ajax|api|player)\/(?:v\d+\/)?(?:get_?)?(?:player|play|video|embed|source|stream|server)[a-z0-9/_-]*)['"]/i
+      /(?:url\s*:\s*|fetch\s*\(\s*|\$\.(?:post|ajax|get)\s*\(\s*)['"](\/(?:ajax|api|player)\/(?:v\d+\/)?(?:get_?)?(?:player|play|episode|episodes|server|servers|source|sources|video|embed|stream|link|links)[a-z0-9/_-]*)['"]/i
     );
   if (!endpointMatch?.[1]) return undefined;
 
@@ -1276,18 +1276,55 @@ export function detectDynamicPlayerConfig(
   const nextKeyMatch = ctx.match(/\b(?:item|res|data|resp)\.([a-zA-Z0-9_]*next_?pk[a-zA-Z0-9_]*)\b/i);
 
   // 4. Detect film/source ID & episode ID attributes on detail page
-  const hasDataSource = /data-source\s*=\s*["']\d+["']/i.test(detailHtml);
-  const filmIdParamMatch = ctx.match(/\b(filmId|film_id|videoId|video_id|movieId|sourceId|id)\s*:/);
-  const episodeParamMatch = ctx.match(/\b(episode|ep|epId|episode_id|server)\s*:/);
+  const hasDataSource = /data-source\s*=\s*["'][^"']+["']/i.test(detailHtml);
+  const hasDataFilm = /data-film\s*=\s*["'][^"']+["']/i.test(detailHtml);
+  const hasDataMovie = /data-movie\s*=\s*["'][^"']+["']/i.test(detailHtml);
+  const hasDataVideo = /data-video\s*=\s*["'][^"']+["']/i.test(detailHtml);
+  const filmIdParamMatch = ctx.match(/\b(filmId|film_id|videoId|video_id|movieId|movie_id|sourceId|id|key)\s*:/);
+  const episodeParamMatch = ctx.match(/\b(episode|ep|epId|episode_id|server|player)\s*:/);
   const hasSwitchSource = /class=["'][^"']*switch-source[^"']*["']/i.test(detailHtml);
+  const hasBtnPlayer = /class=["'][^"']*(?:btn-player|episode-item|server-item)[^"']*["']/i.test(detailHtml);
+  const hasTabServer = /class=["'][^"']*tab-server[^"']*["']/i.test(detailHtml);
   const hasDataEpisode = /data-episode\s*=\s*["']/i.test(detailHtml);
+  const hasDataEp = /data-ep\s*=\s*["']/i.test(detailHtml);
+  const hasDataServer = /data-server\s*=\s*["']/i.test(detailHtml);
+  const hasDataPlayer = /data-player\s*=\s*["']/i.test(detailHtml);
+  const hasDataKey = /data-key\s*=\s*["']/i.test(detailHtml);
   const hasDataId = /data-id\s*=\s*["']-?\d+["']/i.test(detailHtml);
+
+  const filmIdAttr = hasDataSource
+    ? 'data-source'
+    : hasDataFilm
+      ? 'data-film'
+      : hasDataMovie
+        ? 'data-movie'
+        : hasDataVideo
+          ? 'data-video'
+          : hasDataKey
+            ? 'data-key'
+            : 'data-id';
+
+  const episodeAttr = hasDataEpisode
+    ? 'data-episode'
+    : hasDataEp
+      ? 'data-ep'
+      : hasDataServer
+        ? 'data-server'
+        : hasDataPlayer
+          ? 'data-player'
+          : 'data-id';
 
   const serverButtonSelector = hasSwitchSource
     ? '.switch-source[data-source]'
-    : hasDataSource && (hasDataEpisode || hasDataId)
-      ? 'button[data-source], a[data-source]'
-      : undefined;
+    : hasBtnPlayer
+      ? '.btn-player, .episode-item, .server-item'
+      : hasTabServer
+        ? '.tab-server a'
+        : hasDataSource && (hasDataEpisode || hasDataId)
+          ? 'button[data-source], a[data-source]'
+          : hasDataFilm || hasDataMovie || hasDataVideo || hasDataKey
+            ? `[${filmIdAttr}]`
+            : undefined;
 
   return {
     endpoint,
@@ -1297,8 +1334,8 @@ export function detectDynamicPlayerConfig(
     ...(keyVar ? { keyVar } : {}),
     filmIdParam: filmIdParamMatch?.[1] || 'filmId',
     episodeParam: episodeParamMatch?.[1] || 'episode',
-    filmIdAttr: hasDataSource ? 'data-source' : 'data-id',
-    episodeAttr: hasDataEpisode ? 'data-episode' : 'data-id',
+    filmIdAttr,
+    episodeAttr,
     encField,
     ...(nextTokenMatch?.[1] ? { nextTokenField: nextTokenMatch[1] } : {}),
     ...(nextKeyMatch?.[1] ? { nextKeyField: nextKeyMatch[1] } : {}),

@@ -5,6 +5,7 @@ import android.content.Intent;
 
 import androidx.activity.result.ActivityResult;
 
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -49,6 +50,9 @@ public class NativeBrowserPlugin extends Plugin {
         String title = data.getStringExtra(InAppBrowserActivity.RESULT_TITLE);
         String filePath = data.getStringExtra(InAppBrowserActivity.RESULT_FILE_PATH);
         String action = data.getStringExtra(InAppBrowserActivity.RESULT_ACTION);
+        String cookies = data.getStringExtra(InAppBrowserActivity.RESULT_COOKIES);
+        String userAgent = data.getStringExtra(InAppBrowserActivity.RESULT_USER_AGENT);
+        String streamsJson = data.getStringExtra(InAppBrowserActivity.RESULT_STREAMS_JSON);
 
         String html = "";
         if (filePath != null && !filePath.isEmpty()) {
@@ -81,6 +85,19 @@ public class NativeBrowserPlugin extends Plugin {
         ret.put("title", title != null ? title : "");
         ret.put("html", html);
         ret.put("action", action != null ? action : "extract");
+        if (cookies != null && !cookies.isEmpty()) {
+            ret.put("cookies", cookies);
+        }
+        if (userAgent != null && !userAgent.isEmpty()) {
+            ret.put("userAgent", userAgent);
+        }
+        if (streamsJson != null && !streamsJson.isEmpty()) {
+            try {
+                ret.put("capturedStreams", new JSArray(streamsJson));
+            } catch (Exception ignored) {
+                ret.put("capturedStreams", new JSArray());
+            }
+        }
         call.resolve(ret);
     }
 }

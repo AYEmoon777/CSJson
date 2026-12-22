@@ -360,6 +360,7 @@ import android.icu.text.Transliterator
 import android.os.Build
 import android.util.Base64
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import okhttp3.Interceptor
@@ -417,6 +418,8 @@ class ${className} : MainAPI() {
 
     @Volatile
     private var proxyHumanGateAtMs: Long = 0L
+
+    private val cfKiller by lazy { CloudflareKiller() }
 
     private val defaultHeaders = mapOf(
         "User-Agent" to "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
@@ -481,6 +484,14 @@ class ${className} : MainAPI() {
         return null
     }
 
+    private fun isCloudflareChallenge(code: Int, body: String): Boolean {
+        if (code != 403 && code != 503) return false
+        return Regex(
+            """(?:__cf_chl_opt|cf-turnstile|cf-browser-verification|just a moment|checking your browser|enable javascript and cookies to continue)""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(body)
+    }
+
     private suspend fun safeGetText(
         url: String,
         extraHeaders: Map<String, String> = emptyMap(),
@@ -491,6 +502,13 @@ class ${className} : MainAPI() {
             gateCookie = mergeCookiePairs(gateCookie, resp.cookies.entries.map { "\${it.key}=\${it.value}" })
         }
         var txt = resp.text
+        if (isCloudflareChallenge(resp.code, txt)) {
+            resp = app.get(url, headers = buildRequestHeaders(extraHeaders), timeout = timeout.coerceAtLeast(15L), interceptor = cfKiller)
+            if (resp.cookies.isNotEmpty()) {
+                gateCookie = mergeCookiePairs(gateCookie, resp.cookies.entries.map { "\${it.key}=\${it.value}" })
+            }
+            txt = resp.text
+        }
         val discovered = extractJsCookieGate(txt)
         if (discovered != null && !gateCookie.contains(discovered)) {
             gateCookie = mergeCookiePairs(gateCookie, listOf(discovered))
@@ -510,6 +528,13 @@ class ${className} : MainAPI() {
             gateCookie = mergeCookiePairs(gateCookie, resp.cookies.entries.map { "\${it.key}=\${it.value}" })
         }
         var txt = resp.text
+        if (isCloudflareChallenge(resp.code, txt)) {
+            resp = app.get(url, headers = buildRequestHeaders(extraHeaders), timeout = timeout.coerceAtLeast(15L), interceptor = cfKiller)
+            if (resp.cookies.isNotEmpty()) {
+                gateCookie = mergeCookiePairs(gateCookie, resp.cookies.entries.map { "\${it.key}=\${it.value}" })
+            }
+            txt = resp.text
+        }
         val discovered = extractJsCookieGate(txt)
         if (discovered != null && !gateCookie.contains(discovered)) {
             gateCookie = mergeCookiePairs(gateCookie, listOf(discovered))
@@ -1406,7 +1431,7 @@ ${mainPageEntries}
         if (rawText.startsWith("{") || rawText.startsWith("[")) return false
         val stripped = rawText.replace("cf-turnstile-lazy", "", ignoreCase = true)
         return Regex(
-            """(?:/(?:index\\.php/)?verify/index\\.html|mac_verify|verify_img|search_verify|请输入验证码|搜索验证码|输入验证码|图形验证码|安全验证|系统安全验证|人机验证|滑块验证|(?<![a-zA-Z0-9_-])(?:cf-turnstile|g-recaptcha|h-captcha)(?![a-zA-Z0-9_-])|challenges\\.cloudflare\\.com/turnstile|js\\.hcaptcha\\.com|geetest)""",
+            """(?:/(?:index\\.php/)?verify/index\\.html|mac_verify|verify_img|search_verify|请输入验证码|搜索验证码|输入验证码|图形验证码|安全验证|系统安全验证|人机验证|滑块验证|(?<![a-zA-Z0-9_-])(?:cf-turnstile|g-recaptcha|h-captcha)(?![a-zA-Z0-9_-])|challenges\\.cloudflare\\.com/turnstile|js\\.hcaptcha\\.com|geetest|__cf_chl_opt|cf-browser-verification|<title>[^<]*(?:checking your browser|just a moment)|enable javascript and cookies to continue)""",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(stripped)
     }
@@ -1616,14 +1641,26 @@ ${mainPageEntries}
                     val paramCandidates = linkedSetOf(primaryParam, "q", "keyword", "wd").take(2)
                     var gotValidJson = false
                     for (paramKey in paramCandidates) {
-                        val response = app.post(
+                        var response = app.post(
                             endpoint,
                             headers = reqHeaders,
                             referer = "\$mainUrl/",
                             timeout = 8L,
                             data = mapOf(paramKey to rawQuery)
                         )
-                        val rawText = response.text.trim()
+                        var rawText = response.text.trim()
+                        if (isCloudflareChallenge(response.code, rawText)) {
+                            safeGet("\$mainUrl/", timeout = 12L)
+                            response = app.post(
+                                endpoint,
+                                headers = buildRequestHeaders(ajaxHeaders + mapOf("Origin" to mainUrl)),
+                                referer = "\$mainUrl/",
+                                timeout = 10L,
+                                data = mapOf(paramKey to rawQuery),
+                                interceptor = cfKiller
+                            )
+                            rawText = response.text.trim()
+                        }
                         if (isSearchCaptchaHtml(rawText)) break
                         if (rawText.startsWith("{") || rawText.startsWith("[")) {
                             gotValidJson = true
@@ -1645,14 +1682,26 @@ ${mainPageEntries}
                     "q" to rawQuery,
                     "${searchParamKt}" to rawQuery
                 )
-                val response = app.post(
+                var response = app.post(
                     endpoint,
                     headers = reqHeaders,
                     referer = "\$mainUrl/",
                     timeout = 8L,
                     data = reqData
                 )
-                val rawText = response.text.trim()
+                var rawText = response.text.trim()
+                if (isCloudflareChallenge(response.code, rawText)) {
+                    safeGet("\$mainUrl/", timeout = 12L)
+                    response = app.post(
+                        endpoint,
+                        headers = buildRequestHeaders(),
+                        referer = "\$mainUrl/",
+                        timeout = 10L,
+                        data = reqData,
+                        interceptor = cfKiller
+                    )
+                    rawText = response.text.trim()
+                }
                 if (isSearchCaptchaHtml(rawText)) continue
                 val items = if (rawText.startsWith("{") || rawText.startsWith("[")) {
                     parseJsonSearchResults(rawText)

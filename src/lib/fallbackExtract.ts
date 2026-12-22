@@ -26,7 +26,7 @@ export function isAntiBotChallengeHtml(html: string): boolean {
   if (!html) return false;
   // Strong real challenge signatures (active interstitials, F5 TSPD, Akamai/Incapsula blocks)
   if (
-    /cf-browser-verification|<title>[^<]*just a moment|attention required!\s*\|\s*cloudflare|checking your browser before accessing|\/TSPD\/|bobcmn|__cf_chl_opt|__cf_chl_tk|__cf_chl_rt_tk|_abck|incapsula|cf-error-details|enable javascript and cookies to continue/i.test(
+    /cf-browser-verification|<title>[^<]*(?:just a moment|checking your browser)|attention required!\s*\|\s*cloudflare|checking your browser before accessing|\/TSPD\/|bobcmn|__cf_chl_opt|__cf_chl_tk|__cf_chl_rt_tk|_abck|incapsula|cf-error-details|enable javascript and cookies to continue/i.test(
       html
     )
   ) {

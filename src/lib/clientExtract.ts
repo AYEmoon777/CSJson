@@ -21,6 +21,7 @@ import {
   type VerifyPlaybackResult,
 } from './playbackVerifier';
 import { SAMPLE_SITE_FIXTURES } from './sampleFixtures';
+import { isAntiBotChallengeHtml } from './fallbackExtract';
 import { apiUrl } from './api';
 import type {
   BatchExtractResponse,
@@ -175,11 +176,16 @@ async function fetchDirectly(
           ? await nativeHttp.request({ ...reqOpts, method: 'POST' })
           : await nativeHttp.get(reqOpts);
 
+    const body = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
     if (res.status < 200 || res.status >= 400) {
+      if ((res.status === 403 || res.status === 503) && isAntiBotChallengeHtml(body)) {
+        throw new Error(
+          `检测到反爬人机验证 (HTTP ${res.status})，请点击“内置浏览器抓源码”完成验证后自动同步会话 Cookie 与 UA`
+        );
+      }
       throw new Error(`目标网站返回状态码 HTTP ${res.status}`);
     }
 
-    const body = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
     return {
       finalUrl: res.url || targetUrl,
       body: body.slice(0, 2 * 1024 * 1024),
@@ -200,10 +206,15 @@ async function fetchDirectly(
       headers: isNativeAndroidApp() || encodedBody ? headers : undefined,
       ...(encodedBody ? { body: encodedBody } : {}),
     });
+    const body = await res.text();
     if (!res.ok) {
+      if ((res.status === 403 || res.status === 503) && isAntiBotChallengeHtml(body)) {
+        throw new Error(
+          `检测到反爬人机验证 (HTTP ${res.status})，请点击“内置浏览器抓源码”完成验证后自动同步会话 Cookie 与 UA`
+        );
+      }
       throw new Error(`目标网站返回状态码 HTTP ${res.status}`);
     }
-    const body = await res.text();
     return {
       finalUrl: res.url || targetUrl,
       body: body.slice(0, 2 * 1024 * 1024),
