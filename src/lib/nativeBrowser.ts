@@ -28,6 +28,19 @@ export interface EphemeralHostSession {
   cookies: string;
   userAgent: string;
   solvedAt: number;
+  expiresAt?: number;
+  isExactExpiry?: boolean;
+}
+
+export interface HostSessionStatus {
+  hasSession: boolean;
+  hasCfClearance: boolean;
+  solvedAt?: number;
+  expiresAt?: number;
+  isExactExpiry: boolean;
+  elapsedMs: number;
+  remainingMs: number;
+  expired: boolean;
 }
 
 interface NativeBrowserPluginInterface {
@@ -56,8 +69,13 @@ interface CapacitorWindow extends Window {
 
 // Ephemeral in-memory host cookie/UA cache (cleared on app exit; never persisted to disk/JSON/GitHub)
 const ephemeralHostSessions = new Map<string, EphemeralHostSession>();
+const lastHostSessionMeta = new Map<
+  string,
+  { solvedAt: number; expiresAt?: number; isExactExpiry: boolean; hasCfClearance: boolean }
+>();
 const inFlightChallengeSolves = new Map<string, Promise<NativeChallengeSolveResult>>();
-const HOST_SESSION_TTL_MS = 25 * 60 * 1000;
+export const ESTIMATED_CHALLENGE_TTL_MS = 25 * 60 * 1000;
+const HOST_SESSION_TTL_MS = ESTIMATED_CHALLENGE_TTL_MS;
 
 const EPHEMERAL_ANTIBOT_COOKIE_PATTERNS: RegExp[] = [
   /^cf_clearance$/i,
@@ -102,22 +120,130 @@ function extractHostname(rawUrl: string): string | null {
   }
 }
 
+/**
+ * Parses exact cookie expiry (epoch ms) from `Set-Cookie` headers for anti-bot/session cookies
+ * (`cf_clearance`, `__cf_bm`, `cf_chl_*`). Returns undefined when headers omit Max-Age/Expires.
+ */
+export function parseAntiBotCookieExpiryMs(
+  setCookies?: string[],
+  nowMs = Date.now()
+): number | undefined {
+  if (!setCookies || setCookies.length === 0) return undefined;
+  let earliestMs: number | undefined;
+  for (const raw of setCookies) {
+    if (!raw || typeof raw !== 'string') continue;
+    const parts = raw.split(';');
+    const first = parts[0]?.trim() || '';
+    const eqIdx = first.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const name = first.slice(0, eqIdx).trim();
+    if (!EPHEMERAL_ANTIBOT_COOKIE_PATTERNS.some((re) => re.test(name))) {
+      continue;
+    }
+    let expMs: number | undefined;
+    for (const attr of parts.slice(1)) {
+      const trimmed = attr.trim();
+      const maxAgeMatch = trimmed.match(/^max-age\s*=\s*(-?\d+)/i);
+      if (maxAgeMatch?.[1]) {
+        const secs = Number.parseInt(maxAgeMatch[1], 10);
+        if (Number.isFinite(secs)) {
+          expMs = secs <= 0 ? nowMs : nowMs + secs * 1000;
+          break;
+        }
+      }
+      const expiresMatch = trimmed.match(/^expires\s*=\s*(.+)$/i);
+      if (expiresMatch?.[1]) {
+        const parsed = Date.parse(expiresMatch[1].trim());
+        if (Number.isFinite(parsed)) {
+          expMs = parsed;
+        }
+      }
+    }
+    if (expMs !== undefined && (earliestMs === undefined || expMs < earliestMs)) {
+      earliestMs = expMs;
+    }
+  }
+  return earliestMs;
+}
+
 export function saveEphemeralHostSession(
   rawUrl: string,
   cookies?: string,
-  userAgent?: string
+  userAgent?: string,
+  exactExpiresAt?: number
 ): void {
   const host = extractHostname(rawUrl);
   const cleanCookies = (cookies || '').replace(/[\r\n]+/g, ' ').trim();
   const cleanUa = (userAgent || '').replace(/[\r\n]+/g, ' ').trim();
   if (!host || (!cleanCookies && !cleanUa)) return;
 
+  const now = Date.now();
   const existing = ephemeralHostSessions.get(host);
+  const mergedCookies = cleanCookies || existing?.cookies || '';
+  const hasCfClearance = /(?:^|;\s*)cf_clearance=/i.test(mergedCookies);
+  const resolvedExact =
+    typeof exactExpiresAt === 'number' && Number.isFinite(exactExpiresAt)
+      ? exactExpiresAt
+      : existing?.isExactExpiry
+        ? existing.expiresAt
+        : undefined;
+  const isExactExpiry = resolvedExact !== undefined;
+  const effectiveExpiresAt = resolvedExact ?? now + HOST_SESSION_TTL_MS;
+
   ephemeralHostSessions.set(host, {
-    cookies: cleanCookies || existing?.cookies || '',
+    cookies: mergedCookies,
     userAgent: cleanUa || existing?.userAgent || '',
-    solvedAt: Date.now(),
+    solvedAt: now,
+    expiresAt: effectiveExpiresAt,
+    isExactExpiry,
   });
+  lastHostSessionMeta.set(host, {
+    solvedAt: now,
+    expiresAt: effectiveExpiresAt,
+    isExactExpiry,
+    hasCfClearance,
+  });
+}
+
+export function updateHostSessionExpiryFromHeaders(
+  rawUrl: string,
+  setCookies?: string[]
+): void {
+  const host = extractHostname(rawUrl);
+  if (!host || !setCookies || setCookies.length === 0) return;
+  const expMs = parseAntiBotCookieExpiryMs(setCookies);
+  if (expMs === undefined) return;
+  const now = Date.now();
+  const entry = ephemeralHostSessions.get(host);
+  if (entry) {
+    entry.expiresAt = expMs;
+    entry.isExactExpiry = true;
+    lastHostSessionMeta.set(host, {
+      solvedAt: entry.solvedAt,
+      expiresAt: expMs,
+      isExactExpiry: true,
+      hasCfClearance: /(?:^|;\s*)cf_clearance=/i.test(entry.cookies),
+    });
+    if (expMs <= now) {
+      ephemeralHostSessions.delete(host);
+    }
+  }
+}
+
+export function markEphemeralHostSessionExpired(rawUrl: string): void {
+  const host = extractHostname(rawUrl);
+  if (!host) return;
+  const existing = ephemeralHostSessions.get(host);
+  const now = Date.now();
+  if (existing) {
+    lastHostSessionMeta.set(host, {
+      solvedAt: existing.solvedAt,
+      expiresAt: now,
+      isExactExpiry: Boolean(existing.isExactExpiry),
+      hasCfClearance: /(?:^|;\s*)cf_clearance=/i.test(existing.cookies),
+    });
+    ephemeralHostSessions.delete(host);
+  }
 }
 
 export function getEphemeralHostSession(rawUrl: string): EphemeralHostSession | null {
@@ -125,11 +251,75 @@ export function getEphemeralHostSession(rawUrl: string): EphemeralHostSession | 
   if (!host) return null;
   const entry = ephemeralHostSessions.get(host);
   if (!entry) return null;
-  if (Date.now() - entry.solvedAt > HOST_SESSION_TTL_MS) {
+  const expiry = entry.expiresAt ?? entry.solvedAt + HOST_SESSION_TTL_MS;
+  if (Date.now() > expiry) {
+    lastHostSessionMeta.set(host, {
+      solvedAt: entry.solvedAt,
+      expiresAt: expiry,
+      isExactExpiry: Boolean(entry.isExactExpiry),
+      hasCfClearance: /(?:^|;\s*)cf_clearance=/i.test(entry.cookies),
+    });
     ephemeralHostSessions.delete(host);
     return null;
   }
   return entry;
+}
+
+/**
+ * Returns live validity information (elapsed / remaining ms & exact vs estimated TTL)
+ * for a site's ephemeral human-verification session.
+ */
+export function getHostSessionStatus(rawUrl: string, nowMs = Date.now()): HostSessionStatus | null {
+  const host = extractHostname(rawUrl);
+  if (!host) return null;
+  const active = ephemeralHostSessions.get(host);
+  if (active) {
+    const expiry = active.expiresAt ?? active.solvedAt + HOST_SESSION_TTL_MS;
+    const remainingMs = Math.max(0, expiry - nowMs);
+    const expired = remainingMs <= 0;
+    const hasCfClearance = /(?:^|;\s*)cf_clearance=/i.test(active.cookies);
+    if (expired) {
+      lastHostSessionMeta.set(host, {
+        solvedAt: active.solvedAt,
+        expiresAt: expiry,
+        isExactExpiry: Boolean(active.isExactExpiry),
+        hasCfClearance,
+      });
+      ephemeralHostSessions.delete(host);
+      return {
+        hasSession: false,
+        hasCfClearance,
+        solvedAt: active.solvedAt,
+        expiresAt: expiry,
+        isExactExpiry: Boolean(active.isExactExpiry),
+        elapsedMs: Math.max(0, nowMs - active.solvedAt),
+        remainingMs: 0,
+        expired: true,
+      };
+    }
+    return {
+      hasSession: true,
+      hasCfClearance,
+      solvedAt: active.solvedAt,
+      expiresAt: expiry,
+      isExactExpiry: Boolean(active.isExactExpiry),
+      elapsedMs: Math.max(0, nowMs - active.solvedAt),
+      remainingMs,
+      expired: false,
+    };
+  }
+  const meta = lastHostSessionMeta.get(host);
+  if (!meta) return null;
+  return {
+    hasSession: false,
+    hasCfClearance: meta.hasCfClearance,
+    solvedAt: meta.solvedAt,
+    expiresAt: meta.expiresAt,
+    isExactExpiry: meta.isExactExpiry,
+    elapsedMs: Math.max(0, nowMs - meta.solvedAt),
+    remainingMs: 0,
+    expired: true,
+  };
 }
 
 /**
@@ -140,6 +330,7 @@ export async function clearEphemeralHostSession(rawUrl: string): Promise<void> {
   const host = extractHostname(rawUrl);
   if (host) {
     ephemeralHostSessions.delete(host);
+    lastHostSessionMeta.delete(host);
   }
   const plugin = getNativeBrowserPlugin();
   if (plugin && typeof plugin.clearHostCookies === 'function') {
@@ -153,6 +344,7 @@ export async function clearEphemeralHostSession(rawUrl: string): Promise<void> {
 
 export function clearEphemeralHostSessions(): void {
   ephemeralHostSessions.clear();
+  lastHostSessionMeta.clear();
 }
 
 function getNativeBrowserPlugin(): NativeBrowserPluginInterface | null {

@@ -1395,6 +1395,8 @@ export async function verifyPlayableStreamsForDetailPage(
   let learnedScriptUrls: string[] = [];
   let scriptCacheStatus: PlaybackVerificationSummary['scriptCacheStatus'];
   let dynamicSourceMode: 'inline' | 'script' | 'fallback' | undefined = site.dynamicPlayer?.sourceMode;
+  let challengeExpired = false;
+  let dynAuthBlocked403Count = 0;
 
   // Pipelined verification & early-exit state (overlaps segment checks with ongoing discovery)
   const verifiedRoutes: VerifiedStreamRoute[] = [];
@@ -1696,6 +1698,7 @@ export async function verifyPlayableStreamsForDetailPage(
       detailHtml = detRes.text || '';
       logs.push(`已获取详情页 (${detRes.status})，长度 ${detailHtml.length} 字符`);
       if (detRes.status === 403 || detRes.status === 503 || isAntiBotChallengeHtml(detailHtml)) {
+        challengeExpired = true;
         logs.push(
           `检测到 Cloudflare / 人机验证挑战 (HTTP ${detRes.status})，请先在内置浏览器打开该页面完成验证，自动同步会话 Cookie + UA 或直接播放以捕获流地址`
         );
@@ -2134,6 +2137,13 @@ export async function verifyPlayableStreamsForDetailPage(
             const pTrim = (pRes.text || '').trim();
             if (pRes.status < 200 || pRes.status >= 400) {
               logs.push(`动态线路 [${probe.label}] 请求返回 HTTP ${pRes.status}`);
+              if (pRes.status === 403) {
+                dynAuthBlocked403Count += 1;
+                if (isAntiBotChallengeHtml(pTrim) || dynAuthBlocked403Count >= 2) {
+                  challengeExpired = true;
+                  stopDiscovery = true;
+                }
+              }
               return;
             }
             if (!pTrim) {
@@ -2256,6 +2266,15 @@ export async function verifyPlayableStreamsForDetailPage(
           await awaitOrEarlyExit(Promise.all(activeEmbedPromises));
         }
 
+        if (dynAuthBlocked403Count >= probesToRun.length && probesToRun.length > 0 && !dynProbeYieldedMedia) {
+          challengeExpired = true;
+        }
+        if (challengeExpired && !dynProbeYieldedMedia) {
+          logs.push(
+            '动态接口返回 HTTP 403：本站人机验证或会话 Cookie 可能已过期（非脚本缺失），已停止重复探测/重扫脚本'
+          );
+        }
+
         if (!isFallbackDynProbe || dynProbeYieldedMedia) {
           return {
             yieldedMedia: dynProbeYieldedMedia,
@@ -2333,7 +2352,9 @@ export async function verifyPlayableStreamsForDetailPage(
           }
         }
         // Self-healing fallback: if warm memory yielded NO media / NO playable non-ad candidates, broad-scan once!
+        // Skip rescan when the server blocked us with HTTP 403 / expired challenge (the script itself is valid).
         if (
+          !challengeExpired &&
           !hasFullLengthPlayableNow() &&
           !candidates.some((c) => !isLikelyAdOrPreviewStreamUrl(c.streamUrl)) &&
           !earlyExitTriggered
@@ -2643,7 +2664,9 @@ export async function verifyPlayableStreamsForDetailPage(
         })，建议在内置浏览器播放正片后再回填`
     : sortedRoutes.length > 0
       ? `发现 ${sortedRoutes.length} 条候选流，但分片未通过可播校验（${sortedRoutes[0]?.errorReason || sortedRoutes[0]?.statusText}）`
-      : '未能在静态或抓流模式中捕获到有效视频流（可能需手动在内置浏览器登录/过人机验证）';
+      : challengeExpired
+        ? '人机验证或会话 Cookie 已过期（动态接口返回 HTTP 403），非脚本问题，请重新过人机验证后重试'
+        : '未能在静态或抓流模式中捕获到有效视频流（可能需手动在内置浏览器登录/过人机验证）';
 
   // Persist winning per-site dynamic script memory ONLY after a playable route is verified
   let persistedDynamicPlayer = discoveredDynamicPlayer;
@@ -2708,6 +2731,7 @@ export async function verifyPlayableStreamsForDetailPage(
       decryptionMethods: Array.from(discoveredMethods),
       capturedCookies,
       usedBrowserSniff,
+      ...(challengeExpired && playableCount === 0 ? { challengeExpired: true } : {}),
       ...(displayLearnedScripts.length > 0 ? { learnedScripts: displayLearnedScripts } : {}),
       ...(scriptCacheStatus ? { scriptCacheStatus } : {}),
       summaryText,

@@ -203,6 +203,7 @@ export interface PlaybackVerificationSummary {
   decryptionMethods: string[];
   capturedCookies?: string;
   usedBrowserSniff?: boolean;
+  challengeExpired?: boolean;
   learnedScripts?: string[];
   scriptCacheStatus?: 'memory-hit' | 'learned-new' | 'inline-hit' | 'fallback-relearned';
   summaryText: string;

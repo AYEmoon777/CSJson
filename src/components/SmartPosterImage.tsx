@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Film } from 'lucide-react';
 import { getEphemeralHostSession } from '../lib/nativeBrowser';
 
@@ -37,6 +37,7 @@ interface SmartPosterImageProps {
   fallbackClassName?: string;
   showLabel?: boolean;
   onGiveUp?: () => void;
+  onImageLoad?: (naturalWidth: number, naturalHeight: number) => void;
 }
 
 /**
@@ -54,6 +55,7 @@ export function SmartPosterImage({
   fallbackClassName = 'flex aspect-[4/3] w-full flex-col items-center justify-center gap-1 px-2 text-slate-400 bg-slate-100',
   showLabel = true,
   onGiveUp,
+  onImageLoad,
 }: SmartPosterImageProps) {
   const cleanSrc = (src || '').trim();
   const [stage, setStage] = useState<'direct' | 'alt-ref' | 'native' | 'failed'>(() => {
@@ -173,7 +175,14 @@ export function SmartPosterImage({
     <img
       src={effectiveSrc}
       alt={alt}
+      draggable={false}
       referrerPolicy={stage === 'alt-ref' ? 'strict-origin-when-cross-origin' : 'no-referrer'}
+      onLoad={(e) => {
+        const img = e.currentTarget;
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          onImageLoad?.(img.naturalWidth, img.naturalHeight);
+        }
+      }}
       onError={() => {
         if (stage === 'direct') {
           const cap =
@@ -192,5 +201,173 @@ export function SmartPosterImage({
       }}
       className={className}
     />
+  );
+}
+
+interface PannableCoverImageProps {
+  src?: string;
+  alt: string;
+  siteUrl?: string;
+  disabled?: boolean;
+  onTap?: () => void;
+  overlay?: ReactNode;
+}
+
+/**
+ * 2-column friendly cover viewport: keeps full image height without cropping wide landscape covers,
+ * allowing smooth horizontal touch-panning that locks cleanly at the left and right edges.
+ * Distinguishes clean taps from horizontal drags so panning never triggers accidental selection.
+ */
+export function PannableCoverImage({
+  src,
+  alt,
+  siteUrl,
+  disabled,
+  onTap,
+  overlay,
+}: PannableCoverImageProps) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const pointerDownRef = useRef<{ x: number; y: number; scrollLeft: number } | null>(null);
+  const draggedRef = useRef(false);
+  const [canPan, setCanPan] = useState(false);
+  const [hasPanned, setHasPanned] = useState(false);
+  const [thumbMetrics, setThumbMetrics] = useState<{ ratio: number; leftPct: number }>({
+    ratio: 1,
+    leftPct: 0,
+  });
+
+  const measurePanState = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+    const overflow = maxScroll > 6;
+    setCanPan(overflow);
+    if (overflow && el.scrollWidth > 0) {
+      const ratio = Math.max(0.2, Math.min(1, el.clientWidth / el.scrollWidth));
+      const progress = maxScroll > 0 ? Math.max(0, Math.min(1, el.scrollLeft / maxScroll)) : 0;
+      setThumbMetrics({ ratio, leftPct: progress * (1 - ratio) * 100 });
+    } else {
+      setThumbMetrics({ ratio: 1, leftPct: 0 });
+    }
+  }, []);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollLeft = 0;
+    setHasPanned(false);
+    measurePanState();
+    const timer = setTimeout(measurePanState, 80);
+    return () => clearTimeout(timer);
+  }, [src, measurePanState]);
+
+  useEffect(() => {
+    const onResize = () => measurePanState();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [measurePanState]);
+
+  return (
+    <div
+      className={`relative aspect-[3/4] w-full shrink-0 overflow-hidden bg-slate-100 select-none ${
+        disabled ? 'opacity-70' : ''
+      }`}
+    >
+      <div
+        ref={scrollRef}
+        role="button"
+        tabIndex={disabled ? -1 : 0}
+        aria-label={`查看 ${alt}`}
+        onScroll={() => {
+          const el = scrollRef.current;
+          if (el && pointerDownRef.current && Math.abs(el.scrollLeft - pointerDownRef.current.scrollLeft) > 4) {
+            draggedRef.current = true;
+            setHasPanned(true);
+          } else if (el && el.scrollLeft > 4) {
+            setHasPanned(true);
+          }
+          measurePanState();
+        }}
+        onPointerDown={(e) => {
+          const el = scrollRef.current;
+          pointerDownRef.current = {
+            x: e.clientX,
+            y: e.clientY,
+            scrollLeft: el?.scrollLeft || 0,
+          };
+          draggedRef.current = false;
+        }}
+        onPointerMove={(e) => {
+          if (!pointerDownRef.current) return;
+          const dx = Math.abs(e.clientX - pointerDownRef.current.x);
+          const dy = Math.abs(e.clientY - pointerDownRef.current.y);
+          if (dx > 8 || dy > 10) {
+            draggedRef.current = true;
+          }
+        }}
+        onPointerUp={() => {
+          pointerDownRef.current = null;
+        }}
+        onPointerCancel={() => {
+          pointerDownRef.current = null;
+          draggedRef.current = true;
+        }}
+        onKeyDown={(e) => {
+          if (disabled) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onTap?.();
+          }
+        }}
+        onClick={() => {
+          if (disabled) return;
+          if (draggedRef.current) {
+            draggedRef.current = false;
+            return;
+          }
+          onTap?.();
+        }}
+        className="flex h-full w-full items-center overflow-x-auto overflow-y-hidden overscroll-x-contain touch-pan-x cursor-pointer [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      >
+        <div className="flex h-full min-w-full w-max items-center justify-center">
+          <SmartPosterImage
+            src={src}
+            alt={alt}
+            siteUrl={siteUrl}
+            className="block h-full w-auto max-w-none pointer-events-none select-none"
+            fallbackClassName="flex h-full w-full flex-col items-center justify-center gap-1 px-2 text-slate-400 bg-slate-100"
+            onImageLoad={() => {
+              requestAnimationFrame(measurePanState);
+            }}
+          />
+        </div>
+      </div>
+
+      {/* Pinned badges remain stationary while the wide cover pans underneath */}
+      {overlay && (
+        <div className="pointer-events-none absolute top-1 left-1 z-10 flex flex-wrap gap-1">
+          {overlay}
+        </div>
+      )}
+
+      {/* Boundary-locked pan indicator (only shown when image is wider than card viewport) */}
+      {canPan && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-1.5 z-10 flex flex-col items-center gap-1">
+          {!hasPanned && (
+            <span className="rounded bg-black/55 px-1.5 py-0.5 text-[9px] font-medium leading-none text-white backdrop-blur-[2px]">
+              ← 左右拖看 →
+            </span>
+          )}
+          <div className="h-1 w-14 overflow-hidden rounded-full bg-black/30 backdrop-blur-[1px]">
+            <div
+              className="h-full rounded-full bg-white/95 transition-[margin-left] duration-75"
+              style={{
+                width: `${thumbMetrics.ratio * 100}%`,
+                marginLeft: `${thumbMetrics.leftPct}%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
+    </div>
   );
 }

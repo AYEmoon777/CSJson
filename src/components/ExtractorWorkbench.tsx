@@ -66,10 +66,16 @@ import {
   isAntiBotChallengeHtml,
   parseCurlCommand,
 } from '../lib/fallbackExtract';
-import { isNativeBrowserAvailable, openNativeBrowser } from '../lib/nativeBrowser';
+import {
+  getHostSessionStatus,
+  isNativeAutoChallengeAvailable,
+  isNativeBrowserAvailable,
+  openNativeBrowser,
+  solveNativeChallenge,
+} from '../lib/nativeBrowser';
 import { InAppBrowser, type InAppBrowserCapture } from './InAppBrowser';
 import { PlaybackPreviewPlayer } from './PlaybackPreviewPlayer';
-import { SmartPosterImage } from './SmartPosterImage';
+import { PannableCoverImage, SmartPosterImage } from './SmartPosterImage';
 import heroPrismArtwork from '../assets/images/studio_optical_prism_1797802232618.jpg';
 
 const COPY_SOURCE_BOOKMARKLET = `javascript:(function(){var h=document.documentElement.outerHTML;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(h).then(function(){alert('已复制当前网页完整源码，请切回云流源工坊粘贴');}).catch(function(){prompt('请全选复制网页源码：',h);});}else{prompt('请全选复制网页源码：',h);}})();`;
@@ -133,6 +139,13 @@ export function ExtractorWorkbench({
   const [customCookieHost, setCustomCookieHost] = useState<string | null>(null);
   const [customReferer, setCustomReferer] = useState('');
   const [customUserAgent, setCustomUserAgent] = useState('');
+  const [sessionNowTick, setSessionNowTick] = useState(() => Date.now());
+  const [isReverifyingChallenge, setIsReverifyingChallenge] = useState(false);
+
+  useEffect(() => {
+    const timer = setInterval(() => setSessionNowTick(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
 
   const [showTrace, setShowTrace] = useState(true);
   const [showExtractGuide, setShowExtractGuide] = useState(false);
@@ -553,6 +566,54 @@ export function ExtractorWorkbench({
       );
     } finally {
       setIsVerifyingPlayback(false);
+      setSessionNowTick(Date.now());
+    }
+  }
+
+  async function handleReverifyChallenge(detailUrlOverride?: string) {
+    if (!selectedSite) return;
+    const targetUrl = selectedSite.mainUrl;
+    if (!isNativeBrowserAvailable()) {
+      setBrowserUrl(targetUrl);
+      return;
+    }
+    setIsReverifyingChallenge(true);
+    setPlaybackVerifyError(null);
+    try {
+      let ok = false;
+      if (isNativeAutoChallengeAvailable()) {
+        const solved = await solveNativeChallenge({
+          url: targetUrl,
+          ua: 'mobile',
+          forceFresh: true,
+        });
+        ok = Boolean(solved.solved);
+      } else {
+        const res = await openNativeBrowser({
+          url: targetUrl,
+          ua: 'mobile',
+          forceFresh: true,
+        });
+        ok = Boolean(res);
+      }
+      setSessionNowTick(Date.now());
+      if (ok) {
+        const retryUrl =
+          detailUrlOverride ||
+          selectedSite.playbackVerification?.testedDetailUrl ||
+          verifyDetailUrl.trim() ||
+          undefined;
+        await handleVerifyPlayback(retryUrl ? { detailUrl: retryUrl } : undefined);
+      } else {
+        setPlaybackVerifyError('未能完成人机验证，可点击“内置浏览器抓源码”手动勾选后重试');
+      }
+    } catch (err) {
+      setPlaybackVerifyError(
+        err instanceof Error ? err.message : '重新打开人机验证失败，请稍后重试'
+      );
+    } finally {
+      setIsReverifyingChallenge(false);
+      setSessionNowTick(Date.now());
     }
   }
 
@@ -2580,10 +2641,12 @@ export function ExtractorWorkbench({
                                           : 'border-slate-200 hover:border-slate-300'
                                       }`}
                                     >
-                                      <button
-                                        type="button"
+                                      <PannableCoverImage
+                                        src={displayPoster}
+                                        alt={item.title}
+                                        siteUrl={selectedSite?.mainUrl}
                                         disabled={isVerifyingPlayback}
-                                        onClick={() => {
+                                        onTap={() => {
                                           if (cacheEntry) {
                                             handleSelectCachedVideo(cacheEntry);
                                           } else {
@@ -2594,27 +2657,21 @@ export function ExtractorWorkbench({
                                             });
                                           }
                                         }}
-                                        className="relative block w-full shrink-0 bg-slate-50 overflow-hidden text-left disabled:opacity-70"
-                                      >
-                                        <SmartPosterImage
-                                          src={displayPoster}
-                                          alt={item.title}
-                                          siteUrl={selectedSite?.mainUrl}
-                                          className="block w-full h-auto object-contain"
-                                        />
-                                        <div className="absolute top-1 left-1 flex flex-wrap gap-1">
-                                          {isDirect && (
-                                            <span className="rounded bg-emerald-600/95 px-1.5 py-0.5 text-[10px] font-medium text-white shadow-sm">
-                                              命中
-                                            </span>
-                                          )}
-                                          {cacheEntry && (
-                                            <span className="rounded bg-blue-600/95 px-1.5 py-0.5 text-[10px] font-medium text-white shadow-sm">
-                                              {cachedFullCount > 0 ? `${cachedFullCount}条正片` : '已查看'}
-                                            </span>
-                                          )}
-                                        </div>
-                                      </button>
+                                        overlay={
+                                          <>
+                                            {isDirect && (
+                                              <span className="rounded bg-emerald-600/95 px-1.5 py-0.5 text-[10px] font-medium text-white shadow-sm">
+                                                命中
+                                              </span>
+                                            )}
+                                            {cacheEntry && (
+                                              <span className="rounded bg-blue-600/95 px-1.5 py-0.5 text-[10px] font-medium text-white shadow-sm">
+                                                {cachedFullCount > 0 ? `${cachedFullCount}条正片` : '已查看'}
+                                              </span>
+                                            )}
+                                          </>
+                                        }
+                                      />
 
                                       <div className="flex min-w-0 flex-1 flex-col justify-between gap-2 p-2">
                                         <div
@@ -3022,6 +3079,59 @@ export function ExtractorWorkbench({
                                 )}
                               </div>
                             )}
+
+                            {/* Live human-verification session validity countdown & 403 one-tap re-verify */}
+                            {(() => {
+                              const hs = getHostSessionStatus(selectedSite.mainUrl, sessionNowTick);
+                              const needsReverify = Boolean(pv.challengeExpired) || Boolean(hs?.expired);
+                              if (!hs && !pv.challengeExpired) return null;
+                              const elapsedMin = hs ? Math.floor(hs.elapsedMs / 60_000) : 0;
+                              const remainMin = hs ? Math.ceil(hs.remainingMs / 60_000) : 0;
+                              const isExpiringSoon = Boolean(hs && !hs.expired && remainMin <= 5);
+                              return (
+                                <div
+                                  className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-[11px] ${
+                                    needsReverify
+                                      ? 'border-red-200 bg-red-50 text-red-800'
+                                      : isExpiringSoon
+                                        ? 'border-amber-200 bg-amber-50 text-amber-800'
+                                        : 'border-emerald-200/80 bg-emerald-50/70 text-emerald-800'
+                                  }`}
+                                >
+                                  <span className="leading-snug">
+                                    {needsReverify ? (
+                                      <>
+                                        {pv.challengeExpired
+                                          ? '动态接口返回 HTTP 403：人机验证或会话 Cookie 已过期（非脚本问题）'
+                                          : `人机验证会话已过期（距上次验证已过 ${elapsedMin} 分钟）`}
+                                      </>
+                                    ) : hs ? (
+                                      <>
+                                        验证会话有效 · 已过 {elapsedMin} 分 ·{' '}
+                                        {hs.isExactExpiry
+                                          ? `剩余 ${remainMin} 分`
+                                          : `预计约剩 ${remainMin} 分`}
+                                        {!hs.isExactExpiry && (
+                                          <span className="text-[10px] opacity-80">
+                                            （Cloudflare 常见有效期约 15–30 分估算）
+                                          </span>
+                                        )}
+                                      </>
+                                    ) : null}
+                                  </span>
+                                  {needsReverify && (
+                                    <button
+                                      type="button"
+                                      disabled={isReverifyingChallenge || isVerifyingPlayback}
+                                      onClick={() => void handleReverifyChallenge(pvDetailUrl || undefined)}
+                                      className="inline-flex shrink-0 items-center gap-1 rounded bg-red-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-red-700 disabled:opacity-60"
+                                    >
+                                      {isReverifyingChallenge ? '正在重验...' : '重新过人机验证'}
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })()}
 
                             {/* Per-site adaptive script memory hint */}
                             {pv.scriptCacheStatus && (

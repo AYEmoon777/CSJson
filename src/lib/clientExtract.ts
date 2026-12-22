@@ -25,8 +25,10 @@ import { isAntiBotChallengeHtml } from './fallbackExtract';
 import {
   getEphemeralHostSession,
   isNativeAutoChallengeAvailable,
+  markEphemeralHostSessionExpired,
   solveNativeChallenge,
   stripEphemeralAntiBotCookies,
+  updateHostSessionExpiryFromHeaders,
 } from './nativeBrowser';
 import { apiUrl } from './api';
 import type {
@@ -805,9 +807,35 @@ export async function verifySitePlaybackSmart(
             text = JSON.stringify(res.data);
           }
 
+          const rawSetCookie =
+            res.headers?.['Set-Cookie'] || res.headers?.['set-cookie'];
+          const setCookies = Array.isArray(rawSetCookie)
+            ? rawSetCookie.map((s) => String(s))
+            : typeof rawSetCookie === 'string' && rawSetCookie.trim()
+              ? [rawSetCookie.trim()]
+              : undefined;
+          if (setCookies) {
+            updateHostSessionExpiryFromHeaders(targetUrl, setCookies);
+          }
+
+          const isAjax403Challenge =
+            !wantBinary &&
+            res.status === 403 &&
+            (method === 'POST' ||
+              Boolean(reqOpts?.acceptJson) ||
+              /\/(?:ajax|api)\//i.test(targetUrl)) &&
+            (Boolean(hostSession?.cookies) ||
+              /cf_clearance=/i.test(headers['Cookie'] || '') ||
+              /cloudflare|turnstile|forbidden|access\s*denied|just\s*a\s*moment|captcha/i.test(text) ||
+              !text.trim());
           const isChallenge =
             !wantBinary &&
-            (hasCfMitigatedHeader(res.headers) || isAntiBotChallengeHtml(text));
+            (hasCfMitigatedHeader(res.headers) ||
+              isAntiBotChallengeHtml(text) ||
+              isAjax403Challenge);
+          if (isChallenge) {
+            markEphemeralHostSessionExpired(targetUrl);
+          }
           if (isChallenge && retryCount < 2 && isNativeAutoChallengeAvailable()) {
             const hadCookie = Boolean(
               hostSession?.cookies || /cf_clearance=/i.test(headers['Cookie'] || '')
@@ -822,14 +850,6 @@ export async function verifySitePlaybackSmart(
               return executeFetch(shouldForceFresh ? 2 : retryCount + 1);
             }
           }
-
-          const rawSetCookie =
-            res.headers?.['Set-Cookie'] || res.headers?.['set-cookie'];
-          const setCookies = Array.isArray(rawSetCookie)
-            ? rawSetCookie.map((s) => String(s))
-            : typeof rawSetCookie === 'string' && rawSetCookie.trim()
-              ? [rawSetCookie.trim()]
-              : undefined;
 
           return {
             finalUrl: res.url || targetUrl,

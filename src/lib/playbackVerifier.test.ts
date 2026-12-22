@@ -33,6 +33,13 @@ import {
   SEARCH_CARD_SELECTORS,
   urlMatchesDetailQuery,
 } from './searchEngine.ts';
+import {
+  clearEphemeralHostSessions,
+  getHostSessionStatus,
+  markEphemeralHostSessionExpired,
+  parseAntiBotCookieExpiryMs,
+  saveEphemeralHostSession,
+} from './nativeBrowser.ts';
 import { generateKotlinProvider } from './cloudstream.ts';
 import type { ExtractedSiteProfile } from '../types/cloudstream.ts';
 
@@ -1531,5 +1538,120 @@ test('pipelined verification exits early without waiting for slow dead sibling e
   assert.equal(verification.bestStreamUrl, 'https://fast.cdn.test/1/master.m3u8');
   assert.ok(dt < 650, `Expected pipelined early exit < 650ms (vs 2000ms dead embed), got ${dt}ms`);
 });
+
+test('HTTP 403 from dynamic player marks challengeExpired and skips broad script rescan', async () => {
+  const origin = 'https://expired-403.example.net';
+  clearLearnedSitePlayerMemory(origin);
+  const site = createBaseMockSite();
+  site.mainUrl = origin;
+  site.dynamicPlayer = {
+    endpoint: '/ajax/player',
+    method: 'POST',
+    filmIdParam: 'filmId',
+    episodeParam: 'episode',
+    filmIdAttr: 'data-source',
+    episodeAttr: 'data-id',
+    tokenVar: '__pt',
+    tokenParam: 'pt',
+    keyVar: '__pk',
+    encField: 'player_enc',
+    encryption: 'base64-xor',
+    serverButtonSelector: '.switch-source[data-source]',
+    sourceScriptUrls: [`${origin}/js/sextb.js`],
+    sourceMode: 'script',
+  };
+
+  let ajaxCalls = 0;
+  let noiseScriptFetched = false;
+  const fetcher: VerifierFetcher = async (url) => {
+    if (url === `${origin}/dldss-588-rm`) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `
+          <html>
+            <head>
+              <script src="/js/sextb.js"></script>
+              <script src="/js/other-noise.js"></script>
+            </head>
+            <body>
+              <h1>DLDSS-588</h1>
+              <button class="switch-source" data-source="1" data-id="1">FL</button>
+              <button class="switch-source" data-source="1" data-id="2">SW</button>
+              <button class="switch-source" data-source="1" data-id="3">VIP 2</button>
+              <button class="switch-source" data-source="1" data-id="4">F4</button>
+            </body>
+          </html>`,
+      };
+    }
+    if (url === `${origin}/js/sextb.js`) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/javascript',
+        text: 'window.__pt="t0";window.__pk="k0";$.post("/ajax/player",{episode:ep,filmId:f,pt:window.__pt},r=>{});',
+      };
+    }
+    if (url === `${origin}/js/other-noise.js`) {
+      noiseScriptFetched = true;
+      return { finalUrl: url, status: 200, contentType: 'application/javascript', text: 'var x=1;' };
+    }
+    if (url === `${origin}/ajax/player`) {
+      ajaxCalls += 1;
+      return {
+        finalUrl: url,
+        status: 403,
+        contentType: 'application/json',
+        text: '{"error":"forbidden"}',
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+  };
+
+  const { verification, logs } = await verifyPlayableStreamsForDetailPage(
+    site,
+    `${origin}/dldss-588-rm`,
+    fetcher
+  );
+  assert.equal(verification.playableCount, 0);
+  assert.equal(verification.challengeExpired, true);
+  assert.equal(verification.scriptCacheStatus, 'memory-hit');
+  assert.equal(noiseScriptFetched, false, 'Should NOT re-scan scripts when server returned HTTP 403');
+  assert.ok(ajaxCalls <= 2, `Should stop early after 403 instead of hitting all 4 servers, got ${ajaxCalls}`);
+  assert.ok(logs.some((l) => l.includes('HTTP 403') && l.includes('过期')));
+  clearLearnedSitePlayerMemory(origin);
+});
+
+test('parseAntiBotCookieExpiryMs and getHostSessionStatus distinguish exact vs estimated TTL', () => {
+  clearEphemeralHostSessions();
+  const baseNow = Date.parse('2026-12-22T10:00:00.000Z');
+  assert.equal(
+    parseAntiBotCookieExpiryMs(['cf_clearance=abc123; Path=/; Max-Age=1200; HttpOnly'], baseNow),
+    baseNow + 1200 * 1000
+  );
+  assert.equal(
+    parseAntiBotCookieExpiryMs(['__cf_bm=xyz; Expires=Tue, 22 Dec 2026 10:15:00 GMT; HttpOnly'], baseNow),
+    Date.parse('2026-12-22T10:15:00.000Z')
+  );
+  assert.equal(parseAntiBotCookieExpiryMs(['theme=dark; Max-Age=86400'], baseNow), undefined);
+
+  const url = 'https://ttl-check.example.net/';
+  saveEphemeralHostSession(url, 'cf_clearance=tok', 'MobileUA');
+  const est = getHostSessionStatus(url);
+  assert.ok(est && est.hasSession && !est.expired && !est.isExactExpiry && est.hasCfClearance);
+
+  const exactExp = Date.now() + 900_000;
+  saveEphemeralHostSession(url, 'cf_clearance=tok', 'MobileUA', exactExp);
+  const exact = getHostSessionStatus(url);
+  assert.ok(exact && exact.hasSession && !exact.expired && exact.isExactExpiry);
+
+  markEphemeralHostSessionExpired(url);
+  const expired = getHostSessionStatus(url);
+  assert.ok(expired && !expired.hasSession && expired.expired);
+
+  clearEphemeralHostSessions();
+});
+
 
 
