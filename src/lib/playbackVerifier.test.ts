@@ -10,6 +10,7 @@ import {
 } from './autoDecrypt.ts';
 import {
   classifySegmentBytes,
+  clearLearnedSitePlayerMemory,
   formatDurationLabel,
   verifyPlayableStreamsForDetailPage,
   verifySitePlaybackWorkflow,
@@ -1103,6 +1104,432 @@ test('verifyPlayableStreamsForDetailPage recovers from 404 /v/ URL, extracts ful
   assert.deepEqual(verification.testedMetadata?.genres, ['Drama', 'Comedy']);
   assert.ok(logs.some((l) => l.includes('已自动修正路径')));
   assert.ok(logs.some((l) => l.includes('总耗时')));
+});
+
+test('verifyPlayableStreamsForDetailPage handles non-standard script names, nested dynamic JSON, and CSRF headers', async () => {
+  const site = createBaseMockSite();
+  site.dynamicPlayer = undefined;
+  let seenCsrf = '';
+  let altPayloadSeen = false;
+
+  const embedUrl = 'https://embed.example.net/v/nested-1';
+  const streamUrl = 'https://cdn.example.net/nested/master.m3u8';
+  const fetcher: VerifierFetcher = async (url, init) => {
+    if (url === 'https://demo.example.net/nested-1') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `
+          <html>
+            <head>
+              <meta name="csrf-token" content="csrf_tok_99" />
+              <script src="/js/site.min.js"></script>
+            </head>
+            <body>
+              <h1>Nested Demo</h1>
+              <button class="switch-source" data-source="555" data-id="1">FL</button>
+              <button class="switch-source" data-source="555" data-id="2">ST</button>
+            </body>
+          </html>`,
+      };
+    }
+    if (url === 'https://demo.example.net/js/site.min.js') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/javascript',
+        text: `window.__pt="t0";window.__pk="k0";function load(ep,f){$.post('/ajax/player',{episode:ep,filmId:f,pt:window.__pt},function(r){});}`,
+      };
+    }
+    if (url === 'https://demo.example.net/ajax/player' && init?.method === 'POST') {
+      seenCsrf = init.headers?.['X-CSRF-TOKEN'] || '';
+      if (init.body?.episode === '1') {
+        return {
+          finalUrl: url,
+          status: 200,
+          contentType: 'application/json',
+          text: JSON.stringify({
+            status: true,
+            data: {
+              next_pt: 't1',
+              next_pk: 'k1',
+              player_enc: Buffer.from(
+                `<iframe src="${embedUrl}"></iframe>`
+                  .split('')
+                  .map((ch, i) => String.fromCharCode(ch.charCodeAt(0) ^ 'k0'.charCodeAt(i % 2)))
+                  .join(''),
+                'latin1'
+              ).toString('base64'),
+            },
+          }),
+        };
+      }
+      if (init.body?.source) {
+        altPayloadSeen = true;
+      }
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/json',
+        text: JSON.stringify({ status: false, message: 'token expired' }),
+      };
+    }
+    if (url === embedUrl) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<script>var s="${streamUrl}";</script>`,
+      };
+    }
+    if (url === streamUrl) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: '#EXTM3U\n#EXT-X-TARGETDURATION:6\nseg0.ts\n',
+      };
+    }
+    if (url === 'https://cdn.example.net/nested/seg0.ts') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'video/mp2t',
+        text: '',
+        bytes: new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x01, 0x02, 0x03]),
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+  };
+
+  const { verification, logs } = await verifyPlayableStreamsForDetailPage(
+    site,
+    'https://demo.example.net/nested-1',
+    fetcher
+  );
+
+  assert.equal(seenCsrf, 'csrf_tok_99');
+  assert.equal(altPayloadSeen, false);
+  assert.equal(verification.playableCount, 1);
+  assert.equal(verification.bestStreamUrl, streamUrl);
+  assert.ok(logs.some((l) => l.includes('keys=[status,message]') && l.includes('token expired')));
+});
+
+test('adaptive script memory races 8 scripts, learns winning script, and reuses it on next video', async () => {
+  const origin = 'https://adaptive-learn.example.net';
+  clearLearnedSitePlayerMemory(origin);
+  const site = createBaseMockSite();
+  site.mainUrl = origin;
+  site.dynamicPlayer = undefined;
+
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const fetchedScriptsVideo1: string[] = [];
+  const fetchedScriptsVideo2: string[] = [];
+  let activeVideo = 1;
+
+  const xorEnc = (plain: string, key: string) =>
+    Buffer.from(
+      plain
+        .split('')
+        .map((ch, i) => String.fromCharCode(ch.charCodeAt(0) ^ key.charCodeAt(i % key.length)))
+        .join(''),
+      'latin1'
+    ).toString('base64');
+
+  const fetcher: VerifierFetcher = async (url, init) => {
+    if (url === `${origin}/v1` || url === `${origin}/v2`) {
+      const id = url.endsWith('/v1') ? '101' : '202';
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `
+          <html>
+            <head>
+              <script src="/js/noise-1.js"></script>
+              <script src="/js/noise-2.js"></script>
+              <script src="/js/player-core.js"></script>
+              <script src="/js/slow-dead.js"></script>
+              <script src="/js/noise-3.js"></script>
+              <script src="/js/noise-4.js"></script>
+              <script src="/js/noise-5.js"></script>
+              <script src="/js/noise-6.js"></script>
+            </head>
+            <body>
+              <h1>Adaptive ${id}</h1>
+              <button class="switch-source" data-source="${id}" data-id="1">FL</button>
+            </body>
+          </html>`,
+      };
+    }
+    if (url.includes('/js/')) {
+      (activeVideo === 1 ? fetchedScriptsVideo1 : fetchedScriptsVideo2).push(url);
+      if (url.endsWith('/slow-dead.js')) {
+        await sleep(900);
+        return { finalUrl: url, status: 504, contentType: 'text/plain', text: '' };
+      }
+      if (url.endsWith('/player-core.js')) {
+        await sleep(15);
+        return {
+          finalUrl: url,
+          status: 200,
+          contentType: 'application/javascript',
+          text: `window.__pt="t0";window.__pk="k0";function go(ep,f){$.post('/ajax/player',{episode:ep,filmId:f,pt:window.__pt},function(r){});}`,
+        };
+      }
+      await sleep(25);
+      return { finalUrl: url, status: 200, contentType: 'application/javascript', text: 'console.log(1);' };
+    }
+    if (url === `${origin}/ajax/player` && init?.method === 'POST') {
+      const embedUrl = `https://embed.adaptive.test/${init.body?.filmId || 'x'}`;
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/json',
+        text: JSON.stringify({
+          status: true,
+          next_pt: 't1',
+          next_pk: 'k1',
+          player_enc: xorEnc(`<iframe src="${embedUrl}"></iframe>`, 'k0'),
+        }),
+      };
+    }
+    if (url.startsWith('https://embed.adaptive.test/')) {
+      const id = url.split('/').pop();
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<script>var s="https://cdn.adaptive.test/${id}/master.m3u8";</script>`,
+      };
+    }
+    if (url.endsWith('/master.m3u8')) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: '#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:600,\nseg0.ts\n',
+      };
+    }
+    if (url.endsWith('/seg0.ts')) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'video/mp2t',
+        text: '',
+        bytes: new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x01, 0x02, 0x03]),
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+  };
+
+  // First video (cold): races 8 scripts, MUST NOT block 900ms on slow-dead.js
+  const t0 = Date.now();
+  const r1 = await verifyPlayableStreamsForDetailPage(site, `${origin}/v1`, fetcher);
+  const dt1 = Date.now() - t0;
+  assert.equal(r1.verification.playableCount, 1);
+  assert.equal(r1.verification.scriptCacheStatus, 'learned-new');
+  assert.deepEqual(r1.verification.learnedScripts, ['player-core.js']);
+  assert.ok(dt1 < 650, `Expected cold race scan to skip 900ms slow script, took ${dt1}ms`);
+  assert.ok(fetchedScriptsVideo1.length === 8);
+  assert.deepEqual(r1.verification.suggestedSitePatch?.dynamicPlayer?.sourceScriptUrls, [
+    `${origin}/js/player-core.js`,
+  ]);
+
+  // Second video (warm): skips broad scan completely (0 extra script requests because cached!)
+  activeVideo = 2;
+  const r2 = await verifyPlayableStreamsForDetailPage(site, `${origin}/v2`, fetcher);
+  assert.equal(r2.verification.playableCount, 1);
+  assert.equal(r2.verification.scriptCacheStatus, 'memory-hit');
+  assert.deepEqual(r2.verification.learnedScripts, ['player-core.js']);
+  assert.equal(fetchedScriptsVideo2.length, 0, 'Warm memory hit should make 0 script HTTP requests');
+
+  clearLearnedSitePlayerMemory(origin);
+});
+
+test('adaptive script memory self-heals when remembered script becomes stale', async () => {
+  const origin = 'https://stale-memory.example.net';
+  clearLearnedSitePlayerMemory(origin);
+  const site = createBaseMockSite();
+  site.mainUrl = origin;
+  site.dynamicPlayer = {
+    endpoint: '/ajax/old-dead',
+    method: 'POST',
+    filmIdParam: 'filmId',
+    episodeParam: 'episode',
+    filmIdAttr: 'data-source',
+    episodeAttr: 'data-id',
+    tokenVar: '__pt',
+    tokenParam: 'pt',
+    keyVar: '__pk',
+    encField: 'player_enc',
+    encryption: 'base64-xor',
+    serverButtonSelector: '.switch-source[data-source]',
+    sourceScriptUrls: [`${origin}/js/old-removed.js`],
+    sourceMode: 'script',
+  };
+
+  const xorEnc = (plain: string, key: string) =>
+    Buffer.from(
+      plain
+        .split('')
+        .map((ch, i) => String.fromCharCode(ch.charCodeAt(0) ^ key.charCodeAt(i % key.length)))
+        .join(''),
+      'latin1'
+    ).toString('base64');
+
+  const fetcher: VerifierFetcher = async (url, init) => {
+    if (url === `${origin}/video-9`) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `
+          <html>
+            <head>
+              <script src="/js/new-player-v2.js"></script>
+            </head>
+            <body>
+              <h1>Relearned Demo</h1>
+              <button class="switch-source" data-source="9" data-id="1">FL</button>
+            </body>
+          </html>`,
+      };
+    }
+    if (url === `${origin}/js/old-removed.js`) {
+      return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+    }
+    if (url === `${origin}/js/new-player-v2.js`) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/javascript',
+        text: `window.__pt="n0";window.__pk="k2";function run(ep,f){$.post('/ajax/new-player',{episode:ep,filmId:f,pt:window.__pt},function(r){});}`,
+      };
+    }
+    if (url === `${origin}/ajax/old-dead`) {
+      return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+    }
+    if (url === `${origin}/ajax/new-player` && init?.method === 'POST') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/json',
+        text: JSON.stringify({
+          status: true,
+          player_enc: xorEnc('<iframe src="https://embed.relearn.test/9"></iframe>', 'k2'),
+        }),
+      };
+    }
+    if (url === 'https://embed.relearn.test/9') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: '<script>var s="https://cdn.relearn.test/9/index.m3u8";</script>',
+      };
+    }
+    if (url === 'https://cdn.relearn.test/9/index.m3u8') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: '#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:600,\nseg0.ts\n',
+      };
+    }
+    if (url === 'https://cdn.relearn.test/9/seg0.ts') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'video/mp2t',
+        text: '',
+        bytes: new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x01, 0x02, 0x03]),
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+  };
+
+  const { verification } = await verifyPlayableStreamsForDetailPage(
+    site,
+    `${origin}/video-9`,
+    fetcher
+  );
+  assert.equal(verification.playableCount, 1);
+  assert.equal(verification.scriptCacheStatus, 'fallback-relearned');
+  assert.deepEqual(verification.learnedScripts, ['new-player-v2.js']);
+  assert.equal(verification.suggestedSitePatch?.dynamicPlayer?.endpoint, '/ajax/new-player');
+
+  clearLearnedSitePlayerMemory(origin);
+});
+
+test('pipelined verification exits early without waiting for slow dead sibling embed', async () => {
+  const origin = 'https://early-exit.example.net';
+  clearLearnedSitePlayerMemory(origin);
+  const site = createBaseMockSite();
+  site.mainUrl = origin;
+  site.dynamicPlayer = undefined;
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  const fetcher: VerifierFetcher = async (url) => {
+    if (url === `${origin}/multi`) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `
+          <html><body>
+            <h1>Multi</h1>
+            <iframe src="https://fast.embed.test/1"></iframe>
+            <iframe src="https://dead.embed.test/2"></iframe>
+          </body></html>`,
+      };
+    }
+    if (url === 'https://fast.embed.test/1') {
+      await sleep(20);
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: '<script>var s="https://fast.cdn.test/1/master.m3u8";</script>',
+      };
+    }
+    if (url === 'https://dead.embed.test/2') {
+      await sleep(2000);
+      return { finalUrl: url, status: 504, contentType: 'text/plain', text: '' };
+    }
+    if (url === 'https://fast.cdn.test/1/master.m3u8') {
+      await sleep(15);
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: '#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:600,\nseg0.ts\n',
+      };
+    }
+    if (url === 'https://fast.cdn.test/1/seg0.ts') {
+      await sleep(15);
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'video/mp2t',
+        text: '',
+        bytes: new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x01, 0x02, 0x03]),
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+  };
+
+  const t0 = Date.now();
+  const { verification } = await verifyPlayableStreamsForDetailPage(
+    site,
+    `${origin}/multi`,
+    fetcher
+  );
+  const dt = Date.now() - t0;
+  assert.equal(verification.playableCount, 1);
+  assert.equal(verification.bestStreamUrl, 'https://fast.cdn.test/1/master.m3u8');
+  assert.ok(dt < 650, `Expected pipelined early exit < 650ms (vs 2000ms dead embed), got ${dt}ms`);
 });
 
 

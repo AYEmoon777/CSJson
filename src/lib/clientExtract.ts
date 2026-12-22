@@ -823,6 +823,14 @@ export async function verifySitePlaybackSmart(
             }
           }
 
+          const rawSetCookie =
+            res.headers?.['Set-Cookie'] || res.headers?.['set-cookie'];
+          const setCookies = Array.isArray(rawSetCookie)
+            ? rawSetCookie.map((s) => String(s))
+            : typeof rawSetCookie === 'string' && rawSetCookie.trim()
+              ? [rawSetCookie.trim()]
+              : undefined;
+
           return {
             finalUrl: res.url || targetUrl,
             status: res.status,
@@ -830,6 +838,7 @@ export async function verifySitePlaybackSmart(
             text,
             bytes,
             contentLength,
+            ...(setCookies ? { setCookies } : {}),
           };
         }
         return null;

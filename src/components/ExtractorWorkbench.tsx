@@ -2574,7 +2574,7 @@ export function ExtractorWorkbench({
                                   return (
                                     <div
                                       key={`${item.url}-${startIdx + idx}`}
-                                      className={`flex flex-col rounded-md border bg-white overflow-hidden transition-all ${
+                                      className={`flex min-w-0 flex-col rounded-md border bg-white overflow-hidden transition-all ${
                                         isSelectedCard
                                           ? 'border-blue-600 ring-2 ring-blue-100'
                                           : 'border-slate-200 hover:border-slate-300'
@@ -2594,7 +2594,7 @@ export function ExtractorWorkbench({
                                             });
                                           }
                                         }}
-                                        className="relative w-full bg-slate-50 overflow-hidden text-left disabled:opacity-70"
+                                        className="relative block w-full shrink-0 bg-slate-50 overflow-hidden text-left disabled:opacity-70"
                                       >
                                         <SmartPosterImage
                                           src={displayPoster}
@@ -2616,7 +2616,7 @@ export function ExtractorWorkbench({
                                         </div>
                                       </button>
 
-                                      <div className="flex flex-1 flex-col justify-between gap-2 p-2">
+                                      <div className="flex min-w-0 flex-1 flex-col justify-between gap-2 p-2">
                                         <div
                                           className="text-[11px] font-medium text-slate-800 leading-snug break-words"
                                           title={item.title}
@@ -2635,7 +2635,7 @@ export function ExtractorWorkbench({
                                                 void handleVerifyPlayback({
                                                   detailUrl: item.url,
                                                   query: item.title,
-                                                  posterUrl: item.posterUrl || undefined,
+                                                  posterUrl: displayPoster || undefined,
                                                 });
                                               }
                                             }}
@@ -2657,7 +2657,7 @@ export function ExtractorWorkbench({
                                                 void handleVerifyPlayback({
                                                   detailUrl: item.url,
                                                   query: item.title,
-                                                  posterUrl: item.posterUrl || undefined,
+                                                  posterUrl: displayPoster || undefined,
                                                 })
                                               }
                                               className="shrink-0 rounded border border-slate-200 bg-white px-1.5 py-1 text-[10px] text-slate-600 hover:bg-slate-50 disabled:opacity-50"
@@ -3019,6 +3019,42 @@ export function ExtractorWorkbench({
                                       </button>
                                     )}
                                   </div>
+                                )}
+                              </div>
+                            )}
+
+                            {/* Per-site adaptive script memory hint */}
+                            {pv.scriptCacheStatus && (
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px] pt-1">
+                                {pv.scriptCacheStatus === 'memory-hit' && (
+                                  <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700 border border-emerald-200/70">
+                                    ⚡ 极速记忆命中
+                                    {pv.learnedScripts?.length
+                                      ? ` · ${pv.learnedScripts.join(', ')}`
+                                      : ' · 免宽扫直连'}
+                                  </span>
+                                )}
+                                {pv.scriptCacheStatus === 'inline-hit' && (
+                                  <span className="inline-flex items-center gap-1 rounded bg-sky-50 px-2 py-0.5 font-medium text-sky-700 border border-sky-200/70">
+                                    ⚡ 内联配置命中 · 0 外链脚本请求
+                                  </span>
+                                )}
+                                {pv.scriptCacheStatus === 'learned-new' && (
+                                  <span className="inline-flex items-center gap-1 rounded bg-blue-50 px-2 py-0.5 font-medium text-blue-700 border border-blue-200/70">
+                                    已记忆解密脚本
+                                    {pv.learnedScripts?.length
+                                      ? ` · ${pv.learnedScripts.join(', ')}`
+                                      : ''}
+                                    （下次自动提速）
+                                  </span>
+                                )}
+                                {pv.scriptCacheStatus === 'fallback-relearned' && (
+                                  <span className="inline-flex items-center gap-1 rounded bg-amber-50 px-2 py-0.5 font-medium text-amber-800 border border-amber-200/70">
+                                    原记忆失效已重新宽扫并记忆
+                                    {pv.learnedScripts?.length
+                                      ? ` · ${pv.learnedScripts.join(', ')}`
+                                      : ''}
+                                  </span>
                                 )}
                               </div>
                             )}

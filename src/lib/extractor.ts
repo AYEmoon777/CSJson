@@ -1242,7 +1242,7 @@ export function detectDynamicPlayerConfig(
   // 1. Match dynamic player API endpoint (e.g. `url: '/ajax/player'`, `'/api/embed'`, `'/ajax/source'`, `'/ajax/episode'`, `data-url="/ajax/player"`)
   const endpointMatch =
     combined.match(
-      /(?:url\s*:\s*|fetch\s*\(\s*|\$\.(?:post|ajax|get)\s*\(\s*|(?:var|let|const)\s+[a-zA-Z0-9_]*(?:url|api|endpoint)[a-zA-Z0-9_]*\s*=\s*|data-(?:url|api|endpoint)\s*=\s*)['"](\/(?:ajax|api|player)\/(?:v\d+\/)?(?:get_?)?(?:player|play|episode|episodes|server|servers|source|sources|video|embed|stream|link|links)[a-z0-9/_-]*)['"]/i
+      /(?:url\s*:\s*|fetch\s*\(\s*|\$\.(?:post|ajax|get)\s*\(\s*|(?:var|let|const)\s+[a-zA-Z0-9_]*(?:url|api|endpoint)[a-zA-Z0-9_]*\s*=\s*|data-(?:url|api|endpoint)\s*=\s*)['"](\/(?:ajax|api|player)\/(?:v\d+\/)?(?:(?:get|new|load|fetch|show|switch|v\d+)[_-]?)?(?:player|play|episode|episodes|server|servers|source|sources|video|embed|stream|link|links)[a-z0-9/_-]*)['"]/i
     );
   if (!endpointMatch?.[1]) return undefined;
 
@@ -1252,9 +1252,13 @@ export function detectDynamicPlayerConfig(
   const method: 'POST' | 'GET' =
     /\b(?:type|method)\s*:\s*['"]GET['"]/i.test(ctx) ? 'GET' : 'POST';
 
-  // 2. Detect rotating page token variable (e.g. `window.__pt = "..."`) and param name
-  const tokenParamMatch = ctx.match(/([a-zA-Z0-9_]+)\s*:\s*window\.([a-zA-Z0-9_]+)/);
-  const htmlTokenVarMatch = detailHtml.match(/window\.(__[a-zA-Z0-9_]*pt|__token|__player_token)\s*=\s*['"][^'"]+['"]/);
+  // 2. Detect rotating page token variable (e.g. `window.__pt = "..."` or `var __pt = "..."`) and param name
+  const tokenParamMatch =
+    ctx.match(/([a-zA-Z0-9_]+)\s*:\s*window\.([a-zA-Z0-9_]+)/) ||
+    ctx.match(/\b(pt|token|csrf|_token|t)\s*:\s*([a-zA-Z_$][a-zA-Z0-9_$]*)/i);
+  const htmlTokenVarMatch = detailHtml.match(
+    /(?:window\.|var\s+|let\s+|const\s+)(__[a-zA-Z0-9_]*pt|__token|__player_token|_pt)\s*=\s*['"][^'"]+['"]/
+  );
   const tokenVar = tokenParamMatch?.[2] || htmlTokenVarMatch?.[1];
   const tokenParam = tokenParamMatch?.[1] || (tokenVar ? 'pt' : undefined);
 
@@ -1263,17 +1267,24 @@ export function detectDynamicPlayerConfig(
     /xorDecrypt|charCodeAt\s*\([^)]+\)\s*\^/i.test(combined) &&
     /atob\s*\(/i.test(combined);
   const usesBase64 = !usesXor && /atob\s*\(/i.test(ctx);
-  const encFieldMatch =
-    ctx.match(/\b(?:item|res|data|resp|json)\.([a-zA-Z0-9_]*enc[a-zA-Z0-9_]*|player|html|embed)\b/i);
+  const encFieldMatch = ctx.match(
+    /\b(?:item|res|data|resp|json)\.([a-zA-Z0-9_]*enc[a-zA-Z0-9_]*|player_html|embed_html|iframe_url|player_url|embed_url|player|html|embed|iframe|video|src|url|link|source|content|result|data)\b/i
+  );
   const encField = encFieldMatch?.[1] || (usesXor ? 'player_enc' : 'html');
 
   const keyVarMatch =
-    ctx.match(/window\.([a-zA-Z0-9_]*pk|__key|__player_key)\b/) ||
-    detailHtml.match(/window\.(__[a-zA-Z0-9_]*pk|__key|__player_key)\s*=\s*['"][^'"]+['"]/);
+    ctx.match(/window\.([a-zA-Z0-9_]*pk|__key|__player_key|_pk)\b/) ||
+    detailHtml.match(
+      /(?:window\.|var\s+|let\s+|const\s+)(__[a-zA-Z0-9_]*pk|__key|__player_key|_pk)\s*=\s*['"][^'"]+['"]/
+    );
   const keyVar = keyVarMatch?.[1];
 
-  const nextTokenMatch = ctx.match(/\b(?:item|res|data|resp)\.([a-zA-Z0-9_]*next_?pt[a-zA-Z0-9_]*)\b/i);
-  const nextKeyMatch = ctx.match(/\b(?:item|res|data|resp)\.([a-zA-Z0-9_]*next_?pk[a-zA-Z0-9_]*)\b/i);
+  const nextTokenMatch = ctx.match(
+    /\b(?:item|res|data|resp|json)\.(next_?pt|nextPt|next_?token|nextToken)\b/i
+  );
+  const nextKeyMatch = ctx.match(
+    /\b(?:item|res|data|resp|json)\.(next_?pk|nextPk|next_?key|nextKey)\b/i
+  );
 
   // 4. Detect film/source ID & episode ID attributes on detail page
   const hasDataSource = /data-source\s*=\s*["'][^"']+["']/i.test(detailHtml);

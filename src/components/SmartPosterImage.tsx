@@ -174,7 +174,6 @@ export function SmartPosterImage({
       src={effectiveSrc}
       alt={alt}
       referrerPolicy={stage === 'alt-ref' ? 'strict-origin-when-cross-origin' : 'no-referrer'}
-      loading="lazy"
       onError={() => {
         if (stage === 'direct') {
           const cap =

@@ -120,6 +120,51 @@ function setCachedScript(url: string, text: string): void {
   playerScriptCache.set(url, { text, fetchedAt: Date.now() });
 }
 
+interface LearnedSitePlayerEntry {
+  config: DynamicPlayerConfig;
+  scriptUrls: string[];
+  sourceMode: 'inline' | 'script' | 'fallback';
+  learnedAt: number;
+}
+
+const learnedSitePlayerMemory = new Map<string, LearnedSitePlayerEntry>();
+const LEARNED_MEMORY_TTL_MS = 60 * 60 * 1000;
+const BROAD_SCRIPT_SCAN_LIMIT = 8;
+const PIPELINE_EARLY_EXIT_GRACE_MS = 180;
+
+export function clearLearnedSitePlayerMemory(origin?: string): void {
+  if (!origin) {
+    learnedSitePlayerMemory.clear();
+    playerScriptCache.clear();
+    return;
+  }
+  learnedSitePlayerMemory.delete(origin);
+  for (const key of Array.from(playerScriptCache.keys())) {
+    if (key.startsWith(origin)) playerScriptCache.delete(key);
+  }
+}
+
+function getLearnedSitePlayer(origin: string): LearnedSitePlayerEntry | undefined {
+  const entry = learnedSitePlayerMemory.get(origin);
+  if (!entry) return undefined;
+  if (Date.now() - entry.learnedAt > LEARNED_MEMORY_TTL_MS) {
+    learnedSitePlayerMemory.delete(origin);
+    return undefined;
+  }
+  return entry;
+}
+
+function shortScriptName(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    const parts = u.pathname.split('/').filter(Boolean);
+    return parts[parts.length - 1] || u.hostname;
+  } catch {
+    return rawUrl.split('/').filter(Boolean).pop() || rawUrl;
+  }
+}
+
+
 function formatIsoDuration(raw: string): string {
   const s = raw.trim();
   const iso = s.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i);
@@ -1347,12 +1392,77 @@ export async function verifyPlayableStreamsForDetailPage(
   let capturedTitle = options?.testedTitle;
   let capturedMetadata: VideoDetailMetadata | undefined;
 
+  let learnedScriptUrls: string[] = [];
+  let scriptCacheStatus: PlaybackVerificationSummary['scriptCacheStatus'];
+  let dynamicSourceMode: 'inline' | 'script' | 'fallback' | undefined = site.dynamicPlayer?.sourceMode;
+
+  // Pipelined verification & early-exit state (overlaps segment checks with ongoing discovery)
+  const verifiedRoutes: VerifiedStreamRoute[] = [];
+  const verifiedRouteUrls = new Set<string>();
+  const skippedVerifyCandidates: Array<(typeof candidates)[number]> = [];
+  const inFlightVerifyPromises: Array<Promise<void>> = [];
+  let startedVerifyCount = 0;
+  let stopDiscovery = false;
+  let earlyExitTriggered = false;
+  let graceTimer: ReturnType<typeof setTimeout> | undefined;
+  let resolveEarlyExit!: () => void;
+  const earlyExitSignal = new Promise<void>((resolve) => {
+    resolveEarlyExit = resolve;
+  });
+
+  const triggerEarlyExit = () => {
+    if (earlyExitTriggered) return;
+    earlyExitTriggered = true;
+    stopDiscovery = true;
+    if (graceTimer) {
+      clearTimeout(graceTimer);
+      graceTimer = undefined;
+    }
+    resolveEarlyExit();
+  };
+
+  const scheduleGraceExit = () => {
+    stopDiscovery = true;
+    if (earlyExitTriggered || graceTimer) return;
+    graceTimer = setTimeout(triggerEarlyExit, PIPELINE_EARLY_EXIT_GRACE_MS);
+  };
+
+  const awaitOrEarlyExit = async <T,>(promise: Promise<T>): Promise<T | undefined> => {
+    if (earlyExitTriggered) return undefined;
+    return Promise.race([promise, earlyExitSignal.then(() => undefined)]);
+  };
+
+  const startPipelineVerify = (cand: (typeof candidates)[number]) => {
+    if (options?.forceBrowserSniff) return;
+    if (earlyExitTriggered) return;
+    if (isLikelyAdOrPreviewStreamUrl(cand.streamUrl) || startedVerifyCount >= maxRoutes) {
+      skippedVerifyCandidates.push(cand);
+      return;
+    }
+    startedVerifyCount += 1;
+    const p = verifyStreamPlayability(cand, session.request)
+      .then((res) => {
+        if (verifiedRouteUrls.has(res.streamUrl)) return;
+        verifiedRouteUrls.add(res.streamUrl);
+        verifiedRoutes.push(res);
+        if (res.playable && !res.isAdSuspect && !res.isShortClip) {
+          scheduleGraceExit();
+        }
+      })
+      .catch(() => {
+        // ignore individual probe failure
+      });
+    inFlightVerifyPromises.push(p);
+  };
+
   const pushCandidate = (cand: (typeof candidates)[number]) => {
     const cleanUrl = cand.streamUrl.trim();
     if (!/^https?:\/\//i.test(cleanUrl) || seenStreamUrls.has(cleanUrl)) return;
     seenStreamUrls.add(cleanUrl);
     for (const m of cand.decryptionChain) discoveredMethods.add(m);
-    candidates.push({ ...cand, streamUrl: cleanUrl });
+    const normalizedCand = { ...cand, streamUrl: cleanUrl };
+    candidates.push(normalizedCand);
+    startPipelineVerify(normalizedCand);
   };
 
   // Helper to inspect an embed page or direct stream URL
@@ -1602,116 +1712,334 @@ export async function verifyPlayableStreamsForDetailPage(
         capturedMetadata = extractVideoDetailMetadata($det, effectiveDetailUrl, capturedTitle);
       }
 
-      // Fast path: skip downloading external <script> files when site.dynamicPlayer is already saved & matches page!
-      let detectedDyn = site.dynamicPlayer || detectDynamicPlayerConfig(detailHtml, '');
-      const hasSavedDynOnPage = Boolean(
-        site.dynamicPlayer &&
-          (() => {
-            try {
-              const btnSel = site.dynamicPlayer.serverButtonSelector || '.switch-source[data-source]';
-              return $det(btnSel).length > 0 || detailHtml.includes(site.dynamicPlayer.filmIdAttr || 'data-source');
-            } catch {
-              return true;
-            }
-          })()
-      );
-      const scriptUrls: string[] = [];
-      if (!hasSavedDynOnPage && !detectedDyn) {
+      // Helper: collect candidate same-origin non-vendor script URLs (broad default: up to 8)
+      const collectCandidateScriptUrls = (): string[] => {
+        const urls: string[] = [];
         $det('script[src]').each((_, el) => {
-          if (scriptUrls.length >= 5) return;
+          if (urls.length >= BROAD_SCRIPT_SCAN_LIMIT) return;
           const src = ($det(el).attr('src') || '').trim();
-          if (!src || !/(?:main|player|video|play|watch|movie|custom|app|common|theme|bundle|script)/i.test(src)) return;
-          if (/(?:jquery|bootstrap|owl|magnific|photoswipe|scrollbar|plyr|gtag|analytics)/i.test(src)) return;
+          if (!src) return;
+          if (
+            /(?:jquery|bootstrap|owl|magnific|photoswipe|scrollbar|plyr|swiper|slick|popper|fontawesome|gtag|analytics|adsbygoogle|cloudflare|turnstile|recaptcha|hcaptcha|lz-string|crypto-js|hls(?:\.min)?\.js)/i.test(
+              src
+            )
+          ) {
+            return;
+          }
           const abs = normalizeSafeUrl(src, effectiveDetailUrl);
-          if (abs && abs.startsWith(detailOrigin) && !scriptUrls.includes(abs)) {
-            scriptUrls.push(abs);
+          if (abs && abs.startsWith(detailOrigin) && !urls.includes(abs)) {
+            urls.push(abs);
           }
         });
-        const scriptTexts = await Promise.all(
-          scriptUrls.map(async (sUrl) => {
-            const cached = getCachedScript(sUrl);
-            if (cached !== undefined) return cached;
-            try {
-              const sRes = await session.request(sUrl, {
-                timeoutMs: 2200,
-                headers: { Referer: effectiveDetailUrl },
-              });
-              if (sRes.text && sRes.text.length < 300_000) {
-                setCachedScript(sUrl, sRes.text);
-                return sRes.text;
-              }
-            } catch {
-              // ignore
-            }
-            return '';
-          })
-        );
-        const playerScriptsText = scriptTexts.filter(Boolean).join('\n');
-        detectedDyn = detectDynamicPlayerConfig(detailHtml, playerScriptsText) || site.dynamicPlayer;
-      }
-      let isFallbackDynProbe = false;
-      let activeDynConfig: DynamicPlayerConfig | undefined = detectedDyn;
+        return urls;
+      };
 
-      if (!activeDynConfig) {
+      const fetchScriptText = async (sUrl: string): Promise<string> => {
+        const cached = getCachedScript(sUrl);
+        if (cached !== undefined) return cached;
+        try {
+          const sRes = await session.request(sUrl, {
+            timeoutMs: 3200,
+            headers: { Referer: effectiveDetailUrl },
+          });
+          if (sRes.text && sRes.text.length < 400_000) {
+            setCachedScript(sUrl, sRes.text);
+            return sRes.text;
+          }
+        } catch {
+          // ignore single script failure
+        }
+        return '';
+      };
+
+      // Race broad script scan: resolve IMMEDIATELY once any single script yields a dynamic player config
+      const scanScriptsWithRace = async (): Promise<{
+        config?: DynamicPlayerConfig;
+        winningUrls: string[];
+        combinedText: string;
+        scannedCount: number;
+      }> => {
+        const urls = collectCandidateScriptUrls();
+        if (urls.length === 0) {
+          return { config: undefined, winningUrls: [], combinedText: '', scannedCount: 0 };
+        }
+        const textsByUrl = new Map<string, string>();
+        let resolved = false;
+
+        return new Promise((resolve) => {
+          let remaining = urls.length;
+          const settleAll = () => {
+            if (resolved) return;
+            resolved = true;
+            const combinedText = urls
+              .map((u) => textsByUrl.get(u) || '')
+              .filter(Boolean)
+              .join('\n');
+            const combinedConfig = detectDynamicPlayerConfig(detailHtml, combinedText);
+            let winningUrls: string[] = [];
+            if (combinedConfig) {
+              const needles = [
+                combinedConfig.endpoint,
+                combinedConfig.tokenVar,
+                combinedConfig.keyVar,
+              ].filter((s): s is string => Boolean(s && s.length >= 2));
+              winningUrls = urls.filter((u) => {
+                const t = textsByUrl.get(u) || '';
+                return t && needles.some((n) => t.includes(n));
+              });
+              if (winningUrls.length === 0) {
+                winningUrls = urls.filter((u) => Boolean(textsByUrl.get(u)));
+              }
+            }
+            resolve({
+              config: combinedConfig,
+              winningUrls,
+              combinedText,
+              scannedCount: urls.length,
+            });
+          };
+
+          urls.forEach((sUrl) => {
+            fetchScriptText(sUrl)
+              .then((txt) => {
+                if (txt) textsByUrl.set(sUrl, txt);
+                if (resolved || !txt) return;
+                const hit = detectDynamicPlayerConfig(detailHtml, txt);
+                if (hit) {
+                  resolved = true;
+                  const gatheredText = urls
+                    .map((u) => textsByUrl.get(u) || '')
+                    .filter(Boolean)
+                    .join('\n');
+                  resolve({
+                    config: hit,
+                    winningUrls: [sUrl],
+                    combinedText: gatheredText || txt,
+                    scannedCount: urls.length,
+                  });
+                }
+              })
+              .catch(() => {
+                // ignore
+              })
+              .finally(() => {
+                remaining -= 1;
+                if (remaining <= 0) settleAll();
+              });
+          });
+        });
+      };
+
+      const buildFallbackDynConfig = (): DynamicPlayerConfig | undefined => {
         const hasFallbackButtons =
           $det(
             '.switch-source[data-source], .btn-player, .episode-item[data-id], .server-item[data-id], button[data-source], a[data-source], [data-film][data-ep], [data-episode][data-source]'
           ).length > 0;
-        if (hasFallbackButtons) {
-          isFallbackDynProbe = true;
-          const hasDataSource = $det('[data-source]').length > 0;
-          const hasDataFilm = $det('[data-film]').length > 0;
-          const hasDataMovie = $det('[data-movie]').length > 0;
-          const hasDataVideo = $det('[data-video]').length > 0;
-          const filmIdAttr = hasDataSource
-            ? 'data-source'
-            : hasDataFilm
-              ? 'data-film'
-              : hasDataMovie
-                ? 'data-movie'
-                : hasDataVideo
-                  ? 'data-video'
-                  : 'data-id';
-          const episodeAttr =
-            $det('[data-episode]').length > 0
-              ? 'data-episode'
-              : $det('[data-ep]').length > 0
-                ? 'data-ep'
+        if (!hasFallbackButtons) return undefined;
+        const hasDataSource = $det('[data-source]').length > 0;
+        const hasDataFilm = $det('[data-film]').length > 0;
+        const hasDataMovie = $det('[data-movie]').length > 0;
+        const hasDataVideo = $det('[data-video]').length > 0;
+        const filmIdAttr = hasDataSource
+          ? 'data-source'
+          : hasDataFilm
+            ? 'data-film'
+            : hasDataMovie
+              ? 'data-movie'
+              : hasDataVideo
+                ? 'data-video'
                 : 'data-id';
-          activeDynConfig = {
-            endpoint: '/ajax/player',
-            method: 'POST',
-            filmIdParam: 'filmId',
-            episodeParam: 'episode',
-            filmIdAttr,
-            episodeAttr,
-            tokenVar: '__pt',
-            tokenParam: 'pt',
-            keyVar: '__pk',
-            encField: 'player_enc',
-            nextTokenField: 'next_pt',
-            nextKeyField: 'next_pk',
-            encryption: 'base64-xor',
-            serverButtonSelector:
-              '.switch-source[data-source], .btn-player, .episode-item[data-id], .server-item[data-id], button[data-source], a[data-source], [data-film][data-ep], [data-episode][data-source]',
-          };
-          logs.push(`未在 ${scriptUrls.length} 个脚本中匹配到配置，启用通用动态按钮探测 (${activeDynConfig.endpoint})`);
-        } else {
-          logs.push(`未检测到动态播放器接口（已扫描 ${scriptUrls.length} 个同源脚本）`);
-        }
-      }
+        const episodeAttr =
+          $det('[data-episode]').length > 0
+            ? 'data-episode'
+            : $det('[data-ep]').length > 0
+              ? 'data-ep'
+              : 'data-id';
+        return {
+          endpoint: '/ajax/player',
+          method: 'POST',
+          filmIdParam: 'filmId',
+          episodeParam: 'episode',
+          filmIdAttr,
+          episodeAttr,
+          tokenVar: '__pt',
+          tokenParam: 'pt',
+          keyVar: '__pk',
+          encField: 'player_enc',
+          nextTokenField: 'next_pt',
+          nextKeyField: 'next_pk',
+          encryption: 'base64-xor',
+          serverButtonSelector:
+            '.switch-source[data-source], .btn-player, .episode-item[data-id], .server-item[data-id], button[data-source], a[data-source], [data-film][data-ep], [data-episode][data-source]',
+        };
+      };
 
-      if (activeDynConfig) {
+      const extractDynamicJsonFields = (
+        root: Record<string, unknown>,
+        preferredEnc?: string,
+        preferredNextToken?: string,
+        preferredNextKey?: string
+      ): {
+        encRaw: string;
+        matchedKey?: string;
+        nextToken?: string;
+        nextKey?: string;
+        isExplicitError: boolean;
+        diag: string;
+      } => {
+        const encKeys = Array.from(
+          new Set(
+            [
+              preferredEnc || '',
+              'player_enc',
+              'embed_enc',
+              'iframe_enc',
+              'player_html',
+              'embed_html',
+              'player_url',
+              'embed_url',
+              'iframe_url',
+              'player',
+              'embed',
+              'iframe',
+              'html',
+              'url',
+              'src',
+              'link',
+              'video',
+              'source',
+              'enc',
+              'content',
+              'payload',
+              'body',
+              'data',
+              'result',
+              'response',
+              'code',
+            ].filter(Boolean)
+          )
+        );
+        const tokenKeys = Array.from(
+          new Set([preferredNextToken || '', 'next_pt', 'nextPt', 'next_token', 'nextToken', 'pt'].filter(Boolean))
+        );
+        const keyKeys = Array.from(
+          new Set([preferredNextKey || '', 'next_pk', 'nextPk', 'next_key', 'nextKey', 'pk'].filter(Boolean))
+        );
+
+        const isLikelyPlayerString = (raw: string): boolean => {
+          const s = raw.trim();
+          if (s.length < 6) return false;
+          if (/^(?:ok|true|false|error|success|fail|failed|invalid|denied|not\s*found|\d+)$/i.test(s)) {
+            return false;
+          }
+          return true;
+        };
+
+        const containers: Record<string, unknown>[] = [root];
+        for (const nestedKey of ['data', 'result', 'response', 'payload', 'player']) {
+          const nested = root[nestedKey];
+          if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+            containers.push(nested as Record<string, unknown>);
+          }
+        }
+
+        let nextToken: string | undefined;
+        let nextKey: string | undefined;
+        for (const obj of containers) {
+          if (!nextToken) {
+            for (const k of tokenKeys) {
+              const v = obj[k];
+              if (typeof v === 'string' && v.trim()) {
+                nextToken = v.trim();
+                break;
+              }
+            }
+          }
+          if (!nextKey) {
+            for (const k of keyKeys) {
+              const v = obj[k];
+              if (typeof v === 'string' && v.trim()) {
+                nextKey = v.trim();
+                break;
+              }
+            }
+          }
+        }
+
+        let encRaw = '';
+        let matchedKey: string | undefined;
+        for (const obj of containers) {
+          for (const k of encKeys) {
+            const v = obj[k];
+            if (typeof v === 'string' && isLikelyPlayerString(v)) {
+              encRaw = v.trim();
+              matchedKey = k;
+              break;
+            }
+          }
+          if (encRaw) break;
+        }
+
+        const statusVal = root['status'] ?? root['ok'] ?? root['success'];
+        const msgVal = root['msg'] ?? root['message'] ?? root['error'] ?? root['reason'];
+        const isExplicitError =
+          statusVal === false ||
+          statusVal === 0 ||
+          statusVal === '0' ||
+          statusVal === 'error' ||
+          statusVal === 'fail' ||
+          (typeof root['error'] === 'string' && root['error'].trim().length > 0);
+        const keysPreview = Object.keys(root).slice(0, 8).join(',');
+        const msgSnippet =
+          typeof msgVal === 'string' && msgVal.trim()
+            ? `, msg="${msgVal.trim().replace(/\s+/g, ' ').slice(0, 80)}"`
+            : '';
+        const statusSnippet = statusVal !== undefined ? `, status=${String(statusVal).slice(0, 16)}` : '';
+        return {
+          encRaw,
+          matchedKey,
+          nextToken,
+          nextKey,
+          isExplicitError,
+          diag: `keys=[${keysPreview}]${statusSnippet}${msgSnippet}`,
+        };
+      };
+
+      const runDynamicConfigProbe = async (
+        activeDynConfig: DynamicPlayerConfig,
+        scriptsText: string,
+        isFallbackDynProbe: boolean
+      ): Promise<{ yieldedMedia: boolean; resolvedConfig?: DynamicPlayerConfig }> => {
         let dynProbeYieldedMedia = false;
         const filmAttr = activeDynConfig.filmIdAttr || 'data-source';
         const epAttr = activeDynConfig.episodeAttr || 'data-id';
         const tokenVarName = activeDynConfig.tokenVar || '__pt';
         const keyVarName = activeDynConfig.keyVar || '__pk';
 
+        const csrfMetaToken = (
+          $det('meta[name="csrf-token"]').attr('content') ||
+          $det('meta[name="x-csrf-token"]').attr('content') ||
+          ''
+        ).trim();
+        const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const findVarValue = (source: string, name: string, fallbackRe: RegExp): string =>
+          source.match(
+            new RegExp(`(?:window\\.|var\\s+|let\\s+|const\\s+)${escapeRe(name)}\\s*=\\s*["']([^"']+)["']`)
+          )?.[1] ||
+          source.match(fallbackRe)?.[1] ||
+          '';
+        const tokenFallbackRe = /(?:window\.|var\s+|let\s+|const\s+)(?:__pt|_pt|__token|__player_token)\s*=\s*["']([^"']+)["']/;
+        const keyFallbackRe = /(?:window\.|var\s+|let\s+|const\s+)(?:__pk|_pk|__key|__player_key)\s*=\s*["']([^"']+)["']/;
         let activeToken =
-          detailHtml.match(new RegExp(`window\\.${tokenVarName}\\s*=\\s*["']([^"']+)["']`))?.[1] || '';
+          findVarValue(detailHtml, tokenVarName, tokenFallbackRe) ||
+          findVarValue(scriptsText, tokenVarName, tokenFallbackRe) ||
+          $det('[data-pt]').first().attr('data-pt')?.trim() ||
+          $det('[data-token]').first().attr('data-token')?.trim() ||
+          '';
         let activeKey =
-          detailHtml.match(new RegExp(`window\\.${keyVarName}\\s*=\\s*["']([^"']+)["']`))?.[1] || '';
+          findVarValue(detailHtml, keyVarName, keyFallbackRe) ||
+          findVarValue(scriptsText, keyVarName, keyFallbackRe) ||
+          '';
 
         const btnProbes: Array<{ label: string; filmId: string; epId: string }> = [];
         try {
@@ -1771,27 +2099,37 @@ export async function verifyPlayableStreamsForDetailPage(
         const processDynProbe = async (
           probe: { label: string; filmId: string; epId: string },
           tokenSnapshot: string,
-          keySnapshot: string
-        ) => {
+          keySnapshot: string,
+          useAltParams = false
+        ): Promise<void> => {
+          if (stopDiscovery) return;
           try {
-            const apiUrl = `${detailOrigin}${activeDynConfig!.endpoint.startsWith('/') ? '' : '/'}${activeDynConfig!.endpoint}`;
-            const formPayload: Record<string, string> = {
-              [activeDynConfig!.episodeParam || 'episode']: probe.epId,
-              [activeDynConfig!.filmIdParam || 'filmId']: probe.filmId,
-            };
+            const apiUrl = `${detailOrigin}${activeDynConfig.endpoint.startsWith('/') ? '' : '/'}${activeDynConfig.endpoint}`;
+            const formPayload: Record<string, string> = useAltParams
+              ? {
+                  id: probe.epId,
+                  source: probe.filmId,
+                }
+              : {
+                  [activeDynConfig.episodeParam || 'episode']: probe.epId,
+                  [activeDynConfig.filmIdParam || 'filmId']: probe.filmId,
+                };
             if (tokenSnapshot) {
-              formPayload[activeDynConfig!.tokenParam || 'pt'] = tokenSnapshot;
+              formPayload[activeDynConfig.tokenParam || 'pt'] = tokenSnapshot;
             }
+            const reqHeaders: Record<string, string> = {
+              Accept: 'application/json, text/javascript, */*; q=0.01',
+              Referer: effectiveDetailUrl,
+              Origin: detailOrigin,
+              'X-Requested-With': 'XMLHttpRequest',
+              ...(csrfMetaToken ? { 'X-CSRF-TOKEN': csrfMetaToken } : {}),
+            };
             const pRes = await session.request(apiUrl, {
-              method: activeDynConfig!.method,
-              body: activeDynConfig!.method === 'POST' ? formPayload : undefined,
-              timeoutMs: 3000,
+              method: activeDynConfig.method,
+              body: activeDynConfig.method === 'POST' ? formPayload : undefined,
+              timeoutMs: 3200,
               acceptJson: true,
-              headers: {
-                Referer: effectiveDetailUrl,
-                Origin: detailOrigin,
-                'X-Requested-With': 'XMLHttpRequest',
-              },
+              headers: reqHeaders,
             });
             const pTrim = (pRes.text || '').trim();
             if (pRes.status < 200 || pRes.status >= 400) {
@@ -1807,51 +2145,51 @@ export async function verifyPlayableStreamsForDetailPage(
             let usedKey = keySnapshot;
             if (pTrim.startsWith('{')) {
               const pJson = JSON.parse(pTrim) as Record<string, unknown>;
-              const nextToken = pJson[activeDynConfig!.nextTokenField || 'next_pt'];
-              if (typeof nextToken === 'string' && nextToken.trim()) {
-                activeToken = nextToken.trim();
+              const extracted = extractDynamicJsonFields(
+                pJson,
+                activeDynConfig.encField,
+                activeDynConfig.nextTokenField,
+                activeDynConfig.nextKeyField
+              );
+              if (extracted.nextToken) {
+                activeToken = extracted.nextToken;
               }
-              const nextKey = pJson[activeDynConfig!.nextKeyField || 'next_pk'];
-              usedKey = keySnapshot || (typeof nextKey === 'string' ? nextKey.trim() : '');
-              if (typeof nextKey === 'string' && nextKey.trim()) {
-                activeKey = nextKey.trim();
+              usedKey = keySnapshot || extracted.nextKey || '';
+              if (extracted.nextKey) {
+                activeKey = extracted.nextKey;
               }
 
-              const encRaw =
-                [
-                  activeDynConfig!.encField || 'player_enc',
-                  'player_enc',
-                  'embed_enc',
-                  'player',
-                  'embed',
-                  'html',
-                  'url',
-                  'src',
-                ]
-                  .map((k) => (typeof pJson[k] === 'string' ? (pJson[k] as string).trim() : ''))
-                  .find(Boolean) || '';
-
-              if (!encRaw) {
-                logs.push(`动态线路 [${probe.label}] JSON 缺少播放器字段`);
+              if (!extracted.encRaw) {
+                if (isFallbackDynProbe && !useAltParams && extracted.isExplicitError) {
+                  await processDynProbe(probe, extracted.nextToken || tokenSnapshot, usedKey, true);
+                  return;
+                }
+                logs.push(`动态线路 [${probe.label}] JSON 缺少播放器字段 (${extracted.diag})`);
                 return;
               }
-              const looksPlain = /^(?:https?:\/\/|\/\/|<iframe|<div|<script|\/[a-z0-9])/i.test(encRaw);
+              const encRaw = extracted.encRaw;
+              const looksPlain = /^(?:https?:\/\/|\/\/|<iframe|<div|<script|<video|<source|\/[a-z0-9])/i.test(encRaw);
               if (looksPlain) {
                 decrypted = encRaw;
-              } else if (activeDynConfig!.encryption === 'base64-xor') {
-                const candidateDec = decodeBase64Xor(encRaw, usedKey) || xorDecryptBase64(encRaw, usedKey);
-                decrypted =
-                  candidateDec && /(?:https?:\/\/|<iframe|\.m3u8|\.mp4)/i.test(candidateDec)
-                    ? candidateDec
-                    : encRaw;
-              } else if (activeDynConfig!.encryption === 'base64') {
-                const candidateDec = decodeBase64Xor(encRaw, '');
-                decrypted =
-                  candidateDec && /(?:https?:\/\/|<iframe|\.m3u8|\.mp4)/i.test(candidateDec)
-                    ? candidateDec
-                    : encRaw;
               } else {
-                decrypted = encRaw;
+                const candidateXor =
+                  usedKey
+                    ? decodeBase64Xor(encRaw, usedKey) || xorDecryptBase64(encRaw, usedKey)
+                    : '';
+                const candidateB64 = decodeBase64Xor(encRaw, '');
+                if (
+                  candidateXor &&
+                  /(?:https?:\/\/|\/\/|<iframe|<video|<source|\.m3u8|\.mp4)/i.test(candidateXor)
+                ) {
+                  decrypted = candidateXor;
+                } else if (
+                  candidateB64 &&
+                  /(?:https?:\/\/|\/\/|<iframe|<video|<source|\.m3u8|\.mp4)/i.test(candidateB64)
+                ) {
+                  decrypted = candidateB64;
+                } else {
+                  decrypted = encRaw;
+                }
               }
             } else {
               decrypted = pTrim;
@@ -1874,19 +2212,19 @@ export async function verifyPlayableStreamsForDetailPage(
             }
 
             const fullEmbed = normalizeSafeUrl(embedTarget, detailOrigin);
-            if (!fullEmbed) return;
+            if (!fullEmbed || stopDiscovery) return;
 
             dynProbeYieldedMedia = true;
             logs.push(
-              `动态接口解密 [${probe.label}] (${activeDynConfig!.endpoint} · ${pTrim.startsWith('{') ? activeDynConfig!.encryption : 'html'}) → ${fullEmbed}`
+              `动态接口解密 [${probe.label}] (${activeDynConfig.endpoint} · ${pTrim.startsWith('{') ? activeDynConfig.encryption : 'html'}) → ${fullEmbed}`
             );
-            // Start embed inspection IMMEDIATELY without waiting for the remaining /ajax/player calls!
+            // Start embed inspection & pipelined segment verification IMMEDIATELY!
             activeEmbedPromises.push(
               inspectEmbedAndCollect(
                 fullEmbed,
                 effectiveDetailUrl,
                 probe.label,
-                [`${activeDynConfig!.method} ${activeDynConfig!.endpoint} (${pTrim.startsWith('{') ? activeDynConfig!.encryption : 'html'})`],
+                [`${activeDynConfig.method} ${activeDynConfig.endpoint} (${pTrim.startsWith('{') ? activeDynConfig.encryption : 'html'})`],
                 { pt: tokenSnapshot || undefined, pk: usedKey || undefined }
               )
             );
@@ -1900,30 +2238,168 @@ export async function verifyPlayableStreamsForDetailPage(
         const probesToRun = btnProbes.slice(0, 4);
         if (!activeToken) {
           // No rotating token -> fire ALL /ajax/player probes in parallel!
-          await Promise.all(probesToRun.map((probe) => processDynProbe(probe, '', activeKey)));
+          await awaitOrEarlyExit(
+            Promise.all(probesToRun.map((probe) => processDynProbe(probe, '', activeKey)))
+          );
         } else {
-          // Rotating token -> step sequentially for /ajax/player, while embeds fly in parallel!
+          // Rotating token -> step sequentially for /ajax/player, while embeds & verification fly in parallel!
           for (const probe of probesToRun) {
-            await processDynProbe(probe, activeToken, activeKey);
+            if (stopDiscovery) {
+              logs.push('已验证可播正片，提前中止剩余动态线路探测以提速');
+              break;
+            }
+            await awaitOrEarlyExit(processDynProbe(probe, activeToken, activeKey));
           }
         }
 
-        if (activeEmbedPromises.length > 0) {
-          await Promise.all(activeEmbedPromises);
+        if (activeEmbedPromises.length > 0 && !earlyExitTriggered) {
+          await awaitOrEarlyExit(Promise.all(activeEmbedPromises));
         }
 
         if (!isFallbackDynProbe || dynProbeYieldedMedia) {
-          discoveredDynamicPlayer = isFallbackDynProbe
-            ? { ...activeDynConfig, encryption: activeKey ? 'base64-xor' : 'plain' }
-            : activeDynConfig;
+          return {
+            yieldedMedia: dynProbeYieldedMedia,
+            resolvedConfig: isFallbackDynProbe
+              ? { ...activeDynConfig, encryption: activeKey ? 'base64-xor' : 'plain' }
+              : activeDynConfig,
+          };
+        }
+        return { yieldedMedia: dynProbeYieldedMedia, resolvedConfig: undefined };
+      };
+
+      const hasFullLengthPlayableNow = () =>
+        verifiedRoutes.some((r) => r.playable && !r.isAdSuspect && !r.isShortClip);
+
+      // Step 1A: Adaptive script memory lookup (Inline -> Warm Memory -> Broad 8-script racing scan)
+      const memoryEntry = getLearnedSitePlayer(detailOrigin);
+      const warmConfig = site.dynamicPlayer || memoryEntry?.config;
+      const warmScriptUrls =
+        (site.dynamicPlayer?.sourceScriptUrls?.length
+          ? site.dynamicPlayer.sourceScriptUrls
+          : memoryEntry?.scriptUrls) || [];
+      const warmMode = site.dynamicPlayer?.sourceMode || memoryEntry?.sourceMode;
+      const inlineDynConfig = detectDynamicPlayerConfig(detailHtml, '');
+      const hasWarmButtons = Boolean(
+        warmConfig &&
+          (() => {
+            try {
+              const btnSel = warmConfig.serverButtonSelector || '.switch-source[data-source]';
+              return $det(btnSel).length > 0 || detailHtml.includes(warmConfig.filmIdAttr || 'data-source');
+            } catch {
+              return true;
+            }
+          })()
+      );
+
+      let didBroadScan = false;
+      let usedWarmMemory = false;
+
+      if (inlineDynConfig && !memoryEntry && !site.dynamicPlayer) {
+        scriptCacheStatus = 'inline-hit';
+        dynamicSourceMode = 'inline';
+        learnedScriptUrls = [];
+        logs.push('详情页内联脚本已包含播放器配置（0 外链脚本请求）');
+        const out = await runDynamicConfigProbe(inlineDynConfig, '', false);
+        if (out.resolvedConfig) discoveredDynamicPlayer = out.resolvedConfig;
+      } else if (warmConfig && hasWarmButtons) {
+        usedWarmMemory = true;
+        let warmScriptText = '';
+        if (warmMode !== 'inline' && warmScriptUrls.length > 0) {
+          const texts = await Promise.all(warmScriptUrls.map((u) => fetchScriptText(u)));
+          warmScriptText = texts.filter(Boolean).join('\n');
+          scriptCacheStatus = 'memory-hit';
+          dynamicSourceMode = 'script';
+          learnedScriptUrls = [...warmScriptUrls];
+          logs.push(
+            `已命中站点记忆脚本 (${warmScriptUrls.map(shortScriptName).join(', ')})，跳过宽扫描直连解密`
+          );
+        } else {
+          scriptCacheStatus = memoryEntry ? 'memory-hit' : 'inline-hit';
+          dynamicSourceMode = warmMode || 'inline';
+          learnedScriptUrls = [...warmScriptUrls];
+          logs.push(
+            memoryEntry
+              ? '已命中站点内联记忆规则（0 外链脚本请求）'
+              : '已复用保存的站点动态播放器规则（0 外链脚本请求）'
+          );
+        }
+
+        const warmOut = await runDynamicConfigProbe(warmConfig, warmScriptText, false);
+        if (warmOut.resolvedConfig) discoveredDynamicPlayer = warmOut.resolvedConfig;
+        if (!warmOut.yieldedMedia && !earlyExitTriggered) {
+          // Wait briefly for any already-dispatched verifications before deciding to self-heal
+          if (inFlightVerifyPromises.length > 0) {
+            await awaitOrEarlyExit(Promise.all(inFlightVerifyPromises));
+          }
+        }
+        // Self-healing fallback: if warm memory yielded NO media / NO playable non-ad candidates, broad-scan once!
+        if (
+          !hasFullLengthPlayableNow() &&
+          !candidates.some((c) => !isLikelyAdOrPreviewStreamUrl(c.streamUrl)) &&
+          !earlyExitTriggered
+        ) {
+          logs.push('原记忆脚本/规则未提取到有效流，正在清空本站记忆并重新宽扫学习...');
+          clearLearnedSitePlayerMemory(detailOrigin);
+          didBroadScan = true;
+          const rescan = await scanScriptsWithRace();
+          if (rescan.config) {
+            scriptCacheStatus = 'fallback-relearned';
+            dynamicSourceMode = rescan.winningUrls.length > 0 ? 'script' : 'inline';
+            learnedScriptUrls = rescan.winningUrls;
+            logs.push(
+              `重新宽扫 ${rescan.scannedCount} 个脚本后锁定：${rescan.winningUrls.map(shortScriptName).join(', ') || '内联脚本'}`
+            );
+            const rescanOut = await runDynamicConfigProbe(rescan.config, rescan.combinedText, false);
+            if (rescanOut.resolvedConfig) discoveredDynamicPlayer = rescanOut.resolvedConfig;
+          } else {
+            const fbConfig = buildFallbackDynConfig();
+            if (fbConfig) {
+              const fbOut = await runDynamicConfigProbe(fbConfig, rescan.combinedText, true);
+              if (fbOut.resolvedConfig) {
+                discoveredDynamicPlayer = fbOut.resolvedConfig;
+                dynamicSourceMode = 'fallback';
+                scriptCacheStatus = 'fallback-relearned';
+                learnedScriptUrls = [];
+              }
+            }
+          }
+        }
+      } else {
+        // Cold first-time site: broad race scan up to 8 non-vendor same-origin scripts
+        didBroadScan = true;
+        const scanRes = await scanScriptsWithRace();
+        if (scanRes.config) {
+          scriptCacheStatus = scanRes.winningUrls.length > 0 ? 'learned-new' : 'inline-hit';
+          dynamicSourceMode = scanRes.winningUrls.length > 0 ? 'script' : 'inline';
+          learnedScriptUrls = scanRes.winningUrls;
+          logs.push(
+            scanRes.winningUrls.length > 0
+              ? `首次极速竞速扫描 ${scanRes.scannedCount} 个脚本，命中：${scanRes.winningUrls.map(shortScriptName).join(', ')}`
+              : `首次解析从内联脚本命中播放器配置`
+          );
+          const scanOut = await runDynamicConfigProbe(scanRes.config, scanRes.combinedText, false);
+          if (scanOut.resolvedConfig) discoveredDynamicPlayer = scanOut.resolvedConfig;
+        } else {
+          const fbConfig = buildFallbackDynConfig();
+          if (fbConfig) {
+            logs.push(`未在 ${scanRes.scannedCount} 个脚本中匹配到配置，启用通用动态按钮探测 (${fbConfig.endpoint})`);
+            const fbOut = await runDynamicConfigProbe(fbConfig, scanRes.combinedText, true);
+            if (fbOut.resolvedConfig) {
+              discoveredDynamicPlayer = fbOut.resolvedConfig;
+              dynamicSourceMode = 'fallback';
+              learnedScriptUrls = [];
+            }
+          } else {
+            logs.push(`未检测到动态播放器接口（已扫描 ${scanRes.scannedCount} 个同源脚本）`);
+          }
         }
       }
 
-      // Direct & Play-Page static/multi-scheme decryption (skip completely if dynamic player already found real candidates!)
+      // Direct & Play-Page static/multi-scheme decryption (skip completely if already verified or found non-ad candidates!)
       const hasNonAdCandidate = () =>
         candidates.some((c) => !isLikelyAdOrPreviewStreamUrl(c.streamUrl));
 
-      if (!hasNonAdCandidate()) {
+      if (!hasNonAdCandidate() && !earlyExitTriggered) {
         const pageUrlsToScan: Array<{ url: string; html: string; label: string; $doc?: cheerio.CheerioAPI }> = [
           { url: effectiveDetailUrl, html: detailHtml, label: '详情页', $doc: $det },
         ];
@@ -1950,105 +2426,111 @@ export async function verifyPlayableStreamsForDetailPage(
           }
         }
 
-        for (const page of pageUrlsToScan) {
-          const auto = await autoDecryptPlayerPayloadAsync(page.html, { baseUrl: page.url });
-          for (const sUrl of auto.streamUrls.slice(0, 3)) {
-            if (isLikelyAdOrPreviewStreamUrl(sUrl)) {
-              logs.push(`已跳过疑似样片/预览流：${sUrl.slice(0, 90)}`);
-              continue;
-            }
-            pushCandidate({
-              serverLabel: `${page.label}直解`,
-              streamUrl: sUrl,
-              decryptionChain: auto.methodsUsed,
-              headers: {
-                referer: page.url,
-                origin: (() => {
-                  try {
-                    return new URL(page.url).origin;
-                  } catch {
-                    return undefined;
-                  }
-                })(),
-                userAgent: session.ua,
-                cookie: session.getCookieFor(sUrl),
-              },
-              source: 'http-decrypt',
-            });
-          }
-          const iframeSkip = /(?:google|doubleclick|facebook|twitter|disqus|ads|analytics|recaptcha)/i;
-          const $p = page.$doc || cheerio.load(page.html);
-          const iframes = new Set<string>(auto.iframeUrls);
-          $p('iframe[src], iframe[data-src]').each((_, el) => {
-            const src = ($p(el).attr('src') || $p(el).attr('data-src') || '').trim();
-            if (!src || src.startsWith('about:') || src.startsWith('javascript:') || iframeSkip.test(src)) {
-              return;
-            }
-            const abs = normalizeSafeUrl(src, page.url);
-            if (abs && abs !== page.url) iframes.add(abs);
-          });
-          const ifrBatch = Array.from(iframes).slice(0, 5);
-          if (ifrBatch.length > 0 && candidates.filter((c) => !isLikelyAdOrPreviewStreamUrl(c.streamUrl)).length < maxRoutes) {
-            await Promise.all(
-              ifrBatch.map((ifr) =>
-                inspectEmbedAndCollect(ifr, page.url, `${page.label}嵌入`, auto.methodsUsed)
-              )
-            );
-          }
-        }
+        // Scan detail page and play pages IN PARALLEL (instead of sequentially!)
+        await awaitOrEarlyExit(
+          Promise.all(
+            pageUrlsToScan.map(async (page) => {
+              if (stopDiscovery) return;
+              const auto = await autoDecryptPlayerPayloadAsync(page.html, { baseUrl: page.url });
+              for (const sUrl of auto.streamUrls.slice(0, 3)) {
+                if (isLikelyAdOrPreviewStreamUrl(sUrl)) {
+                  logs.push(`已跳过疑似样片/预览流：${sUrl.slice(0, 90)}`);
+                  continue;
+                }
+                pushCandidate({
+                  serverLabel: `${page.label}直解`,
+                  streamUrl: sUrl,
+                  decryptionChain: auto.methodsUsed,
+                  headers: {
+                    referer: page.url,
+                    origin: (() => {
+                      try {
+                        return new URL(page.url).origin;
+                      } catch {
+                        return undefined;
+                      }
+                    })(),
+                    userAgent: session.ua,
+                    cookie: session.getCookieFor(sUrl),
+                  },
+                  source: 'http-decrypt',
+                });
+              }
+              if (stopDiscovery) return;
+              const iframeSkip = /(?:google|doubleclick|facebook|twitter|disqus|ads|analytics|recaptcha)/i;
+              const $p = page.$doc || cheerio.load(page.html);
+              const iframes = new Set<string>(auto.iframeUrls);
+              $p('iframe[src], iframe[data-src]').each((_, el) => {
+                const src = ($p(el).attr('src') || $p(el).attr('data-src') || '').trim();
+                if (!src || src.startsWith('about:') || src.startsWith('javascript:') || iframeSkip.test(src)) {
+                  return;
+                }
+                const abs = normalizeSafeUrl(src, page.url);
+                if (abs && abs !== page.url) iframes.add(abs);
+              });
+              const ifrBatch = Array.from(iframes).slice(0, 5);
+              if (
+                ifrBatch.length > 0 &&
+                candidates.filter((c) => !isLikelyAdOrPreviewStreamUrl(c.streamUrl)).length < maxRoutes
+              ) {
+                await Promise.all(
+                  ifrBatch.map((ifr) =>
+                    inspectEmbedAndCollect(ifr, page.url, `${page.label}嵌入`, auto.methodsUsed)
+                  )
+                );
+              }
+            })
+          )
+        );
       }
+      void usedWarmMemory;
+      void didBroadScan;
     } catch (err) {
       logs.push(`详情页请求失败：${err instanceof Error ? err.message : '未知错误'}`);
     }
   }
 
-  // Filter & rank HTTP-decrypted candidates so external CDN .m3u8 precedes same-host proxies and sample/ad URLs
-  const rawCandidateUrls = candidates.map((c) => c.streamUrl);
-  const rankedStreamOrder = rankAndFilterExtractedStreams(rawCandidateUrls, detailOrigin);
-  if (rankedStreamOrder.length < rawCandidateUrls.length) {
-    logs.push(`已过滤 ${rawCandidateUrls.length - rankedStreamOrder.length} 条冗余或疑似样片/广告候选流`);
+  // Wait for pipelined verifications to settle (or exit immediately when 180ms early-exit grace fires)
+  if (inFlightVerifyPromises.length > 0 && !earlyExitTriggered) {
+    await awaitOrEarlyExit(Promise.all(inFlightVerifyPromises));
   }
-  const orderedHttpCandidates = rankedStreamOrder
-    .map((u) => candidates.find((c) => c.streamUrl === u)!)
-    .filter(Boolean)
-    .slice(0, maxRoutes);
+  if (graceTimer) {
+    clearTimeout(graceTimer);
+    graceTimer = undefined;
+  }
 
-  // Verify ALL candidate streams in parallel with a 1.2s grace exit after the first full-length stream passes!
-  const verifiedRoutes: VerifiedStreamRoute[] = await new Promise((resolve) => {
-    if (orderedHttpCandidates.length === 0) {
-      resolve([]);
-      return;
+  // If zero non-ad streams passed verification, check any skipped ad/short candidates so UI accurately reports trailer-only
+  if (verifiedRoutes.length === 0 && skippedVerifyCandidates.length > 0 && !options?.forceBrowserSniff) {
+    const fallbackRanked = rankAndFilterExtractedStreams(
+      skippedVerifyCandidates.map((c) => c.streamUrl),
+      detailOrigin
+    );
+    const toProbe = fallbackRanked
+      .map((u) => skippedVerifyCandidates.find((c) => c.streamUrl === u)!)
+      .filter(Boolean)
+      .slice(0, Math.min(2, maxRoutes));
+    await Promise.all(
+      toProbe.map((cand) =>
+        verifyStreamPlayability(cand, session.request)
+          .then((res) => {
+            if (!verifiedRouteUrls.has(res.streamUrl)) {
+              verifiedRouteUrls.add(res.streamUrl);
+              verifiedRoutes.push(res);
+            }
+          })
+          .catch(() => {})
+      )
+    );
+  }
+
+  const skippedCount = candidates.length - verifiedRoutes.length;
+  if (skippedCount > 0 && !earlyExitTriggered) {
+    const adSkipped = candidates.filter((c) => isLikelyAdOrPreviewStreamUrl(c.streamUrl)).length;
+    if (adSkipped > 0) {
+      logs.push(`已跳过 ${adSkipped} 条疑似样片/广告候选流`);
     }
-    const collected: VerifiedStreamRoute[] = [];
-    let settledCount = 0;
-    let finished = false;
-    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+  }
 
-    const finish = () => {
-      if (finished) return;
-      finished = true;
-      if (graceTimer) clearTimeout(graceTimer);
-      resolve(collected);
-    };
-
-    orderedHttpCandidates.forEach((cand) => {
-      verifyStreamPlayability(cand, session.request)
-        .then((res) => {
-          if (finished) return;
-          collected.push(res);
-          if (res.playable && !res.isAdSuspect && !res.isShortClip && !graceTimer) {
-            graceTimer = setTimeout(finish, 1200);
-          }
-        })
-        .catch(() => {
-          // ignore individual probe failure
-        })
-        .finally(() => {
-          settledCount += 1;
-          if (settledCount >= orderedHttpCandidates.length) finish();
-        });
-    });
-  });
   for (const res of verifiedRoutes) {
     logs.push(
       `[HTTP 实测] ${res.serverLabel}: ${res.playable ? 'PASS' : 'FAIL'} (${res.statusText})`
@@ -2163,13 +2645,38 @@ export async function verifyPlayableStreamsForDetailPage(
       ? `发现 ${sortedRoutes.length} 条候选流，但分片未通过可播校验（${sortedRoutes[0]?.errorReason || sortedRoutes[0]?.statusText}）`
       : '未能在静态或抓流模式中捕获到有效视频流（可能需手动在内置浏览器登录/过人机验证）';
 
+  // Persist winning per-site dynamic script memory ONLY after a playable route is verified
+  let persistedDynamicPlayer = discoveredDynamicPlayer;
+  if (discoveredDynamicPlayer && playableCount > 0) {
+    const mode: 'inline' | 'script' | 'fallback' =
+      dynamicSourceMode || (learnedScriptUrls.length > 0 ? 'script' : 'inline');
+    persistedDynamicPlayer = {
+      ...discoveredDynamicPlayer,
+      sourceMode: mode,
+      ...(learnedScriptUrls.length > 0 ? { sourceScriptUrls: [...learnedScriptUrls] } : {}),
+    };
+    learnedSitePlayerMemory.set(detailOrigin, {
+      config: persistedDynamicPlayer,
+      scriptUrls: [...learnedScriptUrls],
+      sourceMode: mode,
+      learnedAt: Date.now(),
+    });
+    if (scriptCacheStatus === 'learned-new' && learnedScriptUrls.length > 0) {
+      logs.push(`已记住本站解密脚本：${learnedScriptUrls.map(shortScriptName).join(', ')}（下次自动直连提速）`);
+    } else if (scriptCacheStatus === 'fallback-relearned') {
+      logs.push(
+        `已完成重新学习并更新本站脚本记忆：${learnedScriptUrls.map(shortScriptName).join(', ') || '内联配置'}`
+      );
+    }
+  }
+
   const suggestedSitePatch: PlaybackVerificationSummary['suggestedSitePatch'] = {};
   const persistableCookie = stripEphemeralAntiBotCookies(capturedCookies);
   if (persistableCookie && persistableCookie !== site.searchConfig?.autoCookie) {
     suggestedSitePatch.autoCookie = persistableCookie;
   }
-  if (discoveredDynamicPlayer) {
-    suggestedSitePatch.dynamicPlayer = discoveredDynamicPlayer;
+  if (persistedDynamicPlayer) {
+    suggestedSitePatch.dynamicPlayer = persistedDynamicPlayer;
   }
   if (bestPlayable) {
     suggestedSitePatch.streamHints = {
@@ -2177,9 +2684,10 @@ export async function verifyPlayableStreamsForDetailPage(
       hasMp4: bestPlayable.streamType === 'mp4' || site.streamHints.hasMp4,
       playerPattern: `实测可播 (${Array.from(discoveredMethods).slice(0, 3).join(' + ') || '直连'})`,
     };
-    suggestedSitePatch.requiresWebView = usedBrowserSniff && !discoveredDynamicPlayer;
+    suggestedSitePatch.requiresWebView = usedBrowserSniff && !persistedDynamicPlayer;
   }
 
+  const displayLearnedScripts = learnedScriptUrls.map(shortScriptName);
   logs.push(`极速并发解密测播完成，总耗时 ${((Date.now() - verifyStartedAt) / 1000).toFixed(2)}s`);
 
   return {
@@ -2200,6 +2708,8 @@ export async function verifyPlayableStreamsForDetailPage(
       decryptionMethods: Array.from(discoveredMethods),
       capturedCookies,
       usedBrowserSniff,
+      ...(displayLearnedScripts.length > 0 ? { learnedScripts: displayLearnedScripts } : {}),
+      ...(scriptCacheStatus ? { scriptCacheStatus } : {}),
       summaryText,
       routes: sortedRoutes,
       suggestedSitePatch:

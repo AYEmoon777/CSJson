@@ -89,6 +89,8 @@ export interface DynamicPlayerConfig {
   embedApiAttr?: string;
   embedHostHint?: string;
   embedNeedsAbZero?: boolean;
+  sourceScriptUrls?: string[];
+  sourceMode?: 'inline' | 'script' | 'fallback';
 }
 
 export type PlaybackVerificationStatus = 'playable' | 'partial' | 'failed' | 'untested';
@@ -201,6 +203,8 @@ export interface PlaybackVerificationSummary {
   decryptionMethods: string[];
   capturedCookies?: string;
   usedBrowserSniff?: boolean;
+  learnedScripts?: string[];
+  scriptCacheStatus?: 'memory-hit' | 'learned-new' | 'inline-hit' | 'fallback-relearned';
   summaryText: string;
   routes: VerifiedStreamRoute[];
   suggestedSitePatch?: {
