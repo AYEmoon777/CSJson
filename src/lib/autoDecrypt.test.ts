@@ -283,3 +283,73 @@ test('isSearchCaptchaPage ignores benign jc-auth-captcha class while still detec
   const realTurnstile = `<html><body><div class="cf-turnstile" data-sitekey="xyz"></div></body></html>`;
   assert.equal(isSearchCaptchaPage(realTurnstile), true);
 });
+
+test('autoDecrypt handles WP Rocket base64 scripts, reversed-Base64+XOR server buttons, and CryptoJS JSON envelopes with tokenized .m3u8', async () => {
+  const nodeCrypto = await import('node:crypto');
+  const {
+    autoDecryptPlayerPayloadAsync,
+    decodeRocketLazyScripts,
+    decryptCryptoJsJsonEnvelopeAsync,
+    extractEncodedServerLinks,
+  } = await import('./autoDecrypt.ts');
+
+  // 1) WP Rocket lazy base64 inline script
+  const lazyJs = 'var defaultUrl = "https://x.embed.example/x/abc123";';
+  const lazyB64 = Buffer.from(lazyJs, 'utf8').toString('base64');
+
+  // 2) Reversed URL-safe Base64 + XOR server buttons (box-server / datalink)
+  const xorKey = 'KmzWa8awaallakclnu';
+  const encServer = (url: string) => {
+    const raw = Buffer.from(
+      Array.from(url).map((ch, i) => ch.charCodeAt(0) ^ xorKey.charCodeAt(i % xorKey.length))
+    );
+    return raw.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '').split('').reverse().join('');
+  };
+  const srv1 = 'https://x.embed.example/x/abc123';
+  const srv2 = 'https://x.embed.example/x/backup999';
+  const detailHtml = `
+    <script data-rocketlazyloadscript="data:text/javascript;base64,${lazyB64}"></script>
+    <div class="box-server" data-server-urls='["${encServer(srv1)}","${encServer(srv2)}"]'>
+      <a href="javascript:void(0)" datalink="${encServer(srv1)}"><input type="button" value="WS"></a>
+      <a href="javascript:void(0)" datalink="${encServer(srv2)}"><input type="button" value="HV"></a>
+    </div>
+  `;
+  assert.deepEqual(decodeRocketLazyScripts(detailHtml), [lazyJs]);
+  assert.deepEqual(extractEncodedServerLinks(detailHtml, 'https://javcc.example/test-1'), [srv1, srv2]);
+
+  const detailRes = await autoDecryptPlayerPayloadAsync(detailHtml, { baseUrl: 'https://javcc.example/test-1' });
+  assert.ok(detailRes.methodsUsed.includes('rocket-lazyload-b64'));
+  assert.ok(detailRes.methodsUsed.includes('reversed-b64-xor-servers'));
+  assert.deepEqual(detailRes.iframeUrls, [srv1, srv2]);
+
+  // 3) CryptoJS JSON envelope {ct, iv, s} with split-plus passphrase (pox/dp) and tokenized .m3u8/<token>
+  const targetM3u8 = 'https://api.embed.example/t/vod-master.m3u8/VTJGc2RHVmtYMTlZaG1tKzVuTnQ2VGZ3';
+  const pox = 'prefixAAA+XsecretKey99+suffixBBB';
+  const pass = pox.split('+')[1].slice(1); // "secretKey99"
+  const salt = nodeCrypto.randomBytes(8);
+  const iv = nodeCrypto.randomBytes(16);
+  let derived = Buffer.alloc(0);
+  let block = Buffer.alloc(0);
+  while (derived.length < 32) {
+    const h = nodeCrypto.createHash('md5');
+    if (block.length) h.update(block);
+    h.update(Buffer.from(pass, 'utf8'));
+    h.update(salt);
+    block = h.digest();
+    derived = Buffer.concat([derived, block]);
+  }
+  const cipher = nodeCrypto.createCipheriv('aes-256-cbc', derived.subarray(0, 32), iv);
+  const ct = Buffer.concat([cipher.update(JSON.stringify(targetM3u8), 'utf8'), cipher.final()]);
+  const dpB64 = Buffer.from(
+    JSON.stringify({ ct: ct.toString('base64'), iv: iv.toString('hex'), s: salt.toString('hex') }),
+    'utf8'
+  ).toString('base64');
+  const embedHtml = `<script>let pox = '${pox}';let dp = '${dpB64}';</script>`;
+
+  const decBlocks = await decryptCryptoJsJsonEnvelopeAsync(embedHtml);
+  assert.deepEqual(decBlocks, [targetM3u8]);
+
+  const embedRes = await autoDecryptPlayerPayloadAsync(embedHtml, { baseUrl: 'https://x.embed.example/x/backup999' });
+  assert.ok(embedRes.methodsUsed.includes('cryptojs-json-aes'));
+  assert.deepEqual(embedRes.streamUrls, [targetM3u8]);
+});

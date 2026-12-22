@@ -255,7 +255,7 @@ export function extractJsonPlayerUrls(
     const resolved = resolveMaybeRelative(raw, baseUrl);
     if (!resolved || /preview|thumb|sprite|banner/i.test(resolved)) return;
     if (
-      /\.(?:m3u8|mp4|mpd|flv)(?:\?|$)/i.test(resolved) ||
+      /\.(?:m3u8|mp4|mpd|flv)(?:[/?#]|$)/i.test(resolved) ||
       /\/(?:playlist|master|index|chunklist)[^/]*\.txt(?:\?|$)/i.test(resolved) ||
       /\/hls\d*\//i.test(resolved) ||
       /type=hls|format=hls|get_video\?/i.test(resolved)
@@ -478,6 +478,203 @@ export async function decryptCryptoJsAesBlocksAsync(html: string): Promise<strin
   return out;
 }
 
+function hexToUint8Array(hex: string): Uint8Array<ArrayBuffer> | null {
+  const clean = hex.trim();
+  if (!clean || clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) return null;
+  const bytes = new Uint8Array(new ArrayBuffer(clean.length / 2));
+  for (let i = 0; i < bytes.byteLength; i++) {
+    bytes[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+/**
+ * Decodes WP Rocket lazy-loaded inline base64 `<script data-rocketlazyloadscript="data:text/javascript;base64,...">` blocks.
+ */
+export function decodeRocketLazyScripts(html: string): string[] {
+  if (!html || !html.includes('rocketlazyloadscript')) return [];
+  const results: string[] = [];
+  const re =
+    /data-rocketlazyloadscript\s*=\s*['"]data:(?:text|application)\/javascript(?:;[^'"]*)?;base64,([A-Za-z0-9+/=_\-\s]+)['"]/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) !== null) {
+    const decoded = decodeBase64Xor(m[1], '');
+    if (decoded && decoded.trim()) {
+      results.push(decoded);
+    }
+  }
+  return results;
+}
+
+const KNOWN_SERVER_LINK_XOR_KEYS = ['KmzWa8awaallakclnu', ''];
+
+/**
+ * Extracts multi-server embed URLs from reversed URL-safe Base64 (+ optional cyclic XOR)
+ * attributes such as `<a datalink="...">` and `data-server-urls='[...]'` (WP-Script / RetroTube).
+ */
+export function extractEncodedServerLinks(html: string, baseUrl?: string): string[] {
+  if (!html || (!html.includes('datalink') && !html.includes('data-server-urls'))) return [];
+  const tokens: string[] = [];
+  const seenTokens = new Set<string>();
+  const addToken = (tok: string) => {
+    const t = tok.trim();
+    if (t.length < 16 || t.length > 512 || seenTokens.has(t)) return;
+    if (!/^[A-Za-z0-9+/=_-]+$/.test(t)) return;
+    seenTokens.add(t);
+    tokens.push(t);
+  };
+
+  for (const m of html.matchAll(/\bdatalink\s*=\s*['"]([^'"]+)['"]/gi)) {
+    addToken(m[1]);
+  }
+  for (const m of html.matchAll(/data-server-urls\s*=\s*['"]([^'"]+)['"]/gi)) {
+    const unescaped = m[1].replace(/&quot;/gi, '"').replace(/&#34;/g, '"');
+    try {
+      const arr = JSON.parse(unescaped) as unknown;
+      if (Array.isArray(arr)) {
+        for (const item of arr) {
+          if (typeof item === 'string') addToken(item);
+        }
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+  }
+  if (tokens.length === 0) return [];
+
+  const urls: string[] = [];
+  const seenUrls = new Set<string>();
+  const isCleanUrl = (u: string) =>
+    /^https?:\/\/[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:\/[\x21-\x7e]*)?$/.test(u) &&
+    !/google|doubleclick|facebook|ads|analytics/i.test(u);
+
+  for (const tok of tokens.slice(0, 12)) {
+    const rev = tok.split('').reverse().join('');
+    let decodedUrl = '';
+    for (const key of KNOWN_SERVER_LINK_XOR_KEYS) {
+      const candidate = decodeBase64Xor(rev, key).trim();
+      if (isCleanUrl(candidate)) {
+        decodedUrl = candidate;
+        break;
+      }
+      const fwd = decodeBase64Xor(tok, key).trim();
+      if (isCleanUrl(fwd)) {
+        decodedUrl = fwd;
+        break;
+      }
+    }
+    if (decodedUrl) {
+      const resolved = resolveMaybeRelative(decodedUrl, baseUrl);
+      if (resolved && !seenUrls.has(resolved)) {
+        seenUrls.add(resolved);
+        urls.push(resolved);
+      }
+    }
+  }
+  return urls;
+}
+
+/**
+ * Decrypts CryptoJS JSON envelope payloads (`{"ct":"...","iv":"...","s":"..."}`, optionally Base64-wrapped)
+ * encrypted with a split/sliced passphrase variable (e.g. `let pox = 'a+b+c'; let dp = 'eyJjdCI6...';`).
+ */
+export async function decryptCryptoJsJsonEnvelopeAsync(html: string): Promise<string[]> {
+  if (!html || !globalThis.crypto?.subtle) return [];
+  // Quick exit: look for base64-encoded `{"ct":` (`eyJjdCI6`) or literal `"ct":` + `"iv":` + `"s":`
+  if (!html.includes('eyJjdCI6') && !(html.includes('"ct"') && html.includes('"iv"') && html.includes('"s"'))) {
+    return [];
+  }
+
+  interface Envelope {
+    ct: string;
+    iv: string;
+    s: string;
+  }
+  const envelopes: Envelope[] = [];
+  const pushEnvelope = (obj: unknown) => {
+    if (!obj || typeof obj !== 'object') return;
+    const rec = obj as Record<string, unknown>;
+    if (typeof rec.ct === 'string' && typeof rec.iv === 'string' && typeof rec.s === 'string') {
+      if (rec.ct.length >= 16 && rec.iv.length === 32 && rec.s.length === 16) {
+        envelopes.push({ ct: rec.ct, iv: rec.iv, s: rec.s });
+      }
+    }
+  };
+
+  for (const m of html.matchAll(/['"](eyJjdCI6[A-Za-z0-9+/=]{24,8000})['"]/g)) {
+    const jsonStr = decodeBase64Xor(m[1], '');
+    if (jsonStr && jsonStr.includes('"ct"')) {
+      try {
+        pushEnvelope(JSON.parse(jsonStr));
+      } catch {
+        // ignore invalid JSON
+      }
+    }
+  }
+  for (const m of html.matchAll(/\{\s*"ct"\s*:\s*"[A-Za-z0-9+/=\\]{16,8000}"\s*,\s*"iv"\s*:\s*"[0-9a-fA-F]{32}"\s*,\s*"s"\s*:\s*"[0-9a-fA-F]{16}"\s*\}/g)) {
+    try {
+      pushEnvelope(JSON.parse(m[0]));
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+  if (envelopes.length === 0) return [];
+
+  // Gather candidate passphrases from split-plus tokens (e.g. `let pox = 'a+b+c';`)
+  const passCandidates = new Set<string>();
+  const rawTokens = new Set<string>();
+  for (const m of html.matchAll(/(?:let|const|var)\s+[A-Za-z0-9_$]{1,16}\s*=\s*['"]([A-Za-z0-9+/=_-]{12,128})['"]/g)) {
+    const val = m[1];
+    if (val.startsWith('eyJjdCI6')) continue;
+    rawTokens.add(val);
+    if (val.includes('+')) {
+      const parts = val.split('+');
+      // Most common videplay.us pattern first: parts[1].slice(1)
+      if (parts[1] && parts[1].length > 1) passCandidates.add(parts[1].slice(1));
+      for (const p of parts) {
+        if (p.length > 1) passCandidates.add(p.slice(1));
+        if (p.length > 0) passCandidates.add(p);
+      }
+    }
+    passCandidates.add(val);
+  }
+  if (passCandidates.size === 0) return [];
+
+  const out: string[] = [];
+  const encoder = new TextEncoder();
+  for (const env of envelopes.slice(0, 4)) {
+    const salt = hexToUint8Array(env.s);
+    const iv = hexToUint8Array(env.iv);
+    if (!salt || !iv) continue;
+    let cipherBytes: Uint8Array<ArrayBuffer>;
+    try {
+      cipherBytes = base64ToUint8Array(env.ct.replace(/\\\//g, '/').trim());
+    } catch {
+      continue;
+    }
+    for (const pass of Array.from(passCandidates).slice(0, 20)) {
+      const { key } = evpBytesToKeyMd5(encoder.encode(pass), salt);
+      const plain = await decryptAesCbc(cipherBytes, key, iv);
+      if (!plain) continue;
+      let unwrapped = plain;
+      if ((plain.startsWith('"') && plain.endsWith('"')) || plain.startsWith('{') || plain.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(plain) as unknown;
+          if (typeof parsed === 'string') unwrapped = parsed;
+        } catch {
+          // keep raw plain text
+        }
+      }
+      unwrapped = unwrapped.replace(/\\\//g, '/').trim();
+      if (/https?:\/\/|\.m3u8|\.mp4|<iframe/i.test(unwrapped)) {
+        out.push(unwrapped);
+        break;
+      }
+    }
+  }
+  return out;
+}
+
 const AD_OR_PREVIEW_STREAM_RE =
   /(?:https?:\/\/(?:sample|preview|trailer|ads?)\.|preroll|pre-roll|midroll|postroll|vast|vpaid|adbreak|adserver|popunder|commercial|bumper|teaser|sample[-_]?(?:video|clip|mhb)|preview[-_]?video|short[-_]?clip|litevideo|freepv|\/(?:ads?|promo|samples?|previews?|trailers?|litevideo|freepv|dmc|short|teaser|clips?)\/|[_-](?:preview|trailer|sample|ad|promo)\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)/i;
 
@@ -522,10 +719,10 @@ export function rankAndFilterExtractedStreams(
       return '';
     }
   };
-  const hasStandardMedia = pool.some((u) => /\.(?:m3u8|mp4|mpd)(?:\?|$)/i.test(u));
+  const hasStandardMedia = pool.some((u) => /\.(?:m3u8|mp4|mpd)(?:[/?#]|$)/i.test(u));
   const hasExternalM3u8 = pool.some((u) => {
     const h = hostOf(u);
-    return /\.m3u8(?:\?|$)/i.test(u) && h && (!embedHost || h !== embedHost);
+    return /\.m3u8(?:[/?#]|$)/i.test(u) && h && (!embedHost || h !== embedHost);
   });
 
   const filtered = dropRedundant
@@ -589,8 +786,8 @@ function collectMediaUrlsFromText(
   if (!text) return;
   const normalized = decodeEscapedJsText(text);
 
-  // Absolute .m3u8 / .mp4 / .mpd and obfuscated .txt HLS playlists (playlist.txt / master.txt / index.txt)
-  for (const m of normalized.matchAll(/https?:\/\/[^"'\s<>\\]+(?:\.(?:m3u8|mp4|mpd)|\/(?:playlist|master|index|chunklist)[^"'\s<>\\/]*\.txt)(?:\?[^"'\s<>\\]*)?/gi)) {
+  // Absolute .m3u8 / .mp4 / .mpd (including tokenized paths like `/vod-master.m3u8/<token>`) and obfuscated .txt HLS playlists
+  for (const m of normalized.matchAll(/https?:\/\/[^"'\s<>\\]+(?:\.(?:m3u8|mp4|mpd)(?:\/[A-Za-z0-9._~%+=-]{8,})?|\/(?:playlist|master|index|chunklist)[^"'\s<>\\/]*\.txt)(?:\?[^"'\s<>\\]*)?/gi)) {
     const u = m[0].trim();
     if (!/preview|thumb|sprite|banner/i.test(u) && !isLikelyAdOrPreviewStreamUrl(u)) {
       streams.add(u);
@@ -599,7 +796,7 @@ function collectMediaUrlsFromText(
 
   // Relative .m3u8 / .mp4 / .txt HLS paths inside JS objects (e.g. `"hls4":"/stream/.../master.m3u8"`)
   if (baseUrl) {
-    for (const m of normalized.matchAll(/['"](\/[^"'\s<>\\]+(?:\.(?:m3u8|mp4|mpd)|\/(?:playlist|master|index|chunklist)[^"'\s<>\\/]*\.txt)(?:\?[^"'\s<>\\]*)?)['"]/gi)) {
+    for (const m of normalized.matchAll(/['"](\/[^"'\s<>\\]+(?:\.(?:m3u8|mp4|mpd)(?:\/[A-Za-z0-9._~%+=-]{8,})?|\/(?:playlist|master|index|chunklist)[^"'\s<>\\/]*\.txt)(?:\?[^"'\s<>\\]*)?)['"]/gi)) {
       const resolved = resolveMaybeRelative(m[1], baseUrl);
       if (resolved && !/preview|thumb|sprite/i.test(resolved) && !isLikelyAdOrPreviewStreamUrl(resolved)) {
         streams.add(resolved);
@@ -723,6 +920,45 @@ export function autoDecryptPlayerPayload(
     }
   }
 
+  // 7. WP Rocket lazy-loaded base64 inline scripts (`data-rocketlazyloadscript="data:text/javascript;base64,..."`)
+  const rocketScripts = decodeRocketLazyScripts(rawText);
+  if (rocketScripts.length > 0) {
+    const beforeRocket = streams.size + iframes.size;
+    for (const scriptBody of rocketScripts) {
+      collectMediaUrlsFromText(scriptBody, opts?.baseUrl, streams, iframes);
+      for (const m of scriptBody.matchAll(
+        /(?:var|let|const)\s+(?:defaultUrl|playerUrl|embedUrl|iframeUrl|videoSrc|streamUrl)\s*=\s*['"]([^'"\s<>]+)['"]/gi
+      )) {
+        const resolved = resolveMaybeRelative(m[1], opts?.baseUrl);
+        if (!resolved || /google|doubleclick|facebook|ads|analytics/i.test(resolved)) continue;
+        if (/\.(?:m3u8|mp4|mpd)(?:[/?#]|$)/i.test(resolved)) {
+          if (!isLikelyAdOrPreviewStreamUrl(resolved)) streams.add(resolved);
+        } else if (/^https?:\/\//i.test(resolved)) {
+          iframes.add(resolved);
+        }
+      }
+    }
+    if (streams.size + iframes.size > beforeRocket) {
+      methods.add('rocket-lazyload-b64');
+    }
+  }
+
+  // 8. Reversed Base64 + XOR server buttons (`<a datalink="...">` / `data-server-urls`)
+  const encodedServerLinks = extractEncodedServerLinks(rawText, opts?.baseUrl);
+  if (encodedServerLinks.length > 0) {
+    const beforeSrv = streams.size + iframes.size;
+    for (const link of encodedServerLinks) {
+      if (/\.(?:m3u8|mp4|mpd)(?:[/?#]|$)/i.test(link)) {
+        if (!isLikelyAdOrPreviewStreamUrl(link)) streams.add(link);
+      } else {
+        iframes.add(link);
+      }
+    }
+    if (streams.size + iframes.size > beforeSrv) {
+      methods.add('reversed-b64-xor-servers');
+    }
+  }
+
   return {
     streamUrls: rankAndFilterExtractedStreams(Array.from(streams), opts?.baseUrl, false),
     iframeUrls: Array.from(iframes),
@@ -732,7 +968,7 @@ export function autoDecryptPlayerPayload(
 
 /**
  * Async wrapper around `autoDecryptPlayerPayload` that also executes `CryptoJS.AES.decrypt`
- * blocks via `crypto.subtle`.
+ * blocks and CryptoJS JSON `{ct, iv, s}` envelopes via `crypto.subtle`.
  */
 export async function autoDecryptPlayerPayloadAsync(
   rawText: string,
@@ -751,6 +987,17 @@ export async function autoDecryptPlayerPayloadAsync(
     }
     if (streams.size + iframes.size > beforeAes) {
       methods.add('cryptojs-aes');
+    }
+  }
+
+  const jsonEnvBlocks = await decryptCryptoJsJsonEnvelopeAsync(rawText);
+  if (jsonEnvBlocks.length > 0) {
+    const beforeEnv = streams.size + iframes.size;
+    for (const block of jsonEnvBlocks) {
+      collectMediaUrlsFromText(block, opts?.baseUrl, streams, iframes);
+    }
+    if (streams.size + iframes.size > beforeEnv) {
+      methods.add('cryptojs-json-aes');
     }
   }
 

@@ -59,6 +59,7 @@ import {
 } from '../lib/searchEngine';
 import { isLikelyAdOrPreviewStreamUrl, rankAndFilterExtractedStreams } from '../lib/autoDecrypt';
 import { formatDurationLabel } from '../lib/playbackVerifier';
+import { formatVideoSpecDetails } from '../lib/videoSpecs';
 import {
   buildProfileFromJsonPayload,
   extractEmbeddedStructuredData,
@@ -143,7 +144,6 @@ export function ExtractorWorkbench({
   const [isTestingSearch, setIsTestingSearch] = useState(false);
   const [searchTestResult, setSearchTestResult] = useState<LiveSearchTestResult | null>(null);
   const [searchTestError, setSearchTestError] = useState<string | null>(null);
-  const [searchRuleApplied, setSearchRuleApplied] = useState(false);
 
   const [isSniffingSearch, setIsSniffingSearch] = useState(false);
   const [sniffResult, setSniffResult] = useState<SniffSearchDirectoriesResult | null>(null);
@@ -187,7 +187,6 @@ export function ExtractorWorkbench({
   useEffect(() => {
     setSearchTestResult(null);
     setSearchTestError(null);
-    setSearchRuleApplied(false);
     setSearchPage(1);
     setSniffResult(null);
     setSniffAutoSwitched(null);
@@ -396,7 +395,6 @@ export function ExtractorWorkbench({
     }
     setIsTestingSearch(true);
     setSearchTestError(null);
-    setSearchRuleApplied(false);
     try {
       const result = await testSiteSearchSmart(selectedSite, query, {
         customCookie,
@@ -413,24 +411,6 @@ export function ExtractorWorkbench({
     } finally {
       setIsTestingSearch(false);
     }
-  }
-
-  function handleApplyDiscoveredSearchRule(result: LiveSearchTestResult) {
-    if (!selectedSite || !result.discoveredConfig) return;
-    const discovered = result.discoveredConfig;
-    onUpdateSite(selectedSite.id, (prev) => ({
-      ...prev,
-      searchUrlTemplate: result.usedTemplate || prev.searchUrlTemplate,
-      apiEndpoint: result.discoveredApiEndpoint || prev.apiEndpoint,
-      searchConfig: {
-        ...prev.searchConfig,
-        ...discovered,
-        verified: result.directMatchCount > 0 || discovered.verified,
-        verifiedQuery: result.query,
-        verifiedCount: result.items.length,
-      },
-    }));
-    setSearchRuleApplied(true);
   }
 
   function upsertPlaybackToolStep(
@@ -2524,43 +2504,11 @@ export function ExtractorWorkbench({
                             </span>
                           </div>
 
-                          {(() => {
-                            const matchesSavedSearch =
-                              selectedSite.searchUrlTemplate.trim() === searchTestResult.usedTemplate.trim() &&
-                              (selectedSite.searchConfig?.method || 'GET') === searchTestResult.usedMethod &&
-                              (selectedSite.searchConfig?.responseType || 'html') === searchTestResult.responseType;
-
-                            if (searchTestResult.discoveredConfig && searchTestResult.items.length > 0 && !matchesSavedSearch) {
-                              return (
-                                <div className="flex flex-col items-end gap-0.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleApplyDiscoveredSearchRule(searchTestResult)}
-                                    className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                                      searchRuleApplied
-                                        ? 'bg-emerald-50 border border-emerald-200 text-emerald-700'
-                                        : 'bg-slate-900 text-white hover:bg-slate-800'
-                                    }`}
-                                  >
-                                    <Check className="h-3 w-3" />
-                                    {searchRuleApplied ? '已覆盖写入 JSON' : '应用新搜索规则到 JSON'}
-                                  </button>
-                                  <span className="text-[10px] text-slate-400">
-                                    与上方已保存目录不同，可点击覆盖
-                                  </span>
-                                </div>
-                              );
-                            }
-
-                            if (searchTestResult.items.length > 0) {
-                              return (
-                                <span className="text-[10px] text-slate-400">
-                                  已使用当前保存的 JSON 搜索规则（无需重复应用）
-                                </span>
-                              );
-                            }
-                            return null;
-                          })()}
+                          {searchTestResult.items.length > 0 && (
+                            <span className="text-[10px] text-slate-400">
+                              已自动沿用上方选定的搜索规则（无需重复写入 JSON）
+                            </span>
+                          )}
                         </div>
 
                         {searchTestResult.items.length > 0 && (() => {
@@ -2572,7 +2520,7 @@ export function ExtractorWorkbench({
 
                           return (
                             <div className="space-y-2.5">
-                              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2.5">
+                              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 items-start gap-2.5">
                                 {pageItems.map((item, idx) => {
                                   const isDirect = matchesSearchQuery(item.title, searchTestResult.query);
                                   const cacheEntry = selectedSite
@@ -2618,13 +2566,13 @@ export function ExtractorWorkbench({
                                             });
                                           }
                                         }}
-                                        className="relative aspect-[3/4] w-full bg-slate-100 overflow-hidden text-left disabled:opacity-70"
+                                        className="relative w-full bg-slate-50 overflow-hidden text-left disabled:opacity-70"
                                       >
                                         <SmartPosterImage
                                           src={displayPoster}
                                           alt={item.title}
                                           siteUrl={selectedSite?.mainUrl}
-                                          className="h-full w-full object-cover"
+                                          className="block w-full h-auto object-contain"
                                         />
                                         <div className="absolute top-1 left-1 flex flex-wrap gap-1">
                                           {isDirect && (
@@ -2919,12 +2867,12 @@ export function ExtractorWorkbench({
                           {/* Video Detail Card: adaptive wide poster + full-width readable title & metadata (never squished on mobile) */}
                           <div className="space-y-3">
                             <div className="flex flex-row items-start gap-3">
-                              <div className="w-24 sm:w-32 aspect-[3/4] rounded-md overflow-hidden shrink-0 border border-slate-200 bg-slate-100 shadow-sm">
+                              <div className="w-28 sm:w-44 rounded-md overflow-hidden shrink-0 border border-slate-200 bg-slate-50 shadow-sm">
                                 <SmartPosterImage
                                   src={activePoster}
                                   alt={pv.testedTitle || '影片封面'}
                                   siteUrl={selectedSite.mainUrl}
-                                  className="h-full w-full object-cover"
+                                  className="block w-full h-auto object-contain"
                                 />
                               </div>
                               <div className="flex-1 min-w-0 space-y-1.5">
@@ -3171,6 +3119,23 @@ export function ExtractorWorkbench({
                                         <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 uppercase">
                                           {route.streamType}
                                         </span>
+                                        {route.videoSpec?.qualityLabel && (
+                                          <span
+                                            data-testid="route-quality-badge"
+                                            className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                                              route.videoSpec.qualityLabel === '4K' ||
+                                              route.videoSpec.qualityLabel === '1440p'
+                                                ? 'bg-amber-100 text-amber-800 border border-amber-200/80'
+                                                : route.videoSpec.qualityLabel === '1080p'
+                                                  ? 'bg-indigo-100 text-indigo-800 border border-indigo-200/80'
+                                                  : route.videoSpec.qualityLabel === '720p'
+                                                    ? 'bg-sky-100 text-sky-800 border border-sky-200/80'
+                                                    : 'bg-slate-100 text-slate-700 border border-slate-200/80'
+                                            }`}
+                                          >
+                                            {route.videoSpec.qualityLabel}
+                                          </span>
+                                        )}
                                         {route.durationSeconds !== undefined && (
                                           <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700">
                                             {formatDurationLabel(route.durationSeconds)}
@@ -3180,6 +3145,25 @@ export function ExtractorWorkbench({
                                           {route.statusText}
                                         </span>
                                       </div>
+
+                                      {(() => {
+                                        const specDetails = formatVideoSpecDetails(route.videoSpec);
+                                        const altLabels =
+                                          route.videoSpec?.variants && route.videoSpec.variants.length > 1
+                                            ? Array.from(new Set(route.videoSpec.variants.map((v) => v.label))).join(' / ')
+                                            : '';
+                                        if (!specDetails && !altLabels) return null;
+                                        return (
+                                          <div className="w-full text-[10px] font-mono text-slate-500">
+                                            {specDetails && <span>规格：{specDetails}</span>}
+                                            {altLabels && (
+                                              <span className={specDetails ? 'ml-2 text-slate-400' : 'text-slate-400'}>
+                                                可选档位：{altLabels}
+                                              </span>
+                                            )}
+                                          </div>
+                                        );
+                                      })()}
 
                                       {route.playable && (
                                         <div className="flex flex-wrap items-center gap-1.5 shrink-0">

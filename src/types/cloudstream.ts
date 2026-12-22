@@ -119,6 +119,32 @@ export interface CapturedDecryptKeys {
   aesKey?: string;
 }
 
+export interface VideoQualityVariant {
+  label: string;
+  width?: number;
+  height?: number;
+  bandwidthBps?: number;
+  frameRate?: number;
+  codecs?: string;
+  codecLabel?: string;
+  videoRange?: string;
+  url?: string;
+}
+
+export interface VideoSpecInfo {
+  qualityLabel: string;
+  width?: number;
+  height?: number;
+  bandwidthBps?: number;
+  frameRate?: number;
+  codecs?: string;
+  codecLabel?: string;
+  videoRange?: string;
+  source: 'hls-master' | 'dash-mpd' | 'mp4-header' | 'hint';
+  variants?: VideoQualityVariant[];
+  fileSizeBytes?: number;
+}
+
 export interface VerifiedStreamRoute {
   serverLabel: string;
   embedUrl?: string;
@@ -140,6 +166,7 @@ export interface VerifiedStreamRoute {
   segmentCount?: number;
   isShortClip?: boolean;
   isAdSuspect?: boolean;
+  videoSpec?: VideoSpecInfo;
   errorReason?: string;
   source: 'http-decrypt' | 'browser-sniff';
 }
@@ -170,6 +197,7 @@ export interface PlaybackVerificationSummary {
   bestStreamUrl?: string;
   bestStreamType?: 'hls' | 'mp4' | 'dash';
   bestHeaders?: CapturedStreamHeaders;
+  bestVideoSpec?: VideoSpecInfo;
   decryptionMethods: string[];
   capturedCookies?: string;
   usedBrowserSniff?: boolean;

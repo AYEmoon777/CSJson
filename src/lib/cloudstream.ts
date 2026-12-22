@@ -2472,6 +2472,19 @@ ${getTemplatesKt}
             lower.contains("get_video?")
     }
 
+    private fun inferStreamQualityValue(label: String, url: String): Int {
+        val text = "\$label \$url".lowercase()
+        return when {
+            Regex("""(?:^|[^a-z0-9])(?:2160p|4k|uhd)(?:[^a-z0-9]|$)""").containsMatchIn(text) -> Qualities.P2160.value
+            Regex("""(?:^|[^a-z0-9])(?:1440p|2k|qhd)(?:[^a-z0-9]|$)""").containsMatchIn(text) -> Qualities.P1440.value
+            Regex("""(?:^|[^a-z0-9])(?:1080p|fhd|full[-_]?hd)(?:[^a-z0-9]|$)|/1080(?:/|_|-|\\.|\\?|$)""").containsMatchIn(text) -> Qualities.P1080.value
+            Regex("""(?:^|[^a-z0-9])(?:720p|hd720)(?:[^a-z0-9]|$)|/720(?:/|_|-|\\.|\\?|$)""").containsMatchIn(text) -> Qualities.P720.value
+            Regex("""(?:^|[^a-z0-9])(?:480p|sd480)(?:[^a-z0-9]|$)|/480(?:/|_|-|\\.|\\?|$)""").containsMatchIn(text) -> Qualities.P480.value
+            Regex("""(?:^|[^a-z0-9])360p(?:[^a-z0-9]|$)|/360(?:/|_|-|\\.|\\?|$)""").containsMatchIn(text) -> Qualities.P360.value
+            else -> Qualities.Unknown.value
+        }
+    }
+
     private suspend fun emitStream(
         streamUrl: String,
         refererUrl: String,
@@ -2492,6 +2505,7 @@ ${getTemplatesKt}
             else -> ExtractorLinkType.VIDEO
         }
         val cleanLabel = label.replace(Regex("""\\s+"""), " ").trim()
+        val inferredQuality = inferStreamQualityValue(cleanLabel, cleaned)
         callback.invoke(
             newExtractorLink(
                 source = name,
@@ -2499,6 +2513,7 @@ ${getTemplatesKt}
                 url = cleaned,
                 type = type
             ) {
+                this.quality = inferredQuality
                 val hdrs = LinkedHashMap<String, String>()
                 hdrs["User-Agent"] = defaultHeaders["User-Agent"] ?: ""
                 hdrs["Accept"] = "*/*"
@@ -2839,6 +2854,160 @@ ${getTemplatesKt}
         return out
     }
 
+    private fun decodeRocketLazyScripts(html: String): List<String> {
+        if (!html.contains("rocketlazyloadscript", ignoreCase = true)) return emptyList()
+        val out = mutableListOf<String>()
+        val re = Regex(
+            """data-rocketlazyloadscript\\s*=\\s*['"]data:(?:text|application)/javascript(?:;[^'"]*)?;base64,([A-Za-z0-9+/=_\\-\\s]+)['"]""",
+            RegexOption.IGNORE_CASE
+        )
+        for (m in re.findAll(html)) {
+            val cleaned = m.groupValues[1].replace(Regex("""\\s+"""), "").replace("-", "+").replace("_", "/")
+            val padded = if (cleaned.length % 4 == 0) cleaned else cleaned + "=".repeat(4 - (cleaned.length % 4))
+            try {
+                val decoded = String(Base64.decode(padded, Base64.DEFAULT), Charsets.UTF_8).trim()
+                if (decoded.isNotBlank()) out.add(decoded)
+            } catch (_: Throwable) {
+                // ignore malformed base64
+            }
+        }
+        return out
+    }
+
+    private fun extractEncodedServerLinks(html: String, baseUrl: String): List<String> {
+        if (!html.contains("datalink", ignoreCase = true) && !html.contains("data-server-urls", ignoreCase = true)) {
+            return emptyList()
+        }
+        val tokens = linkedSetOf<String>()
+        val attrRe = Regex("""\\bdatalink\\s*=\\s*['"]([A-Za-z0-9+/=_-]{16,512})['"]""", RegexOption.IGNORE_CASE)
+        for (m in attrRe.findAll(html)) {
+            tokens.add(m.groupValues[1].trim())
+        }
+        val arrRe = Regex("""data-server-urls\\s*=\\s*['"]([^'"]+)['"]""", RegexOption.IGNORE_CASE)
+        val itemRe = Regex("""['"]([A-Za-z0-9+/=_-]{16,512})['"]""")
+        for (m in arrRe.findAll(html)) {
+            val raw = m.groupValues[1].replace("&quot;", "\\"").replace("&#34;", "\\"")
+            for (im in itemRe.findAll(raw)) {
+                tokens.add(im.groupValues[1].trim())
+            }
+        }
+        if (tokens.isEmpty()) return emptyList()
+        val keys = listOf("KmzWa8awaallakclnu", "")
+        val urls = linkedSetOf<String>()
+        val urlRe = Regex("""^https?://[A-Za-z0-9.-]+\\.[A-Za-z]{2,}(?:/[\\x21-\\x7e]*)?$""")
+        val skipRe = Regex("""google|doubleclick|facebook|ads|analytics""", RegexOption.IGNORE_CASE)
+        for (tok in tokens.take(12)) {
+            val variants = listOf(tok.reversed(), tok)
+            outer@ for (v in variants) {
+                val b64 = v.replace("-", "+").replace("_", "/")
+                val padded = if (b64.length % 4 == 0) b64 else b64 + "=".repeat(4 - (b64.length % 4))
+                val rawBytes = try { Base64.decode(padded, Base64.DEFAULT) } catch (_: Throwable) { continue }
+                for (key in keys) {
+                    val outBytes = if (key.isEmpty()) rawBytes else {
+                        val kb = key.toByteArray(Charsets.UTF_8)
+                        ByteArray(rawBytes.size) { idx -> (rawBytes[idx].toInt() xor kb[idx % kb.size].toInt()).toByte() }
+                    }
+                    val decoded = try { String(outBytes, Charsets.UTF_8).trim() } catch (_: Throwable) { "" }
+                    if (urlRe.matches(decoded) && !skipRe.containsMatchIn(decoded)) {
+                        urls.add(resolveAgainstBase(decoded, baseUrl))
+                        break@outer
+                    }
+                }
+            }
+        }
+        return urls.toList()
+    }
+
+    private fun hexToBytes(hex: String): ByteArray? {
+        val clean = hex.trim()
+        if (clean.isEmpty() || clean.length % 2 != 0) return null
+        return try {
+            ByteArray(clean.length / 2) { i -> clean.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun evpBytesToKeyMd5(passBytes: ByteArray, salt: ByteArray): ByteArray {
+        val md5 = MessageDigest.getInstance("MD5")
+        val derived = ByteArray(32)
+        var prev = ByteArray(0)
+        var filled = 0
+        while (filled < 32) {
+            md5.reset()
+            if (prev.isNotEmpty()) md5.update(prev)
+            md5.update(passBytes)
+            md5.update(salt)
+            prev = md5.digest()
+            val copy = minOf(prev.size, 32 - filled)
+            System.arraycopy(prev, 0, derived, filled, copy)
+            filled += copy
+        }
+        return derived
+    }
+
+    private fun extractCryptoJsJsonEnvelopes(html: String): List<String> {
+        if (!html.contains("eyJjdCI6") && !(html.contains("\\"ct\\"") && html.contains("\\"iv\\"") && html.contains("\\"s\\""))) {
+            return emptyList()
+        }
+        val envelopes = mutableListOf<Triple<String, String, String>>()
+        val b64EnvRe = Regex("""['"](eyJjdCI6[A-Za-z0-9+/=]{24,8000})['"]""")
+        for (m in b64EnvRe.findAll(html)) {
+            try {
+                val jsonStr = String(Base64.decode(m.groupValues[1], Base64.DEFAULT), Charsets.UTF_8)
+                val obj = JSONObject(jsonStr)
+                val ct = obj.optString("ct")
+                val iv = obj.optString("iv")
+                val s = obj.optString("s")
+                if (ct.length >= 16 && iv.length == 32 && s.length == 16) {
+                    envelopes.add(Triple(ct, iv, s))
+                }
+            } catch (_: Throwable) {
+                // ignore malformed envelope
+            }
+        }
+        if (envelopes.isEmpty()) return emptyList()
+        val passCandidates = linkedSetOf<String>()
+        val varRe = Regex("""(?:let|const|var)\\s+[A-Za-z0-9_\$]{1,16}\\s*=\\s*['"]([A-Za-z0-9+/=_-]{12,128})['"]""")
+        for (m in varRe.findAll(html)) {
+            val v = m.groupValues[1]
+            if (v.startsWith("eyJjdCI6")) continue
+            if (v.contains("+")) {
+                val parts = v.split("+")
+                if (parts.size > 1 && parts[1].length > 1) passCandidates.add(parts[1].substring(1))
+                for (p in parts) {
+                    if (p.length > 1) passCandidates.add(p.substring(1))
+                    if (p.isNotEmpty()) passCandidates.add(p)
+                }
+            }
+            passCandidates.add(v)
+        }
+        if (passCandidates.isEmpty()) return emptyList()
+        val out = mutableListOf<String>()
+        val mediaHint = Regex("""https?://|\\.m3u8|\\.mp4|<iframe""", RegexOption.IGNORE_CASE)
+        for ((ctB64, ivHex, saltHex) in envelopes.take(4)) {
+            val salt = hexToBytes(saltHex) ?: continue
+            val iv = hexToBytes(ivHex) ?: continue
+            val ctBytes = try { Base64.decode(ctB64.replace("\\\\/", "/").trim(), Base64.DEFAULT) } catch (_: Throwable) { continue }
+            for (pass in passCandidates.take(20)) {
+                try {
+                    val keyBytes = evpBytesToKeyMd5(pass.toByteArray(Charsets.UTF_8), salt)
+                    val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+                    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(iv))
+                    val rawPlain = String(cipher.doFinal(ctBytes), Charsets.UTF_8).trim()
+                    val clean = rawPlain.trim('"').replace("\\\\/", "/")
+                    if (mediaHint.containsMatchIn(clean)) {
+                        out.add(clean)
+                        break
+                    }
+                } catch (_: Throwable) {
+                    // try next candidate passphrase
+                }
+            }
+        }
+        return out
+    }
+
     /**
      * Resolves StreamTape / strtape.cloud obfuscated robotlink / norobotlink / botlink / ideoolink token assembly.
      */
@@ -2968,12 +3137,14 @@ ${getTemplatesKt}
             decodedBlocks.addAll(decodeInlineAtobBlocks(html))
             decodedBlocks.addAll(decodeFromCharCodeBlocks(html))
             decodedBlocks.addAll(extractCryptoJsAesBlocks(html))
+            decodedBlocks.addAll(decodeRocketLazyScripts(html))
+            decodedBlocks.addAll(extractCryptoJsJsonEnvelopes(html))
             if (html.contains("\\\\x") || html.contains("\\\\u00")) {
                 decodedBlocks.add(decodeEscapedJsText(html))
             }
             if (decodedBlocks.isNotEmpty()) {
-                val absMediaRegex = Regex("""https?://[^"'\\s<>\\\\]+(?:\\.(?:m3u8|mp4|mpd)|/(?:playlist|master|index|chunklist)[^"'\\s<>\\\\/]*\\.txt)(?:\\?[^"'\\s<>\\\\]*)?""", RegexOption.IGNORE_CASE)
-                val relMediaRegex = Regex("""['"](/[^"'\\s<>\\\\]+(?:\\.(?:m3u8|mp4|mpd)|/(?:playlist|master|index|chunklist)[^"'\\s<>\\\\/]*\\.txt)(?:\\?[^"'\\s<>\\\\]*)?)['"]""", RegexOption.IGNORE_CASE)
+                val absMediaRegex = Regex("""https?://[^"'\\s<>\\\\]+(?:\\.(?:m3u8|mp4|mpd)(?:/[A-Za-z0-9._~%+=-]{8,})?|/(?:playlist|master|index|chunklist)[^"'\\s<>\\\\/]*\\.txt)(?:\\?[^"'\\s<>\\\\]*)?""", RegexOption.IGNORE_CASE)
+                val relMediaRegex = Regex("""['"](/[^"'\\s<>\\\\]+(?:\\.(?:m3u8|mp4|mpd)(?:/[A-Za-z0-9._~%+=-]{8,})?|/(?:playlist|master|index|chunklist)[^"'\\s<>\\\\/]*\\.txt)(?:\\?[^"'\\s<>\\\\]*)?)['"]""", RegexOption.IGNORE_CASE)
                 val iframeRegex = Regex("""<iframe[^>]+src=['"]([^'"]+)['"]""", RegexOption.IGNORE_CASE)
                 val candidates = linkedSetOf<String>()
                 for (rawBlock in decodedBlocks) {
@@ -3451,6 +3622,22 @@ ${getTemplatesKt}
                 val fixed = fixUrl(src)
                 if (fixed != data && fixed !in embedUrls) {
                     embedUrls.add(fixed)
+                }
+            }
+
+            // Stage 3c: WP Rocket base64 lazy scripts (defaultUrl) & reversed-Base64+XOR backup server buttons
+            val rocketUrlRe = Regex("""(?:var|let|const)\\s+(?:defaultUrl|playerUrl|embedUrl|iframeUrl|videoSrc|streamUrl)\\s*=\\s*['"]([^'"\\s<>]+)['"]""", RegexOption.IGNORE_CASE)
+            for (rs in decodeRocketLazyScripts(html)) {
+                for (rm in rocketUrlRe.findAll(rs)) {
+                    val fixed = resolveAgainstBase(rm.groupValues[1], data)
+                    if (fixed.startsWith("http") && fixed != data && fixed !in embedUrls && !iframeSkip.containsMatchIn(fixed)) {
+                        embedUrls.add(fixed)
+                    }
+                }
+            }
+            for (srvUrl in extractEncodedServerLinks(html, data)) {
+                if (srvUrl != data && srvUrl !in embedUrls && !iframeSkip.containsMatchIn(srvUrl)) {
+                    embedUrls.add(srvUrl)
                 }
             }
         } catch (_: Throwable) {

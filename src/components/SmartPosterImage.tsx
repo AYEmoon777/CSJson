@@ -50,8 +50,8 @@ export function SmartPosterImage({
   src,
   alt,
   siteUrl,
-  className = 'h-full w-full object-cover',
-  fallbackClassName = 'flex h-full w-full flex-col items-center justify-center gap-1 px-2 text-slate-400 bg-slate-100',
+  className = 'block w-full h-auto object-contain',
+  fallbackClassName = 'flex aspect-[4/3] w-full flex-col items-center justify-center gap-1 px-2 text-slate-400 bg-slate-100',
   showLabel = true,
   onGiveUp,
 }: SmartPosterImageProps) {
