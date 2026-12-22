@@ -501,16 +501,6 @@ public class InAppBrowserActivity extends Activity {
         challengeHandler.postDelayed(challengePollRunnable, 1100L);
     }
 
-    @Override
-    protected void onDestroy() {
-        autoCloseFinished = true;
-        if (challengePollRunnable != null) {
-            challengeHandler.removeCallbacks(challengePollRunnable);
-            challengePollRunnable = null;
-        }
-        super.onDestroy();
-    }
-
     private Button createIconBtn(String label) {
         Button btn = new Button(this);
         btn.setText(label);
@@ -766,6 +756,11 @@ public class InAppBrowserActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        autoCloseFinished = true;
+        if (challengePollRunnable != null) {
+            challengeHandler.removeCallbacks(challengePollRunnable);
+            challengePollRunnable = null;
+        }
         if (webView != null) {
             ViewGroup parent = (ViewGroup) webView.getParent();
             if (parent != null) {
