@@ -1668,16 +1668,50 @@ function parseJsonSearchBody(
       const featured = Array.isArray(embedded?.['wp:featuredmedia'])
         ? (embedded?.['wp:featuredmedia']?.[0] as Record<string, unknown> | undefined)?.['source_url']
         : undefined;
-      const posterRaw =
-        rec['vod_pic'] ??
-        rec['pic'] ??
-        rec['poster'] ??
-        rec['cover'] ??
-        rec['image'] ??
-        rec['thumb'] ??
-        featured;
-      const posterUrl =
-        typeof posterRaw === 'string' ? normalizeSafeUrl(posterRaw, baseUrl) : '';
+      const pickPosterVal = (v: unknown): string => {
+        if (typeof v === 'string') return v.trim();
+        if (v && typeof v === 'object') {
+          const obj = v as Record<string, unknown>;
+          for (const k of ['url', 'src', 'href', 'large', 'medium', 'thumb', 'default']) {
+            if (typeof obj[k] === 'string' && (obj[k] as string).trim()) {
+              return (obj[k] as string).trim();
+            }
+          }
+        }
+        return '';
+      };
+      const posterKeys = [
+        'vod_pic',
+        'pic',
+        'poster',
+        'cover',
+        'image',
+        'thumb',
+        'img',
+        'thumbnail',
+        'picture',
+        'photo',
+        'poster_url',
+        'cover_url',
+        'img_url',
+        'thumb_url',
+        'thumbnail_url',
+        'pic_url',
+        'image_url',
+        'src',
+        'avatar',
+        'banner',
+      ];
+      let posterRaw = '';
+      for (const key of posterKeys) {
+        const val = pickPosterVal(rec[key]);
+        if (val && !/^data:image\//i.test(val)) {
+          posterRaw = val;
+          break;
+        }
+      }
+      if (!posterRaw) posterRaw = pickPosterVal(featured);
+      const posterUrl = posterRaw ? normalizeSafeUrl(posterRaw, baseUrl) : '';
 
       const sourceKey = typeof rec['source'] === 'string' ? rec['source'].trim() : '';
       const sourceName = typeof rec['source_name'] === 'string' ? rec['source_name'].trim() : '';
@@ -1790,34 +1824,88 @@ function extractCardFromElement(
 
   if (!title) return null;
 
-  const imgEl = node.find('img').first();
-  const thumbEl = node
-    .find('.stui-vodlist__thumb, .lazyload, a[data-original], [data-original], [data-bg], .thumb, .poster')
-    .first();
-  const styleBg = (thumbEl.attr('style') || bestAnchor.attr('style') || '').match(
-    /background-image\s*:\s*url\(['"]?([^'")]+)['"]?\)/i
-  )?.[1];
   const isPlaceholderPoster = (val: string) =>
     !val ||
     /^data:image\//i.test(val) ||
-    /(?:blank|spacer|transparent|loading|placeholder|1x1)\.(?:gif|png|jpe?g|webp|svg)(?:[?#]|$)/i.test(
+    /(?:blank|spacer|transparent|loading|placeholder|1x1|no-?image|default-?thumb)\.(?:gif|png|jpe?g|webp|svg)(?:[?#]|$)/i.test(
       val
+    ) ||
+    /\/(?:flag|flags|badge|badges|icon|icons|emoji|avatar)\//i.test(val);
+  const firstFromSrcset = (raw: string | undefined): string => {
+    if (!raw) return '';
+    const entries = raw
+      .split(',')
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .map((part) => {
+        const tokens = part.split(/\s+/);
+        const url = tokens[0]?.trim() || '';
+        const desc = tokens[1]?.trim() || '';
+        let weight = 0;
+        if (/^\d+w$/i.test(desc)) weight = parseInt(desc, 10);
+        else if (/^\d+(?:\.\d+)?x$/i.test(desc)) weight = parseFloat(desc) * 1000;
+        return { url, weight };
+      })
+      .filter((e) => e.url);
+    if (!entries.length) return '';
+    let best = entries[entries.length - 1];
+    for (const entry of entries) {
+      if (entry.weight > best.weight) best = entry;
+    }
+    return best.url;
+  };
+  const extractBgUrl = (style: string | undefined): string => {
+    if (!style) return '';
+    return style.match(/background(?:-image)?\s*:[^;]*url\(['"]?([^'")]+)['"]?\)/i)?.[1]?.trim() || '';
+  };
+
+  const posterCandidates: Array<string | undefined> = [];
+  node.find('img').each((_, imgNode) => {
+    const img = $(imgNode);
+    posterCandidates.push(
+      img.attr('data-original'),
+      img.attr('data-src'),
+      img.attr('data-lazy-src'),
+      img.attr('data-lazy'),
+      img.attr('data-echo'),
+      img.attr('data-cfsrc'),
+      img.attr('data-image'),
+      img.attr('data-poster'),
+      img.attr('data-cover'),
+      img.attr('data-thumb'),
+      img.attr('data-url'),
+      firstFromSrcset(img.attr('data-srcset')),
+      firstFromSrcset(img.attr('srcset')),
+      img.attr('src')
     );
-  const posterCandidates = [
-    imgEl.attr('data-original'),
-    imgEl.attr('data-src'),
-    imgEl.attr('data-lazy-src'),
-    imgEl.attr('data-echo'),
-    imgEl.attr('data-image'),
-    imgEl.attr('data-url'),
-    imgEl.attr('src'),
+  });
+  node.find('picture source').each((_, srcNode) => {
+    const srcEl = $(srcNode);
+    posterCandidates.push(
+      firstFromSrcset(srcEl.attr('data-srcset')),
+      firstFromSrcset(srcEl.attr('srcset'))
+    );
+  });
+  const thumbEl = node
+    .find(
+      '.stui-vodlist__thumb, .lazyload, a[data-original], [data-original], [data-bg], [data-poster], [data-background], [data-background-image], .thumb, .poster'
+    )
+    .first();
+  posterCandidates.push(
     thumbEl.attr('data-original'),
     thumbEl.attr('data-src'),
+    thumbEl.attr('data-poster'),
     thumbEl.attr('data-bg'),
+    thumbEl.attr('data-background'),
+    thumbEl.attr('data-background-image'),
     bestAnchor.attr('data-original'),
     bestAnchor.attr('data-src'),
-    styleBg,
-  ];
+    bestAnchor.attr('data-poster'),
+    bestAnchor.attr('data-bg'),
+    extractBgUrl(thumbEl.attr('style')),
+    extractBgUrl(bestAnchor.attr('style')),
+    extractBgUrl(node.attr('style'))
+  );
   const posterRaw = posterCandidates.find((c) => c && !isPlaceholderPoster(c.trim()))?.trim() || '';
   const posterUrl = normalizeSafeUrl(posterRaw, baseUrl);
   const badge = node

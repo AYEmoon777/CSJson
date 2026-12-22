@@ -559,6 +559,7 @@ export function ExtractorWorkbench({
   function handleApplyPlaybackPatch() {
     if (!selectedSite?.playbackVerification?.suggestedSitePatch) return;
     const patch = selectedSite.playbackVerification.suggestedSitePatch;
+    // Only write reusable site-level extraction/decryption rules into JSON (never temporary cookies or single video URLs)
     onUpdateSite(selectedSite.id, (prev) => ({
       ...prev,
       dynamicPlayer: patch.dynamicPlayer || prev.dynamicPlayer,
@@ -567,13 +568,6 @@ export function ExtractorWorkbench({
       streamHints: {
         ...prev.streamHints,
         ...(patch.streamHints || {}),
-      },
-      searchConfig: {
-        method: prev.searchConfig?.method || 'GET',
-        responseType: prev.searchConfig?.responseType || 'html',
-        verified: Boolean(prev.searchConfig?.verified),
-        ...prev.searchConfig,
-        ...(patch.autoCookie ? { autoCookie: patch.autoCookie } : {}),
       },
     }));
     setAppliedPlaybackPatch(true);
@@ -2251,9 +2245,12 @@ export function ExtractorWorkbench({
                   {/* Live Chinese / English Search Verification & Auto-Sniff Tool */}
                   <div className="rounded-md border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-slate-700 flex items-center gap-1.5">
+                      <span className="text-xs font-medium text-slate-700 flex flex-wrap items-center gap-1.5">
                         <Search className="h-3.5 w-3.5 text-blue-600" />
                         搜索目录自动嗅探与中英文片名实测
+                        <span className="rounded bg-amber-50 border border-amber-200 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                          必写入 JSON（搜索接口规则）
+                        </span>
                       </span>
                       {(() => {
                         const suggestedKeyword =
@@ -2508,20 +2505,43 @@ export function ExtractorWorkbench({
                             </span>
                           </div>
 
-                          {searchTestResult.discoveredConfig && searchTestResult.items.length > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => handleApplyDiscoveredSearchRule(searchTestResult)}
-                              className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                                searchRuleApplied
-                                  ? 'bg-emerald-50 border border-emerald-200 text-emerald-700'
-                                  : 'bg-slate-900 text-white hover:bg-slate-800'
-                              }`}
-                            >
-                              <Check className="h-3 w-3" />
-                              {searchRuleApplied ? '已应用到站点规则' : '应用此搜索规则'}
-                            </button>
-                          )}
+                          {(() => {
+                            const matchesSavedSearch =
+                              selectedSite.searchUrlTemplate.trim() === searchTestResult.usedTemplate.trim() &&
+                              (selectedSite.searchConfig?.method || 'GET') === searchTestResult.usedMethod &&
+                              (selectedSite.searchConfig?.responseType || 'html') === searchTestResult.responseType;
+
+                            if (searchTestResult.discoveredConfig && searchTestResult.items.length > 0 && !matchesSavedSearch) {
+                              return (
+                                <div className="flex flex-col items-end gap-0.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleApplyDiscoveredSearchRule(searchTestResult)}
+                                    className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                                      searchRuleApplied
+                                        ? 'bg-emerald-50 border border-emerald-200 text-emerald-700'
+                                        : 'bg-slate-900 text-white hover:bg-slate-800'
+                                    }`}
+                                  >
+                                    <Check className="h-3 w-3" />
+                                    {searchRuleApplied ? '已覆盖写入 JSON' : '应用新搜索规则到 JSON'}
+                                  </button>
+                                  <span className="text-[10px] text-slate-400">
+                                    与上方已保存目录不同，可点击覆盖
+                                  </span>
+                                </div>
+                              );
+                            }
+
+                            if (searchTestResult.items.length > 0) {
+                              return (
+                                <span className="text-[10px] text-slate-400">
+                                  已使用当前保存的 JSON 搜索规则（无需重复应用）
+                                </span>
+                              );
+                            }
+                            return null;
+                          })()}
                         </div>
 
                         {searchTestResult.items.length > 0 && (() => {
@@ -2909,21 +2929,67 @@ export function ExtractorWorkbench({
                               </div>
                             </div>
 
-                            {pv.suggestedSitePatch && (
-                              <button
-                                type="button"
-                                data-testid="apply-playback-patch-btn"
-                                onClick={handleApplyPlaybackPatch}
-                                className={`shrink-0 inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                                  appliedPlaybackPatch
-                                    ? 'bg-emerald-50 border border-emerald-200 text-emerald-700'
-                                    : 'bg-slate-900 text-white hover:bg-slate-800'
-                                }`}
-                              >
-                                <Check className="h-3 w-3" />
-                                {appliedPlaybackPatch ? '已写入站点 JSON 规则' : '应用捕获配置到站点 JSON'}
-                              </button>
-                            )}
+                            {(() => {
+                              const patch = pv.suggestedSitePatch;
+                              if (!patch) {
+                                return (
+                                  <span className="text-[10px] text-slate-400 shrink-0 max-w-[200px] text-right">
+                                    单部视频直链与临时 Cookie 不会写入 JSON
+                                  </span>
+                                );
+                              }
+                              const dynChanged =
+                                Boolean(patch.dynamicPlayer) &&
+                                JSON.stringify(patch.dynamicPlayer) !==
+                                  JSON.stringify(selectedSite.dynamicPlayer);
+                              const webViewChanged =
+                                patch.requiresWebView !== undefined &&
+                                Boolean(patch.requiresWebView) !== Boolean(selectedSite.requiresWebView);
+                              const hintsChanged =
+                                Boolean(patch.streamHints) &&
+                                ((patch.streamHints?.hasM3u8 !== undefined &&
+                                  patch.streamHints.hasM3u8 !== selectedSite.streamHints.hasM3u8) ||
+                                  (patch.streamHints?.hasMp4 !== undefined &&
+                                    patch.streamHints.hasMp4 !== selectedSite.streamHints.hasMp4));
+                              const hasMeaningfulRulePatch = dynChanged || webViewChanged || hintsChanged;
+
+                              if (!hasMeaningfulRulePatch && !appliedPlaybackPatch) {
+                                return (
+                                  <span className="text-[10px] text-slate-400 shrink-0 max-w-[220px] text-right">
+                                    站点解密规则已一致（单部视频直链与临时 Cookie 不写入 JSON）
+                                  </span>
+                                );
+                              }
+
+                              const patchLabels = [
+                                dynChanged ? '动态播放器解密规则' : '',
+                                webViewChanged ? 'WebView 标志' : '',
+                                hintsChanged ? '流格式提示' : '',
+                              ].filter(Boolean);
+
+                              return (
+                                <div className="flex flex-col items-end gap-0.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    data-testid="apply-playback-patch-btn"
+                                    onClick={handleApplyPlaybackPatch}
+                                    className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                                      appliedPlaybackPatch
+                                        ? 'bg-emerald-50 border border-emerald-200 text-emerald-700'
+                                        : 'bg-slate-900 text-white hover:bg-slate-800'
+                                    }`}
+                                  >
+                                    <Check className="h-3 w-3" />
+                                    {appliedPlaybackPatch ? '已写入站点解密规则' : '写入站点解密规则到 JSON'}
+                                  </button>
+                                  <span className="text-[10px] text-slate-400 text-right">
+                                    {patchLabels.length > 0
+                                      ? `仅更新：${patchLabels.join('、')}（不保存视频链接或 Cookie）`
+                                      : '不保存单部视频链接或临时 Cookie'}
+                                  </span>
+                                </div>
+                              );
+                            })()}
                           </div>
 
                           {(pv.decryptionMethods.length > 0 || pv.capturedCookies || pv.bestHeaders?.referer) && (

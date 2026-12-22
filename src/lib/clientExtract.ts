@@ -112,6 +112,35 @@ const MOBILE_UA =
 const DESKTOP_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
+function dedupeCookieHeader(...parts: Array<string | undefined>): string {
+  const map = new Map<string, string>();
+  for (const part of parts) {
+    if (!part) continue;
+    for (const seg of part.split(';')) {
+      const trimmed = seg.trim();
+      if (!trimmed) continue;
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = trimmed.slice(0, eqIdx).trim();
+      const val = trimmed.slice(eqIdx + 1).trim();
+      if (key) {
+        map.set(key, `${key}=${val}`);
+      }
+    }
+  }
+  return Array.from(map.values()).join('; ');
+}
+
+function hasCfMitigatedHeader(headers: Record<string, string> | undefined): boolean {
+  if (!headers) return false;
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'cf-mitigated' && String(v).toLowerCase().includes('challenge')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function buildClientHeaders(
   targetUrl: string,
   opts?: PipelineFetchOptions,
@@ -132,13 +161,11 @@ function buildClientHeaders(
   };
   const referer = opts?.referer || extra?.customReferer?.trim();
   if (referer) headers['Referer'] = referer;
-  const mergedCookie = [
-    hostSession?.cookies,
+  const mergedCookie = dedupeCookieHeader(
     extra?.customCookie?.trim(),
     opts?.cookie?.trim(),
-  ]
-    .filter(Boolean)
-    .join('; ');
+    hostSession?.cookies
+  );
   if (mergedCookie) headers['Cookie'] = mergedCookie;
   if (isAjax) headers['X-Requested-With'] = 'XMLHttpRequest';
   if (opts?.method === 'POST' || isAjax) {
@@ -190,7 +217,8 @@ async function fetchDirectly(
 
     const body = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
     const isChallenge =
-      (res.status === 403 || res.status === 503) && isAntiBotChallengeHtml(body);
+      hasCfMitigatedHeader(res.headers) ||
+      ((res.status === 403 || res.status === 503) && isAntiBotChallengeHtml(body));
 
     if (isChallenge && !alreadyRetried && isNativeAutoChallengeAvailable()) {
       const solved = await solveNativeChallenge({
@@ -705,17 +733,21 @@ export async function verifySitePlaybackSmart(
         const timeoutMs = reqOpts?.timeoutMs ?? 8000;
         const hasBody = Boolean(method === 'POST' && reqOpts?.body);
         const hostSession = getEphemeralHostSession(targetUrl);
-        const mergedCookie = [hostSession?.cookies, reqOpts?.headers?.['Cookie']]
-          .filter(Boolean)
-          .join('; ');
+        const mergedCookie = dedupeCookieHeader(
+          reqOpts?.headers?.['Cookie'],
+          hostSession?.cookies
+        );
+        // Critical: Turnstile-bound cf_clearance MUST be paired with the exact User-Agent that solved it.
+        // Put User-Agent AFTER ...reqOpts?.headers so playbackVerifier's default desktop UA cannot overwrite it.
+        const effectiveUa =
+          requestHeaders?.customUserAgent?.trim() ||
+          hostSession?.userAgent ||
+          reqOpts?.headers?.['User-Agent'] ||
+          DEFAULT_VERIFIER_UA;
         const headers: Record<string, string> = {
-          'User-Agent':
-            reqOpts?.headers?.['User-Agent'] ||
-            requestHeaders?.customUserAgent?.trim() ||
-            hostSession?.userAgent ||
-            DEFAULT_VERIFIER_UA,
           Accept: reqOpts?.acceptJson ? 'application/json, */*' : '*/*',
           ...reqOpts?.headers,
+          'User-Agent': effectiveUa,
           ...(mergedCookie ? { Cookie: mergedCookie } : {}),
         };
         if (isNativeAndroidApp() && nativeHttp) {
@@ -763,7 +795,9 @@ export async function verifySitePlaybackSmart(
             text = JSON.stringify(res.data);
           }
 
-          const isChallenge = !wantBinary && isAntiBotChallengeHtml(text);
+          const isChallenge =
+            !wantBinary &&
+            (hasCfMitigatedHeader(res.headers) || isAntiBotChallengeHtml(text));
           if (isChallenge && !alreadyRetried && isNativeAutoChallengeAvailable()) {
             const solved = await solveNativeChallenge({ url: targetUrl, ua: 'mobile' });
             if (solved.solved) {
@@ -825,12 +859,15 @@ export async function verifySitePlaybackSmart(
       }
     };
 
+    const siteHostSession = getEphemeralHostSession(detailUrl || site.mainUrl);
     return verifySitePlaybackWorkflow(site, onDeviceFetcher, {
       query,
       detailUrl,
-      customCookie: requestHeaders?.customCookie,
+      customCookie:
+        dedupeCookieHeader(requestHeaders?.customCookie, siteHostSession?.cookies) || undefined,
       customReferer: requestHeaders?.customReferer,
-      customUserAgent: requestHeaders?.customUserAgent,
+      customUserAgent:
+        requestHeaders?.customUserAgent?.trim() || siteHostSession?.userAgent || undefined,
     });
   };
 

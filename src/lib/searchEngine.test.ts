@@ -774,6 +774,60 @@ test('SPA Proxy Aggregator: automatically solves need_captcha arithmetic challen
   assert.ok(res.items[0].url.includes('source=mj&id=28716'));
 });
 
+test('parseSearchResponse extracts posters from varied JSON keys/objects and HTML lazy/multi-img/background markup', () => {
+  const jsonPayload = JSON.stringify({
+    results: [
+      { id: 1, title: 'Alpha Movie', url: '/v/1', img: 'https://cdn.example.org/alpha.jpg' },
+      { id: 2, title: 'Beta Movie', url: '/v/2', thumbnail: { large: 'https://cdn.example.org/beta-lg.webp' } },
+      { id: 3, title: 'Gamma Movie', url: '/v/3', poster_url: '//cdn.example.org/gamma.jpg' },
+    ],
+  });
+  const jsonParsed = parseSearchResponse(
+    jsonPayload,
+    'https://demo.example.org/ajax/search',
+    'https://demo.example.org',
+    'Movie'
+  );
+  assert.equal(jsonParsed.items.length, 3);
+  assert.equal(jsonParsed.items[0].posterUrl, 'https://cdn.example.org/alpha.jpg');
+  assert.equal(jsonParsed.items[1].posterUrl, 'https://cdn.example.org/beta-lg.webp');
+  assert.equal(jsonParsed.items[2].posterUrl, 'https://cdn.example.org/gamma.jpg');
+
+  const htmlPayload = `
+    <html><body>
+      <div class="movie-card">
+        <a href="/detail/11">
+          <img class="flag-icon" src="/static/flags/jp.png" />
+          <img class="cover" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-srcset="https://cdn.example.org/11-sm.jpg 320w, https://cdn.example.org/11-lg.jpg 640w" />
+        </a>
+        <h3><a href="/detail/11">CODE-111 Full Title</a></h3>
+      </div>
+      <div class="movie-card">
+        <a href="/detail/22">
+          <picture>
+            <source data-srcset="https://cdn.example.org/22.webp 2x" />
+            <img src="/static/placeholder.png" />
+          </picture>
+        </a>
+        <h3><a href="/detail/22">CODE-222 Full Title</a></h3>
+      </div>
+      <div class="movie-card">
+        <a href="/detail/33" style="background-image: url('/uploads/33.jpg')">CODE-333 Full Title</a>
+      </div>
+    </body></html>
+  `;
+  const htmlParsed = parseSearchResponse(
+    htmlPayload,
+    'https://demo.example.org/search/CODE',
+    'https://demo.example.org',
+    'CODE'
+  );
+  assert.equal(htmlParsed.items.length, 3);
+  assert.equal(htmlParsed.items[0].posterUrl, 'https://cdn.example.org/11-lg.jpg');
+  assert.equal(htmlParsed.items[1].posterUrl, 'https://cdn.example.org/22.webp');
+  assert.equal(htmlParsed.items[2].posterUrl, 'https://demo.example.org/uploads/33.jpg');
+});
+
 
 
 
