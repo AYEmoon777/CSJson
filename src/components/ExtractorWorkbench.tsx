@@ -26,6 +26,7 @@ import {
   Wrench,
   X,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import {
   ALL_TV_TYPES,
@@ -34,6 +35,7 @@ import {
   type ExtractionErrorItem,
   type ExtractionToolStep,
   type PlaybackVerificationSummary,
+  type SiteMemoryRecord,
   type TvType,
   type VerifiedStreamRoute,
   type VideoDetailMetadata,
@@ -82,6 +84,7 @@ import {
   saveDefaultExternalPlayer,
   type ExternalPlayerApp,
 } from '../lib/externalPlayer';
+import { AutoPipelinePanel } from './AutoPipelinePanel';
 import { InAppBrowser, type InAppBrowserCapture } from './InAppBrowser';
 import { PlaybackPreviewPlayer } from './PlaybackPreviewPlayer';
 import { PannableCoverImage, SmartPosterImage } from './SmartPosterImage';
@@ -115,9 +118,14 @@ interface ExtractorWorkbenchProps {
   onGoToRepo: () => void;
   otherWorkspaces?: Array<{ id: string; label: string; category: string }>;
   onTransferSite?: (siteId: string, targetWorkspaceId: string, mode: 'move' | 'copy') => void;
+  memoryRecords?: SiteMemoryRecord[];
+  pendingAutoRun?: { url: string; query?: string; triggerId: number } | null;
+  onConsumePendingAutoRun?: () => void;
+  onMemorizeSite?: (site: ExtractedSiteProfile) => void;
+  onGoToMemory?: () => void;
 }
 
-type InputMode = 'url' | 'html';
+type InputMode = 'auto' | 'url' | 'html';
 
 const SEARCH_RESULTS_PAGE_SIZE = 5;
 
@@ -143,6 +151,11 @@ export function ExtractorWorkbench({
   onGoToRepo,
   otherWorkspaces = [],
   onTransferSite,
+  memoryRecords = [],
+  pendingAutoRun = null,
+  onConsumePendingAutoRun,
+  onMemorizeSite,
+  onGoToMemory,
 }: ExtractorWorkbenchProps) {
   const [newCatName, setNewCatName] = useState('');
   const [newCatPath, setNewCatPath] = useState('');
@@ -154,6 +167,23 @@ export function ExtractorWorkbench({
   const [htmlSiteUrl, setHtmlSiteUrl] = useState('');
   const [htmlSource, setHtmlSource] = useState('');
   const [browserUrl, setBrowserUrl] = useState<string | null>(null);
+  const pendingAutoBrowserCbRef = useRef<
+    | ((capture: {
+        url: string;
+        title?: string;
+        html: string;
+        cookies?: string;
+        userAgent?: string;
+        capturedStreams?: InAppBrowserCapture['capturedStreams'];
+      }) => void)
+    | null
+  >(null);
+
+  useEffect(() => {
+    if (pendingAutoRun?.url) {
+      setInputMode('auto');
+    }
+  }, [pendingAutoRun?.triggerId, pendingAutoRun?.url]);
   const [isFetchingHtml, setIsFetchingHtml] = useState(false);
   const [htmlHint, setHtmlHint] = useState<string | null>(null);
   const [copiedBookmarklet, setCopiedBookmarklet] = useState(false);
@@ -617,11 +647,22 @@ export function ExtractorWorkbench({
         }));
       }
 
+      const updatedSiteSnapshot: ExtractedSiteProfile = {
+        ...selectedSite,
+        playbackVerification: result.verification,
+        toolSteps: upsertPlaybackToolStep(selectedSite.toolSteps, result.verification),
+      };
       onUpdateSite(selectedSite.id, (prev) => ({
         ...prev,
         playbackVerification: result.verification,
         toolSteps: upsertPlaybackToolStep(prev.toolSteps, result.verification),
       }));
+      if (
+        result.verification.status === 'playable' ||
+        result.verification.playableCount > 0
+      ) {
+        onMemorizeSite?.(updatedSiteSnapshot);
+      }
     } catch (err) {
       setPlaybackVerifyError(
         err instanceof Error ? err.message : '视频解密与可播性实测失败，请检查网络连接或目标网址'
@@ -1289,6 +1330,13 @@ export function ExtractorWorkbench({
       ...(site.fallbackTrace || []),
     ];
     onAddSites([site]);
+    if (
+      site.playbackVerification &&
+      (site.playbackVerification.status === 'playable' ||
+        site.playbackVerification.playableCount > 0)
+    ) {
+      onMemorizeSite?.(site);
+    }
     const extraHint = notes.length > 0 ? `（${notes.join(' · ')}）` : '';
     setHtmlHint(
       `已从内置浏览器一键提取「${site.name}」（匹配 ${site.matchedCardCount} 条影片卡片）${extraHint}。`
@@ -1590,6 +1638,23 @@ export function ExtractorWorkbench({
             <button
               type="button"
               role="tab"
+              aria-selected={inputMode === 'auto'}
+              onClick={() => {
+                setInputMode('auto');
+                setFormError(null);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                inputMode === 'auto'
+                  ? 'bg-white text-blue-700 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Zap className="w-4 h-4" aria-hidden="true" />
+              <span>全自动一键解析</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={inputMode === 'html'}
               onClick={() => {
                 setInputMode('html');
@@ -1615,7 +1680,7 @@ export function ExtractorWorkbench({
               >
                 载入示例网站
               </button>
-            ) : (
+            ) : inputMode === 'html' ? (
               <button
                 type="button"
                 onClick={handleLoadSampleHtml}
@@ -1623,11 +1688,47 @@ export function ExtractorWorkbench({
               >
                 载入示例源码
               </button>
-            )}
+            ) : onGoToMemory ? (
+              <button
+                type="button"
+                onClick={onGoToMemory}
+                className="px-3 py-1.5 text-sm font-medium text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                历史记忆库 ({memoryRecords.length})
+              </button>
+            ) : null}
           </div>
         </div>
 
-        {inputMode === 'url' ? (
+        {inputMode === 'auto' ? (
+          <AutoPipelinePanel
+            memoryRecords={memoryRecords}
+            requestHeaders={{
+              customCookie: customCookie.trim() || undefined,
+              customReferer: customReferer.trim() || undefined,
+              customUserAgent: customUserAgent.trim() || undefined,
+            }}
+            pendingAutoRun={pendingAutoRun}
+            onConsumePendingAutoRun={onConsumePendingAutoRun}
+            onSiteUpserted={(site) => {
+              const existing = sites.find((s) => s.mainUrl === site.mainUrl);
+              if (existing) {
+                onUpdateSite(existing.id, () => ({ ...site, id: existing.id }));
+                onSelectSite(existing.id);
+              } else {
+                onAddSites([site]);
+              }
+            }}
+            onMemorizeSite={(site) => {
+              onMemorizeSite?.(site);
+            }}
+            onRequestWebBrowser={(url, onCaptured) => {
+              pendingAutoBrowserCbRef.current = onCaptured;
+              setBrowserUrl(url);
+            }}
+            onGoToMemory={onGoToMemory}
+          />
+        ) : inputMode === 'url' ? (
           <form onSubmit={handleExtractUrls} className="mt-4 space-y-4">
             <div>
               <label
@@ -3992,9 +4093,30 @@ export function ExtractorWorkbench({
           customCookie={customCookie}
           customReferer={customReferer}
           customUserAgent={customUserAgent}
-          onClose={() => setBrowserUrl(null)}
-          onFillSource={handleApplyBrowserFill}
-          onExtractNow={handleApplyBrowserExtract}
+          onClose={() => {
+            pendingAutoBrowserCbRef.current = null;
+            setBrowserUrl(null);
+          }}
+          onFillSource={(capture) => {
+            const cb = pendingAutoBrowserCbRef.current;
+            if (cb) {
+              pendingAutoBrowserCbRef.current = null;
+              setBrowserUrl(null);
+              cb(capture);
+              return;
+            }
+            handleApplyBrowserFill(capture);
+          }}
+          onExtractNow={(capture) => {
+            const cb = pendingAutoBrowserCbRef.current;
+            if (cb) {
+              pendingAutoBrowserCbRef.current = null;
+              setBrowserUrl(null);
+              cb(capture);
+              return;
+            }
+            handleApplyBrowserExtract(capture);
+          }}
         />
       )}
     </div>

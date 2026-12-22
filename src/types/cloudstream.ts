@@ -467,3 +467,99 @@ export interface RepoWorkspace {
   githubSyncResult: GitHubSyncResult | null;
   createdAt: string;
 }
+
+export interface SiteMemoryRecord {
+  id: string;
+  /** Exact lowercase hostname (e.g. "javgg.net" or "www.example.com") */
+  domain: string;
+  /** Registrable root domain for mirror/subdomain fallback (e.g. "example.com") */
+  rootDomain: string;
+  mainUrl: string;
+  name: string;
+  internalName: string;
+  description: string;
+  language: string;
+  iconUrl: string;
+  cmsType: string;
+  tvTypes: TvType[];
+  extractionStrategy?: string;
+  requiresWebView?: boolean;
+  usedBrowserSniff?: boolean;
+  apiEndpoint?: string;
+  searchUrlTemplate: string;
+  searchConfig?: SearchRuleConfig;
+  selectors: ExtractedSelectors;
+  categories: CategoryEntry[];
+  streamHints: StreamHints;
+  dynamicPlayer?: DynamicPlayerConfig;
+  decryptionMethods: string[];
+  learnedScripts?: string[];
+  bestStreamType?: 'hls' | 'mp4' | 'dash';
+  requiresReferer?: boolean;
+  /** Concise plain-language summary of the winning tool/method combination */
+  solutionSummary: string;
+  testedTitle?: string;
+  testedDetailUrl?: string;
+  playableCount: number;
+  totalRoutesTested: number;
+  summaryText: string;
+  firstMemorizedAt: string;
+  lastVerifiedAt: string;
+  successCount: number;
+  notes?: string;
+}
+
+export interface SiteMemoryExportBundle {
+  schemaVersion: 1;
+  app: 'CloudStreamForge';
+  exportedAt: string;
+  count: number;
+  records: SiteMemoryRecord[];
+}
+
+export type AutoPipelineStepId = 'memory' | 'extract' | 'search' | 'decrypt' | 'memorize';
+
+export type AutoPipelineStepStatus =
+  | 'pending'
+  | 'running'
+  | 'success'
+  | 'warning'
+  | 'needs_human'
+  | 'failed';
+
+export interface AutoPipelineStepState {
+  id: AutoPipelineStepId;
+  label: string;
+  status: AutoPipelineStepStatus;
+  detail: string;
+  durationMs?: number;
+}
+
+export interface AutoPipelineHumanAction {
+  kind: 'verify_site' | 'verify_playback';
+  url: string;
+  title: string;
+  reason: string;
+}
+
+export interface AutoPipelineSnapshot {
+  status: 'idle' | 'running' | 'needs_human' | 'success' | 'partial' | 'failed';
+  targetUrl: string;
+  query: string;
+  steps: AutoPipelineStepState[];
+  matchedMemory?: {
+    id: string;
+    name: string;
+    domain: string;
+    matchType: 'exact' | 'root-domain';
+    solutionSummary: string;
+  };
+  site?: ExtractedSiteProfile;
+  humanAction?: AutoPipelineHumanAction;
+  memorizedRecord?: SiteMemoryRecord;
+  mediaProxyToken?: string;
+  logs: string[];
+  startedAt: number;
+  finishedAt?: number;
+}
+

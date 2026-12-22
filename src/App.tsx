@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { TopBar, type WorkspaceTab } from './components/TopBar';
 import { RepoSwitcherBar } from './components/RepoSwitcherBar';
 import { ExtractorWorkbench } from './components/ExtractorWorkbench';
+import { SiteMemoryView } from './components/SiteMemoryView';
 import { RepoStudio } from './components/RepoStudio';
 import { AndroidImportGuide } from './components/AndroidImportGuide';
 import {
@@ -12,6 +13,14 @@ import {
 } from './lib/cloudstream';
 import { downloadRepositoryZip } from './lib/exporter';
 import { clearEphemeralHostSession } from './lib/nativeBrowser';
+import {
+  hydrateSiteProfileFromMemory,
+  loadSiteMemoryRecords,
+  mergeSiteMemoryRecords,
+  removeSiteMemoryRecord,
+  saveSiteMemoryRecords,
+  upsertSiteMemoryRecord,
+} from './lib/siteMemory';
 import {
   createWorkspace,
   loadInitialWorkspaces,
@@ -24,6 +33,7 @@ import type {
   HostedRepoResult,
   RepoConfig,
   RepoWorkspace,
+  SiteMemoryRecord,
 } from './types/cloudstream';
 
 export default function App() {
@@ -39,6 +49,14 @@ export default function App() {
   });
   const [isExporting, setIsExporting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [siteMemoryRecords, setSiteMemoryRecords] = useState<SiteMemoryRecord[]>(() =>
+    loadSiteMemoryRecords()
+  );
+  const [pendingAutoRun, setPendingAutoRun] = useState<{
+    url: string;
+    query?: string;
+    triggerId: number;
+  } | null>(null);
 
   const activeWorkspace = useMemo(
     () => workspaces.find((w) => w.id === activeWorkspaceId) || workspaces[0],
@@ -53,6 +71,10 @@ export default function App() {
   useEffect(() => {
     saveWorkspaces(workspaces, activeWorkspace.id);
   }, [workspaces, activeWorkspace.id]);
+
+  useEffect(() => {
+    saveSiteMemoryRecords(siteMemoryRecords);
+  }, [siteMemoryRecords]);
 
   useEffect(() => {
     if (!sites.some((s) => s.id === selectedSiteId)) {
@@ -228,6 +250,78 @@ export default function App() {
     });
   }
 
+  function handleMemorizeSite(site: ExtractedSiteProfile) {
+    setSiteMemoryRecords((prev) => {
+      const { records } = upsertSiteMemoryRecord(prev, site);
+      return records;
+    });
+  }
+
+  function handleApplyMemoryToWorkspace(record: SiteMemoryRecord) {
+    const existing = activeWorkspace.sites.find((s) => s.mainUrl === record.mainUrl);
+    const hydrated = hydrateSiteProfileFromMemory(record);
+    const merged: ExtractedSiteProfile = existing
+      ? {
+          ...existing,
+          searchUrlTemplate: record.searchUrlTemplate || existing.searchUrlTemplate,
+          searchConfig: hydrated.searchConfig || existing.searchConfig,
+          apiEndpoint: hydrated.apiEndpoint || existing.apiEndpoint,
+          dynamicPlayer: hydrated.dynamicPlayer || existing.dynamicPlayer,
+          requiresWebView:
+            hydrated.requiresWebView !== undefined
+              ? hydrated.requiresWebView
+              : existing.requiresWebView,
+          streamHints: {
+            ...existing.streamHints,
+            ...hydrated.streamHints,
+            iframeHosts: Array.from(
+              new Set([
+                ...(existing.streamHints?.iframeHosts || []),
+                ...(hydrated.streamHints?.iframeHosts || []),
+              ])
+            ),
+          },
+          fallbackTrace: [
+            `已套用历史记忆库方案（${record.solutionSummary}）`,
+            ...(existing.fallbackTrace || []),
+          ],
+        }
+      : hydrated;
+
+    updateActiveWorkspace((ws) => {
+      const byOrigin = new Map(ws.sites.map((item) => [item.mainUrl, item]));
+      byOrigin.set(merged.mainUrl, merged);
+      return {
+        ...ws,
+        sites: Array.from(byOrigin.values()),
+      };
+    });
+    setSelectedSiteId(merged.id);
+    setActiveTab('extractor');
+    showNotice(`已从历史记忆库调用「${record.name}」的完整方案组合到当前工坊`);
+  }
+
+  function handleRunAutoVerifyFromMemory(record: SiteMemoryRecord) {
+    setActiveTab('extractor');
+    setPendingAutoRun({
+      url: record.mainUrl,
+      query: record.testedTitle,
+      triggerId: Date.now(),
+    });
+  }
+
+  function handleDeleteMemoryRecord(id: string) {
+    const target = siteMemoryRecords.find((r) => r.id === id);
+    setSiteMemoryRecords((prev) => removeSiteMemoryRecord(prev, id));
+    if (target) {
+      showNotice(`已从历史记忆库删除「${target.name}」(${target.domain})`);
+    }
+  }
+
+  function handleImportMemoryRecords(incoming: SiteMemoryRecord[], mode: 'merge' | 'replace') {
+    setSiteMemoryRecords((prev) => mergeSiteMemoryRecords(prev, incoming, mode));
+  }
+
   function handleGitHubSynced(res: GitHubSyncResult) {
     const rawBase = res.pluginsJsonUrl.includes('/builds/plugins.json')
       ? `https://raw.githubusercontent.com/${encodeURIComponent(res.owner)}/${encodeURIComponent(
@@ -312,6 +406,7 @@ export default function App() {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         enabledSiteCount={enabledSiteCount}
+        memoryCount={siteMemoryRecords.length}
         onExportZip={handleExportZip}
         isExporting={isExporting}
       />
@@ -355,6 +450,23 @@ export default function App() {
             onGoToRepo={() => setActiveTab('repo')}
             otherWorkspaces={otherWorkspaces}
             onTransferSite={handleTransferSite}
+            memoryRecords={siteMemoryRecords}
+            pendingAutoRun={pendingAutoRun}
+            onConsumePendingAutoRun={() => setPendingAutoRun(null)}
+            onMemorizeSite={handleMemorizeSite}
+            onGoToMemory={() => setActiveTab('memory')}
+          />
+        )}
+
+        {activeTab === 'memory' && (
+          <SiteMemoryView
+            records={siteMemoryRecords}
+            onApplyToWorkspace={handleApplyMemoryToWorkspace}
+            onRunAutoVerify={handleRunAutoVerifyFromMemory}
+            onDeleteRecord={handleDeleteMemoryRecord}
+            onImportRecords={handleImportMemoryRecords}
+            onGoToExtractor={() => setActiveTab('extractor')}
+            onNotify={(msg) => showNotice(msg, true)}
           />
         )}
 
