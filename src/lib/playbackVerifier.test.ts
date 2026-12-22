@@ -1653,5 +1653,113 @@ test('parseAntiBotCookieExpiryMs and getHostSessionStatus distinguish exact vs e
   clearEphemeralHostSessions();
 });
 
+test('dynamic player tries next_pk fallback, unescapes URL-encoded embed, and logs safe diagnostics on server error text', async () => {
+  const origin = 'https://diag-player.example.net';
+  clearLearnedSitePlayerMemory(origin);
+  const site = createBaseMockSite();
+  site.mainUrl = origin;
+  site.dynamicPlayer = {
+    endpoint: '/ajax/player',
+    method: 'POST',
+    filmIdParam: 'filmId',
+    episodeParam: 'episode',
+    filmIdAttr: 'data-source',
+    episodeAttr: 'data-id',
+    tokenVar: '__pt',
+    tokenParam: 'pt',
+    keyVar: '__pk',
+    encField: 'player_enc',
+    encryption: 'base64-xor',
+    serverButtonSelector: '.switch-source[data-source]',
+    sourceMode: 'inline',
+  };
+
+  const xorEnc = (plain: string, key: string) =>
+    Buffer.from(
+      plain
+        .split('')
+        .map((ch, i) => String.fromCharCode(ch.charCodeAt(0) ^ key.charCodeAt(i % key.length)))
+        .join(''),
+      'latin1'
+    ).toString('base64');
+
+  const fetcher: VerifierFetcher = async (url, init) => {
+    if (url === `${origin}/sdam-189-rm`) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `
+          <html>
+            <head><script>window.__pt="t0";window.__pk="stale_key";</script></head>
+            <body>
+              <h1>SDAM-189</h1>
+              <button class="switch-source" data-source="1" data-id="1">FL</button>
+              <button class="switch-source" data-source="1" data-id="2">SW</button>
+            </body>
+          </html>`,
+      };
+    }
+    if (url === `${origin}/ajax/player`) {
+      if (init?.body?.episode === '1') {
+        // Encrypted with next_pk instead of stale_key AND URL-encoded iframe with protocol-relative src
+        return {
+          finalUrl: url,
+          status: 200,
+          contentType: 'application/json',
+          text: JSON.stringify({
+            status: true,
+            next_pk: 'fresh_key',
+            player_enc: xorEnc(encodeURIComponent('<iframe src="//embed.diag.test/v1"></iframe>'), 'fresh_key'),
+          }),
+        };
+      }
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/json',
+        text: JSON.stringify({ status: true, player_enc: 'Video unavailable' }),
+      };
+    }
+    if (url === 'https://embed.diag.test/v1') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: '<script>var s="https://cdn.diag.test/v1/master.m3u8";</script>',
+      };
+    }
+    if (url === 'https://cdn.diag.test/v1/master.m3u8') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: '#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:600,\nseg0.ts\n',
+      };
+    }
+    if (url === 'https://cdn.diag.test/v1/seg0.ts') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'video/mp2t',
+        text: '',
+        bytes: new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x01, 0x02, 0x03]),
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+  };
+
+  const { verification, logs } = await verifyPlayableStreamsForDetailPage(
+    site,
+    `${origin}/sdam-189-rm`,
+    fetcher
+  );
+  assert.equal(verification.playableCount, 1);
+  assert.equal(verification.bestStreamUrl, 'https://cdn.diag.test/v1/master.m3u8');
+  assert.ok(logs.some((l) => l.includes('field=player_enc') && l.includes('Video unavailable')));
+  clearLearnedSitePlayerMemory(origin);
+});
+
+
 
 

@@ -2036,12 +2036,16 @@ export async function verifyPlayableStreamsForDetailPage(
         let activeToken =
           findVarValue(detailHtml, tokenVarName, tokenFallbackRe) ||
           findVarValue(scriptsText, tokenVarName, tokenFallbackRe) ||
+          detailHtml.match(/window\[["'](?:__pt|_pt|__token)["']\]\s*=\s*["']([^"']+)["']/)?.[1] ||
           $det('[data-pt]').first().attr('data-pt')?.trim() ||
           $det('[data-token]').first().attr('data-token')?.trim() ||
           '';
         let activeKey =
           findVarValue(detailHtml, keyVarName, keyFallbackRe) ||
           findVarValue(scriptsText, keyVarName, keyFallbackRe) ||
+          detailHtml.match(/window\[["'](?:__pk|_pk|__key)["']\]\s*=\s*["']([^"']+)["']/)?.[1] ||
+          $det('[data-pk]').first().attr('data-pk')?.trim() ||
+          $det('[data-key]').first().attr('data-key')?.trim() ||
           '';
 
         const btnProbes: Array<{ label: string; filmId: string; epId: string }> = [];
@@ -2153,6 +2157,8 @@ export async function verifyPlayableStreamsForDetailPage(
 
             let decrypted = '';
             let usedKey = keySnapshot;
+            let matchedField = '';
+            let rawEncLen = 0;
             if (pTrim.startsWith('{')) {
               const pJson = JSON.parse(pTrim) as Record<string, unknown>;
               const extracted = extractDynamicJsonFields(
@@ -2178,28 +2184,48 @@ export async function verifyPlayableStreamsForDetailPage(
                 return;
               }
               const encRaw = extracted.encRaw;
-              const looksPlain = /^(?:https?:\/\/|\/\/|<iframe|<div|<script|<video|<source|\/[a-z0-9])/i.test(encRaw);
-              if (looksPlain) {
-                decrypted = encRaw;
-              } else {
-                const candidateXor =
-                  usedKey
-                    ? decodeBase64Xor(encRaw, usedKey) || xorDecryptBase64(encRaw, usedKey)
-                    : '';
-                const candidateB64 = decodeBase64Xor(encRaw, '');
-                if (
-                  candidateXor &&
-                  /(?:https?:\/\/|\/\/|<iframe|<video|<source|\.m3u8|\.mp4)/i.test(candidateXor)
-                ) {
-                  decrypted = candidateXor;
-                } else if (
-                  candidateB64 &&
-                  /(?:https?:\/\/|\/\/|<iframe|<video|<source|\.m3u8|\.mp4)/i.test(candidateB64)
-                ) {
-                  decrypted = candidateB64;
-                } else {
-                  decrypted = encRaw;
+              matchedField = extracted.matchedKey || '';
+              rawEncLen = encRaw.length;
+              const unescapePayload = (raw: string): string => {
+                let s = raw
+                  .replace(/\\\//g, '/')
+                  .replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(Number.parseInt(h, 16)))
+                  .replace(/\\x([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(Number.parseInt(h, 16)));
+                if (/%3C|%2F%2F|%3A%2F%2F/i.test(s)) {
+                  try {
+                    s = decodeURIComponent(s);
+                  } catch {
+                    // ignore malformed percent-encoding
+                  }
                 }
+                return s;
+              };
+              const mediaLikeRe = /(?:https?:\/\/|\/\/[a-z0-9.-]+\.[a-z]{2,}\/|<iframe|<video|<source|data-(?:embed|src)|\.m3u8|\.mp4)/i;
+              const plainCandidate = unescapePayload(encRaw);
+              if (mediaLikeRe.test(plainCandidate)) {
+                decrypted = plainCandidate;
+              } else {
+                const candidateKeys = Array.from(
+                  new Set([keySnapshot, extracted.nextKey || '', ''].filter((k, i, a) => a.indexOf(k) === i))
+                );
+                const reversedRaw = encRaw.split('').reverse().join('');
+                const attempts: string[] = [];
+                for (const k of candidateKeys) {
+                  if (k) {
+                    const x1 = decodeBase64Xor(encRaw, k);
+                    if (x1) attempts.push(unescapePayload(x1));
+                    const x2 = xorDecryptBase64(encRaw, k);
+                    if (x2) attempts.push(unescapePayload(x2));
+                    const xr = decodeBase64Xor(reversedRaw, k);
+                    if (xr) attempts.push(unescapePayload(xr));
+                  } else {
+                    const b1 = decodeBase64Xor(encRaw, '');
+                    if (b1) attempts.push(unescapePayload(b1));
+                    const b2 = decodeBase64Xor(reversedRaw, '');
+                    if (b2) attempts.push(unescapePayload(b2));
+                  }
+                }
+                decrypted = attempts.find((a) => mediaLikeRe.test(a)) || plainCandidate;
               }
             } else {
               decrypted = pTrim;
@@ -2212,12 +2238,21 @@ export async function verifyPlayableStreamsForDetailPage(
             const dynAuto = await autoDecryptPlayerPayloadAsync(decrypted, { baseUrl: detailOrigin });
             const trimmedDec = decrypted.trim();
             const embedTarget =
-              decrypted.match(/<iframe[^>]+src=["']([^"']+)["']/i)?.[1] ||
+              decrypted.match(/<iframe[^>]+(?:src|data-src)=["']([^"']+)["']/i)?.[1] ||
+              decrypted.match(/data-(?:embed|player-url|src)=["'](https?:\/\/[^"']+|\/\/[^"']+)["']/i)?.[1] ||
               dynAuto.iframeUrls[0] ||
               dynAuto.streamUrls[0] ||
-              (/^https?:\/\/[^\s"'<>]+$/i.test(trimmedDec) ? trimmedDec : '');
+              (/^(?:https?:\/\/|\/\/)[^\s"'<>]+$/i.test(trimmedDec) ? trimmedDec : '');
             if (!embedTarget) {
-              logs.push(`动态线路 [${probe.label}] 未能从响应中解析出嵌入页或视频流`);
+              const safePreview = trimmedDec
+                .replace(/<[^>]+>/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .slice(0, 60);
+              const diag = matchedField
+                ? `field=${matchedField}, len=${rawEncLen}, key=${usedKey ? '有' : '无'}${safePreview ? `, preview="${safePreview}"` : ''}`
+                : `len=${trimmedDec.length}`;
+              logs.push(`动态线路 [${probe.label}] 未能从响应中解析出嵌入页或视频流 (${diag})`);
               return;
             }
 

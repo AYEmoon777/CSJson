@@ -430,7 +430,8 @@ export async function solveNativeChallenge(options: {
     }
   }
 
-  const solveKey = options.forceFresh ? `${host}:fresh` : host;
+  // Share ONE in-flight challenge solve per host regardless of forceFresh so concurrent requests never stack popups
+  const solveKey = host;
   const existing = inFlightChallengeSolves.get(solveKey);
   if (existing) return existing;
 

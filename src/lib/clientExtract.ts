@@ -737,6 +737,7 @@ export async function verifySitePlaybackSmart(
   const hasExplicitBackend = /^https?:\/\//i.test(endpoint);
 
   const runOnDevice = async (): Promise<SmartVerifyPlaybackResult> => {
+    const challengeAttemptedHosts = new Set<string>();
     const onDeviceFetcher: VerifierFetcher = async (targetUrl, reqOpts) => {
       const executeFetch = async (retryCount: number) => {
         const cap = getCapacitorBridge();
@@ -836,18 +837,31 @@ export async function verifySitePlaybackSmart(
           if (isChallenge) {
             markEphemeralHostSessionExpired(targetUrl);
           }
-          if (isChallenge && retryCount < 2 && isNativeAutoChallengeAvailable()) {
+          const targetHost = (() => {
+            try {
+              return new URL(targetUrl).hostname.toLowerCase();
+            } catch {
+              return '';
+            }
+          })();
+          if (
+            isChallenge &&
+            retryCount < 1 &&
+            targetHost &&
+            !challengeAttemptedHosts.has(targetHost) &&
+            isNativeAutoChallengeAvailable()
+          ) {
+            challengeAttemptedHosts.add(targetHost);
             const hadCookie = Boolean(
               hostSession?.cookies || /cf_clearance=/i.test(headers['Cookie'] || '')
             );
-            const shouldForceFresh = hadCookie || retryCount === 1;
             const solved = await solveNativeChallenge({
               url: targetUrl,
               ua: 'mobile',
-              forceFresh: shouldForceFresh,
+              forceFresh: hadCookie,
             });
             if (solved.solved) {
-              return executeFetch(shouldForceFresh ? 2 : retryCount + 1);
+              return executeFetch(retryCount + 1);
             }
           }
 
