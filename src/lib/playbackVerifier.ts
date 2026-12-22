@@ -1,0 +1,1432 @@
+import * as cheerio from 'cheerio';
+import {
+  autoDecryptPlayerPayloadAsync,
+  decodeBase64Xor,
+  rankAndFilterExtractedStreams,
+} from './autoDecrypt.ts';
+import {
+  detectDynamicPlayerConfig,
+  normalizeSafeUrl,
+  xorDecryptBase64,
+} from './extractor.ts';
+import {
+  extractJsCookieGate,
+  liveSearchSite,
+  matchesSearchQuery,
+  type GenericSearchFetcher,
+} from './searchEngine.ts';
+import type {
+  CapturedDecryptKeys,
+  CapturedStreamHeaders,
+  DynamicPlayerConfig,
+  ExtractedSiteProfile,
+  PlaybackVerificationStatus,
+  PlaybackVerificationSummary,
+  SampleVideoItem,
+  SegmentMagicKind,
+  StreamHints,
+  VerifiedStreamRoute,
+} from '../types/cloudstream.ts';
+
+export interface VerifierFetchRequest {
+  method?: 'GET' | 'POST';
+  headers?: Record<string, string>;
+  body?: Record<string, string>;
+  timeoutMs?: number;
+  acceptJson?: boolean;
+  maxBytes?: number;
+}
+
+export interface VerifierFetchResponse {
+  finalUrl: string;
+  status: number;
+  contentType: string;
+  text: string;
+  bytes?: Uint8Array;
+  setCookies?: string[];
+}
+
+export type VerifierFetcher = (
+  url: string,
+  opts?: VerifierFetchRequest
+) => Promise<VerifierFetchResponse>;
+
+export interface BrowserSniffCandidate {
+  streamUrl: string;
+  streamType: 'hls' | 'mp4' | 'dash';
+  embedUrl?: string;
+  referer?: string;
+  origin?: string;
+  userAgent?: string;
+  cookie?: string;
+  contentType?: string;
+  serverLabel?: string;
+}
+
+export interface BrowserSniffResult {
+  used: boolean;
+  available: boolean;
+  error?: string;
+  cookies?: string;
+  userAgent?: string;
+  capturedApis: Array<{ url: string; method: string; keys: string[] }>;
+  streams: BrowserSniffCandidate[];
+  logs: string[];
+}
+
+export interface VerifyPlaybackResult {
+  verification: PlaybackVerificationSummary;
+  searchItems?: SampleVideoItem[];
+  searchQueryUsed?: string;
+  logs: string[];
+}
+
+export const DEFAULT_VERIFIER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+function isHlsUrl(url: string): boolean {
+  const low = url.toLowerCase();
+  return (
+    low.includes('.m3u8') ||
+    low.includes('type=hls') ||
+    low.includes('format=hls') ||
+    /\/hls\d*\//i.test(low) ||
+    /\/(?:playlist|master|index|chunklist)[^/?#]*\.txt(?:\?|$)/i.test(low) ||
+    low.includes('f4splay.') ||
+    url.includes('/v/eyJ')
+  );
+}
+
+function inferStreamType(url: string, contentType = ''): 'hls' | 'mp4' | 'dash' {
+  const ct = contentType.toLowerCase();
+  if (ct.includes('mpegurl') || isHlsUrl(url)) return 'hls';
+  if (ct.includes('dash+xml') || /\.mpd(?:\?|$)/i.test(url)) return 'dash';
+  return 'mp4';
+}
+
+/**
+ * Classifies the first bytes of a downloaded video segment or file.
+ */
+export function classifySegmentBytes(
+  bytes: Uint8Array | undefined,
+  contentType = '',
+  opts?: { isHlsAesEncrypted?: boolean }
+): { kind: SegmentMagicKind; valid: boolean; note: string } {
+  const ct = (contentType || '').toLowerCase();
+  const sampleAscii = bytes
+    ? new TextDecoder('utf-8', { fatal: false }).decode(bytes.slice(0, 256)).trim().toLowerCase()
+    : '';
+
+  if (
+    ct.includes('text/html') ||
+    ct.includes('application/xhtml') ||
+    sampleAscii.startsWith('<!doctype') ||
+    sampleAscii.startsWith('<html') ||
+    sampleAscii.startsWith('<head')
+  ) {
+    return { kind: 'html-error', valid: false, note: '返回 HTML 报错页，非视频流' };
+  }
+
+  if (!bytes || bytes.byteLength < 8) {
+    if (opts?.isHlsAesEncrypted) {
+      return { kind: 'hls-aes128', valid: false, note: '加密片段为空或长度不足' };
+    }
+    return { kind: 'unknown', valid: false, note: '分片响应体为空' };
+  }
+
+  // MPEG-TS sync byte 0x47
+  if (bytes[0] === 0x47) {
+    const isDisguised =
+      ct.startsWith('image/') ||
+      ct.startsWith('font/') ||
+      ct.startsWith('text/css') ||
+      ct.startsWith('application/javascript') ||
+      ct.startsWith('text/plain');
+    return {
+      kind: isDisguised ? 'ts-disguised-mime' : 'ts-clean',
+      valid: true,
+      note: isDisguised
+        ? `MPEG-TS (0x47) · 伪装 MIME (${ct.split(';')[0] || 'unknown'})`
+        : 'MPEG-TS (0x47) 标准分片',
+    };
+  }
+
+  // BMP-wrapped MPEG-TS ("BM" header followed by 0x47 sync byte)
+  if (bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    const scanLimit = Math.min(bytes.byteLength - 1, 4096);
+    for (let i = 14; i < scanLimit; i++) {
+      if (bytes[i] === 0x47 && (i + 188 >= bytes.byteLength || bytes[i + 188] === 0x47)) {
+        return {
+          kind: 'ts-bmp-wrapped',
+          valid: true,
+          note: `BMP 伪装头部 (+${i}B) 包裹 MPEG-TS 流`,
+        };
+      }
+    }
+  }
+
+  // ISO BMFF / MP4 / fMP4 ("ftyp", "moov", "moof", "styp")
+  if (bytes.byteLength >= 12) {
+    const box = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]);
+    if (box === 'ftyp' || box === 'moov' || box === 'moof' || box === 'styp') {
+      const kind: SegmentMagicKind = box === 'moof' || box === 'styp' ? 'fmp4' : 'mp4';
+      return {
+        kind,
+        valid: true,
+        note: `${kind.toUpperCase()} 容器 (${box})`,
+      };
+    }
+  }
+
+  // WebM / Matroska EBML header (0x1A 0x45 0xDF 0xA3)
+  if (
+    bytes[0] === 0x1a &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0xdf &&
+    bytes[3] === 0xa3
+  ) {
+    return { kind: 'webm', valid: true, note: 'WebM/MKV 容器' };
+  }
+
+  if (opts?.isHlsAesEncrypted && bytes.byteLength >= 16) {
+    return {
+      kind: 'hls-aes128',
+      valid: true,
+      note: 'HLS AES-128 加密视频分片（密钥可访问）',
+    };
+  }
+
+  if (ct.startsWith('video/') || ct === 'application/octet-stream') {
+    return {
+      kind: 'unknown',
+      valid: bytes.byteLength >= 256,
+      note: `二进制媒体分片 (${ct.split(';')[0] || 'binary'})`,
+    };
+  }
+
+  return {
+    kind: 'unknown',
+    valid: false,
+    note: `未知非标准分片格式 (${ct.split(';')[0] || '0x' + bytes[0].toString(16)})`,
+  };
+}
+
+function mergeCookieStrings(existing: string, incoming: string[]): string {
+  const map = new Map<string, string>();
+  const addPart = (raw: string) => {
+    for (const seg of raw.split(';')) {
+      const trimmed = seg.trim();
+      const eq = trimmed.indexOf('=');
+      if (eq <= 0) continue;
+      const k = trimmed.slice(0, eq).trim();
+      const v = trimmed.slice(eq + 1).trim();
+      if (
+        k &&
+        !/^(?:path|expires|max-age|domain|samesite|secure|httponly)$/i.test(k)
+      ) {
+        map.set(k, v);
+      }
+    }
+  };
+  if (existing) addPart(existing);
+  for (const item of incoming) {
+    const firstSeg = item.split(';')[0]?.trim();
+    if (firstSeg && firstSeg.includes('=')) addPart(firstSeg);
+  }
+  return Array.from(map.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+function createCookieSession(
+  baseFetcher: VerifierFetcher,
+  opts?: { customCookie?: string; customUserAgent?: string }
+) {
+  const jar = new Map<string, string>();
+  const ua = opts?.customUserAgent?.trim() || DEFAULT_VERIFIER_UA;
+
+  const getOrigin = (url: string): string => {
+    try {
+      return new URL(url).origin;
+    } catch {
+      return '';
+    }
+  };
+
+  const getCookieFor = (url: string): string | undefined => {
+    const origin = getOrigin(url);
+    const originCookies = origin ? jar.get(origin) || '' : '';
+    const merged = mergeCookieStrings(opts?.customCookie?.trim() || '', originCookies ? [originCookies] : []);
+    return merged || undefined;
+  };
+
+  const request = async (
+    url: string,
+    reqOpts?: VerifierFetchRequest
+  ): Promise<VerifierFetchResponse> => {
+    const origin = getOrigin(url);
+    const effectiveCookie = mergeCookieStrings(
+      getCookieFor(url) || '',
+      reqOpts?.headers?.['Cookie'] ? [reqOpts.headers['Cookie']] : []
+    );
+    const mergedHeaders: Record<string, string> = {
+      'User-Agent': ua,
+      ...reqOpts?.headers,
+      ...(effectiveCookie ? { Cookie: effectiveCookie } : {}),
+    };
+    let res = await baseFetcher(url, { ...reqOpts, headers: mergedHeaders });
+    if (res.setCookies && res.setCookies.length > 0 && origin) {
+      jar.set(origin, mergeCookieStrings(jar.get(origin) || '', res.setCookies));
+    }
+
+    // Solve lightweight JS cookie gates transparently
+    const gateCookie = res.text ? extractJsCookieGate(res.text) : null;
+    if (gateCookie && origin) {
+      const prev = jar.get(origin) || '';
+      if (!prev.includes(gateCookie)) {
+        jar.set(origin, mergeCookieStrings(prev, [gateCookie]));
+        const retryCookie = getCookieFor(url);
+        res = await baseFetcher(url, {
+          ...reqOpts,
+          headers: {
+            ...mergedHeaders,
+            ...(retryCookie ? { Cookie: retryCookie } : {}),
+          },
+        });
+      }
+    }
+    return res;
+  };
+
+  const getAllCapturedCookies = (primaryOrigin?: string): string | undefined => {
+    if (primaryOrigin && jar.get(primaryOrigin)) {
+      return jar.get(primaryOrigin);
+    }
+    const all = Array.from(jar.values()).filter(Boolean);
+    return all.length > 0 ? all.join('; ') : undefined;
+  };
+
+  return { request, jar, ua, getCookieFor, getAllCapturedCookies };
+}
+
+function parsePlaylistFirstMediaLine(playlistText: string): {
+  isMaster: boolean;
+  firstTarget?: string;
+  keyMethod?: string;
+  keyUri?: string;
+  mapUri?: string;
+} {
+  const lines = playlistText.split(/\r?\n/).map((l) => l.trim());
+  const isMaster = lines.some((l) => l.startsWith('#EXT-X-STREAM-INF'));
+
+  let keyMethod: string | undefined;
+  let keyUri: string | undefined;
+  let mapUri: string | undefined;
+
+  for (const line of lines) {
+    if (line.startsWith('#EXT-X-KEY:')) {
+      const mMethod = line.match(/METHOD=([A-Z0-9-]+)/i);
+      const mUri = line.match(/URI="([^"]+)"/i);
+      if (mMethod?.[1]) keyMethod = mMethod[1].toUpperCase();
+      if (mUri?.[1]) keyUri = mUri[1].trim();
+    } else if (line.startsWith('#EXT-X-MAP:') && !mapUri) {
+      const mMap = line.match(/URI="([^"]+)"/i);
+      if (mMap?.[1]) mapUri = mMap[1].trim();
+    }
+  }
+
+  let firstTarget: string | undefined;
+  if (isMaster) {
+    // Pick the first variant stream after #EXT-X-STREAM-INF (preferring non-audio)
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].startsWith('#EXT-X-STREAM-INF')) {
+        for (let j = i + 1; j < lines.length; j++) {
+          const next = lines[j];
+          if (!next) continue;
+          if (!next.startsWith('#')) {
+            firstTarget = next;
+            break;
+          }
+        }
+        if (firstTarget) break;
+      }
+    }
+  }
+  if (!firstTarget) {
+    firstTarget = lines.find((l) => l && !l.startsWith('#'));
+  }
+  return { isMaster, firstTarget, keyMethod, keyUri, mapUri };
+}
+
+/**
+ * Verifies whether a candidate stream URL is truly playable by downloading the playlist,
+ * following variant playlists / `#EXT-X-KEY`, and inspecting the first media segment bytes.
+ */
+export async function verifyStreamPlayability(
+  candidate: {
+    serverLabel: string;
+    embedUrl?: string;
+    streamUrl: string;
+    streamType?: 'hls' | 'mp4' | 'dash';
+    decryptionChain: string[];
+    headers: CapturedStreamHeaders;
+    keys?: CapturedDecryptKeys;
+    source: 'http-decrypt' | 'browser-sniff';
+  },
+  sessionRequest: (url: string, opts?: VerifierFetchRequest) => Promise<VerifierFetchResponse>
+): Promise<VerifiedStreamRoute> {
+  const effectiveType = candidate.streamType || inferStreamType(candidate.streamUrl);
+  const reqHeaders: Record<string, string> = {
+    Accept: '*/*',
+    ...(candidate.headers.userAgent ? { 'User-Agent': candidate.headers.userAgent } : {}),
+    ...(candidate.headers.referer ? { Referer: candidate.headers.referer } : {}),
+    ...(candidate.headers.origin ? { Origin: candidate.headers.origin } : {}),
+    ...(candidate.headers.cookie ? { Cookie: candidate.headers.cookie } : {}),
+  };
+
+  if (effectiveType === 'hls') {
+    try {
+      const mRes = await sessionRequest(candidate.streamUrl, {
+        timeoutMs: 8000,
+        headers: reqHeaders,
+      });
+      if (mRes.status < 200 || mRes.status >= 400) {
+        return {
+          serverLabel: candidate.serverLabel,
+          embedUrl: candidate.embedUrl,
+          streamUrl: candidate.streamUrl,
+          streamType: effectiveType,
+          decryptionChain: candidate.decryptionChain,
+          capturedHeaders: candidate.headers,
+          capturedKeys: candidate.keys,
+          playable: false,
+          statusText: `播放列表请求失败 (HTTP ${mRes.status})`,
+          playlistStatus: mRes.status,
+          errorReason: `HTTP ${mRes.status}`,
+          source: candidate.source,
+        };
+      }
+
+      const body = (mRes.text || '').trim();
+      if (!body.includes('#EXTM3U')) {
+        return {
+          serverLabel: candidate.serverLabel,
+          embedUrl: candidate.embedUrl,
+          streamUrl: candidate.streamUrl,
+          streamType: effectiveType,
+          decryptionChain: candidate.decryptionChain,
+          capturedHeaders: candidate.headers,
+          capturedKeys: candidate.keys,
+          playable: false,
+          statusText: '播放列表未返回有效 #EXTM3U 内容',
+          playlistStatus: mRes.status,
+          segmentMagic: /<html|<!doctype/i.test(body) ? 'html-error' : 'unknown',
+          errorReason: /<html|<!doctype/i.test(body) ? '返回了 HTML 页面而非 M3U8' : '缺少 #EXTM3U 标识',
+          source: candidate.source,
+        };
+      }
+
+      let mediaPlaylistUrl = mRes.finalUrl || candidate.streamUrl;
+      let parsed = parsePlaylistFirstMediaLine(body);
+      let subPlaylistUrl: string | undefined;
+
+      if (parsed.isMaster && parsed.firstTarget) {
+        subPlaylistUrl = new URL(parsed.firstTarget, mediaPlaylistUrl).toString();
+        const subRes = await sessionRequest(subPlaylistUrl, {
+          timeoutMs: 8000,
+          headers: reqHeaders,
+        });
+        if (subRes.status < 200 || subRes.status >= 400 || !(subRes.text || '').includes('#EXTM3U')) {
+          return {
+            serverLabel: candidate.serverLabel,
+            embedUrl: candidate.embedUrl,
+            streamUrl: candidate.streamUrl,
+            streamType: effectiveType,
+            decryptionChain: candidate.decryptionChain,
+            capturedHeaders: candidate.headers,
+            capturedKeys: candidate.keys,
+            playable: false,
+            statusText: `子码率列表无效 (HTTP ${subRes.status})`,
+            playlistStatus: subRes.status,
+            subPlaylistUrl,
+            errorReason: `子播放列表 HTTP ${subRes.status}`,
+            source: candidate.source,
+          };
+        }
+        mediaPlaylistUrl = subRes.finalUrl || subPlaylistUrl;
+        parsed = parsePlaylistFirstMediaLine(subRes.text);
+      }
+
+      const mergedKeys: CapturedDecryptKeys | undefined =
+        candidate.keys || parsed.keyMethod || parsed.keyUri
+          ? {
+              ...candidate.keys,
+              ...(parsed.keyMethod ? { hlsKeyMethod: parsed.keyMethod } : {}),
+              ...(parsed.keyUri
+                ? { hlsKeyUri: new URL(parsed.keyUri, mediaPlaylistUrl).toString() }
+                : {}),
+            }
+          : undefined;
+
+      const isEncryptedHls = Boolean(parsed.keyMethod && parsed.keyMethod !== 'NONE' && parsed.keyUri);
+      if (isEncryptedHls && mergedKeys?.hlsKeyUri) {
+        try {
+          const keyRes = await sessionRequest(mergedKeys.hlsKeyUri, {
+            timeoutMs: 6000,
+            headers: reqHeaders,
+            maxBytes: 1024,
+          });
+          if (keyRes.status < 200 || keyRes.status >= 400 || !keyRes.bytes || keyRes.bytes.byteLength < 8) {
+            return {
+              serverLabel: candidate.serverLabel,
+              embedUrl: candidate.embedUrl,
+              streamUrl: candidate.streamUrl,
+              streamType: effectiveType,
+              decryptionChain: candidate.decryptionChain,
+              capturedHeaders: candidate.headers,
+              capturedKeys: mergedKeys,
+              playable: false,
+              statusText: `HLS 密钥下载失败 (HTTP ${keyRes.status})`,
+              playlistStatus: mRes.status,
+              subPlaylistUrl,
+              errorReason: `EXT-X-KEY (${parsed.keyMethod}) 无法获取`,
+              source: candidate.source,
+            };
+          }
+        } catch (err) {
+          return {
+            serverLabel: candidate.serverLabel,
+            embedUrl: candidate.embedUrl,
+            streamUrl: candidate.streamUrl,
+            streamType: effectiveType,
+            decryptionChain: candidate.decryptionChain,
+            capturedHeaders: candidate.headers,
+            capturedKeys: mergedKeys,
+            playable: false,
+            statusText: 'HLS 密钥请求失败',
+            playlistStatus: mRes.status,
+            subPlaylistUrl,
+            errorReason: err instanceof Error ? err.message : 'EXT-X-KEY 请求异常',
+            source: candidate.source,
+          };
+        }
+      }
+
+      const firstSegRef = parsed.mapUri || parsed.firstTarget;
+      if (!firstSegRef) {
+        return {
+          serverLabel: candidate.serverLabel,
+          embedUrl: candidate.embedUrl,
+          streamUrl: candidate.streamUrl,
+          streamType: effectiveType,
+          decryptionChain: candidate.decryptionChain,
+          capturedHeaders: candidate.headers,
+          capturedKeys: mergedKeys,
+          playable: false,
+          statusText: 'M3U8 中未找到视频分片路径',
+          playlistStatus: mRes.status,
+          subPlaylistUrl,
+          errorReason: '空播放列表',
+          source: candidate.source,
+        };
+      }
+
+      const segmentUrl = new URL(firstSegRef, mediaPlaylistUrl).toString();
+      // Cross-host CDN segments (e.g. tiktokcdn) sometimes reject Referer/Origin
+      let segRes = await sessionRequest(segmentUrl, {
+        timeoutMs: 8000,
+        headers: { ...reqHeaders, Range: 'bytes=0-65535' },
+        maxBytes: 65536,
+      });
+      if ((segRes.status === 403 || segRes.status === 400) && (reqHeaders['Referer'] || reqHeaders['Origin'])) {
+        const cleanSegHeaders: Record<string, string> = { Accept: '*/*', Range: 'bytes=0-65535' };
+        if (reqHeaders['User-Agent']) cleanSegHeaders['User-Agent'] = reqHeaders['User-Agent'];
+        segRes = await sessionRequest(segmentUrl, {
+          timeoutMs: 8000,
+          headers: cleanSegHeaders,
+          maxBytes: 65536,
+        });
+      }
+
+      if (segRes.status < 200 || segRes.status >= 400) {
+        return {
+          serverLabel: candidate.serverLabel,
+          embedUrl: candidate.embedUrl,
+          streamUrl: candidate.streamUrl,
+          streamType: effectiveType,
+          decryptionChain: candidate.decryptionChain,
+          capturedHeaders: candidate.headers,
+          capturedKeys: mergedKeys,
+          playable: false,
+          statusText: `视频分片下载失败 (HTTP ${segRes.status})`,
+          playlistStatus: mRes.status,
+          subPlaylistUrl,
+          segmentUrl,
+          segmentStatus: segRes.status,
+          segmentContentType: segRes.contentType,
+          errorReason: `分片返回 HTTP ${segRes.status}`,
+          source: candidate.source,
+        };
+      }
+
+      const magic = classifySegmentBytes(segRes.bytes, segRes.contentType, {
+        isHlsAesEncrypted: isEncryptedHls,
+      });
+      return {
+        serverLabel: candidate.serverLabel,
+        embedUrl: candidate.embedUrl,
+        streamUrl: candidate.streamUrl,
+        streamType: effectiveType,
+        decryptionChain: candidate.decryptionChain,
+        capturedHeaders: candidate.headers,
+        capturedKeys: mergedKeys,
+        playable: magic.valid,
+        statusText: magic.valid ? `可播 · ${magic.note}` : magic.note,
+        playlistStatus: mRes.status,
+        subPlaylistUrl,
+        segmentUrl,
+        segmentStatus: segRes.status,
+        segmentContentType: segRes.contentType,
+        segmentMagic: magic.kind,
+        requiresReferer: Boolean(candidate.headers.referer),
+        ...(magic.valid ? {} : { errorReason: magic.note }),
+        source: candidate.source,
+      };
+    } catch (err) {
+      return {
+        serverLabel: candidate.serverLabel,
+        embedUrl: candidate.embedUrl,
+        streamUrl: candidate.streamUrl,
+        streamType: effectiveType,
+        decryptionChain: candidate.decryptionChain,
+        capturedHeaders: candidate.headers,
+        capturedKeys: candidate.keys,
+        playable: false,
+        statusText: 'HLS 验证请求异常',
+        errorReason: err instanceof Error ? err.message : '网络请求失败',
+        source: candidate.source,
+      };
+    }
+  }
+
+  // MP4 / DASH direct media probe
+  try {
+    const segRes = await sessionRequest(candidate.streamUrl, {
+      timeoutMs: 8000,
+      headers: { ...reqHeaders, Range: 'bytes=0-65535' },
+      maxBytes: 65536,
+    });
+    if (segRes.status < 200 || segRes.status >= 400) {
+      return {
+        serverLabel: candidate.serverLabel,
+        embedUrl: candidate.embedUrl,
+        streamUrl: candidate.streamUrl,
+        streamType: effectiveType,
+        decryptionChain: candidate.decryptionChain,
+        capturedHeaders: candidate.headers,
+        capturedKeys: candidate.keys,
+        playable: false,
+        statusText: `视频直链请求失败 (HTTP ${segRes.status})`,
+        segmentUrl: candidate.streamUrl,
+        segmentStatus: segRes.status,
+        segmentContentType: segRes.contentType,
+        errorReason: `HTTP ${segRes.status}`,
+        source: candidate.source,
+      };
+    }
+    if (effectiveType === 'dash' && (segRes.text || '').includes('<MPD')) {
+      return {
+        serverLabel: candidate.serverLabel,
+        embedUrl: candidate.embedUrl,
+        streamUrl: candidate.streamUrl,
+        streamType: 'dash',
+        decryptionChain: candidate.decryptionChain,
+        capturedHeaders: candidate.headers,
+        capturedKeys: candidate.keys,
+        playable: true,
+        statusText: '可播 · DASH MPD 清单',
+        playlistStatus: segRes.status,
+        segmentContentType: segRes.contentType,
+        requiresReferer: Boolean(candidate.headers.referer),
+        source: candidate.source,
+      };
+    }
+    const magic = classifySegmentBytes(segRes.bytes, segRes.contentType);
+    return {
+      serverLabel: candidate.serverLabel,
+      embedUrl: candidate.embedUrl,
+      streamUrl: candidate.streamUrl,
+      streamType: effectiveType,
+      decryptionChain: candidate.decryptionChain,
+      capturedHeaders: candidate.headers,
+      capturedKeys: candidate.keys,
+      playable: magic.valid,
+      statusText: magic.valid ? `可播 · ${magic.note}` : magic.note,
+      segmentUrl: candidate.streamUrl,
+      segmentStatus: segRes.status,
+      segmentContentType: segRes.contentType,
+      segmentMagic: magic.kind,
+      requiresReferer: Boolean(candidate.headers.referer),
+      ...(magic.valid ? {} : { errorReason: magic.note }),
+      source: candidate.source,
+    };
+  } catch (err) {
+    return {
+      serverLabel: candidate.serverLabel,
+      embedUrl: candidate.embedUrl,
+      streamUrl: candidate.streamUrl,
+      streamType: effectiveType,
+      decryptionChain: candidate.decryptionChain,
+      capturedHeaders: candidate.headers,
+      capturedKeys: candidate.keys,
+      playable: false,
+      statusText: '视频直链验证异常',
+      errorReason: err instanceof Error ? err.message : '网络请求失败',
+      source: candidate.source,
+    };
+  }
+}
+
+function findPlayUrlsInDetailHtml(detailHtml: string, detailUrl: string): string[] {
+  const $ = cheerio.load(detailHtml);
+  let origin = '';
+  try {
+    origin = new URL(detailUrl).origin;
+  } catch {
+    return [];
+  }
+  const selectors = [
+    '.module-play-list-link',
+    '.hl-plays-list a',
+    '.anthology-list-play a',
+    '.stui-content__playlist a',
+    '.myui-content__list a',
+    '.fed-play-item a',
+    '.episodios a',
+    'a[href*="/vodplay/"]',
+    'a[href*="/vod/play/"]',
+    'a[href*="/player/"]',
+    'a[href*="/play/"]',
+  ];
+  const found = new Set<string>();
+  for (const sel of selectors) {
+    $(sel).each((_, el) => {
+      if (found.size >= 3) return;
+      const href = ($(el).attr('href') || '').trim();
+      if (!href || href.startsWith('#') || href.startsWith('javascript:')) return;
+      const resolved = normalizeSafeUrl(href, detailUrl);
+      if (resolved && resolved.startsWith(origin) && resolved !== detailUrl) {
+        found.add(resolved);
+      }
+    });
+    if (found.size > 0) break;
+  }
+  return Array.from(found);
+}
+
+/**
+ * Resolves and byte-verifies playable streams for a specific video detail page across all
+ * discovered dynamic servers, embeds, encrypted payloads, and optional headless browser fallback.
+ */
+export async function verifyPlayableStreamsForDetailPage(
+  site: ExtractedSiteProfile,
+  detailUrl: string,
+  baseFetcher: VerifierFetcher,
+  options?: {
+    testedTitle?: string;
+    customCookie?: string;
+    customReferer?: string;
+    customUserAgent?: string;
+    onBrowserSniffFallback?: (url: string) => Promise<BrowserSniffResult>;
+    forceBrowserSniff?: boolean;
+    maxRoutesToVerify?: number;
+  }
+): Promise<{ verification: PlaybackVerificationSummary; logs: string[] }> {
+  const logs: string[] = [];
+  const maxRoutes = options?.maxRoutesToVerify ?? 6;
+  const session = createCookieSession(baseFetcher, {
+    customCookie: [site.searchConfig?.autoCookie, options?.customCookie].filter(Boolean).join('; '),
+    customUserAgent: options?.customUserAgent,
+  });
+
+  const detailOrigin = (() => {
+    try {
+      return new URL(detailUrl).origin;
+    } catch {
+      return site.mainUrl;
+    }
+  })();
+
+  const candidates: Array<{
+    serverLabel: string;
+    embedUrl?: string;
+    streamUrl: string;
+    streamType?: 'hls' | 'mp4' | 'dash';
+    decryptionChain: string[];
+    headers: CapturedStreamHeaders;
+    keys?: CapturedDecryptKeys;
+    source: 'http-decrypt' | 'browser-sniff';
+  }> = [];
+
+  const seenStreamUrls = new Set<string>();
+  const discoveredMethods = new Set<string>();
+  let discoveredDynamicPlayer: DynamicPlayerConfig | undefined = site.dynamicPlayer
+    ? { ...site.dynamicPlayer }
+    : undefined;
+  let capturedTitle = options?.testedTitle;
+
+  const pushCandidate = (cand: (typeof candidates)[number]) => {
+    const cleanUrl = cand.streamUrl.trim();
+    if (!/^https?:\/\//i.test(cleanUrl) || seenStreamUrls.has(cleanUrl)) return;
+    seenStreamUrls.add(cleanUrl);
+    for (const m of cand.decryptionChain) discoveredMethods.add(m);
+    candidates.push({ ...cand, streamUrl: cleanUrl });
+  };
+
+  // Helper to inspect an embed page or direct stream URL
+  const inspectEmbedAndCollect = async (
+    embedUrl: string,
+    refererUrl: string,
+    serverLabel: string,
+    baseChain: string[],
+    keys?: CapturedDecryptKeys
+  ) => {
+    if (isHlsUrl(embedUrl) || /\.(?:mp4|mpd)(?:\?|$)/i.test(embedUrl)) {
+      pushCandidate({
+        serverLabel,
+        embedUrl,
+        streamUrl: embedUrl,
+        decryptionChain: [...baseChain, '直链地址'],
+        headers: {
+          referer: refererUrl,
+          origin: (() => {
+            try {
+              return new URL(refererUrl).origin;
+            } catch {
+              return undefined;
+            }
+          })(),
+          userAgent: session.ua,
+          cookie: session.getCookieFor(embedUrl),
+        },
+        keys,
+        source: 'http-decrypt',
+      });
+      return;
+    }
+
+    try {
+      const eRes = await session.request(embedUrl, {
+        timeoutMs: 8000,
+        headers: { Referer: refererUrl },
+      });
+      const embedOrigin = new URL(embedUrl).origin;
+      const eHtml = eRes.text || '';
+
+      // 1) Try embed data-api (e.g. f4scdn /api/...) with automatic &ab=0 anti-adblock bypass
+      const dataApiMatch = eHtml.match(/data-api=["'](\/api\/[^"']+)["']/i);
+      if (dataApiMatch?.[1]) {
+        const apiPath = dataApiMatch[1];
+        const refQs = encodeURIComponent(refererUrl);
+        const sep = apiPath.includes('?') ? '&' : '?';
+        const tryApi = async (qs: string) =>
+          session.request(`${embedOrigin}${apiPath}${sep}${qs}`, {
+            timeoutMs: 6500,
+            acceptJson: true,
+            headers: {
+              Referer: embedUrl,
+              Origin: embedOrigin,
+              Accept: 'application/json',
+            },
+          });
+
+        let apiRes: VerifierFetchResponse | null = null;
+        let usedAbZero = Boolean(discoveredDynamicPlayer?.embedNeedsAbZero) || apiPath.includes('/api/play/');
+        if (usedAbZero) {
+          apiRes = await tryApi(`r=${refQs}&ab=0`).catch(() => null);
+        } else {
+          apiRes = await tryApi(`r=${refQs}`).catch(() => null);
+          if (!apiRes || apiRes.status === 403 || /"adblock"\s*:\s*true/i.test(apiRes.text || '')) {
+            apiRes = await tryApi(`r=${refQs}&ab=0`).catch(() => null);
+            if (apiRes && apiRes.status >= 200 && apiRes.status < 300) {
+              usedAbZero = true;
+            }
+          }
+        }
+        if (apiRes?.text?.trim().startsWith('{')) {
+          try {
+            const parsed = JSON.parse(apiRes.text.trim()) as {
+              src?: string;
+              url?: string;
+              type?: string;
+            };
+            const chain = [...baseChain, usedAbZero ? 'embed data-api (ab=0)' : 'embed data-api'];
+            if (parsed.src && /^https?:\/\//i.test(parsed.src)) {
+              pushCandidate({
+                serverLabel: `${serverLabel} HLS-API`,
+                embedUrl,
+                streamUrl: parsed.src,
+                streamType: parsed.type === 'mp4' ? 'mp4' : 'hls',
+                decryptionChain: chain,
+                headers: {
+                  referer: embedUrl,
+                  origin: embedOrigin,
+                  userAgent: session.ua,
+                  cookie: session.getCookieFor(parsed.src),
+                },
+                keys,
+                source: 'http-decrypt',
+              });
+            }
+            // Only add relative proxy url if direct `src` wasn't returned
+            if (!parsed.src && parsed.url) {
+              const proxyAbs = normalizeSafeUrl(parsed.url, embedOrigin);
+              if (proxyAbs) {
+                pushCandidate({
+                  serverLabel: `${serverLabel} HLS-Proxy`,
+                  embedUrl,
+                  streamUrl: proxyAbs,
+                  streamType: parsed.type === 'mp4' ? 'mp4' : 'hls',
+                  decryptionChain: chain,
+                  headers: {
+                    referer: embedUrl,
+                    origin: embedOrigin,
+                    userAgent: session.ua,
+                    cookie: session.getCookieFor(proxyAbs),
+                  },
+                  keys,
+                  source: 'http-decrypt',
+                });
+              }
+            }
+          } catch {
+            // ignore JSON parse error
+          }
+        }
+      }
+
+      // 2) Run full static/Packer/StreamTape/atob/fromCharCode/CryptoJS.AES decryptor on embed HTML
+      const embedAuto = await autoDecryptPlayerPayloadAsync(eHtml, { baseUrl: embedUrl });
+      if (embedAuto.streamUrls.length > 0) {
+        for (const sUrl of embedAuto.streamUrls.slice(0, 3)) {
+          pushCandidate({
+            serverLabel,
+            embedUrl,
+            streamUrl: sUrl,
+            decryptionChain: [...baseChain, ...embedAuto.methodsUsed],
+            headers: {
+              referer: `${embedOrigin}/`,
+              origin: embedOrigin,
+              userAgent: session.ua,
+              cookie: session.getCookieFor(sUrl),
+            },
+            keys,
+            source: 'http-decrypt',
+          });
+        }
+      } else if (embedAuto.iframeUrls.length > 0) {
+        // Check 1 level deeper nested iframe
+        const nested = embedAuto.iframeUrls[0];
+        if (nested && nested !== embedUrl) {
+          await inspectEmbedAndCollect(
+            nested,
+            embedUrl,
+            `${serverLabel} 嵌套页`,
+            [...baseChain, ...embedAuto.methodsUsed],
+            keys
+          );
+        }
+      }
+    } catch (err) {
+      logs.push(
+        `嵌入页 ${serverLabel} (${embedUrl}) 解析异常：${err instanceof Error ? err.message : '请求失败'}`
+      );
+    }
+  };
+
+  // Step 1: Fetch detail page (unless proxy.php?action=detail JSON API)
+  let detailHtml = '';
+  if (/proxy\.php\?action=detail/i.test(detailUrl)) {
+    try {
+      const proxyRes = await session.request(detailUrl, {
+        timeoutMs: 10000,
+        acceptJson: true,
+        headers: { Referer: `${site.mainUrl}/` },
+      });
+      if (proxyRes.text.trim().startsWith('{')) {
+        const j = JSON.parse(proxyRes.text.trim()) as {
+          details?: Array<{
+            name?: string;
+            episodes?: Array<{ name?: string; episodes?: Array<{ name?: string; url?: string }> }>;
+          }>;
+        };
+        const item = j.details?.[0];
+        if (item?.name && !capturedTitle) capturedTitle = item.name;
+        for (const grp of item?.episodes || []) {
+          for (const ep of grp.episodes || []) {
+            if (ep.url && /^https?:\/\//i.test(ep.url) && isHlsUrl(ep.url)) {
+              pushCandidate({
+                serverLabel: grp.name || ep.name || 'Proxy线路',
+                streamUrl: ep.url,
+                decryptionChain: ['proxy-api 直连'],
+                headers: { userAgent: session.ua },
+                source: 'http-decrypt',
+              });
+              break;
+            }
+          }
+        }
+      }
+    } catch (err) {
+      logs.push(`Proxy 详情 API 请求失败：${err instanceof Error ? err.message : '失败'}`);
+    }
+  } else if (!options?.forceBrowserSniff) {
+    try {
+      const detRes = await session.request(detailUrl, {
+        timeoutMs: 10000,
+        headers: { Referer: options?.customReferer || `${site.mainUrl}/` },
+      });
+      detailHtml = detRes.text || '';
+      logs.push(`已获取详情页 (${detRes.status})，长度 ${detailHtml.length} 字符`);
+
+      const $det = cheerio.load(detailHtml);
+      if (!capturedTitle) {
+        capturedTitle =
+          $det('h1').first().text().trim() ||
+          $det('meta[property="og:title"]').attr('content')?.trim() ||
+          $det('title').first().text().trim();
+      }
+
+      // Inspect linked theme/player scripts for dynamic player configuration
+      let playerScriptsText = '';
+      const scriptUrls: string[] = [];
+      $det('script[src]').each((_, el) => {
+        if (scriptUrls.length >= 2) return;
+        const src = ($det(el).attr('src') || '').trim();
+        if (!src || !/(?:main|player|video|play|movie|custom|app|common)/i.test(src)) return;
+        if (/(?:jquery|bootstrap|owl|magnific|photoswipe|scrollbar|plyr|gtag|analytics)/i.test(src)) return;
+        const abs = normalizeSafeUrl(src, detailUrl);
+        if (abs && abs.startsWith(detailOrigin) && !scriptUrls.includes(abs)) {
+          scriptUrls.push(abs);
+        }
+      });
+      for (const sUrl of scriptUrls) {
+        try {
+          const sRes = await session.request(sUrl, {
+            timeoutMs: 4500,
+            headers: { Referer: detailUrl },
+          });
+          if (sRes.text && sRes.text.length < 300_000) {
+            playerScriptsText += `\n${sRes.text}`;
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      const detectedDyn = detectDynamicPlayerConfig(detailHtml, playerScriptsText) || site.dynamicPlayer;
+      if (detectedDyn) {
+        discoveredDynamicPlayer = detectedDyn;
+        const filmAttr = detectedDyn.filmIdAttr || 'data-source';
+        const epAttr = detectedDyn.episodeAttr || 'data-id';
+        const tokenVarName = detectedDyn.tokenVar || '__pt';
+        const keyVarName = detectedDyn.keyVar || '__pk';
+
+        let activeToken =
+          detailHtml.match(new RegExp(`window\\.${tokenVarName}\\s*=\\s*["']([^"']+)["']`))?.[1] || '';
+        let activeKey =
+          detailHtml.match(new RegExp(`window\\.${keyVarName}\\s*=\\s*["']([^"']+)["']`))?.[1] || '';
+
+        const btnProbes: Array<{ label: string; filmId: string; epId: string }> = [];
+        try {
+          $det(detectedDyn.serverButtonSelector || '.switch-source[data-source]').each((_, el) => {
+            const btn = $det(el);
+            if (btn.hasClass('btn-player-vip')) return;
+            const filmId = (btn.attr(filmAttr) || '').trim();
+            const epId = (btn.attr(epAttr) || btn.attr('data-episode') || '0').trim();
+            const label = btn.text().replace(/\s+/g, ' ').trim() || `线路${btnProbes.length + 1}`;
+            if (filmId && epId && !epId.startsWith('-')) {
+              if (!btnProbes.some((b) => b.filmId === filmId && b.epId === epId)) {
+                btnProbes.push({ label, filmId, epId });
+              }
+            }
+          });
+        } catch {
+          // ignore selector errors
+        }
+
+        if (btnProbes.length === 0) {
+          const filmMatch = detailHtml.match(new RegExp(`${filmAttr}=["'](\\d+)["']`, 'i'));
+          if (filmMatch?.[1]) {
+            btnProbes.push({ label: '默认线路', filmId: filmMatch[1], epId: '0' });
+          }
+        }
+
+        // Prioritize clean FL/ST routes ahead of F4
+        btnProbes.sort((a, b) => {
+          const score = (lbl: string) => {
+            const low = lbl.toLowerCase();
+            if (low === 'fl') return 0;
+            if (low === 'st') return 1;
+            if (low === 'f4') return 3;
+            return 2;
+          };
+          return score(a.label) - score(b.label);
+        });
+
+        for (const probe of btnProbes.slice(0, 4)) {
+          try {
+            const apiUrl = `${detailOrigin}${detectedDyn.endpoint.startsWith('/') ? '' : '/'}${detectedDyn.endpoint}`;
+            const formPayload: Record<string, string> = {
+              [detectedDyn.episodeParam || 'episode']: probe.epId,
+              [detectedDyn.filmIdParam || 'filmId']: probe.filmId,
+            };
+            const usedPt = activeToken;
+            if (activeToken) {
+              formPayload[detectedDyn.tokenParam || 'pt'] = activeToken;
+            }
+            const pRes = await session.request(apiUrl, {
+              method: detectedDyn.method,
+              body: detectedDyn.method === 'POST' ? formPayload : undefined,
+              timeoutMs: 6500,
+              acceptJson: true,
+              headers: {
+                Referer: detailUrl,
+                Origin: detailOrigin,
+                'X-Requested-With': 'XMLHttpRequest',
+              },
+            });
+            const pTrim = (pRes.text || '').trim();
+            if (!pTrim.startsWith('{')) continue;
+            const pJson = JSON.parse(pTrim) as Record<string, unknown>;
+            const nextToken = pJson[detectedDyn.nextTokenField || 'next_pt'];
+            if (typeof nextToken === 'string' && nextToken.trim()) {
+              activeToken = nextToken.trim();
+            }
+            const nextKey = pJson[detectedDyn.nextKeyField || 'next_pk'];
+            const usedKey = activeKey || (typeof nextKey === 'string' ? nextKey.trim() : '');
+            if (typeof nextKey === 'string' && nextKey.trim()) {
+              activeKey = nextKey.trim();
+            }
+
+            const encRaw =
+              [
+                detectedDyn.encField || 'player_enc',
+                'player_enc',
+                'embed_enc',
+                'player',
+                'embed',
+                'html',
+                'url',
+                'src',
+              ]
+                .map((k) => (typeof pJson[k] === 'string' ? (pJson[k] as string).trim() : ''))
+                .find(Boolean) || '';
+
+            if (!encRaw) continue;
+            const decrypted =
+              detectedDyn.encryption === 'base64-xor'
+                ? decodeBase64Xor(encRaw, usedKey) || xorDecryptBase64(encRaw, usedKey)
+                : detectedDyn.encryption === 'base64'
+                  ? decodeBase64Xor(encRaw, '')
+                  : encRaw;
+
+            const dynAuto = await autoDecryptPlayerPayloadAsync(decrypted, { baseUrl: detailOrigin });
+            const embedTarget =
+              decrypted.match(/<iframe[^>]+src=["']([^"']+)["']/i)?.[1] ||
+              dynAuto.iframeUrls[0] ||
+              dynAuto.streamUrls[0];
+            if (!embedTarget) continue;
+
+            const fullEmbed = normalizeSafeUrl(embedTarget, detailOrigin);
+            if (!fullEmbed) continue;
+
+            logs.push(
+              `动态接口解密 [${probe.label}] (${detectedDyn.endpoint} · ${detectedDyn.encryption}) → ${fullEmbed}`
+            );
+            await inspectEmbedAndCollect(
+              fullEmbed,
+              detailUrl,
+              probe.label,
+              [`${detectedDyn.method} ${detectedDyn.endpoint} (${detectedDyn.encryption})`],
+              { pt: usedPt || undefined, pk: usedKey || undefined }
+            );
+          } catch (err) {
+            logs.push(
+              `动态线路 [${probe.label}] 解密失败：${err instanceof Error ? err.message : '异常'}`
+            );
+          }
+        }
+      }
+
+      // Direct & Play-Page static/multi-scheme decryption
+      const pageUrlsToScan: Array<{ url: string; html: string; label: string }> = [
+        { url: detailUrl, html: detailHtml, label: '详情页' },
+      ];
+      if (candidates.length === 0) {
+        for (const pUrl of findPlayUrlsInDetailHtml(detailHtml, detailUrl).slice(0, 2)) {
+          try {
+            const pRes = await session.request(pUrl, {
+              timeoutMs: 6500,
+              headers: { Referer: detailUrl },
+            });
+            if (pRes.text) {
+              pageUrlsToScan.push({ url: pRes.finalUrl || pUrl, html: pRes.text, label: '播放页' });
+            }
+          } catch {
+            // ignore play page error
+          }
+        }
+      }
+
+      for (const page of pageUrlsToScan) {
+        const auto = await autoDecryptPlayerPayloadAsync(page.html, { baseUrl: page.url });
+        for (const sUrl of auto.streamUrls.slice(0, 3)) {
+          pushCandidate({
+            serverLabel: `${page.label}直解`,
+            streamUrl: sUrl,
+            decryptionChain: auto.methodsUsed,
+            headers: {
+              referer: page.url,
+              origin: (() => {
+                try {
+                  return new URL(page.url).origin;
+                } catch {
+                  return undefined;
+                }
+              })(),
+              userAgent: session.ua,
+              cookie: session.getCookieFor(sUrl),
+            },
+            source: 'http-decrypt',
+          });
+        }
+        const iframeSkip = /(?:google|doubleclick|facebook|twitter|disqus|ads|analytics|recaptcha)/i;
+        const $p = cheerio.load(page.html);
+        const iframes = new Set<string>(auto.iframeUrls);
+        $p('iframe[src], iframe[data-src]').each((_, el) => {
+          const src = ($p(el).attr('src') || $p(el).attr('data-src') || '').trim();
+          if (!src || src.startsWith('about:') || src.startsWith('javascript:') || iframeSkip.test(src)) {
+            return;
+          }
+          const abs = normalizeSafeUrl(src, page.url);
+          if (abs && abs !== page.url) iframes.add(abs);
+        });
+        for (const ifr of Array.from(iframes).slice(0, 3)) {
+          if (candidates.length >= maxRoutes) break;
+          await inspectEmbedAndCollect(ifr, page.url, `${page.label}嵌入`, auto.methodsUsed);
+        }
+      }
+    } catch (err) {
+      logs.push(`详情页请求失败：${err instanceof Error ? err.message : '未知错误'}`);
+    }
+  }
+
+  // Filter & rank HTTP-decrypted candidates so external CDN .m3u8 precedes same-host proxies
+  const rankedStreamOrder = rankAndFilterExtractedStreams(
+    candidates.map((c) => c.streamUrl),
+    detailOrigin
+  );
+  const orderedHttpCandidates = rankedStreamOrder
+    .map((u) => candidates.find((c) => c.streamUrl === u)!)
+    .filter(Boolean);
+
+  const verifiedRoutes: VerifiedStreamRoute[] = [];
+  for (const cand of orderedHttpCandidates.slice(0, maxRoutes)) {
+    const res = await verifyStreamPlayability(cand, session.request);
+    verifiedRoutes.push(res);
+    logs.push(
+      `[HTTP 实测] ${res.serverLabel}: ${res.playable ? 'PASS' : 'FAIL'} (${res.statusText})`
+    );
+  }
+
+  let playableCount = verifiedRoutes.filter((r) => r.playable).length;
+  let usedBrowserSniff = false;
+  let browserCookies: string | undefined;
+
+  // Step 2: Headless Chromium "Foolproof" Network Sniff Fallback (if HTTP decryption failed or user forced it)
+  if ((playableCount === 0 || options?.forceBrowserSniff) && options?.onBrowserSniffFallback) {
+    logs.push('正在启动无头浏览器真机渲染抓流兜底 (Playwright Network/Cookie Sniff)...');
+    const sniff = await options.onBrowserSniffFallback(detailUrl);
+    usedBrowserSniff = sniff.used;
+    browserCookies = sniff.cookies;
+    if (sniff.logs.length > 0) logs.push(...sniff.logs);
+    if (sniff.error) logs.push(`浏览器抓流提示：${sniff.error}`);
+
+    for (const s of sniff.streams.slice(0, maxRoutes)) {
+      if (verifiedRoutes.some((v) => v.streamUrl === s.streamUrl && v.playable)) continue;
+      discoveredMethods.add('browser-network-sniff');
+      const verifySniff = await verifyStreamPlayability(
+        {
+          serverLabel: s.serverLabel || '浏览器捕获流',
+          embedUrl: s.embedUrl,
+          streamUrl: s.streamUrl,
+          streamType: s.streamType,
+          decryptionChain: ['Playwright 真机抓流', s.embedUrl ? 'Iframe 拦截' : '直连捕获'],
+          headers: {
+            referer: s.referer || s.embedUrl || detailUrl,
+            origin: s.origin,
+            userAgent: s.userAgent || sniff.userAgent || session.ua,
+            cookie: s.cookie || sniff.cookies,
+          },
+          source: 'browser-sniff',
+        },
+        session.request
+      );
+      verifiedRoutes.push(verifySniff);
+      logs.push(
+        `[真机抓流实测] ${verifySniff.serverLabel}: ${verifySniff.playable ? 'PASS' : 'FAIL'} (${verifySniff.statusText})`
+      );
+    }
+    playableCount = verifiedRoutes.filter((r) => r.playable).length;
+  }
+
+  // Build final verification summary & auto-learned site JSON patch
+  const sortedRoutes = [...verifiedRoutes].sort((a, b) => Number(b.playable) - Number(a.playable));
+  const bestPlayable = sortedRoutes.find((r) => r.playable);
+  const capturedCookies = mergeCookieStrings(
+    session.getAllCapturedCookies(detailOrigin) || '',
+    browserCookies ? [browserCookies] : []
+  ) || undefined;
+
+  const status: PlaybackVerificationStatus =
+    playableCount > 0 ? 'playable' : sortedRoutes.length > 0 ? 'partial' : 'failed';
+
+  const summaryText = bestPlayable
+    ? `实测可播 (${playableCount}/${sortedRoutes.length} 条线路) · 最佳：${bestPlayable.serverLabel} · ${bestPlayable.statusText}`
+    : sortedRoutes.length > 0
+      ? `发现 ${sortedRoutes.length} 条候选流，但分片未通过可播校验（${sortedRoutes[0]?.errorReason || sortedRoutes[0]?.statusText}）`
+      : '未能在静态或抓流模式中捕获到有效视频流（可能需手动在内置浏览器登录/过人机验证）';
+
+  const suggestedSitePatch: PlaybackVerificationSummary['suggestedSitePatch'] = {};
+  if (capturedCookies && capturedCookies !== site.searchConfig?.autoCookie) {
+    suggestedSitePatch.autoCookie = capturedCookies;
+  }
+  if (discoveredDynamicPlayer) {
+    suggestedSitePatch.dynamicPlayer = discoveredDynamicPlayer;
+  }
+  if (bestPlayable) {
+    suggestedSitePatch.streamHints = {
+      hasM3u8: bestPlayable.streamType === 'hls' || site.streamHints.hasM3u8,
+      hasMp4: bestPlayable.streamType === 'mp4' || site.streamHints.hasMp4,
+      playerPattern: `实测可播 (${Array.from(discoveredMethods).slice(0, 3).join(' + ') || '直连'})`,
+    };
+    suggestedSitePatch.requiresWebView = usedBrowserSniff && !discoveredDynamicPlayer;
+  }
+
+  return {
+    verification: {
+      verifiedAt: new Date().toISOString(),
+      status,
+      testedTitle: capturedTitle,
+      testedDetailUrl: detailUrl,
+      playableCount,
+      totalRoutesTested: sortedRoutes.length,
+      bestStreamUrl: bestPlayable?.streamUrl || sortedRoutes[0]?.streamUrl,
+      bestStreamType: bestPlayable?.streamType || sortedRoutes[0]?.streamType,
+      bestHeaders: bestPlayable?.capturedHeaders || sortedRoutes[0]?.capturedHeaders,
+      decryptionMethods: Array.from(discoveredMethods),
+      capturedCookies,
+      usedBrowserSniff,
+      summaryText,
+      routes: sortedRoutes,
+      suggestedSitePatch:
+        Object.keys(suggestedSitePatch).length > 0 ? suggestedSitePatch : undefined,
+    },
+    logs,
+  };
+}
+
+/**
+ * Full end-to-end "Search Movie -> Decrypt -> Verify Playability" workflow used by `/api/verify-playback`
+ * and on-device verification.
+ */
+export async function verifySitePlaybackWorkflow(
+  site: ExtractedSiteProfile,
+  baseFetcher: VerifierFetcher,
+  options?: {
+    query?: string;
+    detailUrl?: string;
+    customCookie?: string;
+    customReferer?: string;
+    customUserAgent?: string;
+    forceBrowserSniff?: boolean;
+    onBrowserSniffFallback?: (url: string) => Promise<BrowserSniffResult>;
+  }
+): Promise<VerifyPlaybackResult> {
+  const logs: string[] = [];
+  let targetDetailUrl = options?.detailUrl?.trim() || '';
+  let testedTitle: string | undefined;
+  let searchItems: SampleVideoItem[] | undefined;
+  const query = (options?.query || '').trim();
+
+  // Step 1: Search if query was provided and no explicit detailUrl given
+  if (!targetDetailUrl && query) {
+    const origin = (() => {
+      try {
+        return new URL(site.mainUrl).origin;
+      } catch {
+        return site.mainUrl;
+      }
+    })();
+    const session = createCookieSession(baseFetcher, {
+      customCookie: [site.searchConfig?.autoCookie, options?.customCookie].filter(Boolean).join('; '),
+      customUserAgent: options?.customUserAgent,
+    });
+    const searchFetcher: GenericSearchFetcher = async (url, sOpts) => {
+      const r = await session.request(url, {
+        method: sOpts?.method || 'GET',
+        body: sOpts?.body,
+        timeoutMs: sOpts?.timeoutMs ?? 6500,
+        acceptJson: sOpts?.acceptJson,
+        headers: {
+          ...(sOpts?.referer ? { Referer: sOpts.referer } : {}),
+          ...(sOpts?.cookie ? { Cookie: sOpts.cookie } : {}),
+        },
+      });
+      return { finalUrl: r.finalUrl, body: r.text, status: r.status };
+    };
+
+    const searchRes = await liveSearchSite(site, query, searchFetcher, {
+      maxCandidates: 6,
+      timeoutMs: 6500,
+    });
+    logs.push(...searchRes.trace);
+    searchItems = searchRes.items;
+    if (searchRes.items.length > 0) {
+      const directHit = searchRes.items.find((it) => matchesSearchQuery(it.title, query));
+      const picked = directHit || searchRes.items[0];
+      targetDetailUrl = picked.url;
+      testedTitle = picked.title;
+      logs.push(`搜片命中「${picked.title}」→ 开始解密并实测播放 (${origin})`);
+    } else {
+      throw new Error(`未能在该站搜索到关键词「${query}」的影片，请更换关键词或直接粘贴影片详情页 URL`);
+    }
+  }
+
+  // Step 2: Fall back to first sample item if neither query nor detailUrl was provided
+  if (!targetDetailUrl) {
+    const fallbackItem = site.sampleItems[0];
+    if (!fallbackItem?.url) {
+      throw new Error('当前站点没有可用于验证播放的详情页样本，请先输入片名搜索或粘贴详情页网址');
+    }
+    targetDetailUrl = fallbackItem.url;
+    testedTitle = fallbackItem.title;
+    logs.push(`使用站点样本影片「${fallbackItem.title}」验证播放`);
+  }
+
+  const res = await verifyPlayableStreamsForDetailPage(site, targetDetailUrl, baseFetcher, {
+    testedTitle,
+    customCookie: options?.customCookie,
+    customReferer: options?.customReferer,
+    customUserAgent: options?.customUserAgent,
+    forceBrowserSniff: options?.forceBrowserSniff,
+    onBrowserSniffFallback: options?.onBrowserSniffFallback,
+  });
+
+  return {
+    verification: res.verification,
+    ...(searchItems ? { searchItems, searchQueryUsed: query } : {}),
+    logs: [...logs, ...res.logs],
+  };
+}

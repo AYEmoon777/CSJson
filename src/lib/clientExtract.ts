@@ -14,6 +14,12 @@ import {
   type LiveSearchTestResult,
   type SniffSearchDirectoriesResult,
 } from './searchEngine';
+import {
+  DEFAULT_VERIFIER_UA,
+  verifySitePlaybackWorkflow,
+  type VerifierFetcher,
+  type VerifyPlaybackResult,
+} from './playbackVerifier';
 import { SAMPLE_SITE_FIXTURES } from './sampleFixtures';
 import { apiUrl } from './api';
 import type {
@@ -532,6 +538,228 @@ export async function sniffSearchDirectoriesSmart(
     const data = (await resp.json()) as SniffSearchDirectoriesResult & { error?: string };
     if (!resp.ok) {
       throw new Error(data.error || `自动嗅探搜索目录失败 (HTTP ${resp.status})`);
+    }
+    return data;
+  } catch (err) {
+    if (err instanceof Error && !/failed to fetch|networkerror|load failed|json/i.test(err.message)) {
+      throw err;
+    }
+    return runOnDevice();
+  }
+}
+
+export interface SmartVerifyPlaybackResult extends VerifyPlaybackResult {
+  mediaProxyToken?: string;
+}
+
+export function buildMediaProxyUrl(
+  streamUrl: string,
+  mediaProxyToken?: string,
+  routeIdx = 0
+): string {
+  if (!mediaProxyToken && isNativeAndroidApp()) {
+    return streamUrl;
+  }
+  const params = new URLSearchParams({
+    url: streamUrl,
+    route: String(routeIdx),
+  });
+  if (mediaProxyToken) {
+    params.set('token', mediaProxyToken);
+  }
+  return apiUrl(`/api/media-proxy?${params.toString()}`);
+}
+
+/**
+ * Verifies movie playback (Search -> Decrypt -> Segment Magic Bytes -> Browser Sniff fallback).
+ * Uses `/api/verify-playback` on Web (which also provides Playwright fallback & mediaProxyToken),
+ * with an on-device CapacitorHttp fallback for standalone Android APK.
+ */
+export async function verifySitePlaybackSmart(
+  site: ExtractedSiteProfile,
+  params: {
+    query?: string;
+    detailUrl?: string;
+    enableBrowserSniff?: boolean;
+    forceBrowserSniff?: boolean;
+  },
+  requestHeaders?: OptionalExtractHeaders
+): Promise<SmartVerifyPlaybackResult> {
+  const query = params.query?.trim() || undefined;
+  const detailUrl = params.detailUrl?.trim() || undefined;
+
+  const sampleMatch = SAMPLE_SITE_FIXTURES.find(
+    (f) => f.url.replace(/\/+$/, '') === site.mainUrl.replace(/\/+$/, '')
+  );
+  if (sampleMatch) {
+    const parsed = analyzeHtmlDocument(sampleMatch.html, sampleMatch.url, { sourceMode: 'sample' });
+    const first = parsed.sampleItems[0];
+    return {
+      verification: {
+        verifiedAt: new Date().toISOString(),
+        status: 'playable',
+        testedTitle: query || first?.title || '示例影片',
+        testedDetailUrl: detailUrl || first?.url || sampleMatch.url,
+        playableCount: 1,
+        totalRoutesTested: 1,
+        bestStreamUrl: 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',
+        bestStreamType: 'hls',
+        decryptionMethods: ['direct-scan'],
+        usedBrowserSniff: false,
+        summaryText: '示例站点离线可播校验通过 (HLS)',
+        routes: [
+          {
+            serverLabel: '示例直连线路',
+            streamUrl: 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',
+            streamType: 'hls',
+            decryptionChain: ['示例直连'],
+            capturedHeaders: { userAgent: DEFAULT_VERIFIER_UA },
+            playable: true,
+            statusText: '可播 · MPEG-TS (0x47) 标准分片',
+            playlistStatus: 200,
+            segmentStatus: 200,
+            segmentMagic: 'ts-clean',
+            source: 'http-decrypt',
+          },
+        ],
+      },
+      searchItems: parsed.sampleItems,
+      logs: ['示例站点离线播放校验完成'],
+    };
+  }
+
+  const endpoint = apiUrl('/api/verify-playback');
+  const hasExplicitBackend = /^https?:\/\//i.test(endpoint);
+
+  const runOnDevice = async (): Promise<SmartVerifyPlaybackResult> => {
+    const onDeviceFetcher: VerifierFetcher = async (targetUrl, reqOpts) => {
+      const cap = getCapacitorBridge();
+      const nativeHttp = cap?.Plugins?.CapacitorHttp;
+      const method = reqOpts?.method || 'GET';
+      const timeoutMs = reqOpts?.timeoutMs ?? 8000;
+      const hasBody = Boolean(method === 'POST' && reqOpts?.body);
+      const headers: Record<string, string> = {
+        'User-Agent':
+          reqOpts?.headers?.['User-Agent'] ||
+          requestHeaders?.customUserAgent?.trim() ||
+          DEFAULT_VERIFIER_UA,
+        Accept: reqOpts?.acceptJson ? 'application/json, */*' : '*/*',
+        ...reqOpts?.headers,
+      };
+      if (isNativeAndroidApp() && nativeHttp) {
+        if (hasBody) headers['Content-Type'] = 'application/x-www-form-urlencoded';
+        const wantBinary = Boolean(reqOpts?.maxBytes && reqOpts.maxBytes <= 131072);
+        const res =
+          method === 'POST' && nativeHttp.post
+            ? await nativeHttp.post({
+                url: targetUrl,
+                headers,
+                data: reqOpts?.body,
+                connectTimeout: timeoutMs,
+                readTimeout: timeoutMs,
+                responseType: 'text',
+              })
+            : await nativeHttp.get({
+                url: targetUrl,
+                headers,
+                connectTimeout: timeoutMs,
+                readTimeout: timeoutMs,
+                responseType: wantBinary ? 'arraybuffer' : 'text',
+              });
+        const ct = String(res.headers?.['Content-Type'] || res.headers?.['content-type'] || '').toLowerCase();
+        let bytes: Uint8Array | undefined;
+        let text = '';
+        if (typeof res.data === 'string') {
+          if (wantBinary) {
+            try {
+              const binStr = atob(res.data);
+              bytes = Uint8Array.from(binStr, (c) => c.charCodeAt(0));
+            } catch {
+              bytes = new TextEncoder().encode(res.data);
+              text = res.data;
+            }
+          } else {
+            text = res.data;
+            bytes = new TextEncoder().encode(res.data.slice(0, 65536));
+          }
+        } else if (res.data && typeof res.data === 'object') {
+          text = JSON.stringify(res.data);
+        }
+        return {
+          finalUrl: res.url || targetUrl,
+          status: res.status,
+          contentType: ct,
+          text,
+          bytes,
+        };
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(targetUrl, {
+          method,
+          signal: controller.signal,
+          ...(hasBody && reqOpts?.body
+            ? { body: new URLSearchParams(reqOpts.body).toString() }
+            : {}),
+        });
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        const buf = new Uint8Array(await res.arrayBuffer());
+        const sliced = reqOpts?.maxBytes ? buf.slice(0, reqOpts.maxBytes) : buf;
+        const text =
+          ct.startsWith('image/') || ct.startsWith('video/') || ct.startsWith('font/')
+            ? ''
+            : new TextDecoder('utf-8', { fatal: false }).decode(sliced);
+        return {
+          finalUrl: res.url || targetUrl,
+          status: res.status,
+          contentType: ct,
+          text,
+          bytes: sliced,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    return verifySitePlaybackWorkflow(site, onDeviceFetcher, {
+      query,
+      detailUrl,
+      customCookie: requestHeaders?.customCookie,
+      customReferer: requestHeaders?.customReferer,
+      customUserAgent: requestHeaders?.customUserAgent,
+    });
+  };
+
+  if (isNativeAndroidApp() && !hasExplicitBackend) {
+    return runOnDevice();
+  }
+
+  try {
+    const payload: Record<string, unknown> = {
+      site,
+      query,
+      detailUrl,
+      enableBrowserSniff: params.enableBrowserSniff !== false,
+      forceBrowserSniff: Boolean(params.forceBrowserSniff),
+    };
+    if (requestHeaders?.customCookie?.trim()) payload['customCookie'] = requestHeaders.customCookie.trim();
+    if (requestHeaders?.customReferer?.trim()) payload['customReferer'] = requestHeaders.customReferer.trim();
+    if (requestHeaders?.customUserAgent?.trim()) payload['customUserAgent'] = requestHeaders.customUserAgent.trim();
+
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('application/json')) {
+      return runOnDevice();
+    }
+    const data = (await resp.json()) as SmartVerifyPlaybackResult & { error?: string };
+    if (!resp.ok) {
+      throw new Error(data.error || `播放实测失败 (HTTP ${resp.status})`);
     }
     return data;
   } catch (err) {

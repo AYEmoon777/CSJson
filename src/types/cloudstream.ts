@@ -84,11 +84,83 @@ export interface DynamicPlayerConfig {
   encField?: string;
   nextTokenField?: string;
   nextKeyField?: string;
-  encryption: 'base64-xor' | 'base64' | 'plain';
+  encryption: 'base64-xor' | 'base64' | 'plain' | 'aes-cbc';
   serverButtonSelector?: string;
   embedApiAttr?: string;
   embedHostHint?: string;
   embedNeedsAbZero?: boolean;
+}
+
+export type PlaybackVerificationStatus = 'playable' | 'partial' | 'failed' | 'untested';
+
+export type SegmentMagicKind =
+  | 'ts-clean'
+  | 'ts-disguised-mime'
+  | 'ts-bmp-wrapped'
+  | 'fmp4'
+  | 'hls-aes128'
+  | 'mp4'
+  | 'webm'
+  | 'unknown'
+  | 'html-error';
+
+export interface CapturedStreamHeaders {
+  referer?: string;
+  origin?: string;
+  userAgent?: string;
+  cookie?: string;
+}
+
+export interface CapturedDecryptKeys {
+  pt?: string;
+  pk?: string;
+  hlsKeyUri?: string;
+  hlsKeyMethod?: string;
+  aesKey?: string;
+}
+
+export interface VerifiedStreamRoute {
+  serverLabel: string;
+  embedUrl?: string;
+  streamUrl: string;
+  streamType: 'hls' | 'mp4' | 'dash';
+  decryptionChain: string[];
+  capturedHeaders: CapturedStreamHeaders;
+  capturedKeys?: CapturedDecryptKeys;
+  playable: boolean;
+  statusText: string;
+  playlistStatus?: number;
+  subPlaylistUrl?: string;
+  segmentUrl?: string;
+  segmentStatus?: number;
+  segmentContentType?: string;
+  segmentMagic?: SegmentMagicKind;
+  requiresReferer?: boolean;
+  errorReason?: string;
+  source: 'http-decrypt' | 'browser-sniff';
+}
+
+export interface PlaybackVerificationSummary {
+  verifiedAt: string;
+  status: PlaybackVerificationStatus;
+  testedTitle?: string;
+  testedDetailUrl?: string;
+  playableCount: number;
+  totalRoutesTested: number;
+  bestStreamUrl?: string;
+  bestStreamType?: 'hls' | 'mp4' | 'dash';
+  bestHeaders?: CapturedStreamHeaders;
+  decryptionMethods: string[];
+  capturedCookies?: string;
+  usedBrowserSniff?: boolean;
+  summaryText: string;
+  routes: VerifiedStreamRoute[];
+  suggestedSitePatch?: {
+    autoCookie?: string;
+    dynamicPlayer?: DynamicPlayerConfig;
+    streamHints?: Partial<StreamHints>;
+    requiresWebView?: boolean;
+  };
 }
 
 export interface ExtractionToolStep {
@@ -170,6 +242,7 @@ export interface ExtractedSiteProfile {
   fallbackTrace?: string[];
   toolSteps?: ExtractionToolStep[];
   savedSniffResult?: SniffSearchDirectoriesResult;
+  playbackVerification?: PlaybackVerificationSummary;
   requiresWebView?: boolean;
   searchConfig?: SearchRuleConfig;
   dynamicPlayer?: DynamicPlayerConfig;
@@ -224,6 +297,8 @@ export interface CloudStreamSourceRule {
   extractionStrategy?: string;
   searchConfig?: SearchRuleConfig;
   dynamicPlayer?: DynamicPlayerConfig;
+  verifiedPlayable?: boolean;
+  playbackSummary?: string;
 }
 
 export interface CloudStreamSourcesJson {

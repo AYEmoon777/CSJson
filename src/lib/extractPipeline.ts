@@ -21,10 +21,15 @@ import {
   type GenericSearchFetcher,
   type SearchFetchOptions,
 } from './searchEngine.ts';
+import {
+  verifyPlayableStreamsForDetailPage,
+  type VerifierFetcher,
+} from './playbackVerifier.ts';
 import type {
   DynamicPlayerConfig,
   ExtractedSiteProfile,
   ExtractionToolStep,
+  PlaybackVerificationSummary,
   TvType,
 } from '../types/cloudstream.ts';
 
@@ -442,6 +447,7 @@ export async function runUnifiedSiteExtraction(
   options?: {
     includeDetailProbe?: boolean;
     includeSearchProbe?: boolean;
+    verifierFetcher?: VerifierFetcher;
   }
 ): Promise<ExtractedSiteProfile> {
   const includeDetailProbe = options?.includeDetailProbe !== false;
@@ -869,6 +875,55 @@ export async function runUnifiedSiteExtraction(
     };
   }
 
+  // Stage 6: Best-effort automatic playback & segment byte verification during site extraction
+  let playbackVerification: PlaybackVerificationSummary | undefined;
+  if (includeDetailProbe && finalProfile.sampleItems.length > 0 && options?.verifierFetcher) {
+    const firstSample = finalProfile.sampleItems[0];
+    try {
+      const verifyPromise = verifyPlayableStreamsForDetailPage(
+        finalProfile,
+        firstSample.url,
+        options.verifierFetcher,
+        {
+          testedTitle: firstSample.title,
+          maxRoutesToVerify: 3,
+        }
+      );
+      const pvRes = await Promise.race([
+        verifyPromise,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 12000)),
+      ]);
+      if (pvRes) {
+        playbackVerification = pvRes.verification;
+        trace.push(`Stage 6 实测视频流与分片可播性：${playbackVerification.summaryText}`);
+        const patch = playbackVerification.suggestedSitePatch;
+        if (patch) {
+          finalProfile = {
+            ...finalProfile,
+            dynamicPlayer: patch.dynamicPlayer || finalProfile.dynamicPlayer,
+            requiresWebView:
+              patch.requiresWebView !== undefined
+                ? patch.requiresWebView
+                : finalProfile.requiresWebView,
+            streamHints: {
+              ...finalProfile.streamHints,
+              ...(patch.streamHints || {}),
+            },
+            searchConfig: {
+              method: finalProfile.searchConfig?.method || 'GET',
+              responseType: finalProfile.searchConfig?.responseType || 'html',
+              verified: Boolean(finalProfile.searchConfig?.verified),
+              ...finalProfile.searchConfig,
+              ...(patch.autoCookie ? { autoCookie: patch.autoCookie } : {}),
+            },
+          };
+        }
+      }
+    } catch {
+      // Playback verification during extraction is best-effort
+    }
+  }
+
   const toolSteps: ExtractionToolStep[] = [];
 
   // 1. Page Fetch + DOM/CMS Extraction
@@ -976,7 +1031,22 @@ export async function runUnifiedSiteExtraction(
     });
   }
 
-  // 5. Built-in CloudStream Extension Decryption Template
+  // 5. Segment Playability Verification Step
+  if (playbackVerification) {
+    toolSteps.push({
+      id: 'playback-verify',
+      tool: '视频流解密与分片可播实测',
+      status:
+        playbackVerification.status === 'playable'
+          ? 'success'
+          : playbackVerification.status === 'partial'
+            ? 'partial'
+            : 'failed',
+      detail: playbackVerification.summaryText,
+    });
+  }
+
+  // 6. Built-in CloudStream Extension Decryption Template
   toolSteps.push({
     id: 'cs3-template',
     tool: '扩展端全套多路解密模板',
@@ -986,6 +1056,7 @@ export async function runUnifiedSiteExtraction(
 
   return {
     ...finalProfile,
+    ...(playbackVerification ? { playbackVerification } : {}),
     fallbackTrace: trace,
     toolSteps,
   };

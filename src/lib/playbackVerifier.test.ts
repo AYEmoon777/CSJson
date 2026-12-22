@@ -1,0 +1,413 @@
+import crypto from 'node:crypto';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  autoDecryptPlayerPayloadAsync,
+  extractPlayerAaaaUrl,
+  extractStreamTapeUrl,
+  rankAndFilterExtractedStreams,
+} from './autoDecrypt.ts';
+import {
+  classifySegmentBytes,
+  verifySitePlaybackWorkflow,
+  type VerifierFetcher,
+} from './playbackVerifier.ts';
+import type { ExtractedSiteProfile } from '../types/cloudstream.ts';
+
+function createBaseMockSite(overrides?: Partial<ExtractedSiteProfile>): ExtractedSiteProfile {
+  return {
+    id: 'mock-enc-site',
+    enabled: true,
+    sourceMode: 'live',
+    name: 'MockEncVod',
+    internalName: 'MockEncVod',
+    mainUrl: 'https://mockvod.example.com',
+    description: 'Mock encrypted site',
+    language: 'ja',
+    iconUrl: 'https://mockvod.example.com/favicon.ico',
+    tvTypes: ['Movie'],
+    cmsType: 'Custom / HTML',
+    searchUrlTemplate: '/ajax/search',
+    selectors: {
+      listItem: '.card',
+      title: 'h3, a',
+      link: 'a',
+      poster: 'img',
+      posterAttr: 'data-src',
+      badge: '.badge',
+      episodeItem: '.switch-source',
+      playerIframe: 'iframe',
+    },
+    categories: [{ name: 'Movies', path: '/movies', tvType: 'Movie' }],
+    streamHints: {
+      hasM3u8: false,
+      hasMp4: false,
+      iframeHosts: [],
+      playerPattern: 'dynamic',
+    },
+    sampleItems: [
+      {
+        title: 'ABC-100 Sample Movie',
+        url: 'https://mockvod.example.com/v/abc-100',
+        posterUrl: 'https://mockvod.example.com/p/1.jpg',
+        badge: 'HD',
+      },
+    ],
+    matchedCardCount: 1,
+    version: 1,
+    status: 1,
+    warnings: [],
+    extractedAt: new Date().toISOString(),
+    searchConfig: {
+      method: 'POST',
+      paramName: 'q',
+      responseType: 'json',
+      verified: true,
+      detailUrlPattern: '/v/{id}',
+      idField: 'code',
+    },
+    ...overrides,
+  };
+}
+
+test('classifySegmentBytes identifies clean TS, disguised MIME TS, BMP-wrapped TS, MP4/fMP4, AES-128, and HTML errors', () => {
+  const tsBytes = new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x01, 0x02, 0x03, 0x04]);
+  assert.equal(classifySegmentBytes(tsBytes, 'video/mp2t').kind, 'ts-clean');
+  assert.equal(classifySegmentBytes(tsBytes, 'video/mp2t').valid, true);
+
+  // Disguised .png / .woff2 segment starting with 0x47
+  const disguisedPng = classifySegmentBytes(tsBytes, 'image/png');
+  assert.equal(disguisedPng.kind, 'ts-disguised-mime');
+  assert.equal(disguisedPng.valid, true);
+  assert.equal(classifySegmentBytes(tsBytes, 'font/woff2').kind, 'ts-disguised-mime');
+
+  // BMP-wrapped MPEG-TS ("BM" + offset header + 0x47 ... +188: 0x47)
+  const bmpWrapped = new Uint8Array(260);
+  bmpWrapped[0] = 0x42; // 'B'
+  bmpWrapped[1] = 0x4d; // 'M'
+  bmpWrapped[62] = 0x47;
+  bmpWrapped[62 + 188] = 0x47;
+  const bmpRes = classifySegmentBytes(bmpWrapped, 'image/bmp');
+  assert.equal(bmpRes.kind, 'ts-bmp-wrapped');
+  assert.equal(bmpRes.valid, true);
+
+  // MP4 ftyp
+  const mp4Bytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+  assert.equal(classifySegmentBytes(mp4Bytes, 'video/mp4').kind, 'mp4');
+  assert.equal(classifySegmentBytes(mp4Bytes, 'video/mp4').valid, true);
+
+  // AES-128 encrypted segment
+  const aesChunk = new Uint8Array(32).fill(0xa5);
+  const aesRes = classifySegmentBytes(aesChunk, 'application/octet-stream', {
+    isHlsAesEncrypted: true,
+  });
+  assert.equal(aesRes.kind, 'hls-aes128');
+  assert.equal(aesRes.valid, true);
+
+  // HTML 404/403 error disguised with 200 status
+  const htmlBytes = new TextEncoder().encode('<!doctype html><html><body>Access Denied</body></html>');
+  const htmlRes = classifySegmentBytes(htmlBytes, 'text/html');
+  assert.equal(htmlRes.kind, 'html-error');
+  assert.equal(htmlRes.valid, false);
+});
+
+test('autoDecryptPlayerPayloadAsync decrypts CryptoJS AES-CBC, player_aaaa, botlink StreamTape & ranks external CDNs', async () => {
+  // 1. CryptoJS.AES.decrypt("Salted__...", "secret-key")
+  const plainStream = 'https://cdn-aes.example.net/live/playlist.m3u8';
+  const pass = 'mySecretPass123';
+  const salt = crypto.randomBytes(8);
+  // OpenSSL EVP_BytesToKey MD5 derivation (32B key + 16B iv)
+  const md5 = (buf: Buffer) => crypto.createHash('md5').update(buf).digest();
+  const d1 = md5(Buffer.concat([Buffer.from(pass, 'utf8'), salt]));
+  const d2 = md5(Buffer.concat([d1, Buffer.from(pass, 'utf8'), salt]));
+  const d3 = md5(Buffer.concat([d2, Buffer.from(pass, 'utf8'), salt]));
+  const key = Buffer.concat([d1, d2]);
+  const iv = d3;
+  const cipher = crypto.createCipheriv('aes-256-cbc', key, iv);
+  const encrypted = Buffer.concat([cipher.update(plainStream, 'utf8'), cipher.final()]);
+  const opensslB64 = Buffer.concat([Buffer.from('Salted__', 'utf8'), salt, encrypted]).toString('base64');
+
+  const aesHtml = `<script>var x = CryptoJS.AES.decrypt("${opensslB64}", "${pass}").toString(CryptoJS.enc.Utf8);</script>`;
+  const aesAuto = await autoDecryptPlayerPayloadAsync(aesHtml, { baseUrl: 'https://player.example.net' });
+  assert.ok(aesAuto.methodsUsed.includes('cryptojs-aes'));
+  assert.ok(aesAuto.streamUrls.includes(plainStream));
+
+  // 2. player_aaaa encrypt=1 (URI) and encrypt=2 (base64 + URI)
+  const uriMacUrl = encodeURIComponent('https://vod.mac.test/2025/plain.m3u8');
+  assert.equal(
+    extractPlayerAaaaUrl(`<script>var player_aaaa={"flag":"play","encrypt":1,"url":"${uriMacUrl}"};</script>`)?.url,
+    'https://vod.mac.test/2025/plain.m3u8'
+  );
+  const encodedMacUrl = Buffer.from(encodeURIComponent('https://vod.mac.test/2025/index.m3u8')).toString('base64');
+  const macHtml = `<script>var player_aaaa={"flag":"play","encrypt":2,"url":"${encodedMacUrl}"};</script>`;
+  assert.equal(extractPlayerAaaaUrl(macHtml)?.url, 'https://vod.mac.test/2025/index.m3u8');
+
+  // 3. StreamTape botlink & single-slash decoy filtering
+  const stHtml = `
+    <script>
+      document.getElementById('norobotlink').innerHTML = '/streamtape.com/get_video?id=decoy';
+      document.getElementById('botlink').innerHTML = '//strtape.cloud/get_video?id=REAL1&expires=1799' + ('abcde&token=REALTOK').substring(5);
+    </script>
+  `;
+  assert.equal(
+    extractStreamTapeUrl(stHtml),
+    'https://strtape.cloud/get_video?id=REAL1&expires=1799&token=REALTOK&stream=1'
+  );
+
+  // 4. Ranking filters out .txt & same-host /stream/ proxies when external .m3u8 exists
+  const ranked = rankAndFilterExtractedStreams(
+    [
+      'https://embed.test/stream/abc/master.m3u8',
+      'https://cdn.other.test/hls/master.txt',
+      'https://cdn.external.test/hls/master.m3u8',
+    ],
+    'https://embed.test'
+  );
+  assert.deepEqual(ranked, ['https://cdn.external.test/hls/master.m3u8']);
+});
+
+test('verifySitePlaybackWorkflow searches movie, decrypts rotating dynamicPlayer & data-api (ab=0), verifies disguised .png 0x47 segment & returns site patch', async () => {
+  const site = createBaseMockSite();
+
+  const detailHtml = `
+    <html>
+      <head><title>ABC-100 Sample Movie - MockEncVod</title></head>
+      <body>
+        <h1>ABC-100 Sample Movie</h1>
+        <button class="switch-source" data-source="9001" data-id="1">F4</button>
+        <button class="switch-source" data-source="9001" data-id="2">FL</button>
+        <script>
+          window.__pt = "pt_init_1";
+          window.__pk = "secretKey";
+          function xorDecrypt(s, k) {
+            var b = atob(s), r = '';
+            for (var i = 0; i < b.length; i++) r += String.fromCharCode(b.charCodeAt(i) ^ k.charCodeAt(i % k.length));
+            return r;
+          }
+          function loadPlayer() {
+            $.post('/ajax/player', { episode: ep, filmId: id, pt: window.__pt }, function(res) {
+              if (res.next_pt) window.__pt = res.next_pt;
+              if (res.next_pk) window.__pk = res.next_pk;
+              var html = xorDecrypt(res.player_enc, window.__pk);
+            });
+          }
+        </script>
+      </body>
+    </html>
+  `;
+
+  const xorEncode = (text: string, key: string): string =>
+    Buffer.from(
+      Array.from(text).map((ch, idx) => ch.charCodeAt(0) ^ key.charCodeAt(idx % key.length))
+    ).toString('base64');
+
+  const flEmbedUrl = 'https://ryderjet.example.net/v/fl999';
+  const f4EmbedUrl = 'https://f4scdn.example.net/e/f4888';
+
+  const mockFetcher: VerifierFetcher = async (url, opts) => {
+    if (url.endsWith('/ajax/search') && opts?.method === 'POST') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/json',
+        text: JSON.stringify({
+          results: [
+            { title: 'ABC-100 Sample Movie', code: 'abc-100', slug: 'abc-100', poster: 'https://mockvod.example.com/p/1.jpg' },
+          ],
+        }),
+      };
+    }
+
+    if (url === 'https://mockvod.example.com/v/abc-100') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: detailHtml,
+        setCookies: ['session_gate=ok123; Path=/; HttpOnly'],
+      };
+    }
+
+    if (url === 'https://mockvod.example.com/ajax/player' && opts?.method === 'POST') {
+      const ep = opts.body?.episode;
+      if (ep === '2') {
+        return {
+          finalUrl: url,
+          status: 200,
+          contentType: 'application/json',
+          text: JSON.stringify({
+            player_enc: xorEncode(`<iframe src="${flEmbedUrl}"></iframe>`, 'secretKey'),
+            next_pt: 'pt_step_2',
+            next_pk: 'secretKey2',
+          }),
+        };
+      }
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/json',
+        text: JSON.stringify({
+          player_enc: xorEncode(`<iframe src="${f4EmbedUrl}"></iframe>`, 'secretKey2'),
+          next_pt: 'pt_step_3',
+          next_pk: 'secretKey3',
+        }),
+      };
+    }
+
+    if (url === flEmbedUrl) {
+      // Packed RyderJet page exposing external m3u8
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<script>var links={"hls2":"https://cdn-fl.example.net/stream/master.m3u8"};</script>`,
+      };
+    }
+
+    if (url === f4EmbedUrl) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<div id="player" data-api="/api/embed/f4888"></div>`,
+      };
+    }
+
+    if (url.startsWith('https://f4scdn.example.net/api/embed/f4888')) {
+      if (!url.includes('ab=0')) {
+        return {
+          finalUrl: url,
+          status: 403,
+          contentType: 'application/json',
+          text: JSON.stringify({ adblock: true }),
+        };
+      }
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/json',
+        text: JSON.stringify({
+          src: 'https://f4splay.example.net/hls/playlist.txt',
+          type: 'hls',
+        }),
+      };
+    }
+
+    if (url === 'https://cdn-fl.example.net/stream/master.m3u8') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: '#EXTM3U\n#EXT-X-TARGETDURATION:6\nseg0.ts\n',
+      };
+    }
+
+    if (url === 'https://cdn-fl.example.net/stream/seg0.ts') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'video/mp2t',
+        text: '',
+        bytes: new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x01, 0x02, 0x03]),
+      };
+    }
+
+    if (url === 'https://f4splay.example.net/hls/playlist.txt') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/plain',
+        text: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1200000\n720p/index.txt\n',
+      };
+    }
+
+    if (url === 'https://f4splay.example.net/hls/720p/index.txt') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/plain',
+        text: '#EXTM3U\n#EXT-X-TARGETDURATION:6\nseg_00000.png\n',
+      };
+    }
+
+    if (url === 'https://f4splay.example.net/hls/720p/seg_00000.png') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'image/png',
+        text: '',
+        bytes: new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0xaa, 0xbb, 0xcc]),
+      };
+    }
+
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: 'not found' };
+  };
+
+  const result = await verifySitePlaybackWorkflow(site, mockFetcher, { query: 'ABC-100' });
+  assert.equal(result.verification.status, 'playable');
+  assert.equal(result.verification.playableCount, 2);
+  assert.equal(result.verification.capturedCookies, 'session_gate=ok123');
+  assert.ok(result.verification.routes.some((r) => r.segmentMagic === 'ts-clean'));
+  assert.ok(result.verification.routes.some((r) => r.segmentMagic === 'ts-disguised-mime'));
+  assert.equal(result.verification.suggestedSitePatch?.autoCookie, 'session_gate=ok123');
+  assert.equal(result.verification.suggestedSitePatch?.dynamicPlayer?.endpoint, '/ajax/player');
+});
+
+test('verifySitePlaybackWorkflow invokes browser sniff fallback when static HTTP decryption finds zero playable routes', async () => {
+  const site = createBaseMockSite();
+  const mockFetcher: VerifierFetcher = async (url) => {
+    if (url === 'https://mockvod.example.com/v/abc-100') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: '<html><body><div id="obfuscated-player">loading...</div></body></html>',
+      };
+    }
+    if (url === 'https://sniffed-cdn.example.net/live/master.m3u8') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: '#EXTM3U\n#EXT-X-TARGETDURATION:6\nchunk0.ts\n',
+      };
+    }
+    if (url === 'https://sniffed-cdn.example.net/live/chunk0.ts') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'video/mp2t',
+        text: '',
+        bytes: new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x01, 0x02, 0x03]),
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+  };
+
+  const result = await verifySitePlaybackWorkflow(site, mockFetcher, {
+    detailUrl: 'https://mockvod.example.com/v/abc-100',
+    onBrowserSniffFallback: async () => ({
+      used: true,
+      available: true,
+      cookies: 'cf_clearance=demo_cookie_val',
+      userAgent: 'Mozilla/5.0 Test',
+      capturedApis: [{ url: 'https://mockvod.example.com/api/get_link', method: 'POST', keys: ['src'] }],
+      streams: [
+        {
+          streamUrl: 'https://sniffed-cdn.example.net/live/master.m3u8',
+          streamType: 'hls',
+          referer: 'https://mockvod.example.com/v/abc-100',
+          serverLabel: 'Playwright 捕获主线',
+        },
+      ],
+      logs: ['Playwright captured 1 stream'],
+    }),
+  });
+
+  assert.equal(result.verification.usedBrowserSniff, true);
+  assert.equal(result.verification.status, 'playable');
+  assert.equal(result.verification.playableCount, 1);
+  assert.equal(result.verification.bestStreamUrl, 'https://sniffed-cdn.example.net/live/master.m3u8');
+  assert.equal(result.verification.capturedCookies, 'cf_clearance=demo_cookie_val');
+  assert.equal(result.verification.suggestedSitePatch?.autoCookie, 'cf_clearance=demo_cookie_val');
+});

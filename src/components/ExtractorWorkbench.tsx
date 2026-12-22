@@ -16,10 +16,12 @@ import {
   Info,
   Loader2,
   MinusCircle,
+  Play,
   Plus,
   Search,
   ShieldCheck,
   Trash2,
+  Video,
   Wrench,
   X,
   XCircle,
@@ -29,16 +31,19 @@ import {
   type ExtractedSiteProfile,
   type ExtractionErrorItem,
   type ExtractionToolStep,
+  type PlaybackVerificationSummary,
   type TvType,
 } from '../types/cloudstream';
 import { apiUrl } from '../lib/api';
 import { classifyTvType, parseUrlBatch, proofreadCategories } from '../lib/extractor';
 import { SAMPLE_SITE_FIXTURES } from '../lib/sampleFixtures';
 import {
+  buildMediaProxyUrl,
   extractHtmlLocally,
   extractUrlsSmart,
   sniffSearchDirectoriesSmart,
   testSiteSearchSmart,
+  verifySitePlaybackSmart,
 } from '../lib/clientExtract';
 import {
   matchesSearchQuery,
@@ -55,6 +60,7 @@ import {
 } from '../lib/fallbackExtract';
 import { isNativeBrowserAvailable, openNativeBrowser } from '../lib/nativeBrowser';
 import { InAppBrowser, type InAppBrowserCapture } from './InAppBrowser';
+import { PlaybackPreviewPlayer } from './PlaybackPreviewPlayer';
 import heroPrismArtwork from '../assets/images/studio_optical_prism_1797802232618.jpg';
 
 const COPY_SOURCE_BOOKMARKLET = `javascript:(function(){var h=document.documentElement.outerHTML;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(h).then(function(){alert('已复制当前网页完整源码，请切回云流源工坊粘贴');}).catch(function(){prompt('请全选复制网页源码：',h);});}else{prompt('请全选复制网页源码：',h);}})();`;
@@ -122,6 +128,20 @@ export function ExtractorWorkbench({
   const [sniffAutoSwitched, setSniffAutoSwitched] = useState<string | null>(null);
   const [showFailedSniffAttempts, setShowFailedSniffAttempts] = useState(false);
 
+  const [verifyDetailUrl, setVerifyDetailUrl] = useState('');
+  const [enableBrowserSniff, setEnableBrowserSniff] = useState(true);
+  const [isVerifyingPlayback, setIsVerifyingPlayback] = useState(false);
+  const [playbackVerifyError, setPlaybackVerifyError] = useState<string | null>(null);
+  const [playbackVerifyLogs, setPlaybackVerifyLogs] = useState<string[]>([]);
+  const [showPlaybackLogs, setShowPlaybackLogs] = useState(false);
+  const [mediaProxyToken, setMediaProxyToken] = useState<string | undefined>(undefined);
+  const [appliedPlaybackPatch, setAppliedPlaybackPatch] = useState(false);
+  const [previewRoute, setPreviewRoute] = useState<{
+    src: string;
+    streamType: 'hls' | 'mp4' | 'dash';
+    title: string;
+  } | null>(null);
+
   const selectedSite = sites.find((s) => s.id === selectedSiteId) || sites[0] || null;
   const activeSniffResult = sniffResult ?? selectedSite?.savedSniffResult ?? null;
 
@@ -132,6 +152,13 @@ export function ExtractorWorkbench({
     setSniffResult(null);
     setSniffAutoSwitched(null);
     setShowFailedSniffAttempts(false);
+    setVerifyDetailUrl('');
+    setPlaybackVerifyError(null);
+    setPlaybackVerifyLogs([]);
+    setShowPlaybackLogs(false);
+    setMediaProxyToken(undefined);
+    setAppliedPlaybackPatch(false);
+    setPreviewRoute(null);
     if (selectedSite?.savedSniffResult?.query) {
       setSearchTestQuery(selectedSite.savedSniffResult.query);
     }
@@ -212,6 +239,21 @@ export function ExtractorWorkbench({
           ? `${site.searchConfig.method} ${site.searchUrlTemplate}${site.searchConfig.paramName ? ` (${site.searchConfig.paramName})` : ''} 实测通过（命中 ${site.searchConfig.verifiedCount ?? 1} 条）`
           : `当前为默认模板 ${site.searchUrlTemplate}（待实测，点击下方「自动嗅探目录」验证）`,
       },
+      ...(site.playbackVerification
+        ? [
+            {
+              id: 'playback-verify',
+              tool: '视频流解密与分片可播实测',
+              status:
+                site.playbackVerification.status === 'playable'
+                  ? ('success' as const)
+                  : site.playbackVerification.status === 'partial'
+                    ? ('partial' as const)
+                    : ('failed' as const),
+              detail: site.playbackVerification.summaryText,
+            },
+          ]
+        : []),
       {
         id: 'cs3-template',
         tool: '扩展端全套多路解密模板',
@@ -345,6 +387,115 @@ export function ExtractorWorkbench({
       },
     }));
     setSearchRuleApplied(true);
+  }
+
+  function upsertPlaybackToolStep(
+    steps: ExtractionToolStep[] | undefined,
+    pv: PlaybackVerificationSummary
+  ): ExtractionToolStep[] {
+    const nextStep: ExtractionToolStep = {
+      id: 'playback-verify',
+      tool: '视频流解密与分片可播实测',
+      status:
+        pv.status === 'playable' ? 'success' : pv.status === 'partial' ? 'partial' : 'failed',
+      detail: pv.summaryText,
+    };
+    const list = steps && steps.length > 0 ? [...steps] : [];
+    const idx = list.findIndex((s) => s.id === 'playback-verify');
+    if (idx >= 0) {
+      list[idx] = nextStep;
+      return list;
+    }
+    return [...list, nextStep];
+  }
+
+  async function handleVerifyPlayback(opts?: {
+    query?: string;
+    detailUrl?: string;
+    forceBrowserSniff?: boolean;
+  }) {
+    if (!selectedSite) return;
+    const effectiveDetailUrl = (opts?.detailUrl ?? verifyDetailUrl).trim() || undefined;
+    const effectiveQuery = effectiveDetailUrl
+      ? undefined
+      : (opts?.query ?? searchTestQuery).trim() || undefined;
+
+    if (opts?.detailUrl) {
+      setVerifyDetailUrl(opts.detailUrl);
+    }
+
+    setIsVerifyingPlayback(true);
+    setPlaybackVerifyError(null);
+    setAppliedPlaybackPatch(false);
+    setPreviewRoute(null);
+
+    try {
+      const result = await verifySitePlaybackSmart(
+        selectedSite,
+        {
+          query: effectiveQuery,
+          detailUrl: effectiveDetailUrl,
+          enableBrowserSniff: Boolean(enableBrowserSniff || opts?.forceBrowserSniff),
+          forceBrowserSniff: Boolean(opts?.forceBrowserSniff),
+        },
+        {
+          customCookie,
+          customReferer,
+          customUserAgent,
+        }
+      );
+
+      setMediaProxyToken(result.mediaProxyToken);
+      setPlaybackVerifyLogs(result.logs || []);
+      if (result.searchItems && result.searchItems.length > 0) {
+        setSearchTestResult((prev) =>
+          prev || {
+            query: result.searchQueryUsed || effectiveQuery || '',
+            items: result.searchItems!,
+            usedTemplate: selectedSite.searchUrlTemplate,
+            usedMethod: selectedSite.searchConfig?.method || 'GET',
+            responseType: selectedSite.searchConfig?.responseType || 'html',
+            directMatchCount: result.searchItems!.length,
+            trace: ['由播前实测搜片返回'],
+          }
+        );
+      }
+
+      onUpdateSite(selectedSite.id, (prev) => ({
+        ...prev,
+        playbackVerification: result.verification,
+        toolSteps: upsertPlaybackToolStep(prev.toolSteps, result.verification),
+      }));
+    } catch (err) {
+      setPlaybackVerifyError(
+        err instanceof Error ? err.message : '视频解密与可播性实测失败，请检查网络连接或目标网址'
+      );
+    } finally {
+      setIsVerifyingPlayback(false);
+    }
+  }
+
+  function handleApplyPlaybackPatch() {
+    if (!selectedSite?.playbackVerification?.suggestedSitePatch) return;
+    const patch = selectedSite.playbackVerification.suggestedSitePatch;
+    onUpdateSite(selectedSite.id, (prev) => ({
+      ...prev,
+      dynamicPlayer: patch.dynamicPlayer || prev.dynamicPlayer,
+      requiresWebView:
+        patch.requiresWebView !== undefined ? patch.requiresWebView : prev.requiresWebView,
+      streamHints: {
+        ...prev.streamHints,
+        ...(patch.streamHints || {}),
+      },
+      searchConfig: {
+        method: prev.searchConfig?.method || 'GET',
+        responseType: prev.searchConfig?.responseType || 'html',
+        verified: Boolean(prev.searchConfig?.verified),
+        ...prev.searchConfig,
+        ...(patch.autoCookie ? { autoCookie: patch.autoCookie } : {}),
+      },
+    }));
+    setAppliedPlaybackPatch(true);
   }
 
   const filteredSites = sites.filter((site) => {
@@ -2183,15 +2334,290 @@ export function ExtractorWorkbench({
                                       {item.title}
                                     </span>
                                   </div>
-                                  <span className="shrink-0 font-mono text-[11px] text-slate-400 max-w-[45%] truncate">
-                                    {item.url}
-                                  </span>
+                                  <div className="flex items-center gap-2 shrink-0 max-w-[55%]">
+                                    <span className="font-mono text-[11px] text-slate-400 truncate">
+                                      {item.url}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      disabled={isVerifyingPlayback}
+                                      onClick={() =>
+                                        void handleVerifyPlayback({
+                                          detailUrl: item.url,
+                                          query: item.title,
+                                        })
+                                      }
+                                      className="shrink-0 inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                                    >
+                                      <Play className="h-2.5 w-2.5" />
+                                      测播
+                                    </button>
+                                  </div>
                                 </div>
                               );
                             })}
                           </div>
                         )}
                       </div>
+                    )}
+                  </div>
+
+                  {/* In-App Search -> Decrypt -> Key/Cookie Capture -> Segment Verify -> HLS Preview Module */}
+                  <div
+                    className="rounded-md border border-slate-200 bg-slate-50/80 p-3 space-y-2.5"
+                    data-testid="playback-verifier-panel"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-slate-800 flex items-center gap-1.5">
+                        <Video className="h-3.5 w-3.5 text-emerald-600" />
+                        视频流解密与可播性实测（含密钥 / Cookie 捕获与真机抓流兜底）
+                      </span>
+                      {selectedSite.playbackVerification && (
+                        <span
+                          className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium ${
+                            selectedSite.playbackVerification.status === 'playable'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : selectedSite.playbackVerification.status === 'partial'
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-red-100 text-red-700'
+                          }`}
+                        >
+                          {selectedSite.playbackVerification.status === 'playable'
+                            ? `实测可播 · ${selectedSite.playbackVerification.playableCount}/${selectedSite.playbackVerification.totalRoutesTested} 条`
+                            : selectedSite.playbackVerification.status === 'partial'
+                              ? '候选未通过分片校验'
+                              : '暂未捕获有效流'}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={searchTestQuery}
+                        onChange={(e) => setSearchTestQuery(e.target.value)}
+                        placeholder="输入片名搜片并测播（留空则直接测详情页/首个样本）"
+                        className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                      />
+                      <input
+                        type="url"
+                        value={verifyDetailUrl}
+                        onChange={(e) => setVerifyDetailUrl(e.target.value)}
+                        placeholder="可选：直接指定具体影片详情页 URL（覆盖片名）"
+                        className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={enableBrowserSniff}
+                          onChange={(e) => setEnableBrowserSniff(e.target.checked)}
+                          className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                        />
+                        <span>静态/API 解密失败时启用无头浏览器真机抓流兜底 (Playwright)</span>
+                      </label>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          data-testid="force-browser-sniff-btn"
+                          disabled={isVerifyingPlayback}
+                          onClick={() => void handleVerifyPlayback({ forceBrowserSniff: true })}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                        >
+                          <Compass className="h-3.5 w-3.5 text-blue-600" />
+                          <span>真机抓流强制重测</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="verify-playback-btn"
+                          disabled={isVerifyingPlayback}
+                          onClick={() => void handleVerifyPlayback()}
+                          className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                        >
+                          {isVerifyingPlayback ? (
+                            <>
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              解密与分片检验中...
+                            </>
+                          ) : (
+                            <>
+                              <Play className="h-3.5 w-3.5" />
+                              搜片并验证可播性
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    {playbackVerifyError && (
+                      <div className="rounded border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs text-red-700">
+                        {playbackVerifyError}
+                      </div>
+                    )}
+
+                    {selectedSite.playbackVerification && (() => {
+                      const pv = selectedSite.playbackVerification;
+                      return (
+                        <div className="rounded border border-slate-200 bg-white p-2.5 space-y-2.5 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="space-y-0.5 min-w-0">
+                              <div className="font-semibold text-slate-900">
+                                {pv.summaryText}
+                              </div>
+                              <div className="text-[11px] text-slate-500 truncate">
+                                测试影片：{pv.testedTitle || '未命名样本'} · {pv.testedDetailUrl}
+                              </div>
+                            </div>
+
+                            {pv.suggestedSitePatch && (
+                              <button
+                                type="button"
+                                data-testid="apply-playback-patch-btn"
+                                onClick={handleApplyPlaybackPatch}
+                                className={`shrink-0 inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                                  appliedPlaybackPatch
+                                    ? 'bg-emerald-50 border border-emerald-200 text-emerald-700'
+                                    : 'bg-slate-900 text-white hover:bg-slate-800'
+                                }`}
+                              >
+                                <Check className="h-3 w-3" />
+                                {appliedPlaybackPatch ? '已写入站点 JSON 规则' : '应用捕获配置到站点 JSON'}
+                              </button>
+                            )}
+                          </div>
+
+                          {(pv.decryptionMethods.length > 0 || pv.capturedCookies || pv.bestHeaders?.referer) && (
+                            <div className="rounded bg-slate-50 border border-slate-200/80 px-2.5 py-1.5 space-y-1 text-[11px] text-slate-600">
+                              {pv.decryptionMethods.length > 0 && (
+                                <div>
+                                  <span className="font-medium text-slate-800">解密方式：</span>
+                                  <span>{pv.decryptionMethods.join(' + ')}</span>
+                                  {pv.usedBrowserSniff && (
+                                    <span className="ml-1.5 rounded bg-blue-100 px-1.5 py-0.5 text-[10px] text-blue-800">
+                                      含真机抓流捕获
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                              {pv.bestHeaders?.referer && (
+                                <div className="truncate">
+                                  <span className="font-medium text-slate-800">所需 Referer：</span>
+                                  <span className="font-mono">{pv.bestHeaders.referer}</span>
+                                </div>
+                              )}
+                              {pv.capturedCookies && (
+                                <div className="truncate">
+                                  <span className="font-medium text-slate-800">捕获 Cookie：</span>
+                                  <span className="font-mono">{pv.capturedCookies}</span>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {pv.routes.length > 0 && (
+                            <div className="divide-y divide-slate-100 max-h-60 overflow-y-auto">
+                              {pv.routes.map((route, rIdx) => (
+                                <div key={`${route.streamUrl}-${rIdx}`} className="py-2 space-y-1">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="min-w-0 flex flex-wrap items-center gap-1.5">
+                                      <span
+                                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                          route.playable
+                                            ? 'bg-emerald-100 text-emerald-800'
+                                            : 'bg-red-100 text-red-700'
+                                        }`}
+                                      >
+                                        {route.playable ? '可播 PASS' : '失败 FAIL'}
+                                      </span>
+                                      <span className="font-semibold text-slate-900">
+                                        {route.serverLabel}
+                                      </span>
+                                      <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 uppercase">
+                                        {route.streamType}
+                                      </span>
+                                      <span className="text-[11px] text-slate-500">
+                                        {route.statusText}
+                                      </span>
+                                    </div>
+
+                                    {route.playable && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setPreviewRoute({
+                                            src: buildMediaProxyUrl(
+                                              route.streamUrl,
+                                              mediaProxyToken,
+                                              rIdx
+                                            ),
+                                            streamType: route.streamType,
+                                            title: `${pv.testedTitle || selectedSite.name} · ${route.serverLabel}`,
+                                          })
+                                        }
+                                        className="shrink-0 inline-flex items-center gap-1 rounded bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-700"
+                                      >
+                                        <Play className="h-3 w-3" />
+                                        预览试播
+                                      </button>
+                                    )}
+                                  </div>
+
+                                  <div className="text-[11px] font-mono text-slate-500 truncate">
+                                    {route.streamUrl}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400">
+                                    <span>链路：{route.decryptionChain.join(' → ')}</span>
+                                    {route.capturedKeys?.pt && (
+                                      <span>pt={route.capturedKeys.pt.slice(0, 10)}…</span>
+                                    )}
+                                    {route.capturedKeys?.pk && (
+                                      <span>pk={route.capturedKeys.pk.slice(0, 10)}…</span>
+                                    )}
+                                    {route.capturedKeys?.hlsKeyMethod && (
+                                      <span>KEY={route.capturedKeys.hlsKeyMethod}</span>
+                                    )}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {playbackVerifyLogs.length > 0 && (
+                            <div className="pt-1 border-t border-slate-100">
+                              <button
+                                type="button"
+                                onClick={() => setShowPlaybackLogs((v) => !v)}
+                                className="text-[11px] text-slate-500 hover:text-slate-800 underline"
+                              >
+                                {showPlaybackLogs
+                                  ? '收起实测解密日志'
+                                  : `查看实测解密与抓流日志 (${playbackVerifyLogs.length})`}
+                              </button>
+                              {showPlaybackLogs && (
+                                <ol className="mt-1.5 list-decimal list-inside space-y-0.5 text-[11px] text-slate-500 max-h-36 overflow-y-auto">
+                                  {playbackVerifyLogs.map((l, idx) => (
+                                    <li key={idx} className="break-all">
+                                      {l}
+                                    </li>
+                                  ))}
+                                </ol>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {previewRoute && (
+                      <PlaybackPreviewPlayer
+                        src={previewRoute.src}
+                        streamType={previewRoute.streamType}
+                        title={previewRoute.title}
+                        onClose={() => setPreviewRoute(null)}
+                      />
                     )}
                   </div>
                 </div>
@@ -2350,17 +2776,33 @@ export function ExtractorWorkbench({
                             <td className="py-2 px-3 font-medium text-slate-900">{item.title}</td>
                             <td className="py-2 px-3 text-slate-500">{item.badge || '—'}</td>
                             <td className="py-2 px-3 text-right font-mono text-slate-500">
-                              <a
-                                href={item.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 hover:text-blue-600 max-w-[200px] truncate align-bottom"
-                              >
-                                <span className="truncate">
-                                  {item.url.replace(selectedSite.mainUrl, '') || '/'}
-                                </span>
-                                <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
-                              </a>
+                              <div className="inline-flex items-center justify-end gap-2">
+                                <button
+                                  type="button"
+                                  disabled={isVerifyingPlayback}
+                                  onClick={() =>
+                                    void handleVerifyPlayback({
+                                      detailUrl: item.url,
+                                      query: item.title,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 font-sans text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+                                >
+                                  <Play className="w-2.5 h-2.5" aria-hidden="true" />
+                                  测播
+                                </button>
+                                <a
+                                  href={item.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 hover:text-blue-600 max-w-[160px] truncate align-bottom"
+                                >
+                                  <span className="truncate">
+                                    {item.url.replace(selectedSite.mainUrl, '') || '/'}
+                                  </span>
+                                  <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                </a>
+                              </div>
                             </td>
                           </tr>
                         ))}

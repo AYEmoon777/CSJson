@@ -138,6 +138,12 @@ export function buildSourcesJson(
         ...(site.extractionStrategy ? { extractionStrategy: site.extractionStrategy } : {}),
         ...(site.searchConfig ? { searchConfig: site.searchConfig } : {}),
         ...(site.dynamicPlayer ? { dynamicPlayer: site.dynamicPlayer } : {}),
+        ...(site.playbackVerification
+          ? {
+              verifiedPlayable: site.playbackVerification.status === 'playable',
+              playbackSummary: site.playbackVerification.summaryText,
+            }
+          : {}),
       })),
   };
 }

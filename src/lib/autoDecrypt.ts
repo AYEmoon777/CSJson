@@ -155,35 +155,392 @@ export function decodeInlineAtobBlocks(code: string): string[] {
 export function extractStreamTapeUrl(html: string): string | null {
   if (!html) return null;
   const lineRe =
-    /getElementById\s*\(\s*['"](robotlink|norobotlink|ideoolink)['"]\s*\)\.innerHTML\s*=\s*['"]([^'"]+)['"](?:\s*\+\s*['"]{2})*\s*\+\s*\(\s*['"]([^'"]+)['"]\s*\)\.substring\(\s*(\d+)\s*\)(?:\.substring\(\s*(\d+)\s*\))?/gi;
+    /getElementById\s*\(\s*['"](robotlink|norobotlink|botlink|ideoolink)['"]\s*\)\.innerHTML\s*=\s*['"]([^'"]+)['"](?:\s*\+\s*['"]{2})*\s*\+\s*\(\s*['"]([^'"]+)['"]\s*\)\.substring\(\s*(\d+)\s*\)(?:\.substring\(\s*(\d+)\s*\))?/gi;
   let m: RegExpExecArray | null;
   let bestUrl: string | null = null;
   let bestIsRobot = false;
   while ((m = lineRe.exec(html)) !== null) {
     const idName = m[1].toLowerCase();
     const prefix = m[2];
-    let suffix = m[3].substring(Number.parseInt(m[4], 10));
+    const rawSuffix = m[3];
+    const cut1 = Number.parseInt(m[4], 10);
+    if (!Number.isFinite(cut1) || cut1 > rawSuffix.length) continue;
+    let suffix = rawSuffix.substring(cut1);
     if (m[5]) {
-      suffix = suffix.substring(Number.parseInt(m[5], 10));
+      const cut2 = Number.parseInt(m[5], 10);
+      if (Number.isFinite(cut2) && cut2 <= suffix.length) {
+        suffix = suffix.substring(cut2);
+      }
     }
     const combined = `${prefix}${suffix}`.trim();
-    if (combined.includes('get_video') || combined.includes('token=')) {
-      const normalized = combined.startsWith('//')
-        ? `https:${combined}`
-        : combined.startsWith('http')
-          ? combined
-          : `https://${combined.replace(/^\/+/, '')}`;
+    if (
+      (combined.includes('get_video') || combined.includes('token=')) &&
+      (combined.startsWith('//') || combined.startsWith('http'))
+    ) {
+      const normalized = combined.startsWith('//') ? `https:${combined}` : combined;
       const withStream = normalized.includes('stream=1')
         ? normalized
         : `${normalized}${normalized.includes('?') ? '&' : '?'}stream=1`;
       const isRobot = idName === 'robotlink' || idName === 'norobotlink';
-      if (!bestUrl || isRobot || !bestIsRobot) {
+      if (!bestUrl || isRobot || (!bestIsRobot && idName === 'botlink')) {
         bestUrl = withStream;
         bestIsRobot = isRobot;
       }
     }
   }
   return bestUrl;
+}
+
+/**
+ * Extracts and auto-decodes MacCMS `player_aaaa = {...}` blocks (`encrypt: 0 | 1 | 2`).
+ */
+export function extractPlayerAaaaUrl(html: string): {
+  url: string;
+  from?: string;
+  encrypt: number;
+} | null {
+  if (!html || !html.includes('player_aaaa')) return null;
+  const match =
+    html.match(/player_aaaa\s*=\s*(\{[\s\S]*?\})\s*(?:;|<\/script>)/i) ||
+    html.match(/player_aaaa\s*=\s*(\{[^\n]+\})/i);
+  if (!match?.[1]) return null;
+  try {
+    const parsed = JSON.parse(match[1]) as {
+      url?: unknown;
+      encrypt?: unknown;
+      from?: unknown;
+    };
+    const rawUrl = typeof parsed.url === 'string' ? parsed.url.trim() : '';
+    if (!rawUrl) return null;
+    const encrypt = Number(parsed.encrypt || 0);
+    let decoded = rawUrl;
+    if (encrypt === 1) {
+      try {
+        decoded = decodeURIComponent(rawUrl);
+      } catch {
+        decoded = rawUrl;
+      }
+    } else if (encrypt === 2) {
+      const b64 = decodeBase64Xor(rawUrl, '');
+      try {
+        decoded = b64 ? decodeURIComponent(b64) : rawUrl;
+      } catch {
+        decoded = b64 || rawUrl;
+      }
+    }
+    decoded = decoded.replace(/\\\//g, '/').trim();
+    if (!/^https?:\/\//i.test(decoded)) return null;
+    return {
+      url: decoded,
+      from: typeof parsed.from === 'string' ? parsed.from.trim() : undefined,
+      encrypt: Number.isFinite(encrypt) ? encrypt : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extracts stream or embed URLs from common JS player config fields & legacy CMS variables.
+ */
+export function extractJsonPlayerUrls(
+  html: string,
+  baseUrl?: string
+): { streamUrls: string[]; embedUrls: string[] } {
+  const streams = new Set<string>();
+  const embeds = new Set<string>();
+  if (!html) return { streamUrls: [], embedUrls: [] };
+
+  const pushCandidate = (raw: string) => {
+    const resolved = resolveMaybeRelative(raw, baseUrl);
+    if (!resolved || /preview|thumb|sprite|banner/i.test(resolved)) return;
+    if (
+      /\.(?:m3u8|mp4|mpd|flv)(?:\?|$)/i.test(resolved) ||
+      /\/(?:playlist|master|index|chunklist)[^/]*\.txt(?:\?|$)/i.test(resolved) ||
+      /\/hls\d*\//i.test(resolved) ||
+      /type=hls|format=hls|get_video\?/i.test(resolved)
+    ) {
+      streams.add(resolved);
+    } else if (/^https?:\/\//i.test(resolved)) {
+      embeds.add(resolved);
+    }
+  };
+
+  for (const m of html.matchAll(/(?:var\s+now|var\s+vfed|mac_url)\s*=\s*["']([^"'\s<>]+)["']/gi)) {
+    pushCandidate(m[1]);
+  }
+  for (const m of html.matchAll(
+    /["'](?:playUrl|play_url|streamUrl|stream_url|hls|hls2|hls3|hls4|hlsUrl|m3u8|file|videoUrl|video_url|source)["']\s*:\s*["']((?:https?:|\/)[^"']+)["']/gi
+  )) {
+    pushCandidate(m[1]);
+  }
+  return {
+    streamUrls: Array.from(streams),
+    embedUrls: Array.from(embeds),
+  };
+}
+
+function md5Bytes(input: Uint8Array): Uint8Array {
+  const K = new Uint32Array([
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+  ]);
+  const S = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+  ];
+
+  const bitLen = input.byteLength * 8;
+  const paddedLen = (((input.byteLength + 8) >>> 6) + 1) << 6;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(input);
+  buf[input.byteLength] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(paddedLen - 8, bitLen >>> 0, true);
+  view.setUint32(paddedLen - 4, Math.floor(bitLen / 0x100000000) >>> 0, true);
+
+  let a0 = 0x67452301;
+  let b0 = 0xefcdab89;
+  let c0 = 0x98badcfe;
+  let d0 = 0x10325476;
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    let A = a0;
+    let B = b0;
+    let C = c0;
+    let D = d0;
+    for (let i = 0; i < 64; i++) {
+      let F: number;
+      let g: number;
+      if (i < 16) {
+        F = (B & C) | (~B & D);
+        g = i;
+      } else if (i < 32) {
+        F = (D & B) | (~D & C);
+        g = (5 * i + 1) % 16;
+      } else if (i < 48) {
+        F = B ^ C ^ D;
+        g = (3 * i + 5) % 16;
+      } else {
+        F = C ^ (B | ~D);
+        g = (7 * i) % 16;
+      }
+      const word = view.getUint32(offset + g * 4, true);
+      const sum = (A + F + K[i] + word) >>> 0;
+      const rot = (sum << S[i]) | (sum >>> (32 - S[i]));
+      A = D;
+      D = C;
+      C = B;
+      B = (B + rot) >>> 0;
+    }
+    a0 = (a0 + A) >>> 0;
+    b0 = (b0 + B) >>> 0;
+    c0 = (c0 + C) >>> 0;
+    d0 = (d0 + D) >>> 0;
+  }
+
+  const out = new Uint8Array(new ArrayBuffer(16));
+  const ov = new DataView(out.buffer);
+  ov.setUint32(0, a0, true);
+  ov.setUint32(4, b0, true);
+  ov.setUint32(8, c0, true);
+  ov.setUint32(12, d0, true);
+  return out;
+}
+
+function evpBytesToKeyMd5(
+  passBytes: Uint8Array,
+  salt: Uint8Array
+): { key: Uint8Array<ArrayBuffer>; iv: Uint8Array<ArrayBuffer> } {
+  const blocks: Uint8Array[] = [];
+  let prev: Uint8Array = new Uint8Array(0);
+  let total = 0;
+  while (total < 48) {
+    const combined = new Uint8Array(prev.byteLength + passBytes.byteLength + salt.byteLength);
+    combined.set(prev, 0);
+    combined.set(passBytes, prev.byteLength);
+    combined.set(salt, prev.byteLength + passBytes.byteLength);
+    prev = md5Bytes(combined);
+    blocks.push(prev);
+    total += prev.byteLength;
+  }
+  const key = new Uint8Array(new ArrayBuffer(32));
+  key.set(blocks[0], 0);
+  key.set(blocks[1], 16);
+  const iv = new Uint8Array(new ArrayBuffer(16));
+  iv.set(blocks[2].slice(0, 16));
+  return { key, iv };
+}
+
+function toArrayBufferUint8(src: Uint8Array): Uint8Array<ArrayBuffer> {
+  const buf = new ArrayBuffer(src.byteLength);
+  const out = new Uint8Array(buf);
+  out.set(src);
+  return out;
+}
+
+function base64ToUint8Array(b64: string): Uint8Array<ArrayBuffer> {
+  const rawBin = atob(b64);
+  const bytes = new Uint8Array(new ArrayBuffer(rawBin.length));
+  for (let i = 0; i < rawBin.length; i++) {
+    bytes[i] = rawBin.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function decryptAesCbc(
+  cipherBytes: Uint8Array,
+  keyBytes: Uint8Array,
+  ivBytes: Uint8Array
+): Promise<string | null> {
+  try {
+    const cryptoKey = await globalThis.crypto.subtle.importKey(
+      'raw',
+      toArrayBufferUint8(keyBytes),
+      { name: 'AES-CBC' },
+      false,
+      ['decrypt']
+    );
+    const plainBuf = await globalThis.crypto.subtle.decrypt(
+      { name: 'AES-CBC', iv: toArrayBufferUint8(ivBytes) },
+      cryptoKey,
+      toArrayBufferUint8(cipherBytes)
+    );
+    return new TextDecoder('utf-8', { fatal: false }).decode(plainBuf).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Decrypts `CryptoJS.AES.decrypt(...)` blocks (both explicit key+IV and OpenSSL passphrase
+ * `"Salted__..."` modes) via WebCrypto (`crypto.subtle`).
+ */
+export async function decryptCryptoJsAesBlocksAsync(html: string): Promise<string[]> {
+  if (
+    !html ||
+    !html.includes('CryptoJS') ||
+    !html.includes('AES') ||
+    !globalThis.crypto?.subtle
+  ) {
+    return [];
+  }
+  const out: string[] = [];
+
+  // 1) Explicit UTF-8 Key + optional IV
+  const directRe =
+    /CryptoJS\.AES\.decrypt\s*\(\s*['"]([A-Za-z0-9+/=]{16,8000})['"]\s*,\s*CryptoJS\.enc\.Utf8\.parse\s*\(\s*['"]([^'"]{16,32})['"]\s*\)(?:[\s\S]{0,160}?iv\s*:\s*CryptoJS\.enc\.Utf8\.parse\s*\(\s*['"]([^'"]{16})['"]\s*\))?/gi;
+  for (const m of html.matchAll(directRe)) {
+    const keyBytes = new TextEncoder().encode(m[2]);
+    if (keyBytes.byteLength !== 16 && keyBytes.byteLength !== 24 && keyBytes.byteLength !== 32) {
+      continue;
+    }
+    const ivBytes = m[3] ? new TextEncoder().encode(m[3]) : new Uint8Array(16);
+    if (ivBytes.byteLength !== 16) continue;
+    try {
+      const text = await decryptAesCbc(base64ToUint8Array(m[1].trim()), keyBytes, ivBytes);
+      if (text) out.push(text);
+    } catch {
+      // skip invalid cipher
+    }
+  }
+
+  // 2) OpenSSL Salted__ passphrase mode: CryptoJS.AES.decrypt("U2FsdGVkX1...", "passphrase")
+  const passRe =
+    /CryptoJS\.AES\.decrypt\s*\(\s*['"]([A-Za-z0-9+/=]{24,8000})['"]\s*,\s*['"]([^'"]{1,128})['"]\s*\)/gi;
+  for (const m of html.matchAll(passRe)) {
+    try {
+      const fullBytes = base64ToUint8Array(m[1].trim());
+      if (
+        fullBytes.byteLength > 16 &&
+        String.fromCharCode(...fullBytes.slice(0, 8)) === 'Salted__'
+      ) {
+        const salt = fullBytes.slice(8, 16);
+        const cipherBytes = fullBytes.slice(16);
+        const passBytes = new TextEncoder().encode(m[2]);
+        const { key, iv } = evpBytesToKeyMd5(passBytes, salt);
+        const text = await decryptAesCbc(cipherBytes, key, iv);
+        if (text) out.push(text);
+      }
+    } catch {
+      // skip invalid cipher
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Ranks and filters extracted candidate stream URLs identically to the generated CloudStream Kotlin logic:
+ * - Excludes same-host `/stream/` proxies (often BMP-wrapped) when an external CDN `.m3u8` exists
+ * - Excludes `.txt` HLS aliases when standard `.m3u8`/`.mp4` exists
+ * - Sorts external CDN `.m3u8` -> `.m3u8` -> `.mp4` -> `.mpd` -> `.txt`
+ */
+export function rankAndFilterExtractedStreams(
+  urls: string[],
+  baseUrl?: string,
+  dropRedundant = true
+): string[] {
+  const unique = Array.from(new Set(urls.filter((u) => /^https?:\/\//i.test(u))));
+  if (unique.length <= 1) return unique;
+
+  let embedHost = '';
+  if (baseUrl) {
+    try {
+      embedHost = new URL(baseUrl).hostname.toLowerCase();
+    } catch {
+      embedHost = '';
+    }
+  }
+  const hostOf = (u: string): string => {
+    try {
+      return new URL(u).hostname.toLowerCase();
+    } catch {
+      return '';
+    }
+  };
+  const hasStandardMedia = unique.some((u) => /\.(?:m3u8|mp4|mpd)(?:\?|$)/i.test(u));
+  const hasExternalM3u8 = unique.some((u) => {
+    const h = hostOf(u);
+    return /\.m3u8(?:\?|$)/i.test(u) && h && (!embedHost || h !== embedHost);
+  });
+
+  const filtered = dropRedundant
+    ? unique.filter((u) => {
+        const low = u.toLowerCase();
+        const h = hostOf(u);
+        const isTxt = low.split('?')[0].endsWith('.txt');
+        const isSameHostProxy =
+          hasExternalM3u8 &&
+          low.includes('.m3u8') &&
+          ((embedHost && h === embedHost) || low.includes('/stream/'));
+        return (!hasStandardMedia || !isTxt) && !isSameHostProxy;
+      })
+    : unique;
+
+  const targetList = filtered.length > 0 ? filtered : unique;
+  return [...targetList].sort((a, b) => {
+    const score = (u: string): number => {
+      const low = u.toLowerCase();
+      const h = hostOf(u);
+      if (low.includes('.m3u8') && h && (!embedHost || h !== embedHost) && !low.includes('/stream/')) {
+        return 0;
+      }
+      if (low.includes('.m3u8')) return 1;
+      if (low.includes('.mp4')) return 2;
+      if (low.includes('.mpd')) return 3;
+      return 4;
+    };
+    return score(a) - score(b);
+  });
 }
 
 export interface AutoDecryptResult {
@@ -259,6 +616,24 @@ export function autoDecryptPlayerPayload(
     return { streamUrls: [], iframeUrls: [], methodsUsed: [] };
   }
 
+  // 0. MacCMS player_aaaa & JSON config fields
+  const playerAaaa = extractPlayerAaaaUrl(rawText);
+  if (playerAaaa) {
+    if (/\.(?:m3u8|mp4|mpd)(?:\?|$)/i.test(playerAaaa.url)) {
+      streams.add(playerAaaa.url);
+    } else {
+      iframes.add(playerAaaa.url);
+    }
+    methods.add(playerAaaa.encrypt > 0 ? `player_aaaa-enc${playerAaaa.encrypt}` : 'player_aaaa');
+  }
+
+  const jsonPlayer = extractJsonPlayerUrls(rawText, opts?.baseUrl);
+  if (jsonPlayer.streamUrls.length > 0 || jsonPlayer.embedUrls.length > 0) {
+    for (const s of jsonPlayer.streamUrls) streams.add(s);
+    for (const e of jsonPlayer.embedUrls) iframes.add(e);
+    methods.add('json-player-config');
+  }
+
   // 1. Direct & escaped scan
   const beforeDirect = streams.size + iframes.size;
   collectMediaUrlsFromText(rawText, opts?.baseUrl, streams, iframes);
@@ -322,7 +697,38 @@ export function autoDecryptPlayerPayload(
   }
 
   return {
-    streamUrls: Array.from(streams),
+    streamUrls: rankAndFilterExtractedStreams(Array.from(streams), opts?.baseUrl, false),
+    iframeUrls: Array.from(iframes),
+    methodsUsed: Array.from(methods),
+  };
+}
+
+/**
+ * Async wrapper around `autoDecryptPlayerPayload` that also executes `CryptoJS.AES.decrypt`
+ * blocks via `crypto.subtle`.
+ */
+export async function autoDecryptPlayerPayloadAsync(
+  rawText: string,
+  opts?: { key?: string; baseUrl?: string }
+): Promise<AutoDecryptResult> {
+  const base = autoDecryptPlayerPayload(rawText, opts);
+  const streams = new Set(base.streamUrls);
+  const iframes = new Set(base.iframeUrls);
+  const methods = new Set(base.methodsUsed);
+
+  const aesBlocks = await decryptCryptoJsAesBlocksAsync(rawText);
+  if (aesBlocks.length > 0) {
+    const beforeAes = streams.size + iframes.size;
+    for (const block of aesBlocks) {
+      collectMediaUrlsFromText(block, opts?.baseUrl, streams, iframes);
+    }
+    if (streams.size + iframes.size > beforeAes) {
+      methods.add('cryptojs-aes');
+    }
+  }
+
+  return {
+    streamUrls: rankAndFilterExtractedStreams(Array.from(streams), opts?.baseUrl, false),
     iframeUrls: Array.from(iframes),
     methodsUsed: Array.from(methods),
   };

@@ -1,0 +1,470 @@
+import dns from 'node:dns/promises';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { BrowserSniffCandidate, BrowserSniffResult } from '../src/lib/playbackVerifier.ts';
+import { isPrivateIp, validatePublicUrl } from '../src/lib/ssrf.ts';
+
+const DEFAULT_SNIFF_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const AD_BLOCK_HOST_RE =
+  /(?:doubleclick\.net|googlesyndication\.com|googletagmanager\.com|google-analytics\.com|adsterra|popads|popcash|exoclick|juicyads|trafficjunky|tsyndicate|mc\.yandex\.ru|histats\.com|disqus\.com)/i;
+
+const STREAM_URL_RE =
+  /(?:\.m3u8(?:\?|$|#)|\.mpd(?:\?|$|#)|\.mp4(?:\?|$|#)|\/(?:playlist|master|index|chunklist)[^/?#]*\.txt(?:\?|$)|\/hls\d*\/|\/v\/eyJ|type=hls|format=hls)/i;
+
+const API_CAPTURE_RE = /\/(?:ajax|api)\//i;
+
+function findChromiumExecutable(): string | null {
+  const envPath = process.env['CHROMIUM_PATH']?.trim();
+  if (envPath && fs.existsSync(envPath)) return envPath;
+
+  const fixedCandidates = [
+    '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+  ];
+  for (const p of fixedCandidates) {
+    if (fs.existsSync(p)) return p;
+  }
+
+  const msRoot = '/ms-playwright';
+  if (fs.existsSync(msRoot)) {
+    try {
+      const entries = fs.readdirSync(msRoot).sort().reverse();
+      for (const entry of entries) {
+        if (entry.startsWith('chromium_headless_shell')) {
+          const cand = path.join(
+            msRoot,
+            entry,
+            'chrome-headless-shell-linux64',
+            'chrome-headless-shell'
+          );
+          if (fs.existsSync(cand)) return cand;
+        }
+        if (entry.startsWith('chromium-')) {
+          const cand1 = path.join(msRoot, entry, 'chrome-linux64', 'chrome');
+          const cand2 = path.join(msRoot, entry, 'chrome-linux', 'chrome');
+          if (fs.existsSync(cand1)) return cand1;
+          if (fs.existsSync(cand2)) return cand2;
+        }
+      }
+    } catch {
+      // ignore fs errors
+    }
+  }
+
+  return null;
+}
+
+function parseCookieHeaderToPlaywrightCookies(cookieHeader: string, targetUrl: string) {
+  let domain = '';
+  let secure = false;
+  try {
+    const parsed = new URL(targetUrl);
+    domain = parsed.hostname;
+    secure = parsed.protocol === 'https:';
+  } catch {
+    return [];
+  }
+
+  return cookieHeader
+    .split(';')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const eq = part.indexOf('=');
+      if (eq <= 0) return null;
+      const name = part.slice(0, eq).trim();
+      const value = part.slice(eq + 1).trim();
+      if (!name) return null;
+      return {
+        name,
+        value,
+        domain,
+        path: '/',
+        secure,
+      };
+    })
+    .filter((c): c is NonNullable<typeof c> => Boolean(c));
+}
+
+function inferStreamTypeFromRequest(url: string, contentType = ''): 'hls' | 'mp4' | 'dash' {
+  const lowUrl = url.toLowerCase();
+  const lowCt = contentType.toLowerCase();
+  if (
+    lowCt.includes('mpegurl') ||
+    lowUrl.includes('.m3u8') ||
+    /\/(?:playlist|master|index|chunklist)[^/?#]*\.txt(?:\?|$)/i.test(lowUrl) ||
+    lowUrl.includes('f4splay.') ||
+    url.includes('/v/eyJ')
+  ) {
+    return 'hls';
+  }
+  if (lowCt.includes('dash+xml') || /\.mpd(?:\?|$)/i.test(lowUrl)) {
+    return 'dash';
+  }
+  return 'mp4';
+}
+
+export async function sniffPlaybackInHeadlessBrowser(
+  detailUrl: string,
+  opts?: {
+    cookie?: string;
+    referer?: string;
+    userAgent?: string;
+    timeoutMs?: number;
+  }
+): Promise<BrowserSniffResult> {
+  const logs: string[] = [];
+  const capturedApis: Array<{ url: string; method: string; keys: string[] }> = [];
+  const streams: BrowserSniffCandidate[] = [];
+  const seenUrls = new Set<string>();
+
+  const check = validatePublicUrl(detailUrl);
+  if (!check.ok || !check.url) {
+    return {
+      used: false,
+      available: false,
+      error: check.error || '目标网址未通过安全校验',
+      capturedApis: [],
+      streams: [],
+      logs: ['浏览器抓流已拦截不安全网址'],
+    };
+  }
+
+  try {
+    const host = check.url.hostname.replace(/^\[|\]$/g, '');
+    const records = await dns.lookup(host, { all: true, verbatim: true });
+    if (!records.length || records.some((r) => isPrivateIp(r.address))) {
+      return {
+        used: false,
+        available: false,
+        error: '目标域名解析到了受限或内网 IP 地址',
+        capturedApis: [],
+        streams: [],
+        logs: ['浏览器抓流拒绝内网 DNS 解析结果'],
+      };
+    }
+  } catch {
+    return {
+      used: false,
+      available: false,
+      error: '目标域名 DNS 解析失败',
+      capturedApis: [],
+      streams: [],
+      logs: ['浏览器抓流 DNS 解析失败'],
+    };
+  }
+
+  const executablePath = findChromiumExecutable();
+  if (!executablePath) {
+    return {
+      used: false,
+      available: false,
+      error: '运行环境未检测到 Chromium 浏览器二进制文件，暂不可用真机抓流兜底',
+      capturedApis: [],
+      streams: [],
+      logs: ['未找到 Chromium 可执行文件，跳过无头浏览器兜底'],
+    };
+  }
+
+  let playwright: typeof import('playwright-core');
+  try {
+    playwright = await import('playwright-core');
+  } catch {
+    return {
+      used: false,
+      available: false,
+      error: '未加载 playwright-core 依赖',
+      capturedApis: [],
+      streams: [],
+      logs: ['playwright-core 不可用'],
+    };
+  }
+
+  const userAgent = opts?.userAgent?.trim() || DEFAULT_SNIFF_UA;
+  const timeoutMs = opts?.timeoutMs ?? 20000;
+  const publicHostCache = new Map<string, boolean>();
+  let browser: Awaited<ReturnType<typeof playwright.chromium.launch>> | null = null;
+
+  const isHostPublicSafe = async (rawUrl: string): Promise<boolean> => {
+    const v = validatePublicUrl(rawUrl);
+    if (!v.ok || !v.url) return false;
+    const host = v.url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    const cached = publicHostCache.get(host);
+    if (cached !== undefined) return cached;
+    try {
+      const records = await dns.lookup(host, { all: true, verbatim: true });
+      const safe = records.length > 0 && records.every((r) => !isPrivateIp(r.address));
+      publicHostCache.set(host, safe);
+      return safe;
+    } catch {
+      publicHostCache.set(host, false);
+      return false;
+    }
+  };
+
+  try {
+    browser = await playwright.chromium.launch({
+      executablePath,
+      headless: true,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-blink-features=AutomationControlled',
+      ],
+    });
+
+    const context = await browser.newContext({
+      userAgent,
+      viewport: { width: 1280, height: 800 },
+      ignoreHTTPSErrors: false,
+      ...(opts?.referer ? { extraHTTPHeaders: { Referer: opts.referer } } : {}),
+    });
+
+    if (opts?.cookie?.trim()) {
+      const parsedCookies = parseCookieHeaderToPlaywrightCookies(opts.cookie, detailUrl);
+      if (parsedCookies.length > 0) {
+        await context.addCookies(parsedCookies).catch(() => {});
+      }
+    }
+
+    // SSRF & ad-noise guard on all Chromium requests
+    await context.route('**/*', async (route) => {
+      const reqUrl = route.request().url();
+      if (
+        reqUrl.startsWith('data:') ||
+        reqUrl.startsWith('blob:') ||
+        reqUrl === 'about:blank'
+      ) {
+        await route.continue().catch(() => {});
+        return;
+      }
+      if (AD_BLOCK_HOST_RE.test(reqUrl)) {
+        await route.abort().catch(() => {});
+        return;
+      }
+      const safe = await isHostPublicSafe(reqUrl);
+      if (!safe) {
+        await route.abort('accessdenied').catch(() => {});
+        return;
+      }
+      await route.continue().catch(() => {});
+    });
+
+    const page = await context.newPage();
+
+    const recordStream = (params: {
+      url: string;
+      contentType?: string;
+      referer?: string;
+      origin?: string;
+      cookie?: string;
+      embedUrl?: string;
+      serverLabel?: string;
+    }) => {
+      const cleanUrl = params.url.trim();
+      if (!/^https?:\/\//i.test(cleanUrl)) return;
+      if (/\/(?:seg|segment|chunk)_\d+|\.ts(?:\?|$)|\.png(?:\?|$)|\.woff2?(?:\?|$)/i.test(cleanUrl)) {
+        // Skip individual TS chunks; we want master/variant manifests or direct mp4
+        return;
+      }
+      if (seenUrls.has(cleanUrl)) return;
+      seenUrls.add(cleanUrl);
+
+      const streamType = inferStreamTypeFromRequest(cleanUrl, params.contentType);
+      streams.push({
+        streamUrl: cleanUrl,
+        streamType,
+        embedUrl: params.embedUrl,
+        referer: params.referer,
+        origin: params.origin,
+        userAgent,
+        cookie: params.cookie,
+        contentType: params.contentType,
+        serverLabel: params.serverLabel || (streamType === 'hls' ? '浏览器抓取 HLS' : '浏览器抓取直链'),
+      });
+      logs.push(`[Playwright 捕获流] ${streamType.toUpperCase()} -> ${cleanUrl}`);
+    };
+
+    page.on('request', (req) => {
+      const reqUrl = req.url();
+      if (STREAM_URL_RE.test(reqUrl)) {
+        const headers = req.headers();
+        let frameUrl: string | undefined;
+        try {
+          frameUrl = req.frame().url();
+        } catch {
+          frameUrl = undefined;
+        }
+        recordStream({
+          url: reqUrl,
+          referer: headers['referer'] || frameUrl || detailUrl,
+          origin: headers['origin'],
+          cookie: headers['cookie'],
+          embedUrl: frameUrl && frameUrl !== detailUrl ? frameUrl : undefined,
+        });
+      }
+    });
+
+    page.on('response', async (resp) => {
+      const respUrl = resp.url();
+      const ct = (resp.headers()['content-type'] || '').toLowerCase();
+      const reqHeaders = resp.request().headers();
+      let frameUrl: string | undefined;
+      try {
+        frameUrl = resp.request().frame().url();
+      } catch {
+        frameUrl = undefined;
+      }
+
+      if (
+        STREAM_URL_RE.test(respUrl) ||
+        ct.includes('mpegurl') ||
+        ct.includes('dash+xml') ||
+        ct.startsWith('video/')
+      ) {
+        if (resp.status() >= 200 && resp.status() < 400) {
+          recordStream({
+            url: respUrl,
+            contentType: ct,
+            referer: reqHeaders['referer'] || frameUrl || detailUrl,
+            origin: reqHeaders['origin'],
+            cookie: reqHeaders['cookie'],
+            embedUrl: frameUrl && frameUrl !== detailUrl ? frameUrl : undefined,
+          });
+        }
+      } else if (API_CAPTURE_RE.test(respUrl) && ct.includes('json')) {
+        try {
+          const text = await resp.text();
+          if (text.trim().startsWith('{')) {
+            const json = JSON.parse(text.trim()) as Record<string, unknown>;
+            const keys = Object.keys(json).slice(0, 12);
+            capturedApis.push({
+              url: respUrl,
+              method: resp.request().method(),
+              keys,
+            });
+            for (const candidateKey of ['src', 'url', 'file', 'playUrl', 'm3u8']) {
+              const val = json[candidateKey];
+              if (typeof val === 'string' && /^https?:\/\//i.test(val) && STREAM_URL_RE.test(val)) {
+                recordStream({
+                  url: val,
+                  referer: reqHeaders['referer'] || frameUrl || detailUrl,
+                  origin: reqHeaders['origin'] || (() => {
+                    try {
+                      return new URL(respUrl).origin;
+                    } catch {
+                      return undefined;
+                    }
+                  })(),
+                  cookie: reqHeaders['cookie'],
+                  embedUrl: frameUrl && frameUrl !== detailUrl ? frameUrl : undefined,
+                  serverLabel: `API 响应 (${candidateKey})`,
+                });
+              }
+            }
+          }
+        } catch {
+          // ignore body read errors
+        }
+      }
+    });
+
+    logs.push(`无头浏览器正在加载：${detailUrl}`);
+    await page.goto(detailUrl, { waitUntil: 'domcontentloaded', timeout: Math.min(timeoutMs, 15000) });
+
+    // Wait briefly for initial player scripts / XHRs to fire
+    await page.waitForTimeout(2500);
+
+    // If no streams yet, try clicking non-VIP server switch buttons or video play triggers
+    if (streams.length === 0) {
+      try {
+        const switchCount = await page
+          .locator('.switch-source[data-source]:not(.btn-player-vip)')
+          .count();
+        const tryCount = Math.min(switchCount, 3);
+        for (let i = 0; i < tryCount; i++) {
+          if (streams.length > 0) break;
+          await page
+            .locator('.switch-source[data-source]:not(.btn-player-vip)')
+            .nth(i)
+            .click({ timeout: 2000 })
+            .catch(() => {});
+          await page.waitForTimeout(2500);
+        }
+      } catch {
+        // ignore interaction errors
+      }
+    }
+
+    if (streams.length === 0) {
+      // Try clicking generic play overlays in main frame or embedded player iframes
+      for (const frame of page.frames()) {
+        if (streams.length > 0) break;
+        for (const selector of ['video', '.plyr__control--overlaid', '.vjs-big-play-button', '[class*="play-btn"]']) {
+          try {
+            const loc = frame.locator(selector).first();
+            if ((await loc.count()) > 0) {
+              await loc.click({ timeout: 1500 }).catch(() => {});
+              await page.waitForTimeout(1500);
+              if (streams.length > 0) break;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    if (streams.length === 0) {
+      await page.waitForTimeout(2500);
+    }
+
+    const cookiesList = await context.cookies().catch(() => []);
+    const primaryHost = check.url.hostname.replace(/^www\./, '');
+    const relevantCookies = cookiesList
+      .filter((c) => c.domain.replace(/^\./, '').endsWith(primaryHost) || cookiesList.length <= 12)
+      .map((c) => `${c.name}=${c.value}`)
+      .join('; ');
+
+    logs.push(
+      `Playwright 抓流结束：捕获 ${streams.length} 条流、${capturedApis.length} 个 AJAX/API 接口、${cookiesList.length} 条 Cookie`
+    );
+
+    // Prioritize HLS manifests before mp4
+    const sortedStreams = [...streams].sort((a, b) => {
+      const score = (s: BrowserSniffCandidate) => (s.streamType === 'hls' ? 0 : s.streamType === 'dash' ? 1 : 2);
+      return score(a) - score(b);
+    });
+
+    return {
+      used: true,
+      available: true,
+      cookies: relevantCookies || undefined,
+      userAgent,
+      capturedApis,
+      streams: sortedStreams,
+      logs,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : '无头浏览器抓取异常';
+    logs.push(`Playwright 抓流异常：${message}`);
+    return {
+      used: true,
+      available: true,
+      error: message,
+      userAgent,
+      capturedApis,
+      streams,
+      logs,
+    };
+  } finally {
+    if (browser) {
+      await browser.close().catch(() => {});
+    }
+  }
+}

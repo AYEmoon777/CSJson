@@ -61,7 +61,14 @@ import {
   renderOAuthCallbackHtml,
   saveSession,
 } from './server/oauthHelpers.ts';
+import { sniffPlaybackInHeadlessBrowser } from './server/browserSniff.ts';
+import {
+  verifySitePlaybackWorkflow,
+  DEFAULT_VERIFIER_UA,
+  type VerifierFetcher,
+} from './src/lib/playbackVerifier.ts';
 import type {
+  CapturedStreamHeaders,
   CloudStreamPluginEntry,
   CloudStreamRepoJson,
   CloudStreamSourcesJson,
@@ -319,6 +326,215 @@ function createServerPipelineFetcher(baseOpts: {
     });
     return { finalUrl: res.finalUrl, body: res.html };
   };
+}
+
+const MAX_MEDIA_PROXY_BYTES = 15 * 1024 * 1024; // 15 MB
+const MEDIA_PROXY_SESSION_TTL_MS = 20 * 60 * 1000;
+const MAX_MEDIA_PROXY_SESSIONS = 100;
+
+interface MediaProxySession {
+  createdAt: number;
+  routes: CapturedStreamHeaders[];
+}
+
+const mediaProxySessions = new Map<string, MediaProxySession>();
+
+function issueMediaProxyToken(routes: CapturedStreamHeaders[]): string {
+  const now = Date.now();
+  for (const [k, v] of mediaProxySessions.entries()) {
+    if (now - v.createdAt > MEDIA_PROXY_SESSION_TTL_MS) {
+      mediaProxySessions.delete(k);
+    }
+  }
+  while (mediaProxySessions.size >= MAX_MEDIA_PROXY_SESSIONS) {
+    const oldest = mediaProxySessions.keys().next().value;
+    if (!oldest) break;
+    mediaProxySessions.delete(oldest);
+  }
+  const token = crypto.randomBytes(16).toString('hex');
+  mediaProxySessions.set(token, { createdAt: now, routes });
+  return token;
+}
+
+function getMediaProxyHeaders(token: string | undefined, routeIdx: number): CapturedStreamHeaders | undefined {
+  if (!token) return undefined;
+  const session = mediaProxySessions.get(token);
+  if (!session) return undefined;
+  if (Date.now() - session.createdAt > MEDIA_PROXY_SESSION_TTL_MS) {
+    mediaProxySessions.delete(token);
+    return undefined;
+  }
+  return session.routes[routeIdx] || session.routes[0];
+}
+
+async function readResponseBytesBounded(
+  response: Response,
+  maxBytes: number
+): Promise<Uint8Array> {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const buf = new Uint8Array(await response.arrayBuffer());
+    return buf.byteLength > maxBytes ? buf.slice(0, maxBytes) : buf;
+  }
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      const remaining = maxBytes - received;
+      if (remaining <= 0) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      if (value.byteLength > remaining) {
+        chunks.push(value.subarray(0, remaining));
+        received += remaining;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+      received += value.byteLength;
+    }
+  }
+  return Buffer.concat(chunks);
+}
+
+function createServerVerifierFetcher(baseOpts?: {
+  customCookie?: string;
+  customReferer?: string;
+  customUserAgent?: string;
+}): VerifierFetcher {
+  return async (rawUrl, opts) => {
+    const timeoutMs = opts?.timeoutMs ?? 10000;
+    const maxBytes = opts?.maxBytes ?? MAX_HTML_BYTES;
+    const method = opts?.method || 'GET';
+    let currentUrl = rawUrl;
+
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      const validation = validatePublicUrl(currentUrl);
+      if (!validation.ok || !validation.url) {
+        throw new Error(validation.error || '目标网址未通过安全校验');
+      }
+      await assertResolvedPublicHost(validation.url);
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const mergedCookie =
+          [baseOpts?.customCookie, opts?.headers?.['Cookie'] || opts?.headers?.['cookie']]
+            .map((s) => (s || '').trim())
+            .filter(Boolean)
+            .join('; ') || undefined;
+
+        const headers: Record<string, string> = {
+          'User-Agent':
+            opts?.headers?.['User-Agent'] ||
+            baseOpts?.customUserAgent?.trim() ||
+            DEFAULT_VERIFIER_UA,
+          Accept:
+            opts?.headers?.['Accept'] ||
+            (opts?.acceptJson
+              ? 'application/json, text/javascript, */*; q=0.01'
+              : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'),
+          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        };
+        const referer =
+          opts?.headers?.['Referer'] || opts?.headers?.['referer'] || baseOpts?.customReferer;
+        if (referer) headers['Referer'] = referer;
+        const origin = opts?.headers?.['Origin'] || opts?.headers?.['origin'];
+        if (origin) headers['Origin'] = origin;
+        if (mergedCookie) headers['Cookie'] = mergedCookie;
+        if (opts?.headers?.['Range']) headers['Range'] = opts.headers['Range'];
+        if (opts?.headers?.['X-Requested-With']) {
+          headers['X-Requested-With'] = opts.headers['X-Requested-With'];
+        }
+
+        let requestBody: string | undefined;
+        if (method === 'POST' && opts?.body) {
+          headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+          if (!headers['X-Requested-With']) headers['X-Requested-With'] = 'XMLHttpRequest';
+          if (!headers['Origin']) headers['Origin'] = validation.url.origin;
+          requestBody = new URLSearchParams(opts.body).toString();
+        }
+
+        const response = await fetch(validation.url.toString(), {
+          method,
+          redirect: 'manual',
+          signal: controller.signal,
+          headers,
+          ...(requestBody ? { body: requestBody } : {}),
+        });
+
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers.get('location');
+          if (!location) {
+            throw new Error(`HTTP ${response.status} 重定向缺少 Location`);
+          }
+          currentUrl = new URL(location, validation.url).toString();
+          continue;
+        }
+
+        const rawSetCookies =
+          typeof (response.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie === 'function'
+            ? (response.headers as unknown as { getSetCookie: () => string[] }).getSetCookie()
+            : response.headers.get('set-cookie')
+              ? [response.headers.get('set-cookie')!]
+              : [];
+
+        const contentType = (response.headers.get('content-type') || '').toLowerCase();
+        const bytes = await readResponseBytesBounded(response, maxBytes);
+        const text =
+          contentType.startsWith('image/') ||
+          contentType.startsWith('video/') ||
+          contentType.startsWith('font/') ||
+          contentType === 'application/octet-stream'
+            ? ''
+            : Buffer.from(bytes).toString('utf-8');
+
+        return {
+          finalUrl: validation.url.toString(),
+          status: response.status,
+          contentType,
+          text,
+          bytes,
+          setCookies: rawSetCookies,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    throw new Error('重定向次数过多');
+  };
+}
+
+function rewriteHlsPlaylistForProxy(
+  playlistText: string,
+  playlistUrl: string,
+  token: string,
+  routeIdx: number
+): string {
+  const buildProxyUrl = (rawRef: string): string => {
+    try {
+      const abs = new URL(rawRef, playlistUrl).toString();
+      return `/api/media-proxy?url=${encodeURIComponent(abs)}&token=${encodeURIComponent(token)}&route=${routeIdx}`;
+    } catch {
+      return rawRef;
+    }
+  };
+
+  return playlistText
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#')) {
+        return line.replace(/URI="([^"]+)"/gi, (_m, uri: string) => `URI="${buildProxyUrl(uri)}"`);
+      }
+      return buildProxyUrl(trimmed);
+    })
+    .join('\n');
 }
 
 function getExternalBaseUrl(req: express.Request): string {
@@ -1288,11 +1504,17 @@ async function createServer(): Promise<void> {
         customReferer,
         customUserAgent,
       });
+      const verifierFetcher = createServerVerifierFetcher({
+        customCookie,
+        customReferer,
+        customUserAgent,
+      });
 
       try {
         const finalProfile = await runUnifiedSiteExtraction(check.url.toString(), fetcher, {
           includeDetailProbe,
           includeSearchProbe: true,
+          verifierFetcher,
         });
         sites.push(finalProfile);
       } catch (err) {
@@ -1593,6 +1815,274 @@ async function createServer(): Promise<void> {
       const msg = err instanceof Error ? err.message : '自动嗅探搜索目录失败';
       res.status(500).json({ error: msg });
     }
+  });
+
+  app.post('/api/verify-playback', async (req, res) => {
+    const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : undefined;
+    const rawDetailUrl =
+      typeof req.body?.detailUrl === 'string' ? req.body.detailUrl.trim() : undefined;
+    const site = req.body?.site as ExtractedSiteProfile | undefined;
+    const customCookie =
+      typeof req.body?.customCookie === 'string' ? req.body.customCookie : undefined;
+    const customReferer =
+      typeof req.body?.customReferer === 'string' ? req.body.customReferer : undefined;
+    const customUserAgent =
+      typeof req.body?.customUserAgent === 'string' ? req.body.customUserAgent : undefined;
+    const enableBrowserSniff = req.body?.enableBrowserSniff !== false;
+    const forceBrowserSniff = Boolean(req.body?.forceBrowserSniff);
+
+    if (!site || typeof site.mainUrl !== 'string') {
+      res.status(400).json({ error: '缺少站点配置信息' });
+      return;
+    }
+
+    const siteCheck = validatePublicUrl(site.mainUrl);
+    if (!siteCheck.ok || !siteCheck.url) {
+      res.status(400).json({ error: siteCheck.error || '目标站点网址校验未通过' });
+      return;
+    }
+    if (rawDetailUrl) {
+      const detCheck = validatePublicUrl(rawDetailUrl);
+      if (!detCheck.ok || !detCheck.url) {
+        res.status(400).json({ error: detCheck.error || '详情页网址校验未通过' });
+        return;
+      }
+    }
+
+    const sampleMatch = SAMPLE_SITE_FIXTURES.find(
+      (f) => f.url.replace(/\/+$/, '') === site.mainUrl.replace(/\/+$/, '')
+    );
+    if (sampleMatch) {
+      const parsed = analyzeHtmlDocument(sampleMatch.html, sampleMatch.url, { sourceMode: 'sample' });
+      const first = parsed.sampleItems[0];
+      res.json({
+        verification: {
+          verifiedAt: new Date().toISOString(),
+          status: 'playable',
+          testedTitle: rawQuery || first?.title || '示例影片',
+          testedDetailUrl: rawDetailUrl || first?.url || sampleMatch.url,
+          playableCount: 1,
+          totalRoutesTested: 1,
+          bestStreamUrl: 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',
+          bestStreamType: 'hls',
+          decryptionMethods: ['direct-scan'],
+          usedBrowserSniff: false,
+          summaryText: '示例站点离线可播校验通过 (HLS)',
+          routes: [
+            {
+              serverLabel: '示例直连线路',
+              streamUrl: 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',
+              streamType: 'hls',
+              decryptionChain: ['示例直连'],
+              capturedHeaders: { userAgent: DEFAULT_VERIFIER_UA },
+              playable: true,
+              statusText: '可播 · MPEG-TS (0x47) 标准分片',
+              playlistStatus: 200,
+              segmentStatus: 200,
+              segmentMagic: 'ts-clean',
+              source: 'http-decrypt',
+            },
+          ],
+        },
+        searchItems: parsed.sampleItems,
+        logs: ['示例站点离线播放校验完成'],
+      });
+      return;
+    }
+
+    try {
+      const fetcher = createServerVerifierFetcher({
+        customCookie,
+        customReferer,
+        customUserAgent,
+      });
+
+      const result = await verifySitePlaybackWorkflow(site, fetcher, {
+        query: rawQuery,
+        detailUrl: rawDetailUrl,
+        customCookie,
+        customReferer,
+        customUserAgent,
+        forceBrowserSniff,
+        ...(enableBrowserSniff
+          ? {
+              onBrowserSniffFallback: (url: string) =>
+                sniffPlaybackInHeadlessBrowser(url, {
+                  cookie: [site.searchConfig?.autoCookie, customCookie].filter(Boolean).join('; '),
+                  referer: customReferer || `${site.mainUrl}/`,
+                  userAgent: customUserAgent,
+                }),
+            }
+          : {}),
+      });
+
+      const routeHeadersList = result.verification.routes.map((r) => r.capturedHeaders || {});
+      const mediaProxyToken = issueMediaProxyToken(routeHeadersList);
+      res.json({
+        ...result,
+        mediaProxyToken,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '播放解密实测失败';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // SSRF-safe media preview proxy for hls.js (injects stored session Referer/Origin/Cookie without
+  // leaking secrets into query strings, rewrites HLS playlist URIs, and normalizes disguised TS MIME).
+  app.get('/api/media-proxy', async (req, res) => {
+    const rawUrl = typeof req.query['url'] === 'string' ? req.query['url'].trim() : '';
+    const token = typeof req.query['token'] === 'string' ? req.query['token'].trim() : undefined;
+    const routeIdx = Math.max(0, Number.parseInt(String(req.query['route'] || '0'), 10) || 0);
+
+    if (!rawUrl) {
+      res.status(400).json({ error: '缺少目标媒体流 URL' });
+      return;
+    }
+
+    const storedHeaders = getMediaProxyHeaders(token, routeIdx);
+    const rangeHeader =
+      typeof req.headers['range'] === 'string' && /^bytes=\d+-\d*$/i.test(req.headers['range'])
+        ? req.headers['range']
+        : undefined;
+
+    let currentUrl = rawUrl;
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      const validation = validatePublicUrl(currentUrl);
+      if (!validation.ok || !validation.url) {
+        res.status(400).json({ error: validation.error || '目标媒体网址不允许访问' });
+        return;
+      }
+
+      try {
+        await assertResolvedPublicHost(validation.url);
+      } catch (err) {
+        res.status(403).json({ error: err instanceof Error ? err.message : 'DNS 安全校验未通过' });
+        return;
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+      try {
+        const buildReqHeaders = (includeRef: boolean): Record<string, string> => {
+          const h: Record<string, string> = {
+            Accept: '*/*',
+            'User-Agent': storedHeaders?.userAgent || DEFAULT_VERIFIER_UA,
+          };
+          if (includeRef && storedHeaders?.referer) h['Referer'] = storedHeaders.referer;
+          if (includeRef && storedHeaders?.origin) h['Origin'] = storedHeaders.origin;
+          if (storedHeaders?.cookie) h['Cookie'] = storedHeaders.cookie;
+          if (rangeHeader) h['Range'] = rangeHeader;
+          return h;
+        };
+
+        let upstream = await fetch(validation.url.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: buildReqHeaders(true),
+        });
+
+        if (
+          (upstream.status === 400 || upstream.status === 403) &&
+          (storedHeaders?.referer || storedHeaders?.origin)
+        ) {
+          upstream = await fetch(validation.url.toString(), {
+            method: 'GET',
+            redirect: 'manual',
+            signal: controller.signal,
+            headers: buildReqHeaders(false),
+          });
+        }
+
+        if (upstream.status >= 300 && upstream.status < 400) {
+          const location = upstream.headers.get('location');
+          if (!location) {
+            res.status(502).json({ error: '上游重定向缺少 Location' });
+            return;
+          }
+          currentUrl = new URL(location, validation.url).toString();
+          continue;
+        }
+
+        if (!upstream.ok && upstream.status !== 206) {
+          res.status(upstream.status).json({ error: `上游媒体服务器返回 HTTP ${upstream.status}` });
+          return;
+        }
+
+        const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('text/html') || ct.includes('application/xhtml')) {
+          res.status(502).json({ error: '上游返回了 HTML 页面而非媒体流' });
+          return;
+        }
+
+        const rawBytes = await readResponseBytesBounded(upstream, MAX_MEDIA_PROXY_BYTES);
+        const headAscii = Buffer.from(rawBytes.slice(0, 256))
+          .toString('utf-8')
+          .trimStart();
+
+        if (/^(?:<!doctype|<html|<head)/i.test(headAscii)) {
+          res.status(502).json({ error: '上游响应内容为 HTML 页面，非视频流' });
+          return;
+        }
+
+        // Rewrite HLS playlists so sub-playlists, keys, and disguised segments route through proxy
+        if (headAscii.startsWith('#EXTM3U')) {
+          const playlistText = Buffer.from(rawBytes).toString('utf-8');
+          const rewritten = rewriteHlsPlaylistForProxy(
+            playlistText,
+            validation.url.toString(),
+            token || '',
+            routeIdx
+          );
+          res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.send(rewritten);
+          return;
+        }
+
+        // Strip BMP disguised header wrapper if present before MPEG-TS sync byte 0x47
+        let outputBytes = rawBytes;
+        if (outputBytes.byteLength > 32 && outputBytes[0] === 0x42 && outputBytes[1] === 0x4d) {
+          const limit = Math.min(outputBytes.byteLength - 1, 4096);
+          for (let i = 14; i < limit; i++) {
+            if (
+              outputBytes[i] === 0x47 &&
+              (i + 188 >= outputBytes.byteLength || outputBytes[i + 188] === 0x47)
+            ) {
+              outputBytes = outputBytes.subarray(i);
+              break;
+            }
+          }
+        }
+
+        const isMpegTs = outputBytes.byteLength > 0 && outputBytes[0] === 0x47;
+        const resolvedMime = isMpegTs
+          ? 'video/mp2t'
+          : ct || 'application/octet-stream';
+
+        res.status(upstream.status === 206 ? 206 : 200);
+        res.setHeader('Content-Type', resolvedMime);
+        res.setHeader('Cache-Control', 'no-store');
+        const contentRange = upstream.headers.get('content-range');
+        if (contentRange) res.setHeader('Content-Range', contentRange);
+        const acceptRanges = upstream.headers.get('accept-ranges');
+        if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+        res.send(Buffer.from(outputBytes));
+        return;
+      } catch (err) {
+        if (!res.headersSent) {
+          res.status(502).json({
+            error: err instanceof Error ? err.message : '代理拉取视频流失败',
+          });
+        }
+        return;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    res.status(502).json({ error: '媒体代理重定向次数过多' });
   });
 
   app.post('/api/hosted', (req, res) => {
