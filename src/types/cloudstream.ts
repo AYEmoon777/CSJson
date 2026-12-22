@@ -136,6 +136,10 @@ export interface VerifiedStreamRoute {
   segmentContentType?: string;
   segmentMagic?: SegmentMagicKind;
   requiresReferer?: boolean;
+  durationSeconds?: number;
+  segmentCount?: number;
+  isShortClip?: boolean;
+  isAdSuspect?: boolean;
   errorReason?: string;
   source: 'http-decrypt' | 'browser-sniff';
 }

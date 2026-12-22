@@ -707,6 +707,11 @@ export async function verifySitePlaybackSmart(
                 responseType: wantBinary ? 'arraybuffer' : 'text',
               });
         const ct = String(res.headers?.['Content-Type'] || res.headers?.['content-type'] || '').toLowerCase();
+        const cr = String(res.headers?.['Content-Range'] || res.headers?.['content-range'] || '');
+        const crTotal = cr.match(/\/(\d+)\s*$/)?.[1];
+        const cl = String(res.headers?.['Content-Length'] || res.headers?.['content-length'] || '');
+        const parsedLen = crTotal ? Number.parseInt(crTotal, 10) : cl ? Number.parseInt(cl, 10) : NaN;
+        const contentLength = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : undefined;
         let bytes: Uint8Array | undefined;
         let text = '';
         if (typeof res.data === 'string') {
@@ -731,6 +736,7 @@ export async function verifySitePlaybackSmart(
           contentType: ct,
           text,
           bytes,
+          contentLength,
         };
       }
 
@@ -745,6 +751,11 @@ export async function verifySitePlaybackSmart(
             : {}),
         });
         const ct = (res.headers.get('content-type') || '').toLowerCase();
+        const cr = res.headers.get('content-range') || '';
+        const crTotal = cr.match(/\/(\d+)\s*$/)?.[1];
+        const cl = res.headers.get('content-length') || '';
+        const parsedLen = crTotal ? Number.parseInt(crTotal, 10) : cl ? Number.parseInt(cl, 10) : NaN;
+        const contentLength = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : undefined;
         const buf = new Uint8Array(await res.arrayBuffer());
         const sliced = reqOpts?.maxBytes ? buf.slice(0, reqOpts.maxBytes) : buf;
         const text =
@@ -757,6 +768,7 @@ export async function verifySitePlaybackSmart(
           contentType: ct,
           text,
           bytes: sliced,
+          contentLength,
         };
       } finally {
         clearTimeout(timer);

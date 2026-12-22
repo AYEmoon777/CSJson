@@ -5,11 +5,14 @@ import {
   autoDecryptPlayerPayloadAsync,
   extractPlayerAaaaUrl,
   extractStreamTapeUrl,
+  isLikelyAdOrPreviewStreamUrl,
   rankAndFilterExtractedStreams,
 } from './autoDecrypt.ts';
 import {
   classifySegmentBytes,
+  formatDurationLabel,
   verifySitePlaybackWorkflow,
+  verifyStreamPlayability,
   type VerifierFetcher,
 } from './playbackVerifier.ts';
 import {
@@ -20,7 +23,14 @@ import {
 } from './hlsNativeBridge.ts';
 import { isAntiBotChallengeHtml } from './fallbackExtract.ts';
 import { detectDynamicPlayerConfig } from './extractor.ts';
-import { isSearchCaptchaPage, SEARCH_CARD_SELECTORS } from './searchEngine.ts';
+import {
+  isAdOrNoiseTitle,
+  isSearchCaptchaPage,
+  matchesSearchQuery,
+  parseSearchResponse,
+  SEARCH_CARD_SELECTORS,
+  urlMatchesDetailQuery,
+} from './searchEngine.ts';
 import { generateKotlinProvider } from './cloudstream.ts';
 import type { ExtractedSiteProfile } from '../types/cloudstream.ts';
 
@@ -611,3 +621,166 @@ test('generateKotlinProvider emits CloudflareKiller interceptor fallback cleanly
   assert.ok(kt.includes('private fun isCloudflareChallenge(code: Int, body: String): Boolean'));
   assert.ok(kt.includes('interceptor = cfKiller'));
 });
+
+test('search filters out Advertise banner links and /search URL false hits while matching code suffixes', () => {
+  assert.equal(isAdOrNoiseTitle('Advertise on Example: your banner here'), true);
+  assert.equal(isAdOrNoiseTitle('Contact Us'), true);
+  assert.equal(isAdOrNoiseTitle('JUL-920 Full Feature Film'), false);
+
+  assert.equal(urlMatchesDetailQuery('https://example.com/search/jul-920-rm', 'JUL-920-RM'), false);
+  assert.equal(urlMatchesDetailQuery('https://example.com/movie/jul-920-full', 'JUL-920-RM'), true);
+
+  assert.equal(matchesSearchQuery('JUL-920 Full Feature', 'JUL-920-RM'), true);
+
+  const html = `
+    <div class="search-item"><a href="/advertise" title="Advertise on Example: your banner here">Advertise on Example: your banner here</a></div>
+    <div class="search-item"><a href="/search/jul-920-rm" title="Advertise on Example: your banner here">Advertise on Example: your banner here</a></div>
+    <div class="search-item"><a href="/movie/jul-920" title="JUL-920 Full Feature">JUL-920 Full Feature</a></div>
+  `;
+  const parsed = parseSearchResponse(html, 'https://example.com/search/jul-920-rm', 'https://example.com', 'JUL-920-RM');
+  assert.equal(parsed.items.length, 1);
+  assert.equal(parsed.items[0].title, 'JUL-920 Full Feature');
+  assert.equal(parsed.directMatchCount, 1);
+});
+
+test('isLikelyAdOrPreviewStreamUrl and rankAndFilterExtractedStreams drop ad/preview URLs when real media exists', () => {
+  assert.equal(isLikelyAdOrPreviewStreamUrl('https://ads.example.com/preroll/promo.mp4'), true);
+  assert.equal(isLikelyAdOrPreviewStreamUrl('https://cdn.example.com/trailer/clip_trailer.m3u8'), true);
+  assert.equal(isLikelyAdOrPreviewStreamUrl('https://cdn.example.net/hls2/feature/master.m3u8'), false);
+
+  const ranked = rankAndFilterExtractedStreams(
+    [
+      'https://ads.example.com/preroll/spot.mp4',
+      'https://cdn.example.com/preview/short_preview.m3u8',
+      'https://cdn.example.net/hls2/feature/master.m3u8',
+    ],
+    'https://embed.example.com/e/123'
+  );
+  assert.deepEqual(ranked, ['https://cdn.example.net/hls2/feature/master.m3u8']);
+});
+
+test('verifyStreamPlayability retries HTTP 502 playlist without Referer, picks highest bandwidth, and computes duration', async () => {
+  const seenReferers: Array<string | undefined> = [];
+  const fetcher: VerifierFetcher = async (url, opts) => {
+    if (url === 'https://cdn.example.net/master.m3u8') {
+      seenReferers.push(opts?.headers?.['Referer']);
+      if (opts?.headers?.['Referer']) {
+        return { finalUrl: url, status: 502, contentType: 'text/plain', text: 'Bad Gateway' };
+      }
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=400000\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2500000\nhigh.m3u8\n',
+      };
+    }
+    if (url === 'https://cdn.example.net/high.m3u8') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: '#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:120,\nseg0.ts\n#EXTINF:180,\nseg1.ts\n#EXT-X-ENDLIST\n',
+      };
+    }
+    if (url === 'https://cdn.example.net/seg0.ts') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'video/mp2t',
+        text: '',
+        bytes: new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x01, 0x02, 0x03]),
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+  };
+
+  const res = await verifyStreamPlayability(
+    {
+      serverLabel: 'CDN线路',
+      streamUrl: 'https://cdn.example.net/master.m3u8',
+      decryptionChain: ['direct-scan'],
+      headers: { referer: 'https://trailerhg.xyz/', userAgent: 'TestUA' },
+      source: 'http-decrypt',
+    },
+    fetcher
+  );
+
+  assert.equal(res.playable, true);
+  assert.equal(res.subPlaylistUrl, 'https://cdn.example.net/high.m3u8');
+  assert.equal(res.durationSeconds, 300);
+  assert.equal(res.segmentCount, 2);
+  assert.equal(res.isShortClip, false);
+  assert.equal(res.isAdSuspect, false);
+  assert.equal(res.capturedHeaders.referer, undefined);
+  assert.match(res.statusText, /5:00/);
+  assert.equal(formatDurationLabel(3665), '1:01:05');
+  assert.ok(seenReferers.length >= 2);
+});
+
+test('verifySitePlaybackWorkflow prefers full-length stream over short pre-roll ad and triggers browser sniff if only ad found', async () => {
+  const site = createBaseMockSite();
+  let sniffCalled = false;
+  const fetcher: VerifierFetcher = async (url) => {
+    if (url === 'https://mockvod.example.com/v/abc-100') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: '<script>var s = "https://cdn-short.example.net/spot.m3u8";</script>',
+      };
+    }
+    if (url === 'https://cdn-short.example.net/spot.m3u8') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: '#EXTM3U\n#EXTINF:15,\ns0.ts\n#EXTINF:10,\ns1.ts\n#EXT-X-ENDLIST\n',
+      };
+    }
+    if (url === 'https://cdn-full.example.net/feature.m3u8') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: '#EXTM3U\n#EXTINF:360,\nf0.ts\n#EXTINF:360,\nf1.ts\n#EXT-X-ENDLIST\n',
+      };
+    }
+    if (url.endsWith('.ts')) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'video/mp2t',
+        text: '',
+        bytes: new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x01, 0x02, 0x03]),
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+  };
+
+  const result = await verifySitePlaybackWorkflow(site, fetcher, {
+    detailUrl: 'https://mockvod.example.com/v/abc-100',
+    onBrowserSniffFallback: async () => {
+      sniffCalled = true;
+      return {
+        used: true,
+        available: true,
+        capturedApis: [],
+        streams: [
+          {
+            streamUrl: 'https://cdn-full.example.net/feature.m3u8',
+            streamType: 'hls',
+            serverLabel: '正片抓流',
+          },
+        ],
+        logs: ['found full feature'],
+      };
+    },
+  });
+
+  assert.equal(sniffCalled, true);
+  assert.equal(result.verification.bestStreamUrl, 'https://cdn-full.example.net/feature.m3u8');
+  assert.equal(result.verification.routes[0].isAdSuspect, false);
+  assert.equal(result.verification.routes[1].isAdSuspect, true);
+  assert.match(result.verification.summaryText, /1 条正片/);
+});
+

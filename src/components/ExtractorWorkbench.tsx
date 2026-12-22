@@ -55,6 +55,8 @@ import {
   type SearchDirectoryProbeAttempt,
   type SniffSearchDirectoriesResult,
 } from '../lib/searchEngine';
+import { rankAndFilterExtractedStreams } from '../lib/autoDecrypt';
+import { formatDurationLabel } from '../lib/playbackVerifier';
 import {
   buildProfileFromJsonPayload,
   extractEmbeddedStructuredData,
@@ -905,28 +907,32 @@ export function ExtractorWorkbench({
   ): ExtractedSiteProfile {
     const rawStreams = capture.capturedStreams || [];
     if (rawStreams.length === 0) return site;
-    const seen = new Set<string>();
-    const routes = rawStreams
-      .filter((s) => {
-        if (!s?.url || !/^https?:\/\//i.test(s.url) || seen.has(s.url)) return false;
-        seen.add(s.url);
-        return true;
-      })
+    const byUrl = new Map<string, (typeof rawStreams)[number]>();
+    for (const s of rawStreams) {
+      if (s?.url && /^https?:\/\//i.test(s.url) && !byUrl.has(s.url)) {
+        byUrl.set(s.url, s);
+      }
+    }
+    const orderedUrls = rankAndFilterExtractedStreams(Array.from(byUrl.keys()), capture.url);
+    const routes = orderedUrls
       .slice(0, 6)
-      .map((s, idx) => ({
-        serverLabel: `浏览器抓流 ${idx + 1}`,
-        streamUrl: s.url,
-        streamType: s.streamType || ('hls' as const),
-        decryptionChain: ['内置浏览器实时抓流'],
-        capturedHeaders: {
-          referer: s.referer || capture.url,
-          ...(s.origin ? { origin: s.origin } : {}),
-          ...(capture.userAgent ? { userAgent: capture.userAgent } : {}),
-        },
-        playable: true,
-        statusText: '内置浏览器实时捕获（可试播/复制直链）',
-        source: 'browser-sniff' as const,
-      }));
+      .map((u, idx) => {
+        const s = byUrl.get(u)!;
+        return {
+          serverLabel: `浏览器抓流 ${idx + 1}`,
+          streamUrl: s.url,
+          streamType: s.streamType || ('hls' as const),
+          decryptionChain: ['内置浏览器实时抓流'],
+          capturedHeaders: {
+            referer: s.referer || capture.url,
+            ...(s.origin ? { origin: s.origin } : {}),
+            ...(capture.userAgent ? { userAgent: capture.userAgent } : {}),
+          },
+          playable: true,
+          statusText: '内置浏览器实时捕获（可试播/复制直链）',
+          source: 'browser-sniff' as const,
+        };
+      });
     if (routes.length === 0) return site;
     const best = routes[0];
     return {
@@ -2663,6 +2669,21 @@ export function ExtractorWorkbench({
                                       <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 uppercase">
                                         {route.streamType}
                                       </span>
+                                      {route.durationSeconds !== undefined && (
+                                        <span
+                                          className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                                            route.isAdSuspect || route.isShortClip
+                                              ? 'bg-amber-100 text-amber-800'
+                                              : 'bg-emerald-50 text-emerald-700'
+                                          }`}
+                                        >
+                                          {route.isAdSuspect
+                                            ? `疑似广告 ${formatDurationLabel(route.durationSeconds)}`
+                                            : route.isShortClip
+                                              ? `短片 ${formatDurationLabel(route.durationSeconds)}`
+                                              : formatDurationLabel(route.durationSeconds)}
+                                        </span>
+                                      )}
                                       <span className="text-[11px] text-slate-500">
                                         {route.statusText}
                                       </span>

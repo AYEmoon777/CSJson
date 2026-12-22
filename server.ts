@@ -483,6 +483,15 @@ function createServerVerifierFetcher(baseOpts?: {
               : [];
 
         const contentType = (response.headers.get('content-type') || '').toLowerCase();
+        const crHeader = response.headers.get('content-range') || '';
+        const crTotal = crHeader.match(/\/(\d+)\s*$/)?.[1];
+        const clHeader = response.headers.get('content-length') || '';
+        const parsedLen = crTotal
+          ? Number.parseInt(crTotal, 10)
+          : clHeader
+            ? Number.parseInt(clHeader, 10)
+            : NaN;
+        const contentLength = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : undefined;
         const bytes = await readResponseBytesBounded(response, maxBytes);
         const text =
           contentType.startsWith('image/') ||
@@ -499,6 +508,7 @@ function createServerVerifierFetcher(baseOpts?: {
           text,
           bytes,
           setCookies: rawSetCookies,
+          contentLength,
         };
       } finally {
         clearTimeout(timer);

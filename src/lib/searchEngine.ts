@@ -126,8 +126,28 @@ export const SEARCH_CARD_SELECTORS: string[] = [
 const ACTION_TITLE_NOISE_RE =
   /^(立即播放|在线播放|马上观看|开始播放|播放|正片|详情|查看详情|影片详情|剧情简介|更多|展开|收起|收藏|下载|分享|watch\s*now|play\s*now|play|watch|details?|view\s*details?|more|download|trailer)$/i;
 
+const AD_OR_NOISE_TITLE_RE =
+  /(?:\badvertise\s+on\b|\byour\s+banner\s+here\b|\bbanner\s+ad\b|\bplace\s+your\s+ad\b|\bbuy\s+ads?\b|\badvertising\b|\bsponsored\b|\bsponsorship\b|\bcontact\s+us\b|\bdmca\b|\bprivacy\s+policy\b|\bterms\s+of\s+(?:service|use)\b|广告投放|联系广告|商务合作|广告位|赞助商)/i;
+
 const NON_DETAIL_LINK_RE =
-  /\/(vodtype|vodshow|vodsearch|type|show|cat|category|categories|genre|genres|tag|tags|actor|actors|director|directors|star|stars|area|region|year|lang|login|signin|signup|register|logout|user|member|account|history|download|app|about|contact|privacy|terms|feedback|gbook|comment|search)(\/|$|\?|[-_.])/i;
+  /\/(vodtype|vodshow|vodsearch|type|show|cat|category|categories|genre|genres|tag|tags|actor|actors|director|directors|star|stars|area|region|year|lang|login|signin|signup|register|logout|user|member|account|history|download|app|about|contact|privacy|terms|feedback|gbook|comment|search|advertise|advertising|banner|sponsor|promo|dmca|faq|support|donate|pricing|vip|upgrade|cdn-cgi|static|assets)(\/|$|\?|[-_.])/i;
+
+/**
+ * Returns true if a card/link title looks like an action button or site ad/banner/legal entry.
+ */
+export function isAdOrNoiseTitle(title: string): boolean {
+  const clean = (title || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return true;
+  return ACTION_TITLE_NOISE_RE.test(clean) || AD_OR_NOISE_TITLE_RE.test(clean);
+}
+
+/**
+ * Matches a query against a URL only when the URL is a real video detail page (never `/search/...` or `/advertise`).
+ */
+export function urlMatchesDetailQuery(url: string, query: string): boolean {
+  if (!url || !query || NON_DETAIL_LINK_RE.test(url)) return false;
+  return matchesSearchQuery(url, query);
+}
 
 const DETAIL_LINK_HINT_RE =
   /\/(voddetail|vod\/detail|detail|vodplay|vod\/play|play|watch|movie|movies|film|films|tv|series|drama|anime|bangumi|video|videos|v|item|post|episode|ep)\b/i;
@@ -621,6 +641,13 @@ export function matchesSearchQuery(title: string, rawQuery: string): boolean {
   const cjkOnly = qNorm.replace(/[^\u4e00-\u9fff]/g, '');
   if (cjkOnly.length >= 4 && tNorm.includes(cjkOnly.slice(0, 3))) {
     return true;
+  }
+
+  // Catalog release code with suffix (e.g. searching "JUL-920-RM" matches title containing "JUL-920")
+  const codeSuffixMatch = qTrim.match(/^([a-z]{2,6})[-_\s]?(\d{2,6})[-_\s](?:rm|c|uc|hd|fhd|4k|ch|sub|uncensored|leaked|mosaic|reduced)$/i);
+  if (codeSuffixMatch) {
+    const coreCode = `${codeSuffixMatch[1]}${codeSuffixMatch[2]}`.toLowerCase();
+    if (tNorm.includes(coreCode)) return true;
   }
 
   return false;
@@ -1631,10 +1658,10 @@ function parseJsonSearchBody(
               .replace(/\s+/g, ' ')
               .trim()
           : '';
-      if (!title) continue;
+      if (!title || isAdOrNoiseTitle(title)) continue;
 
       const url = resolveDetailUrlFromJsonItem(rec, baseUrl, detailUrlPattern);
-      if (!url || seen.has(url)) continue;
+      if (!url || NON_DETAIL_LINK_RE.test(url) || seen.has(url)) continue;
       seen.add(url);
 
       const embedded = rec['_embedded'] as Record<string, unknown> | undefined;
@@ -1676,11 +1703,11 @@ function parseJsonSearchBody(
     }
 
     const directMatchCount = items.filter(
-      (item) => matchesSearchQuery(item.title, query) || matchesSearchQuery(item.url, query)
+      (item) => matchesSearchQuery(item.title, query) || urlMatchesDetailQuery(item.url, query)
     ).length;
     const scoreItem = (item: SampleVideoItem & { _directSource?: boolean }): number => {
       let s = 0;
-      if (matchesSearchQuery(item.title, query) || matchesSearchQuery(item.url, query)) s += 100;
+      if (matchesSearchQuery(item.title, query) || urlMatchesDetailQuery(item.url, query)) s += 100;
       if (item._directSource) s += 20;
       if (item.posterUrl) s += 5;
       return s;
@@ -1759,7 +1786,7 @@ function extractCardFromElement(
 
   const title = titleCandidates
     .map((t) => (t || '').replace(/\s+/g, ' ').trim())
-    .find((t) => t.length >= 1 && t.length <= 120 && !ACTION_TITLE_NOISE_RE.test(t));
+    .find((t) => t.length >= 1 && t.length <= 120 && !isAdOrNoiseTitle(t));
 
   if (!title) return null;
 
@@ -1876,7 +1903,7 @@ export function parseSearchResponse(
 
     if (extracted.length === 0) continue;
     const directMatches = extracted.filter(
-      (item) => matchesSearchQuery(item.title, query) || matchesSearchQuery(item.url, query)
+      (item) => matchesSearchQuery(item.title, query) || urlMatchesDetailQuery(item.url, query)
     ).length;
 
     // Prefer selector with direct matches; tie-break on earlier dedicated search selector
@@ -1930,7 +1957,7 @@ export function parseSearchResponse(
       const img = a.find('img').first().length > 0 ? a.find('img').first() : a.parent().find('img').first();
       const title = [a.attr('title'), img.attr('alt'), a.text()]
         .map((t) => (t || '').replace(/\s+/g, ' ').trim())
-        .find((t) => t.length >= 2 && t.length <= 120 && !ACTION_TITLE_NOISE_RE.test(t));
+        .find((t) => t.length >= 2 && t.length <= 120 && !isAdOrNoiseTitle(t));
       if (!title) return;
       seen.add(fullUrl);
       const posterUrl = normalizeSafeUrl(

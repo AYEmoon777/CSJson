@@ -39,7 +39,11 @@ import org.json.JSONTokener;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Pattern;
@@ -67,7 +71,7 @@ public class InAppBrowserActivity extends Activity {
             Pattern.CASE_INSENSITIVE
     );
     private static final Pattern SKIP_STREAM_PATTERN = Pattern.compile(
-            "(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|/thumb|/preview|/sprite|/banner|doubleclick|googlesyndication|analytics)",
+            "(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|/thumb|/preview|/sprite|/banner|/preroll|/pre-roll|/vast|/vpaid|/adserver|/ads?/|/sample|/trailer|/teaser|/popunder|/commercial|/bumper|doubleclick|googlesyndication|analytics|[_-](?:preview|trailer|sample|ad)\\.(?:mp4|m3u8|webm))",
             Pattern.CASE_INSENSITIVE
     );
 
@@ -556,11 +560,28 @@ public class InAppBrowserActivity extends Activity {
     }
 
     private String serializeCapturedStreams() {
-        JSONArray arr = new JSONArray();
+        List<JSONObject> list = new ArrayList<>();
         synchronized (capturedStreams) {
-            for (JSONObject item : capturedStreams.values()) {
-                arr.put(item);
+            list.addAll(capturedStreams.values());
+        }
+        // Reverse so later main-feature streams precede early pre-roll clips
+        Collections.reverse(list);
+        // Prefer HLS/DASH playlists ahead of standalone MP4 clips
+        Collections.sort(list, new Comparator<JSONObject>() {
+            private int rank(JSONObject item) {
+                String t = item.optString("streamType", "hls");
+                if ("hls".equalsIgnoreCase(t)) return 0;
+                if ("dash".equalsIgnoreCase(t)) return 1;
+                return 2;
             }
+            @Override
+            public int compare(JSONObject a, JSONObject b) {
+                return Integer.compare(rank(a), rank(b));
+            }
+        });
+        JSONArray arr = new JSONArray();
+        for (JSONObject item : list) {
+            arr.put(item);
         }
         return arr.toString();
     }

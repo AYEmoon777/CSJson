@@ -768,8 +768,13 @@ class ${className} : MainAPI() {
         RegexOption.IGNORE_CASE
     )
 
+    private val adNoiseTitleRegex = Regex(
+        """(?:\\badvertise\\s+on\\b|\\byour\\s+banner\\s+here\\b|\\bbanner\\s+ad\\b|\\bplace\\s+your\\s+ad\\b|\\bbuy\\s+ads?\\b|\\badvertising\\b|\\bsponsored\\b|\\bsponsorship\\b|\\bcontact\\s+us\\b|\\bdmca\\b|\\bprivacy\\s+policy\\b|\\bterms\\s+of\\s+(?:service|use)\\b|广告投放|联系广告|商务合作|广告位|赞助商)""",
+        RegexOption.IGNORE_CASE
+    )
+
     private val nonDetailLinkRegex = Regex(
-        """/(?:vodtype|vodshow|vodsearch|type|show|cat|category|categories|genre|genres|tag|tags|actor|actors|actress|actresses|model|models|studio|studios|label|labels|star|stars|pornstar|pornstars|cast|channel|channels|maker|makers|director|directors|area|region|year|lang|login|signin|signup|register|logout|user|member|account|history|download|app|about|contact|privacy|terms|feedback|gbook|comment|search)(?:/|\\?|[-_.]|$)""",
+        """/(?:vodtype|vodshow|vodsearch|type|show|cat|category|categories|genre|genres|tag|tags|actor|actors|actress|actresses|model|models|studio|studios|label|labels|star|stars|pornstar|pornstars|cast|channel|channels|maker|makers|director|directors|area|region|year|lang|login|signin|signup|register|logout|user|member|account|history|download|app|about|contact|privacy|terms|feedback|gbook|comment|search|advertise|advertising|banner|sponsor|promo|dmca|faq|support|donate|pricing|vip|upgrade|cdn-cgi)(?:/|\\?|[-_.]|$)""",
         RegexOption.IGNORE_CASE
     )
 
@@ -804,7 +809,10 @@ ${mainPageEntries}
                 return mapped
             }
 
-            val hits = mapped.count { matchesQuery(it.name, queryHint) || matchesQuery(it.url, queryHint) }
+            val hits = mapped.count {
+                matchesQuery(it.name, queryHint) ||
+                    (!nonDetailLinkRegex.containsMatchIn(it.url) && matchesQuery(it.url, queryHint))
+            }
             if (hits > bestMatches) {
                 bestMatches = hits
                 bestItems = mapped
@@ -838,7 +846,7 @@ ${mainPageEntries}
                 el.text()
             )
                 .mapNotNull { it?.replace(Regex("""\\s+"""), " ")?.trim() }
-                .firstOrNull { it.length in 2..120 && !actionTitleNoiseRegex.matches(it) }
+                .firstOrNull { it.length in 2..120 && !actionTitleNoiseRegex.matches(it) && !adNoiseTitleRegex.containsMatchIn(it) }
                 ?: continue
             seen.add(normKey)
             val posterUrl = fixUrlNull(
@@ -975,7 +983,7 @@ ${mainPageEntries}
                     ?.replace(Regex("""\\s+"""), " ")
                     ?.trim()
             }
-            .firstOrNull { it.isNotEmpty() }
+            .firstOrNull { it.isNotEmpty() && !adNoiseTitleRegex.containsMatchIn(it) }
             ?.take(160)
             ?: return null
 
@@ -1344,6 +1352,7 @@ ${mainPageEntries}
             .firstOrNull {
                 it.isNotEmpty() &&
                     !actionTitleNoiseRegex.matches(it) &&
+                    !adNoiseTitleRegex.containsMatchIn(it) &&
                     !Regex("""^(trailer|watch the trailer|preview|预告|预告片)$""", RegexOption.IGNORE_CASE).matches(it)
             }
             ?.take(160)

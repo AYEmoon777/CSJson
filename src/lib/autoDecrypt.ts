@@ -478,11 +478,23 @@ export async function decryptCryptoJsAesBlocksAsync(html: string): Promise<strin
   return out;
 }
 
+const AD_OR_PREVIEW_STREAM_RE =
+  /(?:preroll|pre-roll|midroll|postroll|vast|vpaid|adbreak|adserver|popunder|commercial|bumper|teaser|sample[-_]?video|short[-_]?clip|\/ads?\/|\/promo\/|\/preview\/|\/trailer\/|[_-](?:preview|trailer|sample|ad|promo)\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer)=1)/i;
+
+/**
+ * Returns true if a media URL strongly resembles an ad, pre-roll, bumper, teaser, sample, or short preview clip.
+ */
+export function isLikelyAdOrPreviewStreamUrl(url: string): boolean {
+  if (!url) return false;
+  return AD_OR_PREVIEW_STREAM_RE.test(url);
+}
+
 /**
  * Ranks and filters extracted candidate stream URLs identically to the generated CloudStream Kotlin logic:
+ * - Excludes obvious ad/pre-roll/VAST/preview streams when non-ad media exists
  * - Excludes same-host `/stream/` proxies (often BMP-wrapped) when an external CDN `.m3u8` exists
  * - Excludes `.txt` HLS aliases when standard `.m3u8`/`.mp4` exists
- * - Sorts external CDN `.m3u8` -> `.m3u8` -> `.mp4` -> `.mpd` -> `.txt`
+ * - Sorts non-ad external CDN `.m3u8` -> `.m3u8` -> `.mp4` -> `.mpd` -> `.txt` -> ad/preview fallbacks
  */
 export function rankAndFilterExtractedStreams(
   urls: string[],
@@ -491,6 +503,9 @@ export function rankAndFilterExtractedStreams(
 ): string[] {
   const unique = Array.from(new Set(urls.filter((u) => /^https?:\/\//i.test(u))));
   if (unique.length <= 1) return unique;
+
+  const nonAdUrls = unique.filter((u) => !isLikelyAdOrPreviewStreamUrl(u));
+  const pool = nonAdUrls.length > 0 ? nonAdUrls : unique;
 
   let embedHost = '';
   if (baseUrl) {
@@ -507,14 +522,14 @@ export function rankAndFilterExtractedStreams(
       return '';
     }
   };
-  const hasStandardMedia = unique.some((u) => /\.(?:m3u8|mp4|mpd)(?:\?|$)/i.test(u));
-  const hasExternalM3u8 = unique.some((u) => {
+  const hasStandardMedia = pool.some((u) => /\.(?:m3u8|mp4|mpd)(?:\?|$)/i.test(u));
+  const hasExternalM3u8 = pool.some((u) => {
     const h = hostOf(u);
     return /\.m3u8(?:\?|$)/i.test(u) && h && (!embedHost || h !== embedHost);
   });
 
   const filtered = dropRedundant
-    ? unique.filter((u) => {
+    ? pool.filter((u) => {
         const low = u.toLowerCase();
         const h = hostOf(u);
         const isTxt = low.split('?')[0].endsWith('.txt');
@@ -524,20 +539,21 @@ export function rankAndFilterExtractedStreams(
           ((embedHost && h === embedHost) || low.includes('/stream/'));
         return (!hasStandardMedia || !isTxt) && !isSameHostProxy;
       })
-    : unique;
+    : pool;
 
-  const targetList = filtered.length > 0 ? filtered : unique;
+  const targetList = filtered.length > 0 ? filtered : pool;
   return [...targetList].sort((a, b) => {
     const score = (u: string): number => {
+      const adPenalty = isLikelyAdOrPreviewStreamUrl(u) ? 100 : 0;
       const low = u.toLowerCase();
       const h = hostOf(u);
       if (low.includes('.m3u8') && h && (!embedHost || h !== embedHost) && !low.includes('/stream/')) {
-        return 0;
+        return adPenalty + 0;
       }
-      if (low.includes('.m3u8')) return 1;
-      if (low.includes('.mp4')) return 2;
-      if (low.includes('.mpd')) return 3;
-      return 4;
+      if (low.includes('.m3u8')) return adPenalty + 1;
+      if (low.includes('.mp4')) return adPenalty + 2;
+      if (low.includes('.mpd')) return adPenalty + 3;
+      return adPenalty + 4;
     };
     return score(a) - score(b);
   });
@@ -576,7 +592,7 @@ function collectMediaUrlsFromText(
   // Absolute .m3u8 / .mp4 / .mpd and obfuscated .txt HLS playlists (playlist.txt / master.txt / index.txt)
   for (const m of normalized.matchAll(/https?:\/\/[^"'\s<>\\]+(?:\.(?:m3u8|mp4|mpd)|\/(?:playlist|master|index|chunklist)[^"'\s<>\\/]*\.txt)(?:\?[^"'\s<>\\]*)?/gi)) {
     const u = m[0].trim();
-    if (!/preview|thumb|sprite|banner/i.test(u)) {
+    if (!/preview|thumb|sprite|banner/i.test(u) && !isLikelyAdOrPreviewStreamUrl(u)) {
       streams.add(u);
     }
   }
@@ -585,7 +601,7 @@ function collectMediaUrlsFromText(
   if (baseUrl) {
     for (const m of normalized.matchAll(/['"](\/[^"'\s<>\\]+(?:\.(?:m3u8|mp4|mpd)|\/(?:playlist|master|index|chunklist)[^"'\s<>\\/]*\.txt)(?:\?[^"'\s<>\\]*)?)['"]/gi)) {
       const resolved = resolveMaybeRelative(m[1], baseUrl);
-      if (resolved && !/preview|thumb|sprite/i.test(resolved)) {
+      if (resolved && !/preview|thumb|sprite/i.test(resolved) && !isLikelyAdOrPreviewStreamUrl(resolved)) {
         streams.add(resolved);
       }
     }
