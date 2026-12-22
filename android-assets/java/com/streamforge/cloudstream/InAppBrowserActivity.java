@@ -303,7 +303,7 @@ public class InAppBrowserActivity extends Activity {
 
         if (autoCloseOnPass) {
             TextView banner = new TextView(this);
-            banner.setText("检测到人机验证，完成验证后将自动返回并继续重试");
+            banner.setText("已打开网站首页进行人机验证，完成勾选后将自动返回并继续搜索");
             banner.setTextSize(12f);
             banner.setTextColor(Color.parseColor("#1D4ED8"));
             banner.setBackgroundColor(Color.parseColor("#EFF6FF"));
@@ -456,6 +456,7 @@ public class InAppBrowserActivity extends Activity {
 
     private void scheduleAutoCloseCheck() {
         if (autoCloseFinished || challengePollRunnable != null) return;
+        final int[] stablePassCount = new int[]{0};
         challengePollRunnable = new Runnable() {
             @Override
             public void run() {
@@ -463,13 +464,14 @@ public class InAppBrowserActivity extends Activity {
                     challengePollRunnable = null;
                     return;
                 }
+                final String currentUrl = webView.getUrl() != null ? webView.getUrl() : initialUrl;
                 webView.evaluateJavascript(
-                        "(function(){var h=document.documentElement?document.documentElement.outerHTML:'';return JSON.stringify({t:document.title||'',l:h.length,s:h.slice(0,5000)});})()",
+                        "(function(){var h=document.documentElement?document.documentElement.outerHTML:'';return JSON.stringify({t:document.title||'',l:h.length,s:h.slice(0,5500)});})()",
                         new ValueCallback<String>() {
                             @Override
                             public void onReceiveValue(String value) {
                                 if (autoCloseFinished || isFinishing()) return;
-                                boolean passed = false;
+                                boolean looksPassed = false;
                                 try {
                                     if (value != null && !"null".equals(value)) {
                                         Object parsed = new JSONTokener(value).nextValue();
@@ -478,27 +480,34 @@ public class InAppBrowserActivity extends Activity {
                                         String t = obj.optString("t", "");
                                         int len = obj.optInt("l", 0);
                                         String snippet = obj.optString("s", "");
-                                        if (len > 250 && !looksLikeChallengePage(t, snippet)) {
-                                            passed = true;
+                                        if (len > 300 && !looksLikeChallengePage(t, snippet)) {
+                                            looksPassed = true;
                                         }
                                     }
                                 } catch (Exception ignored) {
-                                    passed = false;
+                                    looksPassed = false;
                                 }
-                                if (passed) {
-                                    autoCloseFinished = true;
-                                    challengePollRunnable = null;
-                                    CookieManager.getInstance().flush();
-                                    captureDomAndFinish("challenge_solved");
+                                if (looksPassed) {
+                                    stablePassCount[0] += 1;
+                                    String cookies = readCookiesForUrl(currentUrl);
+                                    // Wait until cf_clearance lands OR 2 consecutive passing checks so redirects finish cleanly
+                                    if (cookies.contains("cf_clearance=") || stablePassCount[0] >= 2) {
+                                        autoCloseFinished = true;
+                                        challengePollRunnable = null;
+                                        CookieManager.getInstance().flush();
+                                        captureDomAndFinish("challenge_solved");
+                                        return;
+                                    }
                                 } else {
-                                    challengeHandler.postDelayed(challengePollRunnable, 900L);
+                                    stablePassCount[0] = 0;
                                 }
+                                challengeHandler.postDelayed(challengePollRunnable, 950L);
                             }
                         }
                 );
             }
         };
-        challengeHandler.postDelayed(challengePollRunnable, 1100L);
+        challengeHandler.postDelayed(challengePollRunnable, 1200L);
     }
 
     private Button createIconBtn(String label) {
@@ -637,17 +646,24 @@ public class InAppBrowserActivity extends Activity {
         try {
             CookieManager cm = CookieManager.getInstance();
             cm.flush();
-            String direct = cm.getCookie(url);
-            if (direct != null && !direct.trim().isEmpty()) {
-                return sanitizeHeaderValue(direct);
-            }
+            String direct = sanitizeHeaderValue(cm.getCookie(url));
+            String byOrigin = "";
             Uri parsed = Uri.parse(url);
             if (parsed.getScheme() != null && parsed.getHost() != null) {
-                String origin = parsed.getScheme() + "://" + parsed.getHost();
-                String byOrigin = cm.getCookie(origin);
-                if (byOrigin != null && !byOrigin.trim().isEmpty()) {
-                    return sanitizeHeaderValue(byOrigin);
-                }
+                String origin = parsed.getScheme() + "://" + parsed.getHost() + "/";
+                byOrigin = sanitizeHeaderValue(cm.getCookie(origin));
+            }
+            if (direct.contains("cf_clearance=")) {
+                return direct;
+            }
+            if (byOrigin.contains("cf_clearance=")) {
+                return byOrigin;
+            }
+            if (!direct.isEmpty()) {
+                return direct;
+            }
+            if (!byOrigin.isEmpty()) {
+                return byOrigin;
             }
         } catch (Exception ignored) {
             // ignore cookie lookup failures

@@ -29,6 +29,7 @@ test('ephemeral host session store saves, sanitizes, and clears per-host cookies
 test('solveNativeChallenge deduplicates concurrent calls per host and caches returned cookies', async () => {
   clearEphemeralHostSessions();
   let callCount = 0;
+  const seenUrls: string[] = [];
 
   const prevWindow = (globalThis as { window?: unknown }).window;
   (globalThis as { window?: unknown }).window = {
@@ -37,12 +38,13 @@ test('solveNativeChallenge deduplicates concurrent calls per host and caches ret
       Plugins: {
         NativeBrowser: {
           open: async () => null,
-          solveChallenge: async () => {
+          solveChallenge: async (opts: { url: string }) => {
             callCount += 1;
+            seenUrls.push(opts.url);
             await new Promise((r) => setTimeout(r, 25));
             return {
               solved: true,
-              url: 'https://cf-demo.example.com/page',
+              url: 'https://cf-demo.example.com/',
               cookies: 'cf_clearance=token_999',
               userAgent: 'TestMobileUA/1.0',
               mode: 'silent',
@@ -55,11 +57,12 @@ test('solveNativeChallenge deduplicates concurrent calls per host and caches ret
 
   try {
     const [r1, r2] = await Promise.all([
-      solveNativeChallenge({ url: 'https://cf-demo.example.com/a' }),
-      solveNativeChallenge({ url: 'https://cf-demo.example.com/b' }),
+      solveNativeChallenge({ url: 'https://cf-demo.example.com/ajax/search' }),
+      solveNativeChallenge({ url: 'https://cf-demo.example.com/search/test' }),
     ]);
 
     assert.equal(callCount, 1);
+    assert.equal(seenUrls[0], 'https://cf-demo.example.com/');
     assert.equal(r1.solved, true);
     assert.equal(r2.solved, true);
     const cached = getEphemeralHostSession('https://cf-demo.example.com/c');

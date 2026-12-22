@@ -91,22 +91,45 @@ public class NativeBrowserPlugin extends Plugin {
         try {
             CookieManager cm = CookieManager.getInstance();
             cm.flush();
-            String direct = cm.getCookie(url);
-            if (direct != null && !direct.trim().isEmpty()) {
-                return sanitizeHeaderValue(direct);
-            }
+            String direct = sanitizeHeaderValue(cm.getCookie(url));
+            String byOrigin = "";
             android.net.Uri parsed = android.net.Uri.parse(url);
             if (parsed.getScheme() != null && parsed.getHost() != null) {
-                String origin = parsed.getScheme() + "://" + parsed.getHost();
-                String byOrigin = cm.getCookie(origin);
-                if (byOrigin != null && !byOrigin.trim().isEmpty()) {
-                    return sanitizeHeaderValue(byOrigin);
-                }
+                String origin = parsed.getScheme() + "://" + parsed.getHost() + "/";
+                byOrigin = sanitizeHeaderValue(cm.getCookie(origin));
+            }
+            if (direct.contains("cf_clearance=")) {
+                return direct;
+            }
+            if (byOrigin.contains("cf_clearance=")) {
+                return byOrigin;
+            }
+            if (!direct.isEmpty()) {
+                return direct;
+            }
+            if (!byOrigin.isEmpty()) {
+                return byOrigin;
             }
         } catch (Exception ignored) {
             // ignore cookie lookup failures
         }
         return "";
+    }
+
+    private static String toOriginHomepage(String rawUrl) {
+        try {
+            android.net.Uri parsed = android.net.Uri.parse(rawUrl);
+            if (parsed.getScheme() != null && parsed.getHost() != null) {
+                int port = parsed.getPort();
+                if (port > 0 && port != 80 && port != 443) {
+                    return parsed.getScheme() + "://" + parsed.getHost() + ":" + port + "/";
+                }
+                return parsed.getScheme() + "://" + parsed.getHost() + "/";
+            }
+        } catch (Exception ignored) {
+            // fallback to original URL
+        }
+        return rawUrl;
     }
 
     private void cleanupSilentWebView() {
@@ -153,11 +176,15 @@ public class NativeBrowserPlugin extends Plugin {
     @SuppressLint("SetJavaScriptEnabled")
     @PluginMethod
     public void solveChallenge(final PluginCall call) {
-        final String targetUrl = call.getString("url", "");
-        if (!isAllowedHttpUrl(targetUrl)) {
+        final String rawTargetUrl = call.getString("url", "");
+        if (!isAllowedHttpUrl(rawTargetUrl)) {
             call.reject("Only http/https URLs are allowed");
             return;
         }
+        // Always solve against the site's root homepage by default so Turnstile never loops on API/deep search URLs
+        final String targetUrl = call.getBoolean("useExactUrl", false)
+                ? rawTargetUrl
+                : toOriginHomepage(rawTargetUrl);
         final String uaMode = call.getString("ua", "mobile");
         final int requestedTimeout = call.getInt("timeoutMs", 14000);
         final int silentTimeoutMs = Math.max(5000, Math.min(25000, requestedTimeout));
@@ -179,6 +206,7 @@ public class NativeBrowserPlugin extends Plugin {
                 silentActive = true;
 
                 final long startedAt = System.currentTimeMillis();
+                final int[] stablePassCount = new int[]{0};
                 final WebView wv = new WebView(activity);
                 silentWebView = wv;
 
@@ -232,7 +260,7 @@ public class NativeBrowserPlugin extends Plugin {
                                     public void onReceiveValue(String value) {
                                         if (!silentActive || silentWebView == null) return;
 
-                                        boolean passed = false;
+                                        boolean looksPassed = false;
                                         boolean interactive = false;
                                         try {
                                             if (value != null && !"null".equals(value)) {
@@ -243,8 +271,8 @@ public class NativeBrowserPlugin extends Plugin {
                                                 int len = obj.optInt("l", 0);
                                                 String snippet = obj.optString("s", "");
                                                 boolean isChal = looksLikeChallengePage(t, snippet);
-                                                if (len > 250 && !isChal) {
-                                                    passed = true;
+                                                if (len > 300 && !isChal) {
+                                                    looksPassed = true;
                                                 } else if (elapsed > 2800 && looksLikeInteractiveChallenge(snippet)) {
                                                     interactive = true;
                                                 }
@@ -253,20 +281,26 @@ public class NativeBrowserPlugin extends Plugin {
                                             // keep polling
                                         }
 
-                                        if (passed) {
+                                        if (looksPassed) {
+                                            stablePassCount[0] += 1;
                                             String cookies = readCookiesForUrl(currentUrl);
                                             if (cookies.isEmpty()) {
                                                 cookies = readCookiesForUrl(targetUrl);
                                             }
-                                            cleanupSilentWebView();
-                                            JSObject ret = new JSObject();
-                                            ret.put("solved", true);
-                                            ret.put("url", currentUrl);
-                                            ret.put("cookies", cookies);
-                                            ret.put("userAgent", chosenUa);
-                                            ret.put("mode", "silent");
-                                            call.resolve(ret);
-                                            return;
+                                            // Wait for cf_clearance OR 2 consecutive passing polls so cookies settle cleanly
+                                            if (cookies.contains("cf_clearance=") || stablePassCount[0] >= 2) {
+                                                cleanupSilentWebView();
+                                                JSObject ret = new JSObject();
+                                                ret.put("solved", true);
+                                                ret.put("url", currentUrl);
+                                                ret.put("cookies", cookies);
+                                                ret.put("userAgent", chosenUa);
+                                                ret.put("mode", "silent");
+                                                call.resolve(ret);
+                                                return;
+                                            }
+                                        } else {
+                                            stablePassCount[0] = 0;
                                         }
 
                                         if (interactive || elapsed >= silentTimeoutMs) {
@@ -280,7 +314,7 @@ public class NativeBrowserPlugin extends Plugin {
                                         }
 
                                         if (silentPollRunnable != null) {
-                                            mainHandler.postDelayed(silentPollRunnable, 750L);
+                                            mainHandler.postDelayed(silentPollRunnable, 800L);
                                         }
                                     }
                                 }

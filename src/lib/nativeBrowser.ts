@@ -153,6 +153,7 @@ export async function solveNativeChallenge(options: {
   url: string;
   ua?: 'mobile' | 'desktop';
   timeoutMs?: number;
+  useExactUrl?: boolean;
 }): Promise<NativeChallengeSolveResult> {
   const plugin = getNativeBrowserPlugin();
   if (!plugin || typeof plugin.solveChallenge !== 'function') {
@@ -163,18 +164,27 @@ export async function solveNativeChallenge(options: {
     return { solved: false, reason: 'invalid_url' };
   }
 
+  let challengeUrl = options.url;
+  if (!options.useExactUrl) {
+    try {
+      challengeUrl = `${new URL(options.url).origin}/`;
+    } catch {
+      challengeUrl = options.url;
+    }
+  }
+
   const existing = inFlightChallengeSolves.get(host);
   if (existing) return existing;
 
   const task = plugin
     .solveChallenge({
-      url: options.url,
+      url: challengeUrl,
       ua: options.ua || 'mobile',
       timeoutMs: options.timeoutMs ?? 14000,
     })
     .then((res) => {
       if (res?.solved) {
-        saveEphemeralHostSession(res.url || options.url, res.cookies, res.userAgent);
+        saveEphemeralHostSession(res.url || challengeUrl, res.cookies, res.userAgent);
         return res;
       }
       return res || { solved: false, reason: 'empty_result' };
