@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   ClipboardPaste,
   Code2,
@@ -55,7 +56,7 @@ import {
   type SearchDirectoryProbeAttempt,
   type SniffSearchDirectoriesResult,
 } from '../lib/searchEngine';
-import { rankAndFilterExtractedStreams } from '../lib/autoDecrypt';
+import { isLikelyAdOrPreviewStreamUrl, rankAndFilterExtractedStreams } from '../lib/autoDecrypt';
 import { formatDurationLabel } from '../lib/playbackVerifier';
 import {
   buildProfileFromJsonPayload,
@@ -83,6 +84,19 @@ interface ExtractorWorkbenchProps {
 }
 
 type InputMode = 'url' | 'html';
+
+const SEARCH_RESULTS_PAGE_SIZE = 5;
+
+interface CachedVideoPlayback {
+  siteId: string;
+  detailUrl: string;
+  title: string;
+  posterUrl?: string;
+  verification: PlaybackVerificationSummary;
+  logs: string[];
+  mediaProxyToken?: string;
+  cachedAt: number;
+}
 
 export function ExtractorWorkbench({
   sites,
@@ -151,23 +165,38 @@ export function ExtractorWorkbench({
     embedUrl?: string;
   } | null>(null);
 
+  // Ephemeral session cache: remembers clicked videos' posters and verified routes until app exit
+  const [videoPlaybackCache, setVideoPlaybackCache] = useState<Record<string, CachedVideoPlayback>>({});
+  const [selectedVideoUrl, setSelectedVideoUrl] = useState<string | null>(null);
+  const [searchPage, setSearchPage] = useState(1);
+  const [brokenPosters, setBrokenPosters] = useState<Record<string, boolean>>({});
+
   const selectedSite = sites.find((s) => s.id === selectedSiteId) || sites[0] || null;
   const activeSniffResult = sniffResult ?? selectedSite?.savedSniffResult ?? null;
+  const cacheKeyFor = (siteId: string, url: string) => `${siteId}::${url}`;
+  const siteCachedVideos = selectedSite
+    ? Object.values(videoPlaybackCache)
+        .filter((entry) => entry.siteId === selectedSite.id)
+        .sort((a, b) => b.cachedAt - a.cachedAt)
+    : [];
 
   useEffect(() => {
     setSearchTestResult(null);
     setSearchTestError(null);
     setSearchRuleApplied(false);
+    setSearchPage(1);
     setSniffResult(null);
     setSniffAutoSwitched(null);
     setShowFailedSniffAttempts(false);
     setVerifyDetailUrl('');
+    setSelectedVideoUrl(null);
     setPlaybackVerifyError(null);
     setPlaybackVerifyLogs([]);
     setShowPlaybackLogs(false);
     setMediaProxyToken(undefined);
     setAppliedPlaybackPatch(false);
     setPreviewRoute(null);
+    setBrokenPosters({});
     if (selectedSite?.savedSniffResult?.query) {
       setSearchTestQuery(selectedSite.savedSniffResult.query);
     }
@@ -370,6 +399,7 @@ export function ExtractorWorkbench({
         customUserAgent,
       });
       setSearchTestResult(result);
+      setSearchPage(1);
     } catch (err) {
       setSearchTestResult(null);
       setSearchTestError(
@@ -418,9 +448,25 @@ export function ExtractorWorkbench({
     return [...list, nextStep];
   }
 
+  function handleSelectCachedVideo(entry: CachedVideoPlayback) {
+    if (!selectedSite) return;
+    setSelectedVideoUrl(entry.detailUrl);
+    setVerifyDetailUrl(entry.detailUrl);
+    setPlaybackVerifyLogs(entry.logs);
+    setMediaProxyToken(entry.mediaProxyToken);
+    setPlaybackVerifyError(null);
+    setAppliedPlaybackPatch(false);
+    setPreviewRoute(null);
+    onUpdateSite(selectedSite.id, (prev) => ({
+      ...prev,
+      playbackVerification: entry.verification,
+    }));
+  }
+
   async function handleVerifyPlayback(opts?: {
     query?: string;
     detailUrl?: string;
+    posterUrl?: string;
     forceBrowserSniff?: boolean;
   }) {
     if (!selectedSite) return;
@@ -431,6 +477,7 @@ export function ExtractorWorkbench({
 
     if (opts?.detailUrl) {
       setVerifyDetailUrl(opts.detailUrl);
+      setSelectedVideoUrl(opts.detailUrl);
     }
 
     setIsVerifyingPlayback(true);
@@ -468,6 +515,31 @@ export function ExtractorWorkbench({
             trace: ['由播前实测搜片返回'],
           }
         );
+      }
+
+      const resolvedDetailUrl = result.verification.testedDetailUrl || effectiveDetailUrl || '';
+      const matchedPoster =
+        opts?.posterUrl ||
+        searchTestResult?.items.find((it) => it.url === resolvedDetailUrl)?.posterUrl ||
+        result.searchItems?.find((it) => it.url === resolvedDetailUrl)?.posterUrl ||
+        undefined;
+
+      if (resolvedDetailUrl) {
+        setSelectedVideoUrl(resolvedDetailUrl);
+        const entry: CachedVideoPlayback = {
+          siteId: selectedSite.id,
+          detailUrl: resolvedDetailUrl,
+          title: opts?.query || result.verification.testedTitle || '未命名影片',
+          posterUrl: matchedPoster,
+          verification: result.verification,
+          logs: result.logs || [],
+          mediaProxyToken: result.mediaProxyToken,
+          cachedAt: Date.now(),
+        };
+        setVideoPlaybackCache((prev) => ({
+          ...prev,
+          [cacheKeyFor(selectedSite.id, resolvedDetailUrl)]: entry,
+        }));
       }
 
       onUpdateSite(selectedSite.id, (prev) => ({
@@ -510,7 +582,7 @@ export function ExtractorWorkbench({
   async function handleOpenPreview(
     pv: PlaybackVerificationSummary,
     route: VerifiedStreamRoute,
-    rIdx: number
+    originalRouteIdx: number
   ) {
     let activeToken = mediaProxyToken;
     if (!activeToken) {
@@ -519,10 +591,16 @@ export function ExtractorWorkbench({
       );
       if (activeToken) {
         setMediaProxyToken(activeToken);
+        if (selectedSite && pv.testedDetailUrl) {
+          const key = cacheKeyFor(selectedSite.id, pv.testedDetailUrl);
+          setVideoPlaybackCache((prev) =>
+            prev[key] ? { ...prev, [key]: { ...prev[key], mediaProxyToken: activeToken } } : prev
+          );
+        }
       }
     }
     setPreviewRoute({
-      src: buildMediaProxyUrl(route.streamUrl, activeToken, rIdx),
+      src: buildMediaProxyUrl(route.streamUrl, activeToken, originalRouteIdx),
       rawUrl: route.streamUrl,
       streamType: route.streamType,
       title: `${pv.testedTitle || selectedSite?.name || '影片'} · ${route.serverLabel}`,
@@ -2446,49 +2524,178 @@ export function ExtractorWorkbench({
                           )}
                         </div>
 
-                        {searchTestResult.items.length > 0 && (
-                          <div className="divide-y divide-slate-100 max-h-44 overflow-y-auto">
-                            {searchTestResult.items.slice(0, 6).map((item, idx) => {
-                              const isDirect = matchesSearchQuery(item.title, searchTestResult.query);
-                              return (
-                                <div
-                                  key={`${item.url}-${idx}`}
-                                  className="py-1.5 flex items-center justify-between gap-2 text-xs"
-                                >
-                                  <div className="min-w-0 flex items-center gap-1.5">
-                                    {isDirect && (
-                                      <span className="shrink-0 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800">
-                                        命中
-                                      </span>
-                                    )}
-                                    <span className="font-medium text-slate-800 truncate">
-                                      {item.title}
-                                    </span>
-                                  </div>
-                                  <div className="flex items-center gap-2 shrink-0 max-w-[55%]">
-                                    <span className="font-mono text-[11px] text-slate-400 truncate">
-                                      {item.url}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      disabled={isVerifyingPlayback}
-                                      onClick={() =>
-                                        void handleVerifyPlayback({
-                                          detailUrl: item.url,
-                                          query: item.title,
-                                        })
-                                      }
-                                      className="shrink-0 inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                        {searchTestResult.items.length > 0 && (() => {
+                          const totalItems = searchTestResult.items.length;
+                          const totalPages = Math.max(1, Math.ceil(totalItems / SEARCH_RESULTS_PAGE_SIZE));
+                          const safePage = Math.min(Math.max(1, searchPage), totalPages);
+                          const startIdx = (safePage - 1) * SEARCH_RESULTS_PAGE_SIZE;
+                          const pageItems = searchTestResult.items.slice(startIdx, startIdx + SEARCH_RESULTS_PAGE_SIZE);
+
+                          return (
+                            <div className="space-y-2.5">
+                              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2.5">
+                                {pageItems.map((item, idx) => {
+                                  const isDirect = matchesSearchQuery(item.title, searchTestResult.query);
+                                  const cacheEntry = selectedSite
+                                    ? videoPlaybackCache[cacheKeyFor(selectedSite.id, item.url)]
+                                    : undefined;
+                                  const isSelectedCard = selectedVideoUrl === item.url;
+                                  const posterFailed = Boolean(brokenPosters[item.url]);
+                                  const hasPoster = Boolean(item.posterUrl && !posterFailed);
+                                  const cachedFullCount = cacheEntry
+                                    ? cacheEntry.verification.routes.filter(
+                                        (r) =>
+                                          r.playable &&
+                                          !r.isAdSuspect &&
+                                          !r.isShortClip &&
+                                          !isLikelyAdOrPreviewStreamUrl(r.streamUrl)
+                                      ).length
+                                    : 0;
+
+                                  return (
+                                    <div
+                                      key={`${item.url}-${startIdx + idx}`}
+                                      className={`flex flex-col rounded-md border bg-white overflow-hidden transition-all ${
+                                        isSelectedCard
+                                          ? 'border-blue-600 ring-2 ring-blue-100'
+                                          : 'border-slate-200 hover:border-slate-300'
+                                      }`}
                                     >
-                                      <Play className="h-2.5 w-2.5" />
-                                      测播
-                                    </button>
-                                  </div>
+                                      <button
+                                        type="button"
+                                        disabled={isVerifyingPlayback}
+                                        onClick={() => {
+                                          if (cacheEntry) {
+                                            handleSelectCachedVideo(cacheEntry);
+                                          } else {
+                                            void handleVerifyPlayback({
+                                              detailUrl: item.url,
+                                              query: item.title,
+                                              posterUrl: item.posterUrl || undefined,
+                                            });
+                                          }
+                                        }}
+                                        className="relative aspect-[3/4] w-full bg-slate-100 overflow-hidden text-left disabled:opacity-70"
+                                      >
+                                        {hasPoster ? (
+                                          <img
+                                            src={item.posterUrl}
+                                            alt={item.title}
+                                            referrerPolicy="no-referrer"
+                                            loading="lazy"
+                                            onError={() =>
+                                              setBrokenPosters((prev) => ({
+                                                ...prev,
+                                                [item.url]: true,
+                                              }))
+                                            }
+                                            className="h-full w-full object-cover"
+                                          />
+                                        ) : (
+                                          <div className="flex h-full w-full flex-col items-center justify-center gap-1 px-2 text-slate-400">
+                                            <Film className="h-6 w-6 opacity-60" />
+                                            <span className="text-[10px]">暂无封面</span>
+                                          </div>
+                                        )}
+                                        <div className="absolute top-1 left-1 flex flex-wrap gap-1">
+                                          {isDirect && (
+                                            <span className="rounded bg-emerald-600/95 px-1.5 py-0.5 text-[10px] font-medium text-white shadow-sm">
+                                              命中
+                                            </span>
+                                          )}
+                                          {cacheEntry && (
+                                            <span className="rounded bg-blue-600/95 px-1.5 py-0.5 text-[10px] font-medium text-white shadow-sm">
+                                              {cachedFullCount > 0 ? `${cachedFullCount}条正片` : '已查看'}
+                                            </span>
+                                          )}
+                                        </div>
+                                      </button>
+
+                                      <div className="flex flex-1 flex-col justify-between gap-2 p-2">
+                                        <div
+                                          className="text-[11px] font-medium text-slate-800 leading-snug break-words"
+                                          title={item.title}
+                                        >
+                                          {item.title}
+                                        </div>
+
+                                        <div className="flex items-center gap-1">
+                                          <button
+                                            type="button"
+                                            disabled={isVerifyingPlayback}
+                                            onClick={() => {
+                                              if (cacheEntry) {
+                                                handleSelectCachedVideo(cacheEntry);
+                                              } else {
+                                                void handleVerifyPlayback({
+                                                  detailUrl: item.url,
+                                                  query: item.title,
+                                                  posterUrl: item.posterUrl || undefined,
+                                                });
+                                              }
+                                            }}
+                                            className={`flex-1 inline-flex items-center justify-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-white disabled:opacity-50 ${
+                                              cacheEntry
+                                                ? 'bg-blue-600 hover:bg-blue-700'
+                                                : 'bg-emerald-600 hover:bg-emerald-700'
+                                            }`}
+                                          >
+                                            <Play className="h-2.5 w-2.5" />
+                                            {cacheEntry ? '查看线路' : '测播取线'}
+                                          </button>
+                                          {cacheEntry && (
+                                            <button
+                                              type="button"
+                                              disabled={isVerifyingPlayback}
+                                              title="重新抓取并测播"
+                                              onClick={() =>
+                                                void handleVerifyPlayback({
+                                                  detailUrl: item.url,
+                                                  query: item.title,
+                                                  posterUrl: item.posterUrl || undefined,
+                                                })
+                                              }
+                                              className="shrink-0 rounded border border-slate-200 bg-white px-1.5 py-1 text-[10px] text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                                            >
+                                              重测
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100 text-[11px] text-slate-600">
+                                <span>
+                                  第 <strong className="text-slate-900">{safePage}</strong> / {totalPages} 页 · 共{' '}
+                                  <strong className="text-slate-900">{totalItems}</strong> 条（每页 {SEARCH_RESULTS_PAGE_SIZE} 条）
+                                </span>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={safePage <= 1}
+                                    onClick={() => setSearchPage((p) => Math.max(1, p - 1))}
+                                    className="inline-flex items-center gap-0.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                                  >
+                                    <ChevronLeft className="h-3 w-3" />
+                                    上一页
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={safePage >= totalPages}
+                                    onClick={() => setSearchPage((p) => Math.min(totalPages, p + 1))}
+                                    className="inline-flex items-center gap-0.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                                  >
+                                    下一页
+                                    <ChevronRight className="h-3 w-3" />
+                                  </button>
                                 </div>
-                              );
-                            })}
-                          </div>
-                        )}
+                              </div>
+                            </div>
+                          );
+                        })()}
                       </div>
                     )}
                   </div>
@@ -2589,17 +2796,116 @@ export function ExtractorWorkbench({
                       </div>
                     )}
 
+                    {siteCachedVideos.length > 1 && (
+                      <div className="space-y-1">
+                        <div className="text-[11px] font-medium text-slate-600">
+                          本次会话已点击影片（退出软件前保留封面与线路列表）：
+                        </div>
+                        <div className="flex gap-2 overflow-x-auto pb-1">
+                          {siteCachedVideos.map((entry) => {
+                            const active =
+                              selectedSite.playbackVerification?.testedDetailUrl === entry.detailUrl;
+                            const imgBroken = Boolean(brokenPosters[entry.detailUrl]);
+                            return (
+                              <button
+                                key={entry.detailUrl}
+                                type="button"
+                                onClick={() => handleSelectCachedVideo(entry)}
+                                className={`shrink-0 flex items-center gap-2 rounded border px-2 py-1 text-left transition-colors max-w-[200px] ${
+                                  active
+                                    ? 'border-blue-600 bg-blue-50 text-blue-900'
+                                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                                }`}
+                              >
+                                {entry.posterUrl && !imgBroken ? (
+                                  <img
+                                    src={entry.posterUrl}
+                                    alt={entry.title}
+                                    referrerPolicy="no-referrer"
+                                    onError={() =>
+                                      setBrokenPosters((prev) => ({
+                                        ...prev,
+                                        [entry.detailUrl]: true,
+                                      }))
+                                    }
+                                    className="h-9 w-7 rounded object-cover shrink-0 bg-slate-100"
+                                  />
+                                ) : (
+                                  <div className="flex h-9 w-7 items-center justify-center rounded bg-slate-100 text-slate-400 shrink-0">
+                                    <Film className="h-3.5 w-3.5" />
+                                  </div>
+                                )}
+                                <span className="text-[11px] font-medium line-clamp-2 break-words">
+                                  {entry.title}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
                     {selectedSite.playbackVerification && (() => {
                       const pv = selectedSite.playbackVerification;
+                      const pvDetailUrl = pv.testedDetailUrl || '';
+                      const activeCacheEntry = selectedSite && pvDetailUrl
+                        ? videoPlaybackCache[cacheKeyFor(selectedSite.id, pvDetailUrl)]
+                        : undefined;
+                      const activePoster =
+                        activeCacheEntry?.posterUrl ||
+                        searchTestResult?.items.find((it) => it.url === pvDetailUrl)
+                          ?.posterUrl ||
+                        '';
+                      const visibleRoutesWithIdx = pv.routes
+                        .map((route, originalIdx) => ({ route, originalIdx }))
+                        .filter(
+                          ({ route }) =>
+                            !route.isAdSuspect &&
+                            !route.isShortClip &&
+                            !isLikelyAdOrPreviewStreamUrl(route.streamUrl)
+                        );
+                      const hiddenAdRouteCount = pv.routes.length - visibleRoutesWithIdx.length;
+                      const visiblePlayableCount = visibleRoutesWithIdx.filter(
+                        ({ route }) => route.playable
+                      ).length;
+
                       return (
                         <div className="rounded border border-slate-200 bg-white p-2.5 space-y-2.5 text-xs">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="space-y-0.5 min-w-0">
-                              <div className="font-semibold text-slate-900">
-                                {pv.summaryText}
-                              </div>
-                              <div className="text-[11px] text-slate-500 truncate">
-                                测试影片：{pv.testedTitle || '未命名样本'} · {pv.testedDetailUrl}
+                          <div className="flex flex-wrap items-start justify-between gap-2.5">
+                            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                              {activePoster && !brokenPosters[pvDetailUrl] ? (
+                                <img
+                                  src={activePoster}
+                                  alt={pv.testedTitle || '影片封面'}
+                                  referrerPolicy="no-referrer"
+                                  onError={() => {
+                                    if (!pvDetailUrl) return;
+                                    setBrokenPosters((prev) => ({
+                                      ...prev,
+                                      [pvDetailUrl]: true,
+                                    }));
+                                  }}
+                                  className="h-16 w-12 rounded object-cover shrink-0 border border-slate-200 bg-slate-100"
+                                />
+                              ) : (
+                                <div className="flex h-16 w-12 items-center justify-center rounded border border-slate-200 bg-slate-100 text-slate-400 shrink-0">
+                                  <Film className="h-4 w-4" />
+                                </div>
+                              )}
+                              <div className="space-y-0.5 min-w-0">
+                                <div className="font-semibold text-slate-900">
+                                  {visibleRoutesWithIdx.length === 0 && hiddenAdRouteCount > 0
+                                    ? `已自动剔除 ${hiddenAdRouteCount} 条疑似广告/短片/预览线路，当前未捕获到正片`
+                                    : visiblePlayableCount > 0
+                                      ? `可用正片线路 ${visiblePlayableCount} / ${visibleRoutesWithIdx.length} 条${hiddenAdRouteCount > 0 ? `（已剔除 ${hiddenAdRouteCount} 条疑似广告/短片）` : ''}`
+                                      : pv.summaryText}
+                                </div>
+                                <div className="text-[11px] text-slate-700 font-medium break-words">
+                                  {activeCacheEntry?.title || pv.testedTitle || '未命名样本'}
+                                </div>
+                                <div className="text-[10px] font-mono text-slate-400 truncate">
+                                  {pv.testedDetailUrl}
+                                </div>
                               </div>
                             </div>
 
@@ -2648,114 +2954,116 @@ export function ExtractorWorkbench({
                             </div>
                           )}
 
-                          {pv.routes.length > 0 && (
-                            <div className="divide-y divide-slate-100 max-h-60 overflow-y-auto">
-                              {pv.routes.map((route, rIdx) => (
-                                <div key={`${route.streamUrl}-${rIdx}`} className="py-2 space-y-1">
-                                  <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <div className="min-w-0 flex flex-wrap items-center gap-1.5">
-                                      <span
-                                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                                          route.playable
-                                            ? route.isAdSuspect || route.isShortClip
-                                              ? 'bg-amber-100 text-amber-800'
-                                              : 'bg-emerald-100 text-emerald-800'
-                                            : 'bg-red-100 text-red-700'
-                                        }`}
-                                      >
-                                        {route.playable
-                                          ? route.isAdSuspect || route.isShortClip
-                                            ? '样片/短片'
-                                            : '可播 PASS'
-                                          : '失败 FAIL'}
-                                      </span>
-                                      <span className="font-semibold text-slate-900">
-                                        {route.serverLabel}
-                                      </span>
-                                      <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 uppercase">
-                                        {route.streamType}
-                                      </span>
-                                      {route.durationSeconds !== undefined ? (
+                          {visibleRoutesWithIdx.length > 0 ? (
+                            <div className="space-y-2 max-h-64 overflow-y-auto">
+                              {visibleRoutesWithIdx.map(({ route, originalIdx }) => {
+                                const isActivePlaying = previewRoute?.rawUrl === route.streamUrl;
+                                return (
+                                  <div
+                                    key={`${route.streamUrl}-${originalIdx}`}
+                                    className={`rounded border p-2 space-y-1 transition-colors ${
+                                      isActivePlaying
+                                        ? 'border-blue-500 bg-blue-50/40'
+                                        : 'border-slate-200/80 bg-white'
+                                    }`}
+                                  >
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <div className="min-w-0 flex flex-wrap items-center gap-1.5">
                                         <span
-                                          className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${
-                                            route.isAdSuspect || route.isShortClip
-                                              ? 'bg-amber-100 text-amber-800'
-                                              : 'bg-emerald-50 text-emerald-700'
+                                          className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                            route.playable
+                                              ? 'bg-emerald-100 text-emerald-800'
+                                              : 'bg-red-100 text-red-700'
                                           }`}
                                         >
-                                          {route.isAdSuspect
-                                            ? `疑似广告 ${formatDurationLabel(route.durationSeconds)}`
-                                            : route.isShortClip
-                                              ? `短片 ${formatDurationLabel(route.durationSeconds)}`
-                                              : formatDurationLabel(route.durationSeconds)}
+                                          {route.playable ? '可播 PASS' : '失败 FAIL'}
                                         </span>
-                                      ) : (route.isAdSuspect || route.isShortClip) ? (
-                                        <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
-                                          {route.isAdSuspect ? '疑似样片/广告' : '短片'}
+                                        <span className="font-semibold text-slate-900">
+                                          {route.serverLabel}
                                         </span>
-                                      ) : null}
-                                      <span className="text-[11px] text-slate-500">
-                                        {route.statusText}
-                                      </span>
+                                        <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 uppercase">
+                                          {route.streamType}
+                                        </span>
+                                        {route.durationSeconds !== undefined && (
+                                          <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700">
+                                            {formatDurationLabel(route.durationSeconds)}
+                                          </span>
+                                        )}
+                                        <span className="text-[11px] text-slate-500">
+                                          {route.statusText}
+                                        </span>
+                                      </div>
+
+                                      {route.playable && (
+                                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              void handleOpenPreview(pv, route, originalIdx)
+                                            }
+                                            className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium text-white ${
+                                              isActivePlaying
+                                                ? 'bg-blue-700'
+                                                : 'bg-blue-600 hover:bg-blue-700'
+                                            }`}
+                                          >
+                                            <Play className="h-3 w-3" />
+                                            {isActivePlaying ? '正在试播' : '预览试播'}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              void handleOpenInAppBrowser(
+                                                route.embedUrl || pv.testedDetailUrl || route.streamUrl
+                                              )
+                                            }
+                                            className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                                          >
+                                            <ExternalLink className="h-3 w-3" />
+                                            直开播放页
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              void handleCopyRouteInfo(route, originalIdx)
+                                            }
+                                            className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                                          >
+                                            {copiedRouteIdx === originalIdx ? (
+                                              <Check className="h-3 w-3 text-emerald-600" />
+                                            ) : (
+                                              <Copy className="h-3 w-3" />
+                                            )}
+                                            {copiedRouteIdx === originalIdx ? '已复制' : '复制直链'}
+                                          </button>
+                                        </div>
+                                      )}
                                     </div>
 
-                                    {route.playable && (
-                                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                                        <button
-                                          type="button"
-                                          onClick={() => void handleOpenPreview(pv, route, rIdx)}
-                                          className="inline-flex items-center gap-1 rounded bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-700"
-                                        >
-                                          <Play className="h-3 w-3" />
-                                          预览试播
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            void handleOpenInAppBrowser(
-                                              route.embedUrl || route.streamUrl
-                                            )
-                                          }
-                                          className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
-                                        >
-                                          <ExternalLink className="h-3 w-3" />
-                                          直开播放页
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => void handleCopyRouteInfo(route, rIdx)}
-                                          className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
-                                        >
-                                          {copiedRouteIdx === rIdx ? (
-                                            <Check className="h-3 w-3 text-emerald-600" />
-                                          ) : (
-                                            <Copy className="h-3 w-3" />
-                                          )}
-                                          {copiedRouteIdx === rIdx ? '已复制' : '复制直链'}
-                                        </button>
-                                      </div>
-                                    )}
+                                    <div className="text-[11px] font-mono text-slate-500 truncate">
+                                      {route.streamUrl}
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400">
+                                      <span>链路：{route.decryptionChain.join(' → ')}</span>
+                                      {route.capturedKeys?.pt && (
+                                        <span>pt={route.capturedKeys.pt.slice(0, 10)}…</span>
+                                      )}
+                                      {route.capturedKeys?.pk && (
+                                        <span>pk={route.capturedKeys.pk.slice(0, 10)}…</span>
+                                      )}
+                                      {route.capturedKeys?.hlsKeyMethod && (
+                                        <span>KEY={route.capturedKeys.hlsKeyMethod}</span>
+                                      )}
+                                    </div>
                                   </div>
-
-                                  <div className="text-[11px] font-mono text-slate-500 truncate">
-                                    {route.streamUrl}
-                                  </div>
-                                  <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400">
-                                    <span>链路：{route.decryptionChain.join(' → ')}</span>
-                                    {route.capturedKeys?.pt && (
-                                      <span>pt={route.capturedKeys.pt.slice(0, 10)}…</span>
-                                    )}
-                                    {route.capturedKeys?.pk && (
-                                      <span>pk={route.capturedKeys.pk.slice(0, 10)}…</span>
-                                    )}
-                                    {route.capturedKeys?.hlsKeyMethod && (
-                                      <span>KEY={route.capturedKeys.hlsKeyMethod}</span>
-                                    )}
-                                  </div>
-                                </div>
-                              ))}
+                                );
+                              })}
                             </div>
-                          )}
+                          ) : hiddenAdRouteCount > 0 ? (
+                            <div className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
+                              已自动剔除 {hiddenAdRouteCount} 条疑似广告/短片/预览线路，不在此处展示。请点击上方「真机抓流强制重测」或在内置浏览器中播放正片后再回填。
+                            </div>
+                          ) : null}
 
                           {playbackVerifyLogs.length > 0 && (
                             <div className="pt-1 border-t border-slate-100">

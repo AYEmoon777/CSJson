@@ -1792,17 +1792,33 @@ function extractCardFromElement(
 
   const imgEl = node.find('img').first();
   const thumbEl = node
-    .find('.stui-vodlist__thumb, .lazyload, a[data-original], [data-original]')
+    .find('.stui-vodlist__thumb, .lazyload, a[data-original], [data-original], [data-bg], .thumb, .poster')
     .first();
-  const posterRaw =
-    imgEl.attr('data-original') ||
-    imgEl.attr('data-src') ||
-    imgEl.attr('data-lazy-src') ||
-    imgEl.attr('src') ||
-    thumbEl.attr('data-original') ||
-    thumbEl.attr('data-src') ||
-    bestAnchor.attr('data-original') ||
-    '';
+  const styleBg = (thumbEl.attr('style') || bestAnchor.attr('style') || '').match(
+    /background-image\s*:\s*url\(['"]?([^'")]+)['"]?\)/i
+  )?.[1];
+  const isPlaceholderPoster = (val: string) =>
+    !val ||
+    /^data:image\//i.test(val) ||
+    /(?:blank|spacer|transparent|loading|placeholder|1x1)\.(?:gif|png|jpe?g|webp|svg)(?:[?#]|$)/i.test(
+      val
+    );
+  const posterCandidates = [
+    imgEl.attr('data-original'),
+    imgEl.attr('data-src'),
+    imgEl.attr('data-lazy-src'),
+    imgEl.attr('data-echo'),
+    imgEl.attr('data-image'),
+    imgEl.attr('data-url'),
+    imgEl.attr('src'),
+    thumbEl.attr('data-original'),
+    thumbEl.attr('data-src'),
+    thumbEl.attr('data-bg'),
+    bestAnchor.attr('data-original'),
+    bestAnchor.attr('data-src'),
+    styleBg,
+  ];
+  const posterRaw = posterCandidates.find((c) => c && !isPlaceholderPoster(c.trim()))?.trim() || '';
   const posterUrl = normalizeSafeUrl(posterRaw, baseUrl);
   const badge = node
     .find('.module-item-note, .pic-text, .pic-tag, .quality, .rating, .badge, .remarks')
@@ -1960,10 +1976,24 @@ export function parseSearchResponse(
         .find((t) => t.length >= 2 && t.length <= 120 && !isAdOrNoiseTitle(t));
       if (!title) return;
       seen.add(fullUrl);
-      const posterUrl = normalizeSafeUrl(
-        img.attr('data-original') || img.attr('data-src') || img.attr('src') || '',
-        baseUrl
+      const fallbackPosterRaw = [
+        img.attr('data-original'),
+        img.attr('data-src'),
+        img.attr('data-lazy-src'),
+        img.attr('data-echo'),
+        img.attr('data-image'),
+        img.attr('src'),
+        a.attr('data-original'),
+        a.attr('data-bg'),
+      ].find(
+        (c) =>
+          c &&
+          !/^data:image\//i.test(c.trim()) &&
+          !/(?:blank|spacer|transparent|loading|placeholder|1x1)\.(?:gif|png|jpe?g|webp|svg)(?:[?#]|$)/i.test(
+            c.trim()
+          )
       );
+      const posterUrl = normalizeSafeUrl((fallbackPosterRaw || '').trim(), baseUrl);
       linkItems.push({ title: title.slice(0, 100), url: fullUrl, posterUrl, badge: '' });
     });
     const linkMatches = linkItems.filter((i) => matchesSearchQuery(i.title, query)).length;

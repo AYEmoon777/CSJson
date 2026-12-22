@@ -22,6 +22,11 @@ import {
 } from './playbackVerifier';
 import { SAMPLE_SITE_FIXTURES } from './sampleFixtures';
 import { isAntiBotChallengeHtml } from './fallbackExtract';
+import {
+  getEphemeralHostSession,
+  isNativeAutoChallengeAvailable,
+  solveNativeChallenge,
+} from './nativeBrowser';
 import { apiUrl } from './api';
 import type {
   BatchExtractResponse,
@@ -112,10 +117,12 @@ function buildClientHeaders(
   opts?: PipelineFetchOptions,
   extra?: OptionalExtractHeaders
 ): Record<string, string> {
+  const hostSession = getEphemeralHostSession(targetUrl);
   const isAjax = Boolean(opts?.acceptJson || opts?.acceptJsonOrXml || opts?.method === 'POST');
   const headers: Record<string, string> = {
     'User-Agent':
       extra?.customUserAgent?.trim() ||
+      hostSession?.userAgent ||
       (opts?.profile === 'desktop' ? DESKTOP_UA : MOBILE_UA),
     Accept:
       opts?.acceptJson || opts?.acceptJsonOrXml
@@ -125,7 +132,11 @@ function buildClientHeaders(
   };
   const referer = opts?.referer || extra?.customReferer?.trim();
   if (referer) headers['Referer'] = referer;
-  const mergedCookie = [extra?.customCookie?.trim(), opts?.cookie?.trim()]
+  const mergedCookie = [
+    hostSession?.cookies,
+    extra?.customCookie?.trim(),
+    opts?.cookie?.trim(),
+  ]
     .filter(Boolean)
     .join('; ');
   if (mergedCookie) headers['Cookie'] = mergedCookie;
@@ -143,7 +154,8 @@ function buildClientHeaders(
 async function fetchDirectly(
   targetUrl: string,
   opts?: PipelineFetchOptions,
-  extraHeaders?: OptionalExtractHeaders
+  extraHeaders?: OptionalExtractHeaders,
+  alreadyRetried = false
 ): Promise<{ finalUrl: string; body: string; status: number }> {
   const timeoutMs = opts?.timeoutMs ?? 12000;
   const method = opts?.method || 'GET';
@@ -177,8 +189,21 @@ async function fetchDirectly(
           : await nativeHttp.get(reqOpts);
 
     const body = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
+    const isChallenge =
+      (res.status === 403 || res.status === 503) && isAntiBotChallengeHtml(body);
+
+    if (isChallenge && !alreadyRetried && isNativeAutoChallengeAvailable()) {
+      const solved = await solveNativeChallenge({
+        url: targetUrl,
+        ua: opts?.profile === 'desktop' ? 'desktop' : 'mobile',
+      });
+      if (solved.solved) {
+        return fetchDirectly(targetUrl, opts, extraHeaders, true);
+      }
+    }
+
     if (res.status < 200 || res.status >= 400) {
-      if ((res.status === 403 || res.status === 503) && isAntiBotChallengeHtml(body)) {
+      if (isChallenge) {
         throw new Error(
           `检测到反爬人机验证 (HTTP ${res.status})，请点击“内置浏览器抓源码”完成验证后自动同步会话 Cookie 与 UA`
         );
@@ -673,72 +698,97 @@ export async function verifySitePlaybackSmart(
 
   const runOnDevice = async (): Promise<SmartVerifyPlaybackResult> => {
     const onDeviceFetcher: VerifierFetcher = async (targetUrl, reqOpts) => {
-      const cap = getCapacitorBridge();
-      const nativeHttp = cap?.Plugins?.CapacitorHttp;
+      const executeFetch = async (alreadyRetried: boolean) => {
+        const cap = getCapacitorBridge();
+        const nativeHttp = cap?.Plugins?.CapacitorHttp;
+        const method = reqOpts?.method || 'GET';
+        const timeoutMs = reqOpts?.timeoutMs ?? 8000;
+        const hasBody = Boolean(method === 'POST' && reqOpts?.body);
+        const hostSession = getEphemeralHostSession(targetUrl);
+        const mergedCookie = [hostSession?.cookies, reqOpts?.headers?.['Cookie']]
+          .filter(Boolean)
+          .join('; ');
+        const headers: Record<string, string> = {
+          'User-Agent':
+            reqOpts?.headers?.['User-Agent'] ||
+            requestHeaders?.customUserAgent?.trim() ||
+            hostSession?.userAgent ||
+            DEFAULT_VERIFIER_UA,
+          Accept: reqOpts?.acceptJson ? 'application/json, */*' : '*/*',
+          ...reqOpts?.headers,
+          ...(mergedCookie ? { Cookie: mergedCookie } : {}),
+        };
+        if (isNativeAndroidApp() && nativeHttp) {
+          if (hasBody) headers['Content-Type'] = 'application/x-www-form-urlencoded';
+          const wantBinary = Boolean(reqOpts?.maxBytes && reqOpts.maxBytes <= 131072);
+          const res =
+            method === 'POST' && nativeHttp.post
+              ? await nativeHttp.post({
+                  url: targetUrl,
+                  headers,
+                  data: reqOpts?.body,
+                  connectTimeout: timeoutMs,
+                  readTimeout: timeoutMs,
+                  responseType: 'text',
+                })
+              : await nativeHttp.get({
+                  url: targetUrl,
+                  headers,
+                  connectTimeout: timeoutMs,
+                  readTimeout: timeoutMs,
+                  responseType: wantBinary ? 'arraybuffer' : 'text',
+                });
+          const ct = String(res.headers?.['Content-Type'] || res.headers?.['content-type'] || '').toLowerCase();
+          const cr = String(res.headers?.['Content-Range'] || res.headers?.['content-range'] || '');
+          const crTotal = cr.match(/\/(\d+)\s*$/)?.[1];
+          const cl = String(res.headers?.['Content-Length'] || res.headers?.['content-length'] || '');
+          const parsedLen = crTotal ? Number.parseInt(crTotal, 10) : cl ? Number.parseInt(cl, 10) : NaN;
+          const contentLength = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : undefined;
+          let bytes: Uint8Array | undefined;
+          let text = '';
+          if (typeof res.data === 'string') {
+            if (wantBinary) {
+              try {
+                const binStr = atob(res.data);
+                bytes = Uint8Array.from(binStr, (c) => c.charCodeAt(0));
+              } catch {
+                bytes = new TextEncoder().encode(res.data);
+                text = res.data;
+              }
+            } else {
+              text = res.data;
+              bytes = new TextEncoder().encode(res.data.slice(0, 65536));
+            }
+          } else if (res.data && typeof res.data === 'object') {
+            text = JSON.stringify(res.data);
+          }
+
+          const isChallenge = !wantBinary && isAntiBotChallengeHtml(text);
+          if (isChallenge && !alreadyRetried && isNativeAutoChallengeAvailable()) {
+            const solved = await solveNativeChallenge({ url: targetUrl, ua: 'mobile' });
+            if (solved.solved) {
+              return executeFetch(true);
+            }
+          }
+
+          return {
+            finalUrl: res.url || targetUrl,
+            status: res.status,
+            contentType: ct,
+            text,
+            bytes,
+            contentLength,
+          };
+        }
+        return null;
+      };
+
+      const nativeResult = await executeFetch(false);
+      if (nativeResult) return nativeResult;
+
       const method = reqOpts?.method || 'GET';
       const timeoutMs = reqOpts?.timeoutMs ?? 8000;
       const hasBody = Boolean(method === 'POST' && reqOpts?.body);
-      const headers: Record<string, string> = {
-        'User-Agent':
-          reqOpts?.headers?.['User-Agent'] ||
-          requestHeaders?.customUserAgent?.trim() ||
-          DEFAULT_VERIFIER_UA,
-        Accept: reqOpts?.acceptJson ? 'application/json, */*' : '*/*',
-        ...reqOpts?.headers,
-      };
-      if (isNativeAndroidApp() && nativeHttp) {
-        if (hasBody) headers['Content-Type'] = 'application/x-www-form-urlencoded';
-        const wantBinary = Boolean(reqOpts?.maxBytes && reqOpts.maxBytes <= 131072);
-        const res =
-          method === 'POST' && nativeHttp.post
-            ? await nativeHttp.post({
-                url: targetUrl,
-                headers,
-                data: reqOpts?.body,
-                connectTimeout: timeoutMs,
-                readTimeout: timeoutMs,
-                responseType: 'text',
-              })
-            : await nativeHttp.get({
-                url: targetUrl,
-                headers,
-                connectTimeout: timeoutMs,
-                readTimeout: timeoutMs,
-                responseType: wantBinary ? 'arraybuffer' : 'text',
-              });
-        const ct = String(res.headers?.['Content-Type'] || res.headers?.['content-type'] || '').toLowerCase();
-        const cr = String(res.headers?.['Content-Range'] || res.headers?.['content-range'] || '');
-        const crTotal = cr.match(/\/(\d+)\s*$/)?.[1];
-        const cl = String(res.headers?.['Content-Length'] || res.headers?.['content-length'] || '');
-        const parsedLen = crTotal ? Number.parseInt(crTotal, 10) : cl ? Number.parseInt(cl, 10) : NaN;
-        const contentLength = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : undefined;
-        let bytes: Uint8Array | undefined;
-        let text = '';
-        if (typeof res.data === 'string') {
-          if (wantBinary) {
-            try {
-              const binStr = atob(res.data);
-              bytes = Uint8Array.from(binStr, (c) => c.charCodeAt(0));
-            } catch {
-              bytes = new TextEncoder().encode(res.data);
-              text = res.data;
-            }
-          } else {
-            text = res.data;
-            bytes = new TextEncoder().encode(res.data.slice(0, 65536));
-          }
-        } else if (res.data && typeof res.data === 'object') {
-          text = JSON.stringify(res.data);
-        }
-        return {
-          finalUrl: res.url || targetUrl,
-          status: res.status,
-          contentType: ct,
-          text,
-          bytes,
-          contentLength,
-        };
-      }
 
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);

@@ -10,7 +10,10 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.net.http.SslError;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -18,6 +21,7 @@ import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
+import android.webkit.SslErrorHandler;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -57,6 +61,7 @@ import java.util.regex.Pattern;
 public class InAppBrowserActivity extends Activity {
     public static final String EXTRA_URL = "extra_url";
     public static final String EXTRA_UA = "extra_ua";
+    public static final String EXTRA_AUTO_CLOSE_ON_PASS = "extra_auto_close_on_pass";
     public static final String RESULT_URL = "result_url";
     public static final String RESULT_TITLE = "result_title";
     public static final String RESULT_FILE_PATH = "result_file_path";
@@ -88,6 +93,10 @@ public class InAppBrowserActivity extends Activity {
     private Button backBtn;
     private Button forwardBtn;
     private boolean isDesktopMode = false;
+    private boolean autoCloseOnPass = false;
+    private boolean autoCloseFinished = false;
+    private final Handler challengeHandler = new Handler(Looper.getMainLooper());
+    private Runnable challengePollRunnable;
     private String initialUrl = "https://example.com";
     private final Map<String, JSONObject> capturedStreams = new LinkedHashMap<>();
 
@@ -116,6 +125,7 @@ public class InAppBrowserActivity extends Activity {
         }
         String extraUa = getIntent().getStringExtra(EXTRA_UA);
         isDesktopMode = "desktop".equalsIgnoreCase(extraUa);
+        autoCloseOnPass = getIntent().getBooleanExtra(EXTRA_AUTO_CLOSE_ON_PASS, false);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -291,6 +301,17 @@ public class InAppBrowserActivity extends Activity {
         root.addView(progressBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(3)));
 
+        if (autoCloseOnPass) {
+            TextView banner = new TextView(this);
+            banner.setText("检测到人机验证，完成验证后将自动返回并继续重试");
+            banner.setTextSize(12f);
+            banner.setTextColor(Color.parseColor("#1D4ED8"));
+            banner.setBackgroundColor(Color.parseColor("#EFF6FF"));
+            banner.setPadding(dp(12), dp(6), dp(12), dp(6));
+            root.addView(banner, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+
         // --- Full Adaptive Chromium WebView ---
         webView = new WebView(this);
         WebSettings settings = webView.getSettings();
@@ -329,6 +350,11 @@ public class InAppBrowserActivity extends Activity {
             }
 
             @Override
+            public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+                handler.cancel();
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 if (url != null) {
@@ -336,6 +362,9 @@ public class InAppBrowserActivity extends Activity {
                 }
                 updateNavButtons();
                 progressBar.setVisibility(View.GONE);
+                if (autoCloseOnPass && !autoCloseFinished) {
+                    scheduleAutoCloseCheck();
+                }
             }
         });
 
@@ -403,6 +432,83 @@ public class InAppBrowserActivity extends Activity {
 
         setContentView(root);
         webView.loadUrl(initialUrl);
+        if (autoCloseOnPass) {
+            scheduleAutoCloseCheck();
+        }
+    }
+
+    private static boolean looksLikeChallengePage(String title, String htmlSnippet) {
+        String combined = ((title != null ? title : "") + "\n" + (htmlSnippet != null ? htmlSnippet : "")).toLowerCase(Locale.ROOT);
+        if (combined.contains("just a moment")
+                || combined.contains("checking your browser")
+                || combined.contains("attention required")
+                || combined.contains("cf-browser-verification")
+                || combined.contains("challenge-platform")
+                || combined.contains("_cf_chl_opt")
+                || combined.contains("ddos-guard")
+                || combined.contains("enable javascript and cookies to continue")
+                || combined.contains("cf-turnstile")
+                || combined.contains("verify you are human")) {
+            return true;
+        }
+        return false;
+    }
+
+    private void scheduleAutoCloseCheck() {
+        if (autoCloseFinished || challengePollRunnable != null) return;
+        challengePollRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (autoCloseFinished || isFinishing() || webView == null) {
+                    challengePollRunnable = null;
+                    return;
+                }
+                webView.evaluateJavascript(
+                        "(function(){var h=document.documentElement?document.documentElement.outerHTML:'';return JSON.stringify({t:document.title||'',l:h.length,s:h.slice(0,5000)});})()",
+                        new ValueCallback<String>() {
+                            @Override
+                            public void onReceiveValue(String value) {
+                                if (autoCloseFinished || isFinishing()) return;
+                                boolean passed = false;
+                                try {
+                                    if (value != null && !"null".equals(value)) {
+                                        Object parsed = new JSONTokener(value).nextValue();
+                                        String jsonStr = parsed instanceof String ? (String) parsed : value;
+                                        JSONObject obj = new JSONObject(jsonStr);
+                                        String t = obj.optString("t", "");
+                                        int len = obj.optInt("l", 0);
+                                        String snippet = obj.optString("s", "");
+                                        if (len > 250 && !looksLikeChallengePage(t, snippet)) {
+                                            passed = true;
+                                        }
+                                    }
+                                } catch (Exception ignored) {
+                                    passed = false;
+                                }
+                                if (passed) {
+                                    autoCloseFinished = true;
+                                    challengePollRunnable = null;
+                                    CookieManager.getInstance().flush();
+                                    captureDomAndFinish("challenge_solved");
+                                } else {
+                                    challengeHandler.postDelayed(challengePollRunnable, 900L);
+                                }
+                            }
+                        }
+                );
+            }
+        };
+        challengeHandler.postDelayed(challengePollRunnable, 1100L);
+    }
+
+    @Override
+    protected void onDestroy() {
+        autoCloseFinished = true;
+        if (challengePollRunnable != null) {
+            challengeHandler.removeCallbacks(challengePollRunnable);
+            challengePollRunnable = null;
+        }
+        super.onDestroy();
     }
 
     private Button createIconBtn(String label) {
