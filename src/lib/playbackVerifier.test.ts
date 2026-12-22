@@ -430,7 +430,7 @@ test('verifySitePlaybackWorkflow invokes browser sniff fallback when static HTTP
   assert.equal(result.verification.playableCount, 1);
   assert.equal(result.verification.bestStreamUrl, 'https://sniffed-cdn.example.net/live/master.m3u8');
   assert.equal(result.verification.capturedCookies, 'cf_clearance=demo_cookie_val');
-  assert.equal(result.verification.suggestedSitePatch?.autoCookie, 'cf_clearance=demo_cookie_val');
+  assert.equal(result.verification.suggestedSitePatch?.autoCookie, undefined);
 });
 
 test('decodeCapacitorBinaryData and unwrapBmpDisguisedTs strip BMP wrapper before MPEG-TS sync bytes', () => {

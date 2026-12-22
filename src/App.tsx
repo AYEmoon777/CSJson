@@ -11,6 +11,7 @@ import {
   validateCloudStreamRepo,
 } from './lib/cloudstream';
 import { downloadRepositoryZip } from './lib/exporter';
+import { clearEphemeralHostSession } from './lib/nativeBrowser';
 import {
   createWorkspace,
   loadInitialWorkspaces,
@@ -214,6 +215,10 @@ export default function App() {
   }
 
   function handleDeleteSite(id: string) {
+    const deletedSite = activeWorkspace.sites.find((item) => item.id === id);
+    if (deletedSite?.mainUrl) {
+      void clearEphemeralHostSession(deletedSite.mainUrl);
+    }
     updateActiveWorkspace((ws) => {
       const next = ws.sites.filter((item) => item.id !== id);
       if (selectedSiteId === id) {

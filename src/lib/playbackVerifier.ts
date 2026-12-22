@@ -17,6 +17,7 @@ import {
   type GenericSearchFetcher,
 } from './searchEngine.ts';
 import { isAntiBotChallengeHtml } from './fallbackExtract.ts';
+import { stripEphemeralAntiBotCookies } from './nativeBrowser.ts';
 import type {
   CapturedDecryptKeys,
   CapturedStreamHeaders,
@@ -1312,7 +1313,9 @@ export async function verifyPlayableStreamsForDetailPage(
   const logs: string[] = [];
   const maxRoutes = options?.maxRoutesToVerify ?? 6;
   const session = createCookieSession(baseFetcher, {
-    customCookie: [site.searchConfig?.autoCookie, options?.customCookie].filter(Boolean).join('; '),
+    customCookie: [stripEphemeralAntiBotCookies(site.searchConfig?.autoCookie), options?.customCookie]
+      .filter(Boolean)
+      .join('; '),
     customUserAgent: options?.customUserAgent,
   });
 
@@ -2161,8 +2164,9 @@ export async function verifyPlayableStreamsForDetailPage(
       : '未能在静态或抓流模式中捕获到有效视频流（可能需手动在内置浏览器登录/过人机验证）';
 
   const suggestedSitePatch: PlaybackVerificationSummary['suggestedSitePatch'] = {};
-  if (capturedCookies && capturedCookies !== site.searchConfig?.autoCookie) {
-    suggestedSitePatch.autoCookie = capturedCookies;
+  const persistableCookie = stripEphemeralAntiBotCookies(capturedCookies);
+  if (persistableCookie && persistableCookie !== site.searchConfig?.autoCookie) {
+    suggestedSitePatch.autoCookie = persistableCookie;
   }
   if (discoveredDynamicPlayer) {
     suggestedSitePatch.dynamicPlayer = discoveredDynamicPlayer;
@@ -2238,7 +2242,9 @@ export async function verifySitePlaybackWorkflow(
       }
     })();
     const session = createCookieSession(baseFetcher, {
-      customCookie: [site.searchConfig?.autoCookie, options?.customCookie].filter(Boolean).join('; '),
+      customCookie: [stripEphemeralAntiBotCookies(site.searchConfig?.autoCookie), options?.customCookie]
+        .filter(Boolean)
+        .join('; '),
       customUserAgent: options?.customUserAgent,
     });
     const searchFetcher: GenericSearchFetcher = async (url, sOpts) => {

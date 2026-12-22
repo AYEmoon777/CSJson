@@ -26,6 +26,7 @@ import {
   getEphemeralHostSession,
   isNativeAutoChallengeAvailable,
   solveNativeChallenge,
+  stripEphemeralAntiBotCookies,
 } from './nativeBrowser';
 import { apiUrl } from './api';
 import type {
@@ -182,7 +183,7 @@ async function fetchDirectly(
   targetUrl: string,
   opts?: PipelineFetchOptions,
   extraHeaders?: OptionalExtractHeaders,
-  alreadyRetried = false
+  retryCount = 0
 ): Promise<{ finalUrl: string; body: string; status: number }> {
   const timeoutMs = opts?.timeoutMs ?? 12000;
   const method = opts?.method || 'GET';
@@ -220,14 +221,20 @@ async function fetchDirectly(
       hasCfMitigatedHeader(res.headers) ||
       ((res.status === 403 || res.status === 503) && isAntiBotChallengeHtml(body));
 
-    if (isChallenge && !alreadyRetried && isNativeAutoChallengeAvailable()) {
+    if (isChallenge && retryCount < 2 && isNativeAutoChallengeAvailable()) {
+      const hostSession = getEphemeralHostSession(targetUrl);
+      const hadCookie = Boolean(
+        hostSession?.cookies || /cf_clearance=/i.test(headers['Cookie'] || '')
+      );
+      const shouldForceFresh = hadCookie || retryCount === 1;
       // Always default to mobile UA for homepage anti-bot challenge solving so playback cookies remain valid
       const solved = await solveNativeChallenge({
         url: targetUrl,
         ua: 'mobile',
+        forceFresh: shouldForceFresh,
       });
       if (solved.solved) {
-        return fetchDirectly(targetUrl, opts, extraHeaders, true);
+        return fetchDirectly(targetUrl, opts, extraHeaders, shouldForceFresh ? 2 : retryCount + 1);
       }
     }
 
@@ -433,8 +440,9 @@ export async function testSiteSearchSmart(
   const runOnDevice = async (): Promise<LiveSearchTestResult> => {
     const initialCookies: Record<string, string> = {};
     try {
-      if (site.searchConfig?.autoCookie) {
-        initialCookies[new URL(site.mainUrl).origin] = site.searchConfig.autoCookie;
+      const persistedCookie = stripEphemeralAntiBotCookies(site.searchConfig?.autoCookie);
+      if (persistedCookie) {
+        initialCookies[new URL(site.mainUrl).origin] = persistedCookie;
       }
     } catch {
       // ignore invalid mainUrl
@@ -552,8 +560,9 @@ export async function sniffSearchDirectoriesSmart(
   const runOnDevice = async (): Promise<SniffSearchDirectoriesResult> => {
     const initialCookies: Record<string, string> = {};
     try {
-      if (site.searchConfig?.autoCookie) {
-        initialCookies[new URL(site.mainUrl).origin] = site.searchConfig.autoCookie;
+      const persistedCookie = stripEphemeralAntiBotCookies(site.searchConfig?.autoCookie);
+      if (persistedCookie) {
+        initialCookies[new URL(site.mainUrl).origin] = persistedCookie;
       }
     } catch {
       // ignore invalid mainUrl
@@ -727,7 +736,7 @@ export async function verifySitePlaybackSmart(
 
   const runOnDevice = async (): Promise<SmartVerifyPlaybackResult> => {
     const onDeviceFetcher: VerifierFetcher = async (targetUrl, reqOpts) => {
-      const executeFetch = async (alreadyRetried: boolean) => {
+      const executeFetch = async (retryCount: number) => {
         const cap = getCapacitorBridge();
         const nativeHttp = cap?.Plugins?.CapacitorHttp;
         const method = reqOpts?.method || 'GET';
@@ -799,10 +808,18 @@ export async function verifySitePlaybackSmart(
           const isChallenge =
             !wantBinary &&
             (hasCfMitigatedHeader(res.headers) || isAntiBotChallengeHtml(text));
-          if (isChallenge && !alreadyRetried && isNativeAutoChallengeAvailable()) {
-            const solved = await solveNativeChallenge({ url: targetUrl, ua: 'mobile' });
+          if (isChallenge && retryCount < 2 && isNativeAutoChallengeAvailable()) {
+            const hadCookie = Boolean(
+              hostSession?.cookies || /cf_clearance=/i.test(headers['Cookie'] || '')
+            );
+            const shouldForceFresh = hadCookie || retryCount === 1;
+            const solved = await solveNativeChallenge({
+              url: targetUrl,
+              ua: 'mobile',
+              forceFresh: shouldForceFresh,
+            });
             if (solved.solved) {
-              return executeFetch(true);
+              return executeFetch(shouldForceFresh ? 2 : retryCount + 1);
             }
           }
 
@@ -818,7 +835,7 @@ export async function verifySitePlaybackSmart(
         return null;
       };
 
-      const nativeResult = await executeFetch(false);
+      const nativeResult = await executeFetch(0);
       if (nativeResult) return nativeResult;
 
       const method = reqOpts?.method || 'GET';

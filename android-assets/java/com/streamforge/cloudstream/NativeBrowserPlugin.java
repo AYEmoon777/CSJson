@@ -34,7 +34,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Capacitor 6 bridge plugin exposing the native Android Chromium WebView browser
@@ -87,6 +90,116 @@ public class NativeBrowserPlugin extends Plugin {
                 || low.contains("g-recaptcha");
     }
 
+    private static void mergeCookieString(Map<String, String> target, String rawCookies) {
+        if (rawCookies == null || rawCookies.isEmpty()) return;
+        for (String seg : rawCookies.split(";")) {
+            String trimmed = seg.trim();
+            int eq = trimmed.indexOf('=');
+            if (eq > 0) {
+                String name = trimmed.substring(0, eq).trim();
+                if (!name.isEmpty()) {
+                    target.put(name, trimmed);
+                }
+            }
+        }
+    }
+
+    static String mergeCookies(String originCookies, String directCookies) {
+        Map<String, String> merged = new LinkedHashMap<>();
+        mergeCookieString(merged, originCookies);
+        mergeCookieString(merged, directCookies);
+        StringBuilder sb = new StringBuilder();
+        for (String pair : merged.values()) {
+            if (sb.length() > 0) sb.append("; ");
+            sb.append(pair);
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Expires Android WebView cookies strictly for the target hostname (and safe
+     * registrable parent domain when given a subdomain) without ever calling removeAllCookies().
+     */
+    static void clearCookiesForHost(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) {
+            return;
+        }
+        try {
+            android.net.Uri parsed = android.net.Uri.parse(rawUrl.trim());
+            String host = parsed.getHost();
+            if (host == null || host.trim().isEmpty()) {
+                return;
+            }
+            host = host.trim().toLowerCase(Locale.ROOT);
+            LinkedHashSet<String> hosts = new LinkedHashSet<>();
+            hosts.add(host);
+
+            if (!host.matches("^\\d+\\.\\d+\\.\\d+\\.\\d+$")) {
+                String[] labels = host.split("\\.");
+                if (labels.length >= 3) {
+                    String tld = labels[labels.length - 1];
+                    String sld = labels[labels.length - 2];
+                    boolean isMultiPartSuffix = tld.length() == 2
+                            && ("co".equals(sld) || "com".equals(sld) || "org".equals(sld)
+                            || "net".equals(sld) || "gov".equals(sld) || "edu".equals(sld) || "ac".equals(sld));
+                    int keep = isMultiPartSuffix ? 3 : 2;
+                    if (labels.length > keep) {
+                        StringBuilder parent = new StringBuilder();
+                        for (int i = labels.length - keep; i < labels.length; i++) {
+                            if (parent.length() > 0) parent.append('.');
+                            parent.append(labels[i]);
+                        }
+                        hosts.add(parent.toString());
+                    }
+                }
+            }
+
+            CookieManager cm = CookieManager.getInstance();
+            String expire = "Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/";
+            String rawPath = parsed.getPath();
+            boolean hasSubPath = rawPath != null && !rawPath.isEmpty() && !"/".equals(rawPath);
+
+            for (String h : hosts) {
+                LinkedHashSet<String> urls = new LinkedHashSet<>();
+                urls.add("https://" + h + "/");
+                urls.add("http://" + h + "/");
+                if (hasSubPath && h.equals(host)) {
+                    urls.add(rawUrl.trim());
+                }
+                LinkedHashSet<String> cookieNames = new LinkedHashSet<>();
+                for (String u : urls) {
+                    String existing = cm.getCookie(u);
+                    if (existing != null && !existing.isEmpty()) {
+                        for (String part : existing.split(";")) {
+                            String trimmed = part.trim();
+                            int eq = trimmed.indexOf('=');
+                            if (eq > 0) {
+                                String name = trimmed.substring(0, eq).trim();
+                                if (!name.isEmpty()) {
+                                    cookieNames.add(name);
+                                }
+                            }
+                        }
+                    }
+                }
+                for (String name : cookieNames) {
+                    cm.setCookie("https://" + h + "/", name + "=; " + expire + "; Secure");
+                    cm.setCookie("https://" + h + "/", name + "=; " + expire + "; Domain=" + h + "; Secure");
+                    cm.setCookie("https://" + h + "/", name + "=; " + expire + "; Domain=." + h + "; Secure");
+                    cm.setCookie("http://" + h + "/", name + "=; " + expire);
+                    cm.setCookie("http://" + h + "/", name + "=; " + expire + "; Domain=" + h);
+                    cm.setCookie("http://" + h + "/", name + "=; " + expire + "; Domain=." + h);
+                    if (hasSubPath && h.equals(host)) {
+                        cm.setCookie(rawUrl.trim(), name + "=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=" + rawPath);
+                    }
+                }
+            }
+            cm.flush();
+        } catch (Exception ignored) {
+            // Never fall back to removeAllCookies() so unrelated sites remain untouched
+        }
+    }
+
     private String readCookiesForUrl(String url) {
         try {
             CookieManager cm = CookieManager.getInstance();
@@ -98,18 +211,7 @@ public class NativeBrowserPlugin extends Plugin {
                 String origin = parsed.getScheme() + "://" + parsed.getHost() + "/";
                 byOrigin = sanitizeHeaderValue(cm.getCookie(origin));
             }
-            if (direct.contains("cf_clearance=")) {
-                return direct;
-            }
-            if (byOrigin.contains("cf_clearance=")) {
-                return byOrigin;
-            }
-            if (!direct.isEmpty()) {
-                return direct;
-            }
-            if (!byOrigin.isEmpty()) {
-                return byOrigin;
-            }
+            return mergeCookies(byOrigin, direct);
         } catch (Exception ignored) {
             // ignore cookie lookup failures
         }
@@ -154,6 +256,17 @@ public class NativeBrowserPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void clearHostCookies(PluginCall call) {
+        String url = call.getString("url", "");
+        if (!isAllowedHttpUrl(url)) {
+            call.reject("Only http/https URLs are allowed");
+            return;
+        }
+        clearCookiesForHost(url);
+        call.resolve();
+    }
+
+    @PluginMethod
     public void open(PluginCall call) {
         String url = call.getString("url", "https://example.com");
         if (!isAllowedHttpUrl(url)) {
@@ -161,10 +274,12 @@ public class NativeBrowserPlugin extends Plugin {
             return;
         }
         String ua = call.getString("ua", "mobile");
+        boolean forceFresh = call.getBoolean("forceFresh", false);
 
         Intent intent = new Intent(getContext(), InAppBrowserActivity.class);
         intent.putExtra(InAppBrowserActivity.EXTRA_URL, url);
         intent.putExtra(InAppBrowserActivity.EXTRA_UA, ua);
+        intent.putExtra(InAppBrowserActivity.EXTRA_FORCE_FRESH, forceFresh);
         startActivityForResult(call, intent, "handleBrowserResult");
     }
 
@@ -186,6 +301,7 @@ public class NativeBrowserPlugin extends Plugin {
                 ? rawTargetUrl
                 : toOriginHomepage(rawTargetUrl);
         final String uaMode = call.getString("ua", "mobile");
+        final boolean forceFresh = call.getBoolean("forceFresh", false);
         final int requestedTimeout = call.getInt("timeoutMs", 14000);
         final int silentTimeoutMs = Math.max(5000, Math.min(25000, requestedTimeout));
         final String chosenUa = "desktop".equalsIgnoreCase(uaMode) ? DESKTOP_UA : MOBILE_UA;
@@ -241,6 +357,10 @@ public class NativeBrowserPlugin extends Plugin {
                         handler.cancel();
                     }
                 });
+
+                if (forceFresh) {
+                    clearCookiesForHost(targetUrl);
+                }
 
                 wv.loadUrl(targetUrl);
 

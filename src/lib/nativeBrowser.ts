@@ -31,12 +31,18 @@ export interface EphemeralHostSession {
 }
 
 interface NativeBrowserPluginInterface {
-  open(options: { url: string; ua?: 'mobile' | 'desktop' }): Promise<NativeBrowserResult | null>;
+  open(options: {
+    url: string;
+    ua?: 'mobile' | 'desktop';
+    forceFresh?: boolean;
+  }): Promise<NativeBrowserResult | null>;
   solveChallenge?: (options: {
     url: string;
     ua?: 'mobile' | 'desktop';
     timeoutMs?: number;
+    forceFresh?: boolean;
   }) => Promise<NativeChallengeSolveResult | null>;
+  clearHostCookies?: (options: { url: string }) => Promise<void>;
 }
 
 interface CapacitorWindow extends Window {
@@ -52,6 +58,39 @@ interface CapacitorWindow extends Window {
 const ephemeralHostSessions = new Map<string, EphemeralHostSession>();
 const inFlightChallengeSolves = new Map<string, Promise<NativeChallengeSolveResult>>();
 const HOST_SESSION_TTL_MS = 25 * 60 * 1000;
+
+const EPHEMERAL_ANTIBOT_COOKIE_PATTERNS: RegExp[] = [
+  /^cf_clearance$/i,
+  /^__cf_bm$/i,
+  /^cf_chl_/i,
+  /^_cfuvid$/i,
+  /^cf_ob_info$/i,
+  /^cf_use_ob$/i,
+  /^__ddg(?:\d|_|$)/i,
+  /^sucuri_cloudproxy_/i,
+];
+
+/**
+ * Strips short-lived anti-bot/challenge cookies while preserving normal site
+ * session/gate cookies (e.g. session_gate, login cookies, preferences).
+ */
+export function stripEphemeralAntiBotCookies(cookieHeader?: string): string {
+  if (!cookieHeader) return '';
+  const kept: string[] = [];
+  for (const seg of cookieHeader.split(';')) {
+    const trimmed = seg.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const name = trimmed.slice(0, eqIdx).trim();
+    if (!name) continue;
+    if (EPHEMERAL_ANTIBOT_COOKIE_PATTERNS.some((re) => re.test(name))) {
+      continue;
+    }
+    kept.push(trimmed);
+  }
+  return kept.join('; ');
+}
 
 function extractHostname(rawUrl: string): string | null {
   try {
@@ -93,6 +132,25 @@ export function getEphemeralHostSession(rawUrl: string): EphemeralHostSession | 
   return entry;
 }
 
+/**
+ * Clears cached in-memory session AND native Android WebView cookies strictly
+ * for the given site hostname (never touches unrelated websites).
+ */
+export async function clearEphemeralHostSession(rawUrl: string): Promise<void> {
+  const host = extractHostname(rawUrl);
+  if (host) {
+    ephemeralHostSessions.delete(host);
+  }
+  const plugin = getNativeBrowserPlugin();
+  if (plugin && typeof plugin.clearHostCookies === 'function') {
+    try {
+      await plugin.clearHostCookies({ url: rawUrl });
+    } catch {
+      // ignore native cookie clear failures
+    }
+  }
+}
+
 export function clearEphemeralHostSessions(): void {
   ephemeralHostSessions.clear();
 }
@@ -130,12 +188,17 @@ export function isNativeAutoChallengeAvailable(): boolean {
 export async function openNativeBrowser(options: {
   url: string;
   ua?: 'mobile' | 'desktop';
+  forceFresh?: boolean;
 }): Promise<NativeBrowserResult | null> {
   const plugin = getNativeBrowserPlugin();
   if (!plugin) return null;
+  if (options.forceFresh) {
+    await clearEphemeralHostSession(options.url);
+  }
   const result = await plugin.open({
     url: options.url,
     ua: options.ua || 'mobile',
+    ...(options.forceFresh ? { forceFresh: true } : {}),
   });
   if (!result || !result.url) return null;
   if (result.cookies || result.userAgent) {
@@ -148,12 +211,14 @@ export async function openNativeBrowser(options: {
  * Automatically clears an anti-bot JS challenge on Android APK using a hidden
  * WebView first (escalating to auto-closing InAppBrowserActivity only if manual
  * interaction is required). Concurrent calls for the same host share one solve.
+ * When `forceFresh` is true, clears ONLY that host's stale cookies before solving.
  */
 export async function solveNativeChallenge(options: {
   url: string;
   ua?: 'mobile' | 'desktop';
   timeoutMs?: number;
   useExactUrl?: boolean;
+  forceFresh?: boolean;
 }): Promise<NativeChallengeSolveResult> {
   const plugin = getNativeBrowserPlugin();
   if (!plugin || typeof plugin.solveChallenge !== 'function') {
@@ -173,27 +238,31 @@ export async function solveNativeChallenge(options: {
     }
   }
 
-  const existing = inFlightChallengeSolves.get(host);
+  const solveKey = options.forceFresh ? `${host}:fresh` : host;
+  const existing = inFlightChallengeSolves.get(solveKey);
   if (existing) return existing;
 
-  const task = plugin
-    .solveChallenge({
+  const task = (async () => {
+    if (options.forceFresh) {
+      await clearEphemeralHostSession(challengeUrl);
+    }
+    const res = await plugin.solveChallenge!({
       url: challengeUrl,
       ua: options.ua || 'mobile',
       timeoutMs: options.timeoutMs ?? 14000,
-    })
-    .then((res) => {
-      if (res?.solved) {
-        saveEphemeralHostSession(res.url || challengeUrl, res.cookies, res.userAgent);
-        return res;
-      }
-      return res || { solved: false, reason: 'empty_result' };
-    })
-    .catch(() => ({ solved: false, reason: 'plugin_error' }))
+      ...(options.forceFresh ? { forceFresh: true } : {}),
+    });
+    if (res?.solved) {
+      saveEphemeralHostSession(res.url || challengeUrl, res.cookies, res.userAgent);
+      return res;
+    }
+    return res || { solved: false, reason: 'empty_result' };
+  })()
+    .catch(() => ({ solved: false, reason: 'plugin_error' as const }))
     .finally(() => {
-      inFlightChallengeSolves.delete(host);
+      inFlightChallengeSolves.delete(solveKey);
     });
 
-  inFlightChallengeSolves.set(host, task);
+  inFlightChallengeSolves.set(solveKey, task);
   return task;
 }

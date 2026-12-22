@@ -62,6 +62,7 @@ public class InAppBrowserActivity extends Activity {
     public static final String EXTRA_URL = "extra_url";
     public static final String EXTRA_UA = "extra_ua";
     public static final String EXTRA_AUTO_CLOSE_ON_PASS = "extra_auto_close_on_pass";
+    public static final String EXTRA_FORCE_FRESH = "extra_force_fresh";
     public static final String RESULT_URL = "result_url";
     public static final String RESULT_TITLE = "result_title";
     public static final String RESULT_FILE_PATH = "result_file_path";
@@ -72,7 +73,7 @@ public class InAppBrowserActivity extends Activity {
 
     private static final int MAX_CAPTURED_STREAMS = 25;
     private static final Pattern STREAM_URL_PATTERN = Pattern.compile(
-            "(?:\\.m3u8|\\.mp4|\\.mpd|/hls2?/|playlist\\.txt|index\\.txt|master\\.txt|chunklist)(?:[?#]|$)",
+            "(?:\\.m3u8|\\.mp4|\\.mpd|/hls2?/|playlist\\.txt|index\\.txt|master\\.txt|chunklist)(?:[/?#]|$)",
             Pattern.CASE_INSENSITIVE
     );
     private static final Pattern SKIP_STREAM_PATTERN = Pattern.compile(
@@ -431,6 +432,9 @@ public class InAppBrowserActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         setContentView(root);
+        if (getIntent().getBooleanExtra(EXTRA_FORCE_FRESH, false)) {
+            NativeBrowserPlugin.clearCookiesForHost(initialUrl);
+        }
         webView.loadUrl(initialUrl);
         if (autoCloseOnPass) {
             scheduleAutoCloseCheck();
@@ -653,18 +657,7 @@ public class InAppBrowserActivity extends Activity {
                 String origin = parsed.getScheme() + "://" + parsed.getHost() + "/";
                 byOrigin = sanitizeHeaderValue(cm.getCookie(origin));
             }
-            if (direct.contains("cf_clearance=")) {
-                return direct;
-            }
-            if (byOrigin.contains("cf_clearance=")) {
-                return byOrigin;
-            }
-            if (!direct.isEmpty()) {
-                return direct;
-            }
-            if (!byOrigin.isEmpty()) {
-                return byOrigin;
-            }
+            return NativeBrowserPlugin.mergeCookies(byOrigin, direct);
         } catch (Exception ignored) {
             // ignore cookie lookup failures
         }
