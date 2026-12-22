@@ -130,6 +130,7 @@ export function ExtractorWorkbench({
   // Ephemeral single-request headers (never saved to localStorage, JSON, or GitHub)
   const [showAdvancedHeaders, setShowAdvancedHeaders] = useState(false);
   const [customCookie, setCustomCookie] = useState('');
+  const [customCookieHost, setCustomCookieHost] = useState<string | null>(null);
   const [customReferer, setCustomReferer] = useState('');
   const [customUserAgent, setCustomUserAgent] = useState('');
 
@@ -958,6 +959,11 @@ export function ExtractorWorkbench({
     if (capture.cookies?.trim()) {
       // Security: Keep user browser session cookies strictly in ephemeral React state, never persisted to localStorage/JSON/GitHub.
       setCustomCookie(capture.cookies.trim());
+      try {
+        setCustomCookieHost(new URL(capture.url).hostname.toLowerCase());
+      } catch {
+        setCustomCookieHost(null);
+      }
       setShowAdvancedHeaders(true);
       notes.push('已临时同步会话 Cookie（仅当前页面有效，不写入导出 JSON/GitHub）');
     }
@@ -1435,7 +1441,10 @@ export function ExtractorWorkbench({
                       id="adv-cookie-url"
                       type="text"
                       value={customCookie}
-                      onChange={(e) => setCustomCookie(e.target.value)}
+                      onChange={(e) => {
+                        setCustomCookie(e.target.value);
+                        setCustomCookieHost(null);
+                      }}
                       placeholder="session=..."
                       autoComplete="off"
                       className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
@@ -1647,7 +1656,10 @@ export function ExtractorWorkbench({
                         id="adv-cookie-html"
                         type="text"
                         value={customCookie}
-                        onChange={(e) => setCustomCookie(e.target.value)}
+                        onChange={(e) => {
+                          setCustomCookie(e.target.value);
+                          setCustomCookieHost(null);
+                        }}
                         placeholder="session=..."
                         autoComplete="off"
                         className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
@@ -1883,7 +1895,23 @@ export function ExtractorWorkbench({
                     </button>
                     <button
                       type="button"
-                      onClick={() => onDeleteSite(site.id)}
+                      onClick={() => {
+                        try {
+                          const siteHost = new URL(site.mainUrl).hostname.toLowerCase();
+                          if (
+                            customCookieHost &&
+                            (siteHost === customCookieHost ||
+                              siteHost.endsWith(`.${customCookieHost}`) ||
+                              customCookieHost.endsWith(`.${siteHost}`))
+                          ) {
+                            setCustomCookie('');
+                            setCustomCookieHost(null);
+                          }
+                        } catch {
+                          // ignore invalid URL
+                        }
+                        onDeleteSite(site.id);
+                      }}
                       aria-label={`删除 ${site.name}`}
                       className="p-2 text-slate-400 hover:text-red-600 rounded-md transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
                     >

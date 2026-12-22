@@ -184,8 +184,13 @@ public class NativeBrowserPlugin extends Plugin {
                 }
                 for (String name : cookieNames) {
                     cm.setCookie("https://" + h + "/", name + "=; " + expire + "; Secure");
+                    cm.setCookie("https://" + h + "/", name + "=; " + expire + "; Secure; SameSite=None");
+                    cm.setCookie("https://" + h + "/", name + "=; " + expire + "; Secure; SameSite=None; Partitioned");
                     cm.setCookie("https://" + h + "/", name + "=; " + expire + "; Domain=" + h + "; Secure");
+                    cm.setCookie("https://" + h + "/", name + "=; " + expire + "; Domain=" + h + "; Secure; SameSite=None");
                     cm.setCookie("https://" + h + "/", name + "=; " + expire + "; Domain=." + h + "; Secure");
+                    cm.setCookie("https://" + h + "/", name + "=; " + expire + "; Domain=." + h + "; Secure; SameSite=None");
+                    cm.setCookie("https://" + h + "/", name + "=; " + expire + "; Domain=." + h + "; Secure; SameSite=None; Partitioned");
                     cm.setCookie("http://" + h + "/", name + "=; " + expire);
                     cm.setCookie("http://" + h + "/", name + "=; " + expire + "; Domain=" + h);
                     cm.setCookie("http://" + h + "/", name + "=; " + expire + "; Domain=." + h);
@@ -195,6 +200,37 @@ public class NativeBrowserPlugin extends Plugin {
                 }
             }
             cm.flush();
+
+            // Also remove matching host cookies from CapacitorHttp's java.net.CookieManager jar (if present)
+            java.net.CookieHandler handler = java.net.CookieHandler.getDefault();
+            if (handler instanceof java.net.CookieManager) {
+                java.net.CookieStore store = ((java.net.CookieManager) handler).getCookieStore();
+                if (store != null) {
+                    java.util.List<java.net.HttpCookie> all = new java.util.ArrayList<>(store.getCookies());
+                    for (java.net.HttpCookie c : all) {
+                        String dom = c.getDomain() != null ? c.getDomain().trim().toLowerCase(Locale.ROOT) : "";
+                        String normDom = dom.startsWith(".") ? dom.substring(1) : dom;
+                        boolean matched = false;
+                        for (String h : hosts) {
+                            if (normDom.equals(h) || normDom.endsWith("." + h) || h.endsWith("." + normDom)) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                        if (matched) {
+                            try {
+                                store.remove(null, c);
+                            } catch (Exception ignoredRemove) {
+                                try {
+                                    store.remove(new java.net.URI("https://" + normDom + "/"), c);
+                                } catch (Exception ignoredUri) {
+                                    // ignore single cookie removal failure
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         } catch (Exception ignored) {
             // Never fall back to removeAllCookies() so unrelated sites remain untouched
         }

@@ -256,6 +256,28 @@ public class InAppBrowserActivity extends Activity {
         });
         toolRow.addView(uaToggleBtn);
 
+        TextView clearSiteCookieBtn = new TextView(this);
+        clearSiteCookieBtn.setText("清本站Cookie");
+        clearSiteCookieBtn.setTextSize(12f);
+        clearSiteCookieBtn.setTextColor(Color.parseColor("#B45309"));
+        clearSiteCookieBtn.setBackground(roundedBg(Color.parseColor("#FFFBEB"), Color.parseColor("#FCD34D"), 6));
+        clearSiteCookieBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
+        clearSiteCookieBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String current = webView != null && webView.getUrl() != null ? webView.getUrl() : initialUrl;
+                NativeBrowserPlugin.clearCookiesForHost(current);
+                Toast.makeText(InAppBrowserActivity.this, "已清除本站 Cookie，正在刷新重验", Toast.LENGTH_SHORT).show();
+                if (webView != null) {
+                    webView.loadUrl(current);
+                }
+            }
+        });
+        LinearLayout.LayoutParams clearParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clearParams.setMargins(dp(6), 0, 0, 0);
+        toolRow.addView(clearSiteCookieBtn, clearParams);
+
         streamBadgeView = new TextView(this);
         streamBadgeView.setTextSize(11f);
         streamBadgeView.setTextColor(Color.parseColor("#047857"));
