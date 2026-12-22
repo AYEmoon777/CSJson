@@ -338,6 +338,9 @@ public class NativeBrowserPlugin extends Plugin {
                 : toOriginHomepage(rawTargetUrl);
         final String uaMode = call.getString("ua", "mobile");
         final boolean forceFresh = call.getBoolean("forceFresh", false);
+        final boolean silentOnly = call.getBoolean("silentOnly", false);
+        final int requestedMinDwell = call.getInt("minDwellMs", 0);
+        final int minDwellMs = Math.max(0, Math.min(6000, requestedMinDwell));
         final int requestedTimeout = call.getInt("timeoutMs", 14000);
         final int silentTimeoutMs = Math.max(5000, Math.min(25000, requestedTimeout));
         final String chosenUa = "desktop".equalsIgnoreCase(uaMode) ? DESKTOP_UA : MOBILE_UA;
@@ -443,8 +446,12 @@ public class NativeBrowserPlugin extends Plugin {
                                             if (cookies.isEmpty()) {
                                                 cookies = readCookiesForUrl(targetUrl);
                                             }
-                                            // Wait for cf_clearance OR 2 consecutive passing polls so cookies settle cleanly
-                                            if (cookies.contains("cf_clearance=") || stablePassCount[0] >= 2) {
+                                            // Wait for minDwellMs (so anti-adblock JS beacons finish) AND cf_clearance or 2 consecutive passing polls
+                                            boolean dwellReady = elapsed >= minDwellMs;
+                                            boolean cookieReady = silentOnly
+                                                    ? stablePassCount[0] >= 2
+                                                    : (cookies.contains("cf_clearance=") || stablePassCount[0] >= 2);
+                                            if (dwellReady && cookieReady) {
                                                 cleanupSilentWebView();
                                                 JSObject ret = new JSObject();
                                                 ret.put("solved", true);
@@ -461,6 +468,14 @@ public class NativeBrowserPlugin extends Plugin {
 
                                         if (interactive || elapsed >= silentTimeoutMs) {
                                             cleanupSilentWebView();
+                                            if (silentOnly) {
+                                                JSObject ret = new JSObject();
+                                                ret.put("solved", false);
+                                                ret.put("mode", "silent");
+                                                ret.put("reason", interactive ? "interactive_required" : "silent_timeout");
+                                                call.resolve(ret);
+                                                return;
+                                            }
                                             Intent intent = new Intent(getContext(), InAppBrowserActivity.class);
                                             intent.putExtra(InAppBrowserActivity.EXTRA_URL, targetUrl);
                                             intent.putExtra(InAppBrowserActivity.EXTRA_UA, uaMode);

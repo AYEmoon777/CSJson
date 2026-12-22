@@ -417,25 +417,11 @@ jobs:
         id: changelog
         env:
           CUSTOM_NOTES: ${{ inputs.release_notes }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          REPO_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
-          PREV_TAG=$(git describe --tags --abbrev=0 "${GITHUB_SHA}^" 2>/dev/null || true)
-          if [ -n "$PREV_TAG" ]; then
-            RANGE_LABEL="${PREV_TAG}...${RELEASE_TAG}"
-            COMPARE_LINE="完整代码对比：[${PREV_TAG}...${RELEASE_TAG}](${REPO_URL}/compare/${PREV_TAG}...${GITHUB_SHA})"
-            COMMIT_LOG=$(git log "${PREV_TAG}..${GITHUB_SHA}" --no-merges --pretty=format:"- %s ([\`%h\`](${REPO_URL}/commit/%H) · %an)" || true)
-          else
-            RANGE_LABEL="最近 20 条提交"
-            COMPARE_LINE="提交历史：[查看最近提交](${REPO_URL}/commits/${GITHUB_REF_NAME})"
-            COMMIT_LOG=$(git log -n 20 --no-merges --pretty=format:"- %s ([\`%h\`](${REPO_URL}/commit/%H) · %an)" || true)
-          fi
-          if [ -z "$COMMIT_LOG" ]; then
-            COMMIT_LOG=$(git log -n 1 --pretty=format:"- %s ([\`%h\`](${REPO_URL}/commit/%H) · %an)")
-          fi
-
           BUILD_TIME_UTC=$(date -u +"%Y-%m-%d %H:%M UTC")
-          SHORT_SHA=$(git rev-parse --short "${GITHUB_SHA}")
+          export BUILD_TIME_UTC
           mapfile -t APK_ARRAY < <(find android/app/build/outputs/apk -name "*.apk" -type f | sort)
 
           rm -f SHA256SUMS.txt
@@ -446,50 +432,326 @@ jobs:
             echo "${SHA}  ${NAME}" >> SHA256SUMS.txt
           done
 
-          {
-            echo "## 云流源工坊 ${RELEASE_TAG}"
-            echo ""
-            if [ -n "${CUSTOM_NOTES}" ]; then
-              echo "### 发布说明"
-              echo "${CUSTOM_NOTES}"
-              echo ""
-            fi
-            echo "### 构建信息"
-            echo "| 项目 | 内容 |"
-            echo "| --- | --- |"
-            echo "| 版本号 | \`${VERSION_NAME}\` (versionCode: \`${VERSION_CODE}\`) |"
-            echo "| 签名方式 | ${SIGN_MODE:-自动签名} |"
-            echo "| 签名证书 SHA-256 | \`${CERT_SHA256:-未知}\` |"
-            echo "| 提交 Commit | [\`${SHORT_SHA}\`](${REPO_URL}/commit/${GITHUB_SHA}) |"
-            echo "| 触发分支 / 标签 | \`${GITHUB_REF_NAME}\` (${GITHUB_EVENT_NAME}) |"
-            echo "| 构建时间 | ${BUILD_TIME_UTC} |"
-            echo ""
-            if [ "${USED_PERSISTENT_SECRET:-false}" != "true" ]; then
-              echo "> **提示**：当前未配置 \`ANDROID_KEYSTORE_BASE64\` 等 4 项签名 Secrets。不同标签或超过 7 天缓存失效后证书会变化，导致覆盖安装提示「应用未安装」。建议在应用内用手机本地生成 4 项 Secrets 后填入仓库设置。"
-              echo ""
-            fi
-            echo "### 更新日志 (${RANGE_LABEL})"
-            echo "${COMPARE_LINE}"
-            echo ""
-            echo "${COMMIT_LOG}"
-            echo ""
-            echo "### APK 文件与校验 (SHA-256)"
-            for f in "${APK_ARRAY[@]}"; do
-              NAME=$(basename "$f")
-              SIZE_MB=$(awk -v s="$(stat -c%s "$f")" 'BEGIN { printf "%.2f", s/1048576 }')
-              SHA=$(sha256sum "$f" | awk '{print $1}')
-              echo "- **${NAME}** (${SIZE_MB} MB)"
-              echo "  - SHA-256: \`${SHA}\`"
-            done
-            echo ""
-            echo "### 安装说明"
-            echo "- 所有成品（APK、\`CHANGELOG.md\`、\`SHA256SUMS.txt\`）均直接发布在仓库 **Releases** 区域，可直接下载安装。"
-            echo "- 对比两次 Release 的「签名证书 SHA-256」一致且 \`versionCode\` 更大时，即可直接覆盖安装保留数据；若提示「应用未安装」，通常是签名不一致或分身/旧版本残留，先备份并卸载旧版再安装即可。"
-            echo "- 所有 APK 均已通过 v1/v2/v3 签名、4KB/页对齐与 \`apksigner verify\` 校验。"
-          } > release-notes.md
+          node <<'NODE_CHANGELOG'
+          const { execFileSync } = require('node:child_process');
+          const fs = require('node:fs');
+          const path = require('node:path');
 
-          cp release-notes.md CHANGELOG.md
-          cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
+          const runGit = (args) => {
+            try {
+              return execFileSync('git', args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }).trim();
+            } catch {
+              return '';
+            }
+          };
+
+          const serverUrl = process.env.GITHUB_SERVER_URL || 'https://github.com';
+          const repo = process.env.GITHUB_REPOSITORY || '';
+          const repoUrl = `${serverUrl}/${repo}`;
+          const headSha = process.env.GITHUB_SHA || 'HEAD';
+          const releaseTag = process.env.RELEASE_TAG || 'v1.0.0';
+          const versionName = process.env.VERSION_NAME || '1.0.0';
+          const versionCode = process.env.VERSION_CODE || '1001';
+          const signMode = process.env.SIGN_MODE || '自动签名';
+          const certSha = process.env.CERT_SHA256 || '未知';
+          const usedSecret = process.env.USED_PERSISTENT_SECRET === 'true';
+          const refName = process.env.GITHUB_REF_NAME || '';
+          const eventName = process.env.GITHUB_EVENT_NAME || 'push';
+          const buildTimeUtc = process.env.BUILD_TIME_UTC || new Date().toISOString();
+          const customNotes = (process.env.CUSTOM_NOTES || '').trim();
+          const beforeSha = (process.env.BEFORE_SHA || '').trim();
+
+          const shortSha = runGit(['rev-parse', '--short', headSha]) || headSha.slice(0, 7);
+          const isValidRef = (ref) => Boolean(ref && !/^0+$/.test(ref) && runGit(['cat-file', '-t', ref]) === 'commit');
+
+          const prevTag = runGit(['describe', '--tags', '--abbrev=0', `${headSha}^`]);
+          let baseRef = '';
+          let rangeLabel = '';
+          let compareLine = '';
+          if (isValidRef(prevTag)) {
+            baseRef = prevTag;
+            rangeLabel = `${prevTag}...${releaseTag}`;
+            compareLine = `完整代码对比：[${prevTag}...${releaseTag}](${repoUrl}/compare/${encodeURIComponent(prevTag)}...${headSha})`;
+          } else if (isValidRef(beforeSha) && beforeSha !== headSha) {
+            baseRef = beforeSha;
+            const shortBefore = runGit(['rev-parse', '--short', beforeSha]) || beforeSha.slice(0, 7);
+            rangeLabel = `${shortBefore}...${shortSha}`;
+            compareLine = `完整代码对比：[${shortBefore}...${shortSha}](${repoUrl}/compare/${beforeSha}...${headSha})`;
+          } else {
+            rangeLabel = '最近提交汇总';
+            compareLine = `提交历史：[查看最近提交](${repoUrl}/commits/${encodeURIComponent(refName)})`;
+          }
+
+          const SEP_REC = '\x1e';
+          const SEP_FLD = '\x1f';
+          const logArgs = baseRef
+            ? ['log', `${baseRef}..${headSha}`, '--no-merges', `--pretty=format:${SEP_REC}%H${SEP_FLD}%h${SEP_FLD}%an${SEP_FLD}%s${SEP_FLD}%b`]
+            : ['log', '-n', '20', '--no-merges', `--pretty=format:${SEP_REC}%H${SEP_FLD}%h${SEP_FLD}%an${SEP_FLD}%s${SEP_FLD}%b`];
+          let rawLog = runGit(logArgs);
+          if (!rawLog) {
+            rawLog = runGit(['log', '-n', '1', `--pretty=format:${SEP_REC}%H${SEP_FLD}%h${SEP_FLD}%an${SEP_FLD}%s${SEP_FLD}%b`]);
+          }
+
+          const commits = rawLog
+            .split(SEP_REC)
+            .map((chunk) => chunk.trim())
+            .filter(Boolean)
+            .map((chunk) => {
+              const [hash = '', sh = '', author = '', subject = '', body = ''] = chunk.split(SEP_FLD);
+              const filesRaw = hash ? runGit(['diff-tree', '--no-commit-id', '--name-only', '-r', hash]) : '';
+              const files = filesRaw ? filesRaw.split(/\r?\n/).filter(Boolean) : [];
+              const bodyLines = body
+                .split(/\r?\n/)
+                .map((l) => l.trim().replace(/^[-*•]\s*/, ''))
+                .filter((l) => l && !/^(?:signed-off-by|co-authored-by|reviewed-by|change-id):/i.test(l))
+                .slice(0, 4);
+              return { hash, shortHash: sh, author, subject: subject.trim(), bodyLines, files };
+            })
+            .filter((c) => c.subject);
+
+          const categories = [
+            { key: 'feat', title: '✨ 新增功能', items: [] },
+            { key: 'fix', title: '🐛 问题修复', items: [] },
+            { key: 'perf', title: '⚡ 性能与体验优化', items: [] },
+            { key: 'android', title: '🤖 Android 原生与打包', items: [] },
+            { key: 'refactor', title: '🔧 代码重构与维护', items: [] },
+            { key: 'test', title: '🧪 测试与校验', items: [] },
+            { key: 'docs', title: '📝 文档与其它改动', items: [] },
+          ];
+          const catMap = Object.fromEntries(categories.map((c) => [c.key, c]));
+
+          const classifyCommit = (c) => {
+            const s = c.subject.toLowerCase();
+            if (/^feat(?:\([^)]*\))?!?:/.test(s) || /(?:新增|添加|支持|引入|实现|加入|上线|\badd(?:ed)?\b|\bfeature\b)/.test(s)) return 'feat';
+            if (/^fix(?:\([^)]*\))?!?:/.test(s) || /(?:修复|解决|修正|补丁|异常|闪退|失效|报错|bug|hotfix|\bfix(?:ed)?\b|\bresolve\b)/.test(s)) return 'fix';
+            if (/^(?:perf|style|ui)(?:\([^)]*\))?!?:/.test(s) || /(?:优化|提速|加速|缓存|记忆|布局|样式|界面|体验|倒计时|并发|\bperf\b|\boptimi[sz]e\b|\bspeed\b)/.test(s)) return 'perf';
+            if (/^(?:build|ci)(?:\([^)]*\))?!?:/.test(s) || /(?:apk|gradle|workflow|github\s*actions|打包|签名|构建|原生|webview|plugin)/.test(s)) return 'android';
+            if (/^test(?:\([^)]*\))?!?:/.test(s) || /(?:测试|单测|回归|\btests?\b)/.test(s)) return 'test';
+            if (/^refactor(?:\([^)]*\))?!?:/.test(s) || /(?:重构|拆分|提取|清理|模块|整理|\brefactor\b|\bcleanup\b)/.test(s)) return 'refactor';
+            if (/^(?:docs|chore)(?:\([^)]*\))?!?:/.test(s) || /(?:文档|说明|注释|changelog|readme)/.test(s)) return 'docs';
+            // Fall back to changed file paths when commit title is generic (e.g. "update")
+            if (c.files.length > 0) {
+              if (c.files.every((f) => /\.test\.[cm]?[jt]sx?$/i.test(f))) return 'test';
+              if (c.files.every((f) => /\.(?:md|txt)$/i.test(f))) return 'docs';
+              if (c.files.some((f) => /^android-assets\/|^\.github\/workflows\//.test(f))) return 'android';
+              if (c.files.some((f) => /^src\/|^server\.|^api\//.test(f))) return 'refactor';
+            }
+            return 'docs';
+          };
+
+          for (const c of commits) {
+            catMap[classifyCommit(c)].items.push(c);
+          }
+
+          // Collect diff file summary with status, +/- line counts, and newly added exports/capabilities
+          const fileStats = [];
+          const diffBase = baseRef || runGit(['rev-parse', `${headSha}^`]);
+          let totalAdd = 0;
+          let totalDel = 0;
+          const addedExports = [];
+          let addedTestsCount = 0;
+
+          if (isValidRef(diffBase)) {
+            const statusMap = new Map();
+            const nsRaw = runGit(['diff', '--name-status', diffBase, headSha]);
+            for (const line of nsRaw.split(/\r?\n/)) {
+              if (!line.trim()) continue;
+              const parts = line.split('\t');
+              const code = (parts[0] || '').trim();
+              const filePath = parts.length >= 3 ? parts[2] : parts[1];
+              if (!filePath) continue;
+              let label = '修改';
+              if (code.startsWith('A')) label = '新增';
+              else if (code.startsWith('D')) label = '删除';
+              else if (code.startsWith('R')) label = '重命名';
+              statusMap.set(filePath, { label, from: parts.length >= 3 ? parts[1] : undefined });
+            }
+            const numRaw = runGit(['diff', '--numstat', diffBase, headSha]);
+            for (const line of numRaw.split(/\r?\n/)) {
+              if (!line.trim()) continue;
+              const parts = line.split('\t');
+              const add = parts[0] === '-' ? null : Number.parseInt(parts[0], 10);
+              const del = parts[1] === '-' ? null : Number.parseInt(parts[1], 10);
+              let filePath = parts[2] || '';
+              if (filePath.includes('=>')) {
+                const arrowRight = filePath.split('=>').pop();
+                filePath = (arrowRight || filePath).replace(/[{}]/g, '').trim();
+              }
+              if (!filePath) continue;
+              if (Number.isFinite(add)) totalAdd += add;
+              if (Number.isFinite(del)) totalDel += del;
+              const st = statusMap.get(filePath) || { label: '修改' };
+              fileStats.push({ path: filePath, label: st.label, add, del });
+            }
+
+            // Scan diff additions for newly introduced exports, Java methods, and tests (bounded for speed)
+            const unifiedDiff = runGit(['diff', '-U0', diffBase, headSha, '--', 'src/', 'android-assets/', 'server.ts']);
+            const seenSym = new Set();
+            for (const line of unifiedDiff.split(/\r?\n/)) {
+              if (!line.startsWith('+') || line.startsWith('+++')) continue;
+              const code = line.slice(1).trim();
+              const symMatch = code.match(
+                /^(?:export\s+(?:async\s+)?(?:function|const|class|interface|type)\s+([A-Za-z0-9_]+)|(?:public|private|protected)\s+(?:static\s+)?[A-Za-z0-9_<>[\]]+\s+([A-Za-z0-9_]+)\s*\()/
+              );
+              const sym = symMatch?.[1] || symMatch?.[2];
+              if (sym && !seenSym.has(sym) && !/^(?:test|if|for|while|switch|catch)$/.test(sym)) {
+                seenSym.add(sym);
+                addedExports.push(sym);
+              }
+              if (/^test\s*\(/.test(code)) {
+                addedTestsCount += 1;
+              }
+            }
+          }
+
+          const moduleBuckets = [
+            { title: '核心逻辑与解密', match: (p) => /^src\/lib\//.test(p) && !/\.test\./.test(p), items: [] },
+            { title: '界面与交互', match: (p) => /^src\/components\//.test(p) || p === 'src/App.tsx', items: [] },
+            { title: '类型定义', match: (p) => /^src\/types\//.test(p), items: [] },
+            { title: '后端与接口', match: (p) => /^server\.|^api\//.test(p), items: [] },
+            { title: 'Android 原生与资源', match: (p) => /^android-assets\//.test(p), items: [] },
+            { title: '构建与工作流', match: (p) => /^\.github\/|package\.json|vite\.config|capacitor\.config/.test(p), items: [] },
+            { title: '测试文件', match: (p) => /\.test\.[cm]?[jt]sx?$/.test(p), items: [] },
+            { title: '其它文件', match: () => true, items: [] },
+          ];
+          for (const f of fileStats) {
+            const bucket = moduleBuckets.find((b) => b.match(f.path));
+            if (bucket) bucket.items.push(f);
+          }
+
+          // Collect APK file hashes
+          const apkDir = 'android/app/build/outputs/apk';
+          const apkFiles = [];
+          const walkApks = (dir) => {
+            if (!fs.existsSync(dir)) return;
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) walkApks(full);
+              else if (entry.isFile() && entry.name.endsWith('.apk')) apkFiles.push(full);
+            }
+          };
+          walkApks(apkDir);
+          apkFiles.sort();
+
+          const shaMap = new Map();
+          if (fs.existsSync('SHA256SUMS.txt')) {
+            for (const line of fs.readFileSync('SHA256SUMS.txt', 'utf8').split(/\r?\n/)) {
+              const m = line.match(/^([a-f0-9]+)\s+(.+)$/i);
+              if (m) shaMap.set(m[2].trim(), m[1].trim());
+            }
+          }
+
+          const lines = [];
+          lines.push(`## 云流源工坊 ${releaseTag}`);
+          lines.push('');
+          if (customNotes) {
+            lines.push('### 发布说明');
+            lines.push(customNotes);
+            lines.push('');
+          }
+          lines.push('### 构建信息');
+          lines.push('| 项目 | 内容 |');
+          lines.push('| --- | --- |');
+          lines.push(`| 版本号 | \`${versionName}\` (versionCode: \`${versionCode}\`) |`);
+          lines.push(`| 签名方式 | ${signMode} |`);
+          lines.push(`| 签名证书 SHA-256 | \`${certSha}\` |`);
+          lines.push(`| 提交 Commit | [\`${shortSha}\`](${repoUrl}/commit/${headSha}) |`);
+          lines.push(`| 触发分支 / 标签 | \`${refName}\` (${eventName}) |`);
+          lines.push(`| 构建时间 | ${buildTimeUtc} |`);
+          lines.push('');
+          if (!usedSecret) {
+            lines.push('> **提示**：当前未配置 `ANDROID_KEYSTORE_BASE64` 等 4 项签名 Secrets。不同标签或超过 7 天缓存失效后证书会变化，导致覆盖安装提示「应用未安装」。建议在应用内用手机本地生成 4 项 Secrets 后填入仓库设置。');
+            lines.push('');
+          }
+
+          lines.push(`### 更新日志 (${rangeLabel})`);
+          lines.push(compareLine);
+          lines.push(`本次共 **${commits.length} 个提交**，涉及 **${fileStats.length} 个文件**（\`+${totalAdd} / -${totalDel}\` 行）`);
+          lines.push('');
+
+          const newlyAddedFiles = fileStats.filter((f) => f.label === '新增' && !/\.test\./.test(f.path));
+          const touchedModules = moduleBuckets
+            .filter((b) => b.items.length > 0)
+            .map((b) => {
+              const mAdd = b.items.reduce((acc, it) => acc + (it.add || 0), 0);
+              const mDel = b.items.reduce((acc, it) => acc + (it.del || 0), 0);
+              return `${b.title} (${b.items.length} 个文件, +${mAdd}/-${mDel})`;
+            });
+          if (newlyAddedFiles.length > 0 || addedExports.length > 0 || addedTestsCount > 0 || touchedModules.length > 0) {
+            lines.push('#### 🔍 两次推送变更摘要');
+            if (touchedModules.length > 0) {
+              lines.push(`- **影响模块**：${touchedModules.join(' · ')}`);
+            }
+            if (newlyAddedFiles.length > 0) {
+              const shownNew = newlyAddedFiles.slice(0, 8).map((f) => `\`${f.path}\``).join('、');
+              const extraNew = newlyAddedFiles.length > 8 ? ` 等 ${newlyAddedFiles.length} 个` : '';
+              lines.push(`- **新增模块/文件**：${shownNew}${extraNew}`);
+            }
+            if (addedExports.length > 0) {
+              const shownSyms = addedExports.slice(0, 12).map((s) => `\`${s}\``).join('、');
+              const extraSyms = addedExports.length > 12 ? ` 等 ${addedExports.length} 项` : '';
+              lines.push(`- **新增接口/能力**：${shownSyms}${extraSyms}`);
+            }
+            if (addedTestsCount > 0) {
+              lines.push(`- **新增自动化测试**：+${addedTestsCount} 项测试用例`);
+            }
+            lines.push('');
+          }
+
+          for (const cat of categories) {
+            if (cat.items.length === 0) continue;
+            lines.push(`#### ${cat.title} (${cat.items.length})`);
+            for (const c of cat.items) {
+              lines.push(`- ${c.subject} ([\`${c.shortHash}\`](${repoUrl}/commit/${c.hash}) · ${c.author})`);
+              for (const bl of c.bodyLines) {
+                lines.push(`  - ${bl}`);
+              }
+              if (c.bodyLines.length === 0 && c.files.length > 0) {
+                const shownFiles = c.files.slice(0, 3).map((fp) => `\`${fp}\``).join('、');
+                const moreFiles = c.files.length > 3 ? ` 等 ${c.files.length} 个文件` : '';
+                lines.push(`  - 涉及：${shownFiles}${moreFiles}`);
+              }
+            }
+            lines.push('');
+          }
+
+          if (fileStats.length > 0) {
+            lines.push(`#### 📁 变更文件清单（按模块分类，共 ${fileStats.length} 个文件）`);
+            for (const b of moduleBuckets) {
+              if (b.items.length === 0) continue;
+              const shown = b.items.slice(0, 20).map((f) => {
+                const stat = f.add !== null && f.del !== null ? `+${f.add}/-${f.del}` : '二进制';
+                const tag = f.label !== '修改' ? `${f.label}, ` : '';
+                return `\`${f.path}\` (${tag}${stat})`;
+              });
+              const rest = b.items.length > 20 ? ` 等其余 ${b.items.length - 20} 个文件` : '';
+              lines.push(`- **${b.title}**（${b.items.length} 个）：${shown.join('、')}${rest}`);
+            }
+            lines.push('');
+          }
+
+          lines.push('### APK 文件与校验 (SHA-256)');
+          for (const f of apkFiles) {
+            const name = path.basename(f);
+            const sizeMb = (fs.statSync(f).size / 1048576).toFixed(2);
+            const sha = shaMap.get(name) || '未知';
+            lines.push(`- **${name}** (${sizeMb} MB)`);
+            lines.push(`  - SHA-256: \`${sha}\``);
+          }
+          lines.push('');
+          lines.push('### 安装说明');
+          lines.push('- 所有成品（APK、`CHANGELOG.md`、`SHA256SUMS.txt`）均直接发布在仓库 **Releases** 区域，可直接下载安装。');
+          lines.push('- 对比两次 Release 的「签名证书 SHA-256」一致且 `versionCode` 更大时，即可直接覆盖安装保留数据；若提示「应用未安装」，通常是签名不一致或分身/旧版本残留，先备份并卸载旧版再安装即可。');
+          lines.push('- 所有 APK 均已通过 v1/v2/v3 签名、4KB/页对齐与 `apksigner verify` 校验。');
+
+          const content = lines.join('\n') + '\n';
+          fs.writeFileSync('release-notes.md', content, 'utf8');
+          fs.writeFileSync('CHANGELOG.md', content, 'utf8');
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, content, 'utf8');
+          }
+          console.log(`Generated categorized CHANGELOG.md (${commits.length} commits, ${fileStats.length} files).`);
+          NODE_CHANGELOG
 
       - name: Publish GitHub Release
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release != false }}

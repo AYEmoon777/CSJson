@@ -18,6 +18,11 @@ import {
 } from './searchEngine.ts';
 import { isAntiBotChallengeHtml } from './fallbackExtract.ts';
 import { stripEphemeralAntiBotCookies } from './nativeBrowser.ts';
+import {
+  ADBLOCK_BYPASS_PARAM_STAGES,
+  extractAdblockBypassSignals,
+  isAdblockErrorPayload,
+} from './adblockBypass.ts';
 import type {
   CapturedDecryptKeys,
   CapturedStreamHeaders,
@@ -628,7 +633,15 @@ function createCookieSession(
   const getCookieFor = (url: string): string | undefined => {
     const origin = getOrigin(url);
     const originCookies = origin ? jar.get(origin) || '' : '';
-    const merged = mergeCookieStrings(opts?.customCookie?.trim() || '', originCookies ? [originCookies] : []);
+    const merged = mergeCookieStrings(
+      opts?.customCookie?.trim() || '',
+      originCookies
+        ? originCookies
+            .split(';')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : []
+    );
     return merged || undefined;
   };
 
@@ -639,7 +652,12 @@ function createCookieSession(
     const origin = getOrigin(url);
     const effectiveCookie = mergeCookieStrings(
       getCookieFor(url) || '',
-      reqOpts?.headers?.['Cookie'] ? [reqOpts.headers['Cookie']] : []
+      reqOpts?.headers?.['Cookie']
+        ? reqOpts.headers['Cookie']
+            .split(';')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : []
     );
     const mergedHeaders: Record<string, string> = {
       'User-Agent': ua,
@@ -1351,6 +1369,7 @@ export async function verifyPlayableStreamsForDetailPage(
     customReferer?: string;
     customUserAgent?: string;
     onBrowserSniffFallback?: (url: string) => Promise<BrowserSniffResult>;
+    onWarmAdblockSession?: (url: string) => Promise<{ warmed: boolean; cookies?: string; userAgent?: string }>;
     forceBrowserSniff?: boolean;
     maxRoutesToVerify?: number;
   }
@@ -1991,10 +2010,11 @@ export async function verifyPlayableStreamsForDetailPage(
         const msgVal = root['msg'] ?? root['message'] ?? root['error'] ?? root['reason'];
         const codeStr = typeof codeVal === 'string' || typeof codeVal === 'number' ? String(codeVal).trim() : '';
         const msgStr = typeof msgVal === 'string' ? msgVal.trim() : '';
-        const isAdblockError =
-          root['adblock'] === true ||
-          /e?_?adblock|\badblock\b/i.test(codeStr) ||
-          /e?_?adblock|\badblock\b/i.test(msgStr);
+        const isAdblockError = isAdblockErrorPayload('', {
+          code: codeVal,
+          msg: msgVal,
+          adblock: root['adblock'],
+        });
         const isExplicitError =
           isAdblockError ||
           statusVal === false ||
@@ -2177,10 +2197,10 @@ export async function verifyPlayableStreamsForDetailPage(
           }
         }
         const scriptParamDiag = scriptParamKeys.length > 0 ? `, scriptParams=[${scriptParamKeys.slice(0, 8).join(',')}]` : '';
-        const adblockBypassStages: Array<{ label: string; extra: Record<string, string> }> = [
-          { label: 'ab=0', extra: { ab: '0' } },
-          { label: 'ab=0,adb=0,adblock=0,noad=1', extra: { ab: '0', adb: '0', adblock: '0', noad: '1' } },
-        ];
+        const adblockSignals = extractAdblockBypassSignals(combinedScriptSrc, detailOrigin);
+        const adblockBypassStages = ADBLOCK_BYPASS_PARAM_STAGES;
+        let didRunAdblockSignals = false;
+        let didWarmAdblockSession = false;
 
         const activeEmbedPromises: Array<Promise<void>> = [];
             const processDynProbeInner = async (
@@ -2189,7 +2209,8 @@ export async function verifyPlayableStreamsForDetailPage(
               keySnapshot: string,
               useAltParams = false,
               isTokenRefreshRetry = false,
-              abBypassStage = 0
+              abBypassStage = 0,
+              afterAbWarm = false
             ): Promise<void> => {
               if (stopDiscovery) return;
               try {
@@ -2329,7 +2350,44 @@ export async function verifyPlayableStreamsForDetailPage(
                 activeKey = extracted.nextKey;
               }
 
-              if (extracted.isAdblockError || /e?_?adblock|"adblock"\s*:\s*true/i.test(pTrim)) {
+              if (extracted.isAdblockError || isAdblockErrorPayload(pTrim)) {
+                // Stage 1: pure-HTTP anti-adblock cookie flags & beacon endpoints sniffed from site JS
+                if (!didRunAdblockSignals && (adblockSignals.cookies.length > 0 || adblockSignals.beaconEndpoints.length > 0)) {
+                  didRunAdblockSignals = true;
+                  if (adblockSignals.cookies.length > 0) {
+                    const prev = session.jar.get(detailOrigin) || '';
+                    session.jar.set(detailOrigin, mergeCookieStrings(prev, adblockSignals.cookies));
+                  }
+                  for (const beacon of adblockSignals.beaconEndpoints) {
+                    try {
+                      await session.request(beacon.url, {
+                        method: beacon.method,
+                        timeoutMs: 2600,
+                        acceptJson: true,
+                        headers: {
+                          Referer: effectiveDetailUrl,
+                          Origin: detailOrigin,
+                          'X-Requested-With': 'XMLHttpRequest',
+                        },
+                      });
+                    } catch {
+                      // ignore beacon error and continue
+                    }
+                  }
+                  logs.push('检测到 E_ADBLOCK，已自动同步站点 JS 反广告 Cookie/信标并重试');
+                  await processDynProbeInner(
+                    probe,
+                    extracted.nextToken || tokenSnapshot,
+                    usedKey,
+                    useAltParams,
+                    isTokenRefreshRetry,
+                    Math.max(1, abBypassStage),
+                    afterAbWarm
+                  );
+                  return;
+                }
+
+                // Stage 2: generic POST parameter bypass stages (ab=0 -> extended flags)
                 if (abBypassStage < adblockBypassStages.length) {
                   const nextStage = abBypassStage + 1;
                   await processDynProbeInner(
@@ -2338,17 +2396,80 @@ export async function verifyPlayableStreamsForDetailPage(
                     usedKey,
                     useAltParams,
                     isTokenRefreshRetry,
-                    nextStage
+                    nextStage,
+                    afterAbWarm
                   );
                   return;
                 }
+
+                // Stage 3: automatic invisible 1x1 WebView session warm-up (NO popup, preserves existing cf_clearance!)
+                if (!didWarmAdblockSession && options?.onWarmAdblockSession) {
+                  didWarmAdblockSession = true;
+                  logs.push('检测到反广告拦截检查 (E_ADBLOCK)，正在无弹窗静默预热本站会话（后续影片直连免预热）...');
+                  try {
+                    const warmRes = await options.onWarmAdblockSession(effectiveDetailUrl);
+                    if (warmRes.warmed) {
+                      if (warmRes.cookies) {
+                        const prev = session.jar.get(detailOrigin) || '';
+                        const cookiePairs = warmRes.cookies
+                          .split(';')
+                          .map((seg) => seg.trim())
+                          .filter((seg) => seg.includes('='));
+                        session.jar.set(detailOrigin, mergeCookieStrings(prev, cookiePairs));
+                      }
+                      // Re-fetch detail page once so page-bound tokens match the warmed session
+                      let retryTok = extracted.nextToken || tokenSnapshot;
+                      let retryKey = usedKey;
+                      try {
+                        const refRes = await session.request(effectiveDetailUrl, {
+                          timeoutMs: 4500,
+                          headers: { Referer: options?.customReferer || `${site.mainUrl}/` },
+                        });
+                        if (refRes.status >= 200 && refRes.status < 400 && (refRes.text || '').length > 200) {
+                          const $ref = cheerio.load(refRes.text);
+                          const refreshed = readTokensFromHtml(refRes.text, $ref);
+                          if (refreshed.token) {
+                            activeToken = refreshed.token;
+                            retryTok = refreshed.token;
+                          }
+                          if (refreshed.key) {
+                            activeKey = refreshed.key;
+                            retryKey = refreshed.key;
+                          }
+                          if (refreshed.csrf) {
+                            csrfMetaToken = refreshed.csrf;
+                          }
+                        }
+                      } catch {
+                        // proceed with existing token snapshot
+                      }
+                      logs.push('静默预热反广告会话完成，正在自动重试当前线路...');
+                      await processDynProbeInner(
+                        probe,
+                        retryTok,
+                        retryKey,
+                        useAltParams,
+                        isTokenRefreshRetry,
+                        0,
+                        true
+                      );
+                      return;
+                    }
+                    logs.push('静默预热未能完成反广告检查，可点“内置浏览器打开播测”手动触发一次');
+                  } catch {
+                    // fall through to adblockBlocked reporting
+                  }
+                }
+
                 adblockBlocked = true;
                 logs.push(
                   `动态线路 [${probe.label}] 被站点反广告拦截检查拒绝 (E_ADBLOCK, ${extracted.diag}${scriptParamDiag})，非视频资源过期或脚本缺失`
                 );
                 return;
               }
-              if (abBypassStage > 0) {
+              if (afterAbWarm) {
+                logs.push(`动态线路 [${probe.label}] 静默预热会话后已成功通过 E_ADBLOCK`);
+              } else if (abBypassStage > 0) {
                 logs.push(
                   `动态线路 [${probe.label}] 自动附加反广告绕过参数 (${adblockBypassStages[abBypassStage - 1]?.label}) 已通过 E_ADBLOCK`
                 );
@@ -2990,6 +3111,7 @@ export async function verifySitePlaybackWorkflow(
     customUserAgent?: string;
     forceBrowserSniff?: boolean;
     onBrowserSniffFallback?: (url: string) => Promise<BrowserSniffResult>;
+    onWarmAdblockSession?: (url: string) => Promise<{ warmed: boolean; cookies?: string; userAgent?: string }>;
   }
 ): Promise<VerifyPlaybackResult> {
   const logs: string[] = [];
@@ -3070,6 +3192,7 @@ export async function verifySitePlaybackWorkflow(
     customUserAgent: options?.customUserAgent,
     forceBrowserSniff: options?.forceBrowserSniff,
     onBrowserSniffFallback: options?.onBrowserSniffFallback,
+    onWarmAdblockSession: options?.onWarmAdblockSession,
   });
 
   return {

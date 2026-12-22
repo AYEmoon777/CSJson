@@ -1,3 +1,5 @@
+import { clearAdblockWarmed, markAdblockWarmed } from './adblockBypass';
+
 export interface CapturedBrowserStream {
   url: string;
   referer?: string;
@@ -53,7 +55,10 @@ interface NativeBrowserPluginInterface {
     url: string;
     ua?: 'mobile' | 'desktop';
     timeoutMs?: number;
+    useExactUrl?: boolean;
     forceFresh?: boolean;
+    silentOnly?: boolean;
+    minDwellMs?: number;
   }) => Promise<NativeChallengeSolveResult | null>;
   clearHostCookies?: (options: { url: string }) => Promise<void>;
 }
@@ -166,11 +171,28 @@ export function parseAntiBotCookieExpiryMs(
   return earliestMs;
 }
 
+function mergeCookieHeaders(base?: string, incoming?: string): string {
+  const map = new Map<string, string>();
+  for (const part of [base, incoming]) {
+    if (!part) continue;
+    for (const seg of part.split(';')) {
+      const trimmed = seg.trim();
+      const eq = trimmed.indexOf('=');
+      if (eq > 0) {
+        const name = trimmed.slice(0, eq).trim();
+        if (name) map.set(name, trimmed);
+      }
+    }
+  }
+  return Array.from(map.values()).join('; ');
+}
+
 export function saveEphemeralHostSession(
   rawUrl: string,
   cookies?: string,
   userAgent?: string,
-  exactExpiresAt?: number
+  exactExpiresAt?: number,
+  options?: { mergeExistingCookies?: boolean; preserveTimestamps?: boolean }
 ): void {
   const host = extractHostname(rawUrl);
   const cleanCookies = (cookies || '').replace(/[\r\n]+/g, ' ').trim();
@@ -179,7 +201,9 @@ export function saveEphemeralHostSession(
 
   const now = Date.now();
   const existing = ephemeralHostSessions.get(host);
-  const mergedCookies = cleanCookies || existing?.cookies || '';
+  const mergedCookies = options?.mergeExistingCookies
+    ? mergeCookieHeaders(existing?.cookies, cleanCookies)
+    : cleanCookies || existing?.cookies || '';
   const hasCfClearance = /(?:^|;\s*)cf_clearance=/i.test(mergedCookies);
   const resolvedExact =
     typeof exactExpiresAt === 'number' && Number.isFinite(exactExpiresAt)
@@ -188,17 +212,21 @@ export function saveEphemeralHostSession(
         ? existing.expiresAt
         : undefined;
   const isExactExpiry = resolvedExact !== undefined;
-  const effectiveExpiresAt = resolvedExact ?? now + HOST_SESSION_TTL_MS;
+  const effectiveExpiresAt =
+    options?.preserveTimestamps && existing?.expiresAt
+      ? existing.expiresAt
+      : resolvedExact ?? now + HOST_SESSION_TTL_MS;
+  const solvedAt = options?.preserveTimestamps && existing?.solvedAt ? existing.solvedAt : now;
 
   ephemeralHostSessions.set(host, {
     cookies: mergedCookies,
     userAgent: cleanUa || existing?.userAgent || '',
-    solvedAt: now,
+    solvedAt,
     expiresAt: effectiveExpiresAt,
     isExactExpiry,
   });
   lastHostSessionMeta.set(host, {
-    solvedAt: now,
+    solvedAt,
     expiresAt: effectiveExpiresAt,
     isExactExpiry,
     hasCfClearance,
@@ -332,6 +360,7 @@ export async function clearEphemeralHostSession(rawUrl: string): Promise<void> {
     ephemeralHostSessions.delete(host);
     lastHostSessionMeta.delete(host);
   }
+  clearAdblockWarmed(rawUrl);
   const plugin = getNativeBrowserPlugin();
   if (plugin && typeof plugin.clearHostCookies === 'function') {
     try {
@@ -395,6 +424,7 @@ export async function openNativeBrowser(options: {
   if (!result || !result.url) return null;
   if (result.cookies || result.userAgent) {
     saveEphemeralHostSession(result.url, result.cookies, result.userAgent);
+    markAdblockWarmed(result.url);
   }
   return result;
 }
@@ -458,4 +488,74 @@ export async function solveNativeChallenge(options: {
 
   inFlightChallengeSolves.set(solveKey, task);
   return task;
+}
+
+/**
+ * Invisibly warms a site's anti-adblock/browser-check session by loading the
+ * target video detail page in a hidden 1x1 WebView WITHOUT clearing existing
+ * Cloudflare cookies and WITHOUT popping up a visible browser window.
+ */
+export async function warmNativeAdblockSession(
+  rawUrl: string
+): Promise<{ warmed: boolean; cookies?: string; userAgent?: string }> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.solveChallenge !== 'function') {
+    return { warmed: false };
+  }
+  const host = extractHostname(rawUrl);
+  if (!host) {
+    return { warmed: false };
+  }
+
+  const solveKey = host;
+  const existing = inFlightChallengeSolves.get(solveKey);
+  if (existing) {
+    const shared = await existing;
+    return {
+      warmed: Boolean(shared.solved),
+      cookies: shared.cookies,
+      userAgent: shared.userAgent,
+    };
+  }
+
+  const task: Promise<NativeChallengeSolveResult> = (async (): Promise<NativeChallengeSolveResult> => {
+    const res = await plugin.solveChallenge!({
+      url: rawUrl,
+      ua: 'mobile',
+      useExactUrl: true,
+      forceFresh: false,
+      timeoutMs: 10000,
+      silentOnly: true,
+      minDwellMs: 2500,
+    });
+    if (res?.solved) {
+      saveEphemeralHostSession(
+        res.url || rawUrl,
+        res.cookies,
+        res.userAgent,
+        undefined,
+        { mergeExistingCookies: true, preserveTimestamps: true }
+      );
+      markAdblockWarmed(res.url || rawUrl);
+      const merged = getEphemeralHostSession(res.url || rawUrl);
+      return {
+        ...res,
+        cookies: merged?.cookies || res.cookies,
+        userAgent: merged?.userAgent || res.userAgent,
+      };
+    }
+    return res || { solved: false, reason: 'silent_failed' };
+  })()
+    .catch((): NativeChallengeSolveResult => ({ solved: false, reason: 'plugin_error' }))
+    .finally(() => {
+      inFlightChallengeSolves.delete(solveKey);
+    });
+
+  inFlightChallengeSolves.set(solveKey, task);
+  const finalRes = await task;
+  return {
+    warmed: Boolean(finalRes.solved),
+    cookies: finalRes.cookies,
+    userAgent: finalRes.userAgent,
+  };
 }

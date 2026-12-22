@@ -29,6 +29,7 @@ import {
   solveNativeChallenge,
   stripEphemeralAntiBotCookies,
   updateHostSessionExpiryFromHeaders,
+  warmNativeAdblockSession,
 } from './nativeBrowser';
 import { apiUrl } from './api';
 import type {
@@ -937,6 +938,9 @@ export async function verifySitePlaybackSmart(
       customReferer: requestHeaders?.customReferer,
       customUserAgent:
         requestHeaders?.customUserAgent?.trim() || siteHostSession?.userAgent || undefined,
+      ...(isNativeAutoChallengeAvailable()
+        ? { onWarmAdblockSession: warmNativeAdblockSession }
+        : {}),
     });
   };
 

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -184,6 +185,34 @@ test('APK GitHub Actions workflow exists and contains Capacitor + Gradle APK bui
   assert.ok(generatedYaml.includes('assembleRelease'));
   assert.ok(generatedYaml.includes('npx cap sync android'));
   assert.equal(generatedYaml.includes("cache: 'npm'"), false);
+
+  const extractChangelogScript = (yamlText: string) => {
+    const match = yamlText.match(/node <<'NODE_CHANGELOG'\r?\n([\s\S]*?)\r?\n\s*NODE_CHANGELOG/);
+    assert.ok(match, 'workflow must contain NODE_CHANGELOG heredoc script');
+    return match[1]
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^ {10}/, ''))
+      .join('\n');
+  };
+
+  for (const [label, yamlText] of [
+    ['fileYaml', fileYaml],
+    ['generatedYaml', generatedYaml],
+  ] as const) {
+    assert.ok(yamlText.includes('BEFORE_SHA'), `${label} missing BEFORE_SHA`);
+    assert.ok(yamlText.includes('两次推送变更摘要'), `${label} missing push diff summary`);
+    assert.ok(yamlText.includes('变更文件清单'), `${label} missing changed files inventory`);
+    assert.ok(yamlText.includes('✨ 新增功能'), `${label} missing feat category`);
+    assert.ok(yamlText.includes('🐛 问题修复'), `${label} missing fix category`);
+    assert.ok(yamlText.includes('⚡ 性能与体验优化'), `${label} missing perf category`);
+    const scriptBody = extractChangelogScript(yamlText);
+    assert.doesNotThrow(() => new vm.Script(scriptBody), `${label} NODE_CHANGELOG JS syntax invalid`);
+  }
+  assert.equal(
+    extractChangelogScript(fileYaml),
+    extractChangelogScript(generatedYaml),
+    'fileYaml and generatedYaml NODE_CHANGELOG script should match'
+  );
 });
 
 test('validateCloudStreamRepo flags placeholder your-username URL as an error', () => {
