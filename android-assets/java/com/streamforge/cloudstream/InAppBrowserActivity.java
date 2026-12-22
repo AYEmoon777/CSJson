@@ -467,6 +467,8 @@ public class InAppBrowserActivity extends Activity {
         String combined = ((title != null ? title : "") + "\n" + (htmlSnippet != null ? htmlSnippet : "")).toLowerCase(Locale.ROOT);
         if (combined.contains("just a moment")
                 || combined.contains("checking your browser")
+                || combined.contains("checking browser")
+                || combined.contains("performing security verification")
                 || combined.contains("attention required")
                 || combined.contains("cf-browser-verification")
                 || combined.contains("challenge-platform")

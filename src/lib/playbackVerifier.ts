@@ -49,6 +49,7 @@ export interface VerifierFetchRequest {
   method?: 'GET' | 'POST';
   headers?: Record<string, string>;
   body?: Record<string, string>;
+  jsonBody?: unknown;
   timeoutMs?: number;
   acceptJson?: boolean;
   maxBytes?: number;
@@ -137,6 +138,34 @@ const learnedSitePlayerMemory = new Map<string, LearnedSitePlayerEntry>();
 const LEARNED_MEMORY_TTL_MS = 60 * 60 * 1000;
 const BROAD_SCRIPT_SCAN_LIMIT = 8;
 const PIPELINE_EARLY_EXIT_GRACE_MS = 180;
+const ROUTE_VERIFY_TIMEOUT_MS = 12000;
+const VERIFY_MASTER_DEADLINE_MS = 28000;
+
+export function isDisguisedStreamRoute(
+  route: Pick<VerifiedStreamRoute, 'segmentMagic' | 'streamUrl'>
+): boolean {
+  if (
+    route.segmentMagic === 'ts-bmp-wrapped' ||
+    route.segmentMagic === 'ts-disguised-mime'
+  ) {
+    return true;
+  }
+  return /\.txt(?:\?|$|#)/i.test(route.streamUrl || '');
+}
+
+async function withSoftTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 export function clearLearnedSitePlayerMemory(origin?: string): void {
   if (!origin) {
@@ -867,6 +896,40 @@ export async function verifyStreamPlayability(
   sessionRequest: (url: string, opts?: VerifierFetchRequest) => Promise<VerifierFetchResponse>
 ): Promise<VerifiedStreamRoute> {
   const effectiveType = candidate.streamType || inferStreamType(candidate.streamUrl);
+  const timeoutRoute: VerifiedStreamRoute = {
+    serverLabel: candidate.serverLabel,
+    embedUrl: candidate.embedUrl,
+    streamUrl: candidate.streamUrl,
+    streamType: effectiveType,
+    decryptionChain: candidate.decryptionChain,
+    capturedHeaders: candidate.headers,
+    capturedKeys: candidate.keys,
+    playable: false,
+    statusText: '线路检验超时',
+    errorReason: '单条线路验证超时 (12s)',
+    source: candidate.source,
+  };
+  const guarded = await withSoftTimeout(
+    verifyStreamPlayabilityInner(candidate, sessionRequest, effectiveType),
+    ROUTE_VERIFY_TIMEOUT_MS
+  );
+  return guarded ?? timeoutRoute;
+}
+
+async function verifyStreamPlayabilityInner(
+  candidate: {
+    serverLabel: string;
+    embedUrl?: string;
+    streamUrl: string;
+    streamType?: 'hls' | 'mp4' | 'dash';
+    decryptionChain: string[];
+    headers: CapturedStreamHeaders;
+    keys?: CapturedDecryptKeys;
+    source: 'http-decrypt' | 'browser-sniff';
+  },
+  sessionRequest: (url: string, opts?: VerifierFetchRequest) => Promise<VerifierFetchResponse>,
+  effectiveType: 'hls' | 'mp4' | 'dash'
+): Promise<VerifiedStreamRoute> {
   const reqHeaders: Record<string, string> = {
     Accept: '*/*',
     ...(candidate.headers.userAgent ? { 'User-Agent': candidate.headers.userAgent } : {}),
@@ -1444,6 +1507,8 @@ export async function verifyPlayableStreamsForDetailPage(
     resolveEarlyExit();
   };
 
+  const masterDeadlineTimer = setTimeout(triggerEarlyExit, VERIFY_MASTER_DEADLINE_MS);
+
   const scheduleGraceExit = () => {
     stopDiscovery = true;
     if (earlyExitTriggered || graceTimer) return;
@@ -1468,7 +1533,8 @@ export async function verifyPlayableStreamsForDetailPage(
         if (verifiedRouteUrls.has(res.streamUrl)) return;
         verifiedRouteUrls.add(res.streamUrl);
         verifiedRoutes.push(res);
-        if (res.playable && !res.isAdSuspect && !res.isShortClip) {
+        // Only short-circuit remaining discovery when a CLEAN (non-disguised .txt/BMP) full-length route passes
+        if (res.playable && !res.isAdSuspect && !res.isShortClip && !isDisguisedStreamRoute(res)) {
           scheduleGraceExit();
         }
       })
@@ -1606,6 +1672,56 @@ export async function verifyPlayableStreamsForDetailPage(
             }
           } catch {
             // ignore JSON parse error
+          }
+        }
+      }
+
+      // 1b) Try POST /api/stream JSON API (e.g. abjav.xyz / Servervidara `/e/{filecode}`)
+      if (/\/api\/stream\b/i.test(eHtml)) {
+        const fcFromHtml = eHtml.match(/filecode['"]?\s*[:=]\s*['"]([A-Za-z0-9_-]{6,})['"]/i)?.[1];
+        const fcFromUrl = new URL(embedUrl).pathname.match(/\/e\/([A-Za-z0-9_-]{6,})/i)?.[1];
+        const filecode = fcFromHtml || fcFromUrl;
+        if (filecode) {
+          try {
+            const streamApiRes = await session.request(`${embedOrigin}/api/stream`, {
+              method: 'POST',
+              jsonBody: {
+                filecode,
+                device: 'desktop',
+                codecs: ['h264', 'hevc', 'av1'],
+              },
+              timeoutMs: 4000,
+              acceptJson: true,
+              headers: {
+                Referer: embedUrl,
+                Origin: embedOrigin,
+                Accept: 'application/json',
+              },
+            });
+            if (streamApiRes.text?.trim().startsWith('{')) {
+              const sJson = JSON.parse(streamApiRes.text.trim()) as Record<string, unknown>;
+              for (const k of ['streaming_url', 'src', 'url', 'hls', 'm3u8', 'file']) {
+                const v = sJson[k];
+                if (typeof v === 'string' && /^https?:\/\//i.test(v)) {
+                  pushCandidate({
+                    serverLabel: `${serverLabel} POST /api/stream`,
+                    embedUrl,
+                    streamUrl: v,
+                    decryptionChain: [...baseChain, 'POST /api/stream'],
+                    headers: {
+                      referer: `${embedOrigin}/`,
+                      origin: embedOrigin,
+                      userAgent: session.ua,
+                      cookie: session.getCookieFor(v),
+                    },
+                    keys,
+                    source: 'http-decrypt',
+                  });
+                }
+              }
+            }
+          } catch {
+            // continue to static decryptors
           }
         }
       }
@@ -1792,9 +1908,14 @@ export async function verifyPlayableStreamsForDetailPage(
 
         return new Promise((resolve) => {
           let remaining = urls.length;
+          let scanTimer: ReturnType<typeof setTimeout> | undefined;
           const settleAll = () => {
             if (resolved) return;
             resolved = true;
+            if (scanTimer) {
+              clearTimeout(scanTimer);
+              scanTimer = undefined;
+            }
             const combinedText = urls
               .map((u) => textsByUrl.get(u) || '')
               .filter(Boolean)
@@ -1823,6 +1944,8 @@ export async function verifyPlayableStreamsForDetailPage(
             });
           };
 
+          scanTimer = setTimeout(settleAll, 5000);
+
           urls.forEach((sUrl) => {
             fetchScriptText(sUrl)
               .then((txt) => {
@@ -1831,6 +1954,10 @@ export async function verifyPlayableStreamsForDetailPage(
                 const hit = detectDynamicPlayerConfig(detailHtml, txt);
                 if (hit) {
                   resolved = true;
+                  if (scanTimer) {
+                    clearTimeout(scanTimer);
+                    scanTimer = undefined;
+                  }
                   const gatheredText = urls
                     .map((u) => textsByUrl.get(u) || '')
                     .filter(Boolean)
@@ -2407,8 +2534,11 @@ export async function verifyPlayableStreamsForDetailPage(
                   didWarmAdblockSession = true;
                   logs.push('检测到反广告拦截检查 (E_ADBLOCK)，正在无弹窗静默预热本站会话（后续影片直连免预热）...');
                   try {
-                    const warmRes = await options.onWarmAdblockSession(effectiveDetailUrl);
-                    if (warmRes.warmed) {
+                    const warmRes = await withSoftTimeout(
+                      options.onWarmAdblockSession(effectiveDetailUrl),
+                      12000
+                    );
+                    if (warmRes?.warmed) {
                       if (warmRes.cookies) {
                         const prev = session.jar.get(detailOrigin) || '';
                         const cookiePairs = warmRes.cookies
@@ -2766,6 +2896,66 @@ export async function verifyPlayableStreamsForDetailPage(
         }
       }
 
+      // DooPlay AJAX player option probing (e.g. .dooplay_player_option -> /wp-admin/admin-ajax.php?action=doo_player_ajax)
+      const hasFullLengthPlayableStatic = () =>
+        verifiedRoutes.some((r) => r.playable && !r.isAdSuspect && !r.isShortClip && !isDisguisedStreamRoute(r));
+      const dooplayOptions: Array<{ post: string; nume: string; type: string; label: string }> = [];
+      $det('.dooplay_player_option[data-post][data-nume][data-type]').each((_, el) => {
+        const $el = $det(el);
+        const post = ($el.attr('data-post') || '').trim();
+        const nume = ($el.attr('data-nume') || '').trim();
+        const type = ($el.attr('data-type') || '').trim() || 'movie';
+        if (!post || !nume || /trailer/i.test(nume)) return;
+        const label = $el.text().replace(/\s+/g, ' ').trim() || `DooPlay-${nume}`;
+        if (!dooplayOptions.some((o) => o.post === post && o.nume === nume && o.type === type)) {
+          dooplayOptions.push({ post, nume, type, label });
+        }
+      });
+      if (dooplayOptions.length > 0 && !hasFullLengthPlayableStatic() && !earlyExitTriggered) {
+        logs.push(`检测到 ${dooplayOptions.length} 条 WordPress DooPlay 播放线路，正在并发解析...`);
+        await awaitOrEarlyExit(
+          Promise.all(
+            dooplayOptions.slice(0, 4).map(async (opt) => {
+              if (stopDiscovery) return;
+              try {
+                const dpRes = await session.request(`${detailOrigin}/wp-admin/admin-ajax.php`, {
+                  method: 'POST',
+                  body: {
+                    action: 'doo_player_ajax',
+                    post: opt.post,
+                    nume: opt.nume,
+                    type: opt.type,
+                  },
+                  timeoutMs: 3500,
+                  acceptJson: true,
+                  headers: {
+                    Referer: effectiveDetailUrl,
+                    Origin: detailOrigin,
+                    'X-Requested-With': 'XMLHttpRequest',
+                  },
+                });
+                const dpText = (dpRes.text || '').trim();
+                let targetEmbed = '';
+                if (dpText.startsWith('{')) {
+                  const j = JSON.parse(dpText) as { embed_url?: string; url?: string };
+                  targetEmbed = (j.embed_url || j.url || '').trim();
+                } else {
+                  targetEmbed = dpText.match(/<iframe[^>]+src=["']([^"']+)["']/i)?.[1] || '';
+                }
+                const absEmbed = normalizeSafeUrl(targetEmbed, detailOrigin);
+                if (absEmbed && !stopDiscovery) {
+                  await inspectEmbedAndCollect(absEmbed, effectiveDetailUrl, opt.label, [
+                    'POST /wp-admin/admin-ajax.php (doo_player_ajax)',
+                  ]);
+                }
+              } catch {
+                // ignore single DooPlay option failure
+              }
+            })
+          )
+        );
+      }
+
       // Direct & Play-Page static/multi-scheme decryption (skip completely if already verified or found non-ad candidates!)
       const hasNonAdCandidate = () =>
         candidates.some((c) => !isLikelyAdOrPreviewStreamUrl(c.streamUrl));
@@ -2865,6 +3055,7 @@ export async function verifyPlayableStreamsForDetailPage(
   if (inFlightVerifyPromises.length > 0 && !earlyExitTriggered) {
     await awaitOrEarlyExit(Promise.all(inFlightVerifyPromises));
   }
+  clearTimeout(masterDeadlineTimer);
   if (graceTimer) {
     clearTimeout(graceTimer);
     graceTimer = undefined;
@@ -2926,7 +3117,15 @@ export async function verifyPlayableStreamsForDetailPage(
         ? '仅命中疑似短片/广告流，正在启动无头浏览器抓流兜底以寻找正片...'
         : '正在启动无头浏览器真机渲染抓流兜底 (Playwright Network/Cookie Sniff)...'
     );
-    const sniff = await options.onBrowserSniffFallback(detailUrl);
+    const sniff =
+      (await withSoftTimeout(options.onBrowserSniffFallback(detailUrl), 18000)) ?? {
+        used: true,
+        available: true,
+        error: '无头浏览器抓流超时（18秒），已自动结束',
+        capturedApis: [],
+        streams: [],
+        logs: ['Playwright 真机抓流超时已跳过'],
+      };
     usedBrowserSniff = sniff.used;
     browserCookies = sniff.cookies;
     if (sniff.logs.length > 0) logs.push(...sniff.logs);
@@ -2960,7 +3159,7 @@ export async function verifyPlayableStreamsForDetailPage(
     playableCount = verifiedRoutes.filter((r) => r.playable).length;
   }
 
-  // Build final verification summary & rank full-length non-ad playable streams first
+  // Build final verification summary & rank clean full-length non-ad playable streams first
   const sortedRoutes = [...verifiedRoutes].sort((a, b) => {
     if (a.playable !== b.playable) return Number(b.playable) - Number(a.playable);
     if (Boolean(a.isAdSuspect) !== Boolean(b.isAdSuspect)) {
@@ -2968,6 +3167,11 @@ export async function verifyPlayableStreamsForDetailPage(
     }
     if (Boolean(a.isShortClip) !== Boolean(b.isShortClip)) {
       return Number(Boolean(a.isShortClip)) - Number(Boolean(b.isShortClip));
+    }
+    const disgA = isDisguisedStreamRoute(a);
+    const disgB = isDisguisedStreamRoute(b);
+    if (disgA !== disgB) {
+      return Number(disgA) - Number(disgB);
     }
     const durA = a.durationSeconds ?? -1;
     const durB = b.durationSeconds ?? -1;

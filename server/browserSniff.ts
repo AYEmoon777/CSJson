@@ -2,10 +2,83 @@ import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { BrowserSniffCandidate, BrowserSniffResult } from '../src/lib/playbackVerifier.ts';
+import { isAntiBotChallengeHtml } from '../src/lib/fallbackExtract.ts';
 import { isPrivateIp, validatePublicUrl } from '../src/lib/ssrf.ts';
 
 const DEFAULT_SNIFF_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const ORIGIN_SESSION_TTL_MS = 15 * 60 * 1000;
+const MAX_ORIGIN_SESSIONS = 30;
+const INTERACTIVE_BLOCK_TTL_MS = 60 * 1000;
+const MAX_INTERACTIVE_BLOCKS = 50;
+
+const originSessionCache = new Map<
+  string,
+  { cookies: string; userAgent: string; fetchedAt: number }
+>();
+const interactiveChallengeBlockCache = new Map<string, number>();
+
+export interface HeadlessHtmlResult {
+  ok: boolean;
+  finalUrl: string;
+  html: string;
+  status: number;
+  cookies?: string;
+  userAgent?: string;
+  interactiveChallenge?: boolean;
+  error?: string;
+}
+
+const inFlightOriginHtml = new Map<string, Promise<HeadlessHtmlResult>>();
+
+function saveOriginSession(origin: string, cookies: string, userAgent: string): void {
+  if (!cookies.trim()) return;
+  if (originSessionCache.size >= MAX_ORIGIN_SESSIONS) {
+    const oldest = originSessionCache.keys().next().value;
+    if (oldest) originSessionCache.delete(oldest);
+  }
+  originSessionCache.set(origin, {
+    cookies: cookies.trim(),
+    userAgent: userAgent.trim() || DEFAULT_SNIFF_UA,
+    fetchedAt: Date.now(),
+  });
+}
+
+function markInteractiveChallengeBlocked(origin: string): void {
+  if (interactiveChallengeBlockCache.size >= MAX_INTERACTIVE_BLOCKS) {
+    const oldest = interactiveChallengeBlockCache.keys().next().value;
+    if (oldest) interactiveChallengeBlockCache.delete(oldest);
+  }
+  interactiveChallengeBlockCache.set(origin, Date.now());
+}
+
+function isInteractiveChallengeBlocked(origin: string): boolean {
+  const ts = interactiveChallengeBlockCache.get(origin);
+  if (!ts) return false;
+  if (Date.now() - ts > INTERACTIVE_BLOCK_TTL_MS) {
+    interactiveChallengeBlockCache.delete(origin);
+    return false;
+  }
+  return true;
+}
+
+export function getCachedHeadlessOriginSession(
+  targetUrl: string
+): { cookie: string; userAgent: string } | undefined {
+  try {
+    const origin = new URL(targetUrl).origin;
+    const entry = originSessionCache.get(origin);
+    if (!entry) return undefined;
+    if (Date.now() - entry.fetchedAt > ORIGIN_SESSION_TTL_MS) {
+      originSessionCache.delete(origin);
+      return undefined;
+    }
+    return { cookie: entry.cookies, userAgent: entry.userAgent };
+  } catch {
+    return undefined;
+  }
+}
 
 const AD_BLOCK_HOST_RE =
   /(?:doubleclick\.net|googlesyndication\.com|googletagmanager\.com|google-analytics\.com|adsterra|popads|popcash|exoclick|juicyads|trafficjunky|tsyndicate|mc\.yandex\.ru|histats\.com|disqus\.com)/i;
@@ -108,6 +181,233 @@ function inferStreamTypeFromRequest(url: string, contentType = ''): 'hls' | 'mp4
   return 'mp4';
 }
 
+export async function fetchHtmlInHeadlessBrowser(
+  targetUrl: string,
+  opts?: {
+    cookie?: string;
+    referer?: string;
+    userAgent?: string;
+    timeoutMs?: number;
+  }
+): Promise<HeadlessHtmlResult> {
+  const check = validatePublicUrl(targetUrl);
+  if (!check.ok || !check.url) {
+    return {
+      ok: false,
+      finalUrl: targetUrl,
+      html: '',
+      status: 400,
+      error: check.error || '目标网址未通过安全校验',
+    };
+  }
+  const origin = check.url.origin;
+  if (isInteractiveChallengeBlocked(origin)) {
+    return {
+      ok: false,
+      finalUrl: targetUrl,
+      html: '',
+      status: 403,
+      interactiveChallenge: true,
+      error: '目标站点需要交互式 Cloudflare 人机验证（无头浏览器无法自动点选）',
+    };
+  }
+
+  const dedupeKey = `${origin}::${check.url.toString()}`;
+  const existingFlight = inFlightOriginHtml.get(dedupeKey);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const task = (async (): Promise<HeadlessHtmlResult> => {
+    try {
+      const host = check.url!.hostname.replace(/^\[|\]$/g, '');
+      const records = await dns.lookup(host, { all: true, verbatim: true });
+      if (!records.length || records.some((r) => isPrivateIp(r.address))) {
+        return {
+          ok: false,
+          finalUrl: targetUrl,
+          html: '',
+          status: 403,
+          error: '目标域名解析到了受限或内网 IP 地址',
+        };
+      }
+    } catch {
+      return {
+        ok: false,
+        finalUrl: targetUrl,
+        html: '',
+        status: 502,
+        error: '目标域名 DNS 解析失败',
+      };
+    }
+
+    const executablePath = findChromiumExecutable();
+    if (!executablePath) {
+      return {
+        ok: false,
+        finalUrl: targetUrl,
+        html: '',
+        status: 503,
+        error: '运行环境未检测到 Chromium 浏览器二进制文件',
+      };
+    }
+
+    let playwright: typeof import('playwright-core');
+    try {
+      playwright = await import('playwright-core');
+    } catch {
+      return {
+        ok: false,
+        finalUrl: targetUrl,
+        html: '',
+        status: 503,
+        error: '未加载 playwright-core 依赖',
+      };
+    }
+
+    const userAgent = opts?.userAgent?.trim() || DEFAULT_SNIFF_UA;
+    const timeoutMs = Math.min(opts?.timeoutMs ?? 14000, 16000);
+    const publicHostCache = new Map<string, boolean>();
+    let browser: Awaited<ReturnType<typeof playwright.chromium.launch>> | null = null;
+
+    const isHostPublicSafe = async (rawUrl: string): Promise<boolean> => {
+      const v = validatePublicUrl(rawUrl);
+      if (!v.ok || !v.url) return false;
+      const host = v.url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      const cached = publicHostCache.get(host);
+      if (cached !== undefined) return cached;
+      try {
+        const records = await dns.lookup(host, { all: true, verbatim: true });
+        const safe = records.length > 0 && records.every((r) => !isPrivateIp(r.address));
+        publicHostCache.set(host, safe);
+        return safe;
+      } catch {
+        publicHostCache.set(host, false);
+        return false;
+      }
+    };
+
+    try {
+      browser = await playwright.chromium.launch({
+        executablePath,
+        headless: true,
+        args: [
+          '--no-sandbox',
+          '--disable-setuid-sandbox',
+          '--disable-dev-shm-usage',
+          '--disable-blink-features=AutomationControlled',
+        ],
+      });
+
+      const context = await browser.newContext({
+        userAgent,
+        viewport: { width: 1280, height: 800 },
+        ignoreHTTPSErrors: false,
+        ...(opts?.referer ? { extraHTTPHeaders: { Referer: opts.referer } } : {}),
+      });
+
+      if (opts?.cookie?.trim()) {
+        const parsedCookies = parseCookieHeaderToPlaywrightCookies(opts.cookie, targetUrl);
+        if (parsedCookies.length > 0) {
+          await context.addCookies(parsedCookies).catch(() => {});
+        }
+      }
+
+      await context.route('**/*', async (route) => {
+        const reqUrl = route.request().url();
+        if (reqUrl.startsWith('data:') || reqUrl.startsWith('blob:') || reqUrl === 'about:blank') {
+          await route.continue().catch(() => {});
+          return;
+        }
+        const resType = route.request().resourceType();
+        if (AD_BLOCK_HOST_RE.test(reqUrl) || resType === 'image' || resType === 'media' || resType === 'font') {
+          await route.abort().catch(() => {});
+          return;
+        }
+        const safe = await isHostPublicSafe(reqUrl);
+        if (!safe) {
+          await route.abort('accessdenied').catch(() => {});
+          return;
+        }
+        await route.continue().catch(() => {});
+      });
+
+      const page = await context.newPage();
+      await page.goto(targetUrl, {
+        waitUntil: 'domcontentloaded',
+        timeout: Math.min(timeoutMs, 12000),
+      });
+
+      let html = await page.content().catch(() => '');
+      const waitDeadline = Date.now() + 8000;
+      while (Date.now() < waitDeadline) {
+        if (html.length > 400 && !isAntiBotChallengeHtml(html)) {
+          break;
+        }
+        await page.waitForTimeout(600);
+        html = await page.content().catch(() => '');
+      }
+
+      const finalUrl = page.url() || targetUrl;
+      const cookiesList = await context.cookies().catch(() => []);
+      const primaryHost = check.url!.hostname.replace(/^www\./, '');
+      const relevantCookies = cookiesList
+        .filter((c) => c.domain.replace(/^\./, '').endsWith(primaryHost) || cookiesList.length <= 12)
+        .map((c) => `${c.name}=${c.value}`)
+        .join('; ');
+
+      const stillChallenge = isAntiBotChallengeHtml(html) || html.length < 200;
+      if (stillChallenge) {
+        markInteractiveChallengeBlocked(origin);
+        return {
+          ok: false,
+          finalUrl,
+          html,
+          status: 403,
+          interactiveChallenge: true,
+          cookies: relevantCookies || undefined,
+          userAgent,
+          error: '目标站点开启了交互式 Cloudflare 人机验证（无头浏览器无法自动点选），请用内置浏览器手动通过验证或粘贴源码提取',
+        };
+      }
+
+      if (relevantCookies) {
+        saveOriginSession(origin, relevantCookies, userAgent);
+      }
+
+      return {
+        ok: true,
+        finalUrl,
+        html,
+        status: 200,
+        cookies: relevantCookies || undefined,
+        userAgent,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        finalUrl: targetUrl,
+        html: '',
+        status: 502,
+        error: err instanceof Error ? err.message : '无头浏览器抓取页面失败',
+      };
+    } finally {
+      if (browser) {
+        await browser.close().catch(() => {});
+      }
+    }
+  })();
+
+  inFlightOriginHtml.set(dedupeKey, task);
+  try {
+    return await task;
+  } finally {
+    if (inFlightOriginHtml.get(dedupeKey) === task) {
+      inFlightOriginHtml.delete(dedupeKey);
+    }
+  }
+}
+
 export async function sniffPlaybackInHeadlessBrowser(
   detailUrl: string,
   opts?: {
@@ -131,6 +431,17 @@ export async function sniffPlaybackInHeadlessBrowser(
       capturedApis: [],
       streams: [],
       logs: ['浏览器抓流已拦截不安全网址'],
+    };
+  }
+
+  if (isInteractiveChallengeBlocked(check.url.origin)) {
+    return {
+      used: false,
+      available: true,
+      error: '目标站点开启了交互式 Cloudflare 人机验证（无头浏览器无法自动点选），请在内置浏览器完成验证后重试',
+      capturedApis: [],
+      streams: [],
+      logs: ['检测到交互式 Turnstile 验证，跳过重复无头抓流'],
     };
   }
 
@@ -348,7 +659,7 @@ export async function sniffPlaybackInHeadlessBrowser(
               method: resp.request().method(),
               keys,
             });
-            for (const candidateKey of ['src', 'url', 'file', 'playUrl', 'm3u8']) {
+            for (const candidateKey of ['streaming_url', 'src', 'url', 'file', 'playUrl', 'm3u8']) {
               const val = json[candidateKey];
               if (typeof val === 'string' && /^https?:\/\//i.test(val) && STREAM_URL_RE.test(val)) {
                 recordStream({
@@ -377,24 +688,29 @@ export async function sniffPlaybackInHeadlessBrowser(
     logs.push(`无头浏览器正在加载：${detailUrl}`);
     await page.goto(detailUrl, { waitUntil: 'domcontentloaded', timeout: Math.min(timeoutMs, 15000) });
 
-    // Wait briefly for initial player scripts / XHRs to fire
-    await page.waitForTimeout(2500);
+    // Wait out automatic Cloudflare JS browser checks before probing players
+    const chlDeadline = Date.now() + 7000;
+    while (Date.now() < chlDeadline) {
+      const currentHtml = await page.content().catch(() => '');
+      if (currentHtml.length > 400 && !isAntiBotChallengeHtml(currentHtml)) {
+        break;
+      }
+      await page.waitForTimeout(600);
+    }
 
-    // If no streams yet, try clicking non-VIP server switch buttons or video play triggers
+    // Wait briefly for initial player scripts / XHRs to fire
+    await page.waitForTimeout(2200);
+
+    // If no streams yet, try clicking non-VIP server switch buttons or DooPlay options
     if (streams.length === 0) {
       try {
-        const switchCount = await page
-          .locator('.switch-source[data-source]:not(.btn-player-vip)')
-          .count();
+        const switchSel = '.switch-source[data-source]:not(.btn-player-vip), .dooplay_player_option';
+        const switchCount = await page.locator(switchSel).count();
         const tryCount = Math.min(switchCount, 3);
         for (let i = 0; i < tryCount; i++) {
           if (streams.length > 0) break;
-          await page
-            .locator('.switch-source[data-source]:not(.btn-player-vip)')
-            .nth(i)
-            .click({ timeout: 2000 })
-            .catch(() => {});
-          await page.waitForTimeout(2500);
+          await page.locator(switchSel).nth(i).click({ timeout: 2000 }).catch(() => {});
+          await page.waitForTimeout(2200);
         }
       } catch {
         // ignore interaction errors
@@ -421,7 +737,7 @@ export async function sniffPlaybackInHeadlessBrowser(
     }
 
     if (streams.length === 0) {
-      await page.waitForTimeout(2500);
+      await page.waitForTimeout(2000);
     }
 
     const cookiesList = await context.cookies().catch(() => []);
@@ -430,14 +746,26 @@ export async function sniffPlaybackInHeadlessBrowser(
       .filter((c) => c.domain.replace(/^\./, '').endsWith(primaryHost) || cookiesList.length <= 12)
       .map((c) => `${c.name}=${c.value}`)
       .join('; ');
+    const finalHtml = await page.content().catch(() => '');
+    if (relevantCookies && !isAntiBotChallengeHtml(finalHtml)) {
+      saveOriginSession(check.url.origin, relevantCookies, userAgent);
+    } else if (streams.length === 0 && isAntiBotChallengeHtml(finalHtml)) {
+      markInteractiveChallengeBlocked(check.url.origin);
+    }
 
     logs.push(
       `Playwright 抓流结束：捕获 ${streams.length} 条流、${capturedApis.length} 个 AJAX/API 接口、${cookiesList.length} 条 Cookie`
     );
 
-    // Prioritize HLS manifests before mp4
+    // Prioritize clean HLS manifests before disguised .txt / dash / mp4
     const sortedStreams = [...streams].sort((a, b) => {
-      const score = (s: BrowserSniffCandidate) => (s.streamType === 'hls' ? 0 : s.streamType === 'dash' ? 1 : 2);
+      const score = (s: BrowserSniffCandidate) => {
+        const isTxt = /\.txt(?:\?|$)/i.test(s.streamUrl);
+        if (s.streamType === 'hls' && !isTxt) return 0;
+        if (s.streamType === 'mp4') return 1;
+        if (s.streamType === 'dash') return 2;
+        return 3;
+      };
       return score(a) - score(b);
     });
 

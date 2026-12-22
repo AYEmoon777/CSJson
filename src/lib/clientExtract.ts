@@ -85,6 +85,42 @@ export function isNativeAndroidApp(): boolean {
   return platform === 'android' || platform === 'ios';
 }
 
+function withClientTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  timeoutMessage: string
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error(timeoutMessage);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function validateClientHttpUrl(rawUrl: string): { ok: boolean; url?: URL; error?: string } {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
@@ -361,7 +397,11 @@ export async function extractUrlsSmart(
 
   // In standalone Android APK without an explicit remote API backend, run directly on-device
   if (isNativeAndroidApp() && !hasExplicitBackend) {
-    return extractUrlsLocally(urls, includeDetailProbe, requestHeaders);
+    return withClientTimeout(
+      extractUrlsLocally(urls, includeDetailProbe, requestHeaders),
+      40000,
+      '提取站点规则超时（40秒），请检查网络或改用源码粘贴'
+    );
   }
 
   try {
@@ -376,11 +416,16 @@ export async function extractUrlsSmart(
       payload['customUserAgent'] = requestHeaders.customUserAgent.trim();
     }
 
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
+    const response = await fetchWithTimeout(
+      endpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      38000,
+      '自动提取服务响应超时（38秒），已自动停止'
+    );
 
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
     if (!contentType.includes('application/json')) {
@@ -469,11 +514,16 @@ export async function testSiteSearchSmart(
     return liveSearchSite(site, trimmed, searchFetcher, {
       maxCandidates: 9,
       timeoutMs: 6000,
+      totalTimeoutMs: 18000,
     });
   };
 
   if (isNativeAndroidApp() && !hasExplicitBackend) {
-    return runOnDevice();
+    return withClientTimeout(
+      runOnDevice(),
+      24000,
+      '搜索测试超时（24秒），已自动停止'
+    );
   }
 
   try {
@@ -482,14 +532,19 @@ export async function testSiteSearchSmart(
     if (requestHeaders?.customReferer?.trim()) payload['customReferer'] = requestHeaders.customReferer.trim();
     if (requestHeaders?.customUserAgent?.trim()) payload['customUserAgent'] = requestHeaders.customUserAgent.trim();
 
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
+    const resp = await fetchWithTimeout(
+      endpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      26000,
+      '搜索实测请求超时（26秒），已自动停止'
+    );
     const contentType = (resp.headers.get('content-type') || '').toLowerCase();
     if (!contentType.includes('application/json')) {
-      return runOnDevice();
+      return withClientTimeout(runOnDevice(), 24000, '搜索测试超时（24秒），已自动停止');
     }
     const data = (await resp.json()) as LiveSearchTestResult & { error?: string };
     if (!resp.ok) {
@@ -500,7 +555,7 @@ export async function testSiteSearchSmart(
     if (err instanceof Error && !/failed to fetch|networkerror|load failed|json/i.test(err.message)) {
       throw err;
     }
-    return runOnDevice();
+    return withClientTimeout(runOnDevice(), 24000, '搜索测试超时（24秒），已自动停止');
   }
 }
 
@@ -591,11 +646,16 @@ export async function sniffSearchDirectoriesSmart(
       concurrency: 3,
       timeoutMs: 5000,
       stopAfterVerifiedCount: 3,
+      totalTimeoutMs: 20000,
     });
   };
 
   if (isNativeAndroidApp() && !hasExplicitBackend) {
-    return runOnDevice();
+    return withClientTimeout(
+      runOnDevice(),
+      25000,
+      '自动嗅探搜索目录超时（25秒），已自动停止'
+    );
   }
 
   try {
@@ -604,14 +664,19 @@ export async function sniffSearchDirectoriesSmart(
     if (requestHeaders?.customReferer?.trim()) payload['customReferer'] = requestHeaders.customReferer.trim();
     if (requestHeaders?.customUserAgent?.trim()) payload['customUserAgent'] = requestHeaders.customUserAgent.trim();
 
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
+    const resp = await fetchWithTimeout(
+      endpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      28000,
+      '自动嗅探搜索目录超时（28秒），已自动停止'
+    );
     const contentType = (resp.headers.get('content-type') || '').toLowerCase();
     if (!contentType.includes('application/json')) {
-      return runOnDevice();
+      return withClientTimeout(runOnDevice(), 25000, '自动嗅探搜索目录超时（25秒），已自动停止');
     }
     const data = (await resp.json()) as SniffSearchDirectoriesResult & { error?: string };
     if (!resp.ok) {
@@ -622,7 +687,7 @@ export async function sniffSearchDirectoriesSmart(
     if (err instanceof Error && !/failed to fetch|networkerror|load failed|json/i.test(err.message)) {
       throw err;
     }
-    return runOnDevice();
+    return withClientTimeout(runOnDevice(), 25000, '自动嗅探搜索目录超时（25秒），已自动停止');
   }
 }
 
@@ -747,6 +812,7 @@ export async function verifySitePlaybackSmart(
         const nativeHttp = cap?.Plugins?.CapacitorHttp;
         const method = reqOpts?.method || 'GET';
         const timeoutMs = reqOpts?.timeoutMs ?? 8000;
+        const hasJsonBody = Boolean(method === 'POST' && reqOpts?.jsonBody !== undefined);
         const hasBody = Boolean(method === 'POST' && reqOpts?.body);
         const hostSession = getEphemeralHostSession(targetUrl);
         const mergedCookie = dedupeCookieHeader(
@@ -761,20 +827,24 @@ export async function verifySitePlaybackSmart(
           reqOpts?.headers?.['User-Agent'] ||
           DEFAULT_VERIFIER_UA;
         const headers: Record<string, string> = {
-          Accept: reqOpts?.acceptJson ? 'application/json, */*' : '*/*',
+          Accept: reqOpts?.acceptJson || hasJsonBody ? 'application/json, */*' : '*/*',
           ...reqOpts?.headers,
           'User-Agent': effectiveUa,
           ...(mergedCookie ? { Cookie: mergedCookie } : {}),
         };
         if (isNativeAndroidApp() && nativeHttp) {
-          if (hasBody) headers['Content-Type'] = 'application/x-www-form-urlencoded';
+          if (hasJsonBody) {
+            headers['Content-Type'] = 'application/json';
+          } else if (hasBody) {
+            headers['Content-Type'] = 'application/x-www-form-urlencoded';
+          }
           const wantBinary = Boolean(reqOpts?.maxBytes && reqOpts.maxBytes <= 131072);
           const res =
             method === 'POST' && nativeHttp.post
               ? await nativeHttp.post({
                   url: targetUrl,
                   headers,
-                  data: reqOpts?.body,
+                  data: hasJsonBody ? reqOpts?.jsonBody : reqOpts?.body,
                   connectTimeout: timeoutMs,
                   readTimeout: timeoutMs,
                   responseType: 'text',
@@ -892,6 +962,7 @@ export async function verifySitePlaybackSmart(
 
       const method = reqOpts?.method || 'GET';
       const timeoutMs = reqOpts?.timeoutMs ?? 8000;
+      const hasJsonBody = Boolean(method === 'POST' && reqOpts?.jsonBody !== undefined);
       const hasBody = Boolean(method === 'POST' && reqOpts?.body);
 
       const controller = new AbortController();
@@ -900,9 +971,14 @@ export async function verifySitePlaybackSmart(
         const res = await fetch(targetUrl, {
           method,
           signal: controller.signal,
-          ...(hasBody && reqOpts?.body
-            ? { body: new URLSearchParams(reqOpts.body).toString() }
-            : {}),
+          ...(hasJsonBody
+            ? {
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(reqOpts!.jsonBody),
+              }
+            : hasBody && reqOpts?.body
+              ? { body: new URLSearchParams(reqOpts.body).toString() }
+              : {}),
         });
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         const cr = res.headers.get('content-range') || '';
@@ -945,7 +1021,11 @@ export async function verifySitePlaybackSmart(
   };
 
   if (isNativeAndroidApp() && !hasExplicitBackend) {
-    return runOnDevice();
+    return withClientTimeout(
+      runOnDevice(),
+      38000,
+      '播放解密与分片检验超时（38秒），已自动停止'
+    );
   }
 
   try {
@@ -960,14 +1040,19 @@ export async function verifySitePlaybackSmart(
     if (requestHeaders?.customReferer?.trim()) payload['customReferer'] = requestHeaders.customReferer.trim();
     if (requestHeaders?.customUserAgent?.trim()) payload['customUserAgent'] = requestHeaders.customUserAgent.trim();
 
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
+    const resp = await fetchWithTimeout(
+      endpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      42000,
+      '播放解密与分片检验超时（42秒），已自动停止'
+    );
     const contentType = (resp.headers.get('content-type') || '').toLowerCase();
     if (!contentType.includes('application/json')) {
-      return runOnDevice();
+      return withClientTimeout(runOnDevice(), 38000, '播放解密与分片检验超时（38秒），已自动停止');
     }
     const data = (await resp.json()) as SmartVerifyPlaybackResult & { error?: string };
     if (!resp.ok) {
@@ -978,7 +1063,7 @@ export async function verifySitePlaybackSmart(
     if (err instanceof Error && !/failed to fetch|networkerror|load failed|json/i.test(err.message)) {
       throw err;
     }
-    return runOnDevice();
+    return withClientTimeout(runOnDevice(), 38000, '播放解密与分片检验超时（38秒），已自动停止');
   }
 }
 

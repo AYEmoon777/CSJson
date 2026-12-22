@@ -1463,7 +1463,7 @@ export function analyzeHtmlDocument(
 
   const warnings: string[] = [];
   const hasStrongChallenge =
-    /cf-browser-verification|<title>[^<]*just a moment|attention required!\s*\|\s*cloudflare|checking your browser before accessing|\/TSPD\/|bobcmn|__cf_chl_opt|__cf_chl_tk|__cf_chl_rt_tk|_abck|incapsula|cf-error-details|enable javascript and cookies to continue/i.test(
+    /cf-browser-verification|<title>[^<]*(?:just a moment|checking (?:your )?browser)|attention required!\s*\|\s*cloudflare|checking (?:your )?browser before accessing|performing security verification|verify you are human|\/TSPD\/|bobcmn|__?cf_chl_opt|__cf_chl_tk|__cf_chl_rt_tk|_abck|incapsula|cf-error-details|enable javascript and cookies to continue/i.test(
       html
     );
   const strippedCf = html

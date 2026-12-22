@@ -176,7 +176,7 @@ export function isSearchCaptchaPage(rawText: string): boolean {
     );
   const strippedTurnstile = trimmed.replace(/cf-turnstile-lazy/gi, '');
   const hasThirdPartyCaptcha =
-    /(?:(?<![a-z0-9_-])(?:cf-turnstile|g-recaptcha|h-captcha)(?![a-z0-9_-])|challenges\.cloudflare\.com\/turnstile|js\.hcaptcha\.com|geetest|captcha-box|id=["']captcha["']|__cf_chl_opt|cf-browser-verification|<title>[^<]*(?:checking your browser|just a moment)|enable javascript and cookies to continue)/i.test(
+    /(?:(?<![a-z0-9_-])(?:cf-turnstile|g-recaptcha|h-captcha)(?![a-z0-9_-])|challenges\.cloudflare\.com\/turnstile|js\.hcaptcha\.com|geetest|captcha-box|id=["']captcha["']|__?cf_chl_opt|cf-browser-verification|<title>[^<]*(?:checking (?:your )?browser|just a moment)|performing security verification|verify you are human|enable javascript and cookies to continue)/i.test(
       strippedTurnstile
     );
   return hasMacVerify || hasCaptchaPrompt || hasThirdPartyCaptcha;
@@ -683,11 +683,19 @@ function isHomepageEchoResponse(
   homeItemUrls: Set<string>
 ): boolean {
   if (parsed.responseType !== 'html' || parsed.items.length === 0) return false;
+  // Explicit WordPress / DooPlay search results page markers (even when URL is /?s=...)
+  if (
+    /<body[^>]*class=["'][^"']*\bsearch(?:-results|-no-results)?\b/i.test(body) ||
+    /class=["'][^"']*(?:search-page|result-item|search_results|search-results)\b/i.test(body) ||
+    /\b(?:you searched for|search results for|no results found|nothing found)\b/i.test(body)
+  ) {
+    return false;
+  }
   const respTitle = extractHtmlTitle(body);
   const qLower = query.trim().toLowerCase();
   const titleMentionsSearch =
     (qLower.length >= 2 && respTitle.includes(qLower)) ||
-    /search\s*results?|搜索|查询结果|检索/i.test(respTitle);
+    /search\s*results?|you searched for|搜索|查询结果|检索/i.test(respTitle);
   if (titleMentionsSearch) return false;
 
   const sampleSlice = parsed.items.slice(0, 12);
@@ -2305,7 +2313,7 @@ async function retryProxySearchWithMathCaptcha(
 export async function probeWorkingSearchRule(
   profile: ExtractedSiteProfile,
   fetcher: GenericSearchFetcher,
-  options?: { html?: string; maxCandidates?: number; timeoutMs?: number }
+  options?: { html?: string; maxCandidates?: number; timeoutMs?: number; totalTimeoutMs?: number }
 ): Promise<{
   searchUrlTemplate: string;
   searchConfig: SearchRuleConfig;
@@ -2314,12 +2322,14 @@ export async function probeWorkingSearchRule(
 }> {
   const trace: string[] = [];
   const timeoutMs = options?.timeoutMs ?? 4500;
+  const deadline = Date.now() + (options?.totalTimeoutMs ?? 14000);
   const jsDiscovered: SearchCandidate[] = [];
 
   // Inspect up to 2 high-priority external search scripts (e.g. /js/live-search.js)
   if (options?.html) {
     const sniffed = sniffSearchCandidatesFromHtml(options.html, profile.mainUrl);
     for (const sUrl of sniffed.scriptUrls.slice(0, 2)) {
+      if (Date.now() > deadline) break;
       if (!/(?:search|suggest|autocomplete)/i.test(sUrl)) continue;
       try {
         const sRes = await fetcher(sUrl, {
@@ -2366,6 +2376,10 @@ export async function probeWorkingSearchRule(
   } | null = null;
 
   for (const candidate of cappedCandidates) {
+    if (Date.now() > deadline) {
+      trace.push('搜索规则探测已达限时，停止继续轮询');
+      break;
+    }
     const effectiveQuery =
       candidate.method === 'GET' && /^\/(?:vodsearch|vsearch|search|so)\/\{query\}$/i.test(candidate.template)
         ? probeQuery.toLowerCase().replace(/[\s.:;=+]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '')
@@ -2376,25 +2390,31 @@ export async function probeWorkingSearchRule(
         : buildEncodedSearchUrl(candidate.template, effectiveQuery, profile.mainUrl);
 
     try {
-      const rawRes = await fetcher(targetUrl, {
-        method: candidate.method,
-        body:
-          candidate.method === 'POST'
-            ? {
-                [candidate.paramName || 'wd']: probeQuery,
-                ...(candidate.paramName && candidate.paramName !== 'wd' ? {} : { wd: probeQuery, searchword: probeQuery, keyword: probeQuery, q: probeQuery }),
-              }
-            : undefined,
-        timeoutMs,
-        acceptJson: candidate.kind === 'json',
-        referer: `${profile.mainUrl}/`,
-      });
+      const remaining = Math.max(1200, Math.min(timeoutMs, deadline - Date.now()));
+      const rawRes = await Promise.race([
+        fetcher(targetUrl, {
+          method: candidate.method,
+          body:
+            candidate.method === 'POST'
+              ? {
+                  [candidate.paramName || 'wd']: probeQuery,
+                  ...(candidate.paramName && candidate.paramName !== 'wd' ? {} : { wd: probeQuery, searchword: probeQuery, keyword: probeQuery, q: probeQuery }),
+                }
+              : undefined,
+          timeoutMs: remaining,
+          acceptJson: candidate.kind === 'json',
+          referer: `${profile.mainUrl}/`,
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('timeout')), remaining + 300)
+        ),
+      ]);
       const res = await retryProxySearchWithMathCaptcha(
         rawRes,
         targetUrl,
         profile.mainUrl,
         fetcher,
-        timeoutMs
+        remaining
       );
 
       const parsed = parseSearchResponse(
@@ -2463,7 +2483,7 @@ export async function probeWorkingSearchRule(
   }
 
   // Zero-CAPTCHA fallback 1: Direct Pinyin / Slug Detail URL Resolution (e.g. /video/{slug}.html)
-  if (slugDetailPattern) {
+  if (slugDetailPattern && Date.now() < deadline) {
     const slugQuery =
       profile.sampleItems[0]?.title?.trim() || probeQuery;
     const slugItems = await probeDirectSlugSearch(
@@ -2471,7 +2491,7 @@ export async function probeWorkingSearchRule(
       slugQuery,
       profile.mainUrl,
       fetcher,
-      timeoutMs
+      Math.min(timeoutMs, Math.max(1200, deadline - Date.now()))
     );
     const slugMatches = slugItems.filter((i) => matchesSearchQuery(i.title, slugQuery)).length;
     if (slugMatches > 0 || slugItems.length > 0) {
@@ -2501,8 +2521,8 @@ export async function probeWorkingSearchRule(
   }
 
   // Zero-CAPTCHA fallback 2: Site RSS Feed Search (/rss.xml)
-  if (captchaBlockedAny) {
-    const rssRes = await probeRssFeedSearch(probeQuery, profile.mainUrl, fetcher, timeoutMs);
+  if (captchaBlockedAny && Date.now() < deadline) {
+    const rssRes = await probeRssFeedSearch(probeQuery, profile.mainUrl, fetcher, Math.min(timeoutMs, Math.max(1200, deadline - Date.now())));
     if (rssRes.items.length > 0) {
       trace.push(
         `已通过免验证码 RSS 订阅源 (${rssRes.feedPath}) 命中「${probeQuery}」共 ${rssRes.items.length} 条`
@@ -2589,7 +2609,7 @@ export async function liveSearchSite(
   profile: ExtractedSiteProfile,
   rawQuery: string,
   fetcher: GenericSearchFetcher,
-  options?: { maxCandidates?: number; timeoutMs?: number }
+  options?: { maxCandidates?: number; timeoutMs?: number; totalTimeoutMs?: number }
 ): Promise<LiveSearchTestResult> {
   const query = rawQuery.trim();
   const trace: string[] = [];
@@ -2618,6 +2638,8 @@ export async function liveSearchSite(
     /proxy\.php/i.test(profile.searchUrlTemplate || '') ||
     /proxy\.php/i.test(profile.apiEndpoint || '');
   const timeoutMs = options?.timeoutMs ?? (isProxySite ? 10000 : 6000);
+  const deadline = Date.now() + (options?.totalTimeoutMs ?? (isProxySite ? 20000 : 15000));
+  let timedOut = false;
 
   // Priority path: if site is already configured for direct pinyin/slug detail search, run it immediately
   if (
@@ -2629,9 +2651,12 @@ export async function liveSearchSite(
       query,
       profile.mainUrl,
       fetcher,
-      timeoutMs
+      Math.min(timeoutMs, Math.max(1500, deadline - Date.now()))
     );
-    const rssRes = await probeRssFeedSearch(query, profile.mainUrl, fetcher, Math.min(timeoutMs, 4500));
+    const rssRes =
+      Date.now() < deadline
+        ? await probeRssFeedSearch(query, profile.mainUrl, fetcher, Math.min(timeoutMs, 4500))
+        : { items: [], feedPath: '/rss.xml' };
     const merged: SampleVideoItem[] = [];
     const seen = new Set<string>();
     for (const item of [...slugItems, ...rssRes.items]) {
@@ -2680,34 +2705,45 @@ export async function liveSearchSite(
 
   for (const candidate of candidates) {
     if (candidate.template.includes('{slug}')) continue;
+    if (Date.now() >= deadline) {
+      timedOut = true;
+      trace.push('搜片已达到总体超时上限，已自动停止避免状态卡死');
+      break;
+    }
     const targetUrl =
       candidate.method === 'POST'
         ? buildEncodedSearchUrl(candidate.template, '', profile.mainUrl).split('?')[0]
         : buildEncodedSearchUrl(candidate.template, query, profile.mainUrl);
 
     try {
-      const rawRes = await fetcher(targetUrl, {
-        method: candidate.method,
-        body:
-          candidate.method === 'POST'
-            ? {
-                [candidate.paramName || 'wd']: query,
-                wd: query,
-                searchword: query,
-                keyword: query,
-                q: query,
-              }
-            : undefined,
-        timeoutMs,
-        acceptJson: candidate.kind === 'json',
-        referer: `${profile.mainUrl}/`,
-      });
+      const reqTimeout = Math.max(1200, Math.min(timeoutMs, deadline - Date.now()));
+      const rawRes = await Promise.race([
+        fetcher(targetUrl, {
+          method: candidate.method,
+          body:
+            candidate.method === 'POST'
+              ? {
+                  [candidate.paramName || 'wd']: query,
+                  wd: query,
+                  searchword: query,
+                  keyword: query,
+                  q: query,
+                }
+              : undefined,
+          timeoutMs: reqTimeout,
+          acceptJson: candidate.kind === 'json',
+          referer: `${profile.mainUrl}/`,
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('请求超时')), reqTimeout + 400)
+        ),
+      ]);
       const res = await retryProxySearchWithMathCaptcha(
         rawRes,
         targetUrl,
         profile.mainUrl,
         fetcher,
-        timeoutMs
+        reqTimeout
       );
       if (res.solvedCaptcha) {
         trace.push(`${candidate.label} 自动完成算术验证码并重试成功`);
@@ -2724,7 +2760,7 @@ export async function liveSearchSite(
 
       if (parsed.items.length === 0 && isSearchCaptchaPage(res.body)) {
         const isCfChallenge =
-          /checking your browser|just a moment|__cf_chl_opt|cf-turnstile|cf-browser-verification/i.test(
+          /checking (?:your )?browser|just a moment|performing security verification|verify you are human|__?cf_chl_opt|cf-turnstile|cf-browser-verification/i.test(
             res.body
           );
         trace.push(
@@ -2794,16 +2830,34 @@ export async function liveSearchSite(
     }
   }
 
-  // Zero-CAPTCHA fallback: Direct Pinyin / Slug Detail URL + RSS Feed
+  // Zero-CAPTCHA fallback: Direct Pinyin / Slug Detail URL + RSS Feed (only while budget remains)
   const effectiveSlugPattern = slugDetailPattern || '/video/{slug}.html';
-  const slugItems = await probeDirectSlugSearch(
-    effectiveSlugPattern,
-    query,
-    profile.mainUrl,
-    fetcher,
-    timeoutMs
-  );
-  const rssRes = await probeRssFeedSearch(query, profile.mainUrl, fetcher, Math.min(timeoutMs, 4500));
+  const remainingForBypass = deadline - Date.now();
+  const slugItems =
+    !timedOut && remainingForBypass > 1500
+      ? await Promise.race([
+          probeDirectSlugSearch(
+            effectiveSlugPattern,
+            query,
+            profile.mainUrl,
+            fetcher,
+            Math.min(timeoutMs, remainingForBypass)
+          ),
+          new Promise<SampleVideoItem[]>((resolve) =>
+            setTimeout(() => resolve([]), Math.min(timeoutMs, remainingForBypass))
+          ),
+        ])
+      : [];
+  const remainingForRss = deadline - Date.now();
+  const rssRes =
+    !timedOut && remainingForRss > 1200
+      ? await Promise.race([
+          probeRssFeedSearch(query, profile.mainUrl, fetcher, Math.min(timeoutMs, 4500, remainingForRss)),
+          new Promise<{ items: SampleVideoItem[]; feedPath: string }>((resolve) =>
+            setTimeout(() => resolve({ items: [], feedPath: '/rss.xml' }), Math.min(timeoutMs, remainingForRss))
+          ),
+        ])
+      : { items: [], feedPath: '/rss.xml' };
   const bypassMerged: SampleVideoItem[] = [];
   const bypassSeen = new Set<string>();
   for (const item of [...slugItems, ...rssRes.items]) {
@@ -2886,6 +2940,7 @@ export async function sniffAndVerifySearchDirectories(
     maxCandidates?: number;
     concurrency?: number;
     timeoutMs?: number;
+    totalTimeoutMs?: number;
     stopAfterVerifiedCount?: number;
   }
 ): Promise<SniffSearchDirectoriesResult> {
@@ -2894,6 +2949,13 @@ export async function sniffAndVerifySearchDirectories(
   const autoKeywords = pickProbeKeywords(profile);
   const query = trimmedInput || autoKeywords[0] || (profile.language === 'en' ? 'Love' : '爱');
   const queryAutoPicked = !trimmedInput;
+
+  const isProxySite =
+    profile.searchConfig?.mode === 'proxy-api' ||
+    /proxy\.php/i.test(profile.searchUrlTemplate || '') ||
+    /proxy\.php/i.test(profile.apiEndpoint || '');
+  const totalBudgetMs = options?.totalTimeoutMs ?? (isProxySite ? 22000 : 16000);
+  const deadline = Date.now() + totalBudgetMs;
 
   if (queryAutoPicked) {
     trace.push(`未手动输入片名，已自动选取本站关键词「${query}」进行搜索目录验证`);
@@ -2904,14 +2966,20 @@ export async function sniffAndVerifySearchDirectories(
   const extraScriptCandidates: SearchCandidate[] = [];
 
   // Step 1: Fetch homepage HTML (if not provided) so we can sniff real <form>, <a>, and <script> search directories
-  if (!liveHtml) {
+  if (!liveHtml && Date.now() < deadline) {
     try {
-      const homeRes = await fetcher(profile.mainUrl, {
-        method: 'GET',
-        timeoutMs: Math.min(options?.timeoutMs ?? 5500, 5500),
-        referer: `${profile.mainUrl}/`,
-        cookie: autoCookie || undefined,
-      });
+      const homeTimeout = Math.min(options?.timeoutMs ?? 5500, 5500, Math.max(1500, deadline - Date.now()));
+      const homeRes = await Promise.race([
+        fetcher(profile.mainUrl, {
+          method: 'GET',
+          timeoutMs: homeTimeout,
+          referer: `${profile.mainUrl}/`,
+          cookie: autoCookie || undefined,
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('首页抓取超时')), homeTimeout + 400)
+        ),
+      ]);
       if (homeRes.body && homeRes.body.length > 100) {
         const discoveredCookie = extractJsCookieGate(homeRes.body);
         if (discoveredCookie) {
@@ -2933,28 +3001,34 @@ export async function sniffAndVerifySearchDirectories(
       const msg = err instanceof Error ? err.message : '首页抓取失败';
       trace.push(`首页嗅探跳过（${msg.slice(0, 48)}），将直接使用已知搜索目录队列探测`);
     }
-  } else {
+  } else if (liveHtml) {
     const discoveredCookie = extractJsCookieGate(liveHtml);
     if (discoveredCookie) autoCookie = discoveredCookie;
   }
 
   // Step 2: Inspect external same-origin theme/search JS bundles (up to 2) for hidden JS search routes
-  if (liveHtml) {
+  if (liveHtml && Date.now() < deadline - 2000) {
     const htmlSniff = sniffSearchCandidatesFromHtml(liveHtml, profile.mainUrl);
     if (htmlSniff.candidates.length > 0) {
       trace.push(`从页面表单/链接/脚本中嗅探到 ${htmlSniff.candidates.length} 个候选搜索目录`);
     }
     if (htmlSniff.scriptUrls.length > 0) {
-      const scriptResults = await Promise.allSettled(
-        htmlSniff.scriptUrls.map((scriptUrl) =>
-          fetcher(scriptUrl, {
-            method: 'GET',
-            timeoutMs: 3500,
-            referer: `${profile.mainUrl}/`,
-            cookie: autoCookie || undefined,
-          })
-        )
-      );
+      const scriptTimeout = Math.min(3500, Math.max(1200, deadline - Date.now() - 1500));
+      const scriptResults = await Promise.race([
+        Promise.allSettled(
+          htmlSniff.scriptUrls.map((scriptUrl) =>
+            fetcher(scriptUrl, {
+              method: 'GET',
+              timeoutMs: scriptTimeout,
+              referer: `${profile.mainUrl}/`,
+              cookie: autoCookie || undefined,
+            })
+          )
+        ),
+        new Promise<PromiseSettledResult<Awaited<ReturnType<GenericSearchFetcher>>>[]>((resolve) =>
+          setTimeout(() => resolve([]), scriptTimeout + 300)
+        ),
+      ]);
       for (const settled of scriptResults) {
         if (settled.status !== 'fulfilled' || !settled.value.body) continue;
         const jsDirectCandidates = extractJsSearchCandidates(settled.value.body);
@@ -2981,10 +3055,6 @@ export async function sniffAndVerifySearchDirectories(
 
   const maxCandidates = Math.max(4, Math.min(options?.maxCandidates ?? 15, 24));
   const concurrency = Math.max(1, Math.min(options?.concurrency ?? 3, 5));
-  const isProxySite =
-    profile.searchConfig?.mode === 'proxy-api' ||
-    /proxy\.php/i.test(profile.searchUrlTemplate || '') ||
-    /proxy\.php/i.test(profile.apiEndpoint || '');
   const timeoutMs = options?.timeoutMs ?? (isProxySite ? 9500 : 5000);
   const stopAfterVerifiedCount = Math.max(1, options?.stopAfterVerifiedCount ?? 3);
 
@@ -3006,7 +3076,10 @@ export async function sniffAndVerifySearchDirectories(
   const attempts: SearchDirectoryProbeAttempt[] = [];
   let verifiedCount = 0;
 
-  const probeOne = async (candidate: SearchCandidate): Promise<SearchDirectoryProbeAttempt> => {
+  const probeOne = async (
+    candidate: SearchCandidate,
+    probeTimeoutMs: number
+  ): Promise<SearchDirectoryProbeAttempt> => {
     const start = Date.now();
     const targetUrl =
       candidate.method === 'POST'
@@ -3026,20 +3099,25 @@ export async function sniffAndVerifySearchDirectories(
                 q: query,
               }
           : undefined;
-      const rawRes = await fetcher(targetUrl, {
-        method: candidate.method,
-        body: postBody,
-        timeoutMs,
-        acceptJson: candidate.kind === 'json',
-        referer: `${profile.mainUrl}/`,
-        cookie: autoCookie || undefined,
-      });
+      const rawRes = await Promise.race([
+        fetcher(targetUrl, {
+          method: candidate.method,
+          body: postBody,
+          timeoutMs: probeTimeoutMs,
+          acceptJson: candidate.kind === 'json',
+          referer: `${profile.mainUrl}/`,
+          cookie: autoCookie || undefined,
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('探测请求超时')), probeTimeoutMs + 400)
+        ),
+      ]);
       const res = await retryProxySearchWithMathCaptcha(
         rawRes,
         targetUrl,
         profile.mainUrl,
         fetcher,
-        timeoutMs,
+        probeTimeoutMs,
         autoCookie || undefined
       );
 
@@ -3054,7 +3132,7 @@ export async function sniffAndVerifySearchDirectories(
       const captchaBlocked = parsed.items.length === 0 && isSearchCaptchaPage(res.body);
       if (captchaBlocked) {
         const isCfChallenge =
-          /checking your browser|just a moment|__cf_chl_opt|cf-turnstile|cf-browser-verification/i.test(
+          /checking (?:your )?browser|just a moment|performing security verification|verify you are human|__?cf_chl_opt|cf-turnstile|cf-browser-verification/i.test(
             res.body
           );
         return {
@@ -3222,10 +3300,45 @@ export async function sniffAndVerifySearchDirectories(
     }
   };
 
+  let sniffTimedOut = false;
+  const minRemainingGuard = Math.min(800, Math.round(totalBudgetMs * 0.15));
   for (let i = 0; i < queue.length; i += concurrency) {
     if (verifiedCount >= stopAfterVerifiedCount) break;
+    const remaining = deadline - Date.now();
+    if (remaining <= minRemainingGuard) {
+      sniffTimedOut = true;
+      trace.push(`搜索目录嗅探已达总超时限制 (${(totalBudgetMs / 1000).toFixed(0)}s)，已自动停止剩余目录探测`);
+      break;
+    }
     const batch = queue.slice(i, i + concurrency);
-    const batchResults = await Promise.all(batch.map((c) => probeOne(c)));
+    const minBatchFloor = Math.min(1200, timeoutMs);
+    const batchCap = Math.max(minBatchFloor, Math.min(timeoutMs, remaining));
+    const batchResults = await Promise.race([
+      Promise.all(batch.map((c) => probeOne(c, batchCap))),
+      new Promise<SearchDirectoryProbeAttempt[]>((resolve) =>
+        setTimeout(
+          () =>
+            resolve(
+              batch.map((c) => ({
+                template: c.template,
+                method: c.method,
+                paramName: c.paramName,
+                kind: c.kind,
+                source: c.source || 'universal',
+                label: c.label,
+                status: 'failed',
+                directMatchCount: 0,
+                totalCount: 0,
+                responseType: c.kind,
+                sampleItems: [],
+                reason: '探测批次超时已自动停止',
+                durationMs: batchCap,
+              }))
+            ),
+          batchCap + 250
+        )
+      ),
+    ]);
     for (const attempt of batchResults) {
       attempts.push(attempt);
       if (attempt.status === 'verified') {
@@ -3242,22 +3355,27 @@ export async function sniffAndVerifySearchDirectories(
   let slugBypassUsed = false;
   const captchaDetected = attempts.some((a) => a.captchaBlocked);
 
-  // Zero-CAPTCHA Bypass Probes: Direct Pinyin/Slug Detail URL + RSS Feed
-  // Run whenever standard search failed/hit CAPTCHA OR site uses slug detail URLs and we still have < 2 verified
-  if (verifiedCount === 0 || (captchaDetected && verifiedCount < 2)) {
+  // Zero-CAPTCHA Bypass Probes: Direct Pinyin/Slug Detail URL + RSS Feed (only while time budget remains)
+  if (!sniffTimedOut && Date.now() < deadline - 1200 && (verifiedCount === 0 || (captchaDetected && verifiedCount < 2))) {
     const slugPatternsToTry = Array.from(
       new Set([slugDetailPattern, '/video/{slug}.html'].filter((p): p is string => Boolean(p)))
     );
     for (const pat of slugPatternsToTry) {
+      const rem = deadline - Date.now();
+      if (rem <= 1000) break;
       const start = Date.now();
-      const slugItems = await probeDirectSlugSearch(
-        pat,
-        query,
-        profile.mainUrl,
-        fetcher,
-        timeoutMs,
-        autoCookie || undefined
-      );
+      const slugCap = Math.min(timeoutMs, rem);
+      const slugItems = await Promise.race([
+        probeDirectSlugSearch(
+          pat,
+          query,
+          profile.mainUrl,
+          fetcher,
+          slugCap,
+          autoCookie || undefined
+        ),
+        new Promise<SampleVideoItem[]>((resolve) => setTimeout(() => resolve([]), slugCap + 300)),
+      ]);
       const durationMs = Date.now() - start;
       if (slugItems.length > 0) {
         const directMatchCount = Math.max(
@@ -3301,47 +3419,56 @@ export async function sniffAndVerifySearchDirectories(
     }
 
     // Also probe RSS feed (/rss.xml) as zero-CAPTCHA search channel
-    const rssStart = Date.now();
-    const rssRes = await probeRssFeedSearch(
-      query,
-      profile.mainUrl,
-      fetcher,
-      Math.min(timeoutMs, 4500),
-      autoCookie || undefined
-    );
-    if (rssRes.items.length > 0) {
-      const discoveredConfig: SearchRuleConfig = {
-        method: 'GET',
-        responseType: 'html',
-        verified: true,
-        verifiedQuery: query,
-        verifiedCount: rssRes.items.length,
-        detailUrlPattern: samplePattern,
-        slugDetailPattern: slugDetailPattern || undefined,
-        rssFeedPath: rssRes.feedPath,
-        autoCookie: autoCookie || undefined,
-        mode: slugBypassUsed ? 'slug-direct' : 'rss',
-        fallbackTemplates: queue.map((c) => c.template).slice(0, 6),
-      };
-      attempts.push({
-        template: rssRes.feedPath,
-        method: 'GET',
-        kind: 'html',
-        source: 'rss',
-        label: '免验证码 · 站内 RSS 订阅源检索',
-        status: 'verified',
-        directMatchCount: rssRes.items.length,
-        totalCount: rssRes.items.length,
-        detailUrlPattern: samplePattern,
-        responseType: 'html',
-        sampleItems: rssRes.items.slice(0, 5),
-        discoveredConfig,
-        durationMs: Date.now() - rssStart,
-      });
-      verifiedCount += 1;
-      trace.push(
-        `免验证码 RSS 检索通过：${rssRes.feedPath} 命中「${query}」共 ${rssRes.items.length} 条`
-      );
+    const rssRem = deadline - Date.now();
+    if (rssRem > 1000) {
+      const rssStart = Date.now();
+      const rssCap = Math.min(timeoutMs, 4500, rssRem);
+      const rssRes = await Promise.race([
+        probeRssFeedSearch(
+          query,
+          profile.mainUrl,
+          fetcher,
+          rssCap,
+          autoCookie || undefined
+        ),
+        new Promise<{ items: SampleVideoItem[]; feedPath: string }>((resolve) =>
+          setTimeout(() => resolve({ items: [], feedPath: '/rss.xml' }), rssCap + 300)
+        ),
+      ]);
+      if (rssRes.items.length > 0) {
+        const discoveredConfig: SearchRuleConfig = {
+          method: 'GET',
+          responseType: 'html',
+          verified: true,
+          verifiedQuery: query,
+          verifiedCount: rssRes.items.length,
+          detailUrlPattern: samplePattern,
+          slugDetailPattern: slugDetailPattern || undefined,
+          rssFeedPath: rssRes.feedPath,
+          autoCookie: autoCookie || undefined,
+          mode: slugBypassUsed ? 'slug-direct' : 'rss',
+          fallbackTemplates: queue.map((c) => c.template).slice(0, 6),
+        };
+        attempts.push({
+          template: rssRes.feedPath,
+          method: 'GET',
+          kind: 'html',
+          source: 'rss',
+          label: '免验证码 · 站内 RSS 订阅源检索',
+          status: 'verified',
+          directMatchCount: rssRes.items.length,
+          totalCount: rssRes.items.length,
+          detailUrlPattern: samplePattern,
+          responseType: 'html',
+          sampleItems: rssRes.items.slice(0, 5),
+          discoveredConfig,
+          durationMs: Date.now() - rssStart,
+        });
+        verifiedCount += 1;
+        trace.push(
+          `免验证码 RSS 检索通过：${rssRes.feedPath} 命中「${query}」共 ${rssRes.items.length} 条`
+        );
+      }
     }
   }
 

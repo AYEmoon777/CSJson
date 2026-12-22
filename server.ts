@@ -61,7 +61,11 @@ import {
   renderOAuthCallbackHtml,
   saveSession,
 } from './server/oauthHelpers.ts';
-import { sniffPlaybackInHeadlessBrowser } from './server/browserSniff.ts';
+import {
+  fetchHtmlInHeadlessBrowser,
+  getCachedHeadlessOriginSession,
+  sniffPlaybackInHeadlessBrowser,
+} from './server/browserSniff.ts';
 import {
   verifySitePlaybackWorkflow,
   DEFAULT_VERIFIER_UA,
@@ -127,6 +131,23 @@ interface SafeFetchOptions {
   acceptJsonOrXml?: boolean;
   method?: 'GET' | 'POST';
   body?: Record<string, string>;
+  disableHeadlessFallback?: boolean;
+}
+
+function withServerTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
 }
 
 class HttpStatusError extends Error {
@@ -163,6 +184,16 @@ async function safeFetchHtml(
 
     await assertResolvedPublicHost(validation.url);
 
+    const cachedHeadless = getCachedHeadlessOriginSession(validation.url.toString());
+    const effectiveOptions: SafeFetchOptions = cachedHeadless
+      ? {
+          ...options,
+          customCookie:
+            [options.customCookie, cachedHeadless.cookie].filter(Boolean).join('; ') || undefined,
+          customUserAgent: options.customUserAgent?.trim() || cachedHeadless.userAgent,
+        }
+      : options;
+
     let lastStatusError: HttpStatusError | null = null;
     let redirected = false;
 
@@ -172,7 +203,7 @@ async function safeFetchHtml(
       const timer = setTimeout(() => controller.abort(), timeoutMs);
 
       try {
-        const headers = buildRetryHeaders(validation.url, strategy, options);
+        const headers = buildRetryHeaders(validation.url, strategy, effectiveOptions);
         let requestBody: string | undefined;
         if (httpMethod === 'POST' && options.body) {
           headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
@@ -226,6 +257,29 @@ async function safeFetchHtml(
           if (retryableBlock && attempt < retryOrder.length - 1) {
             continue;
           }
+          if (
+            retryableBlock &&
+            httpMethod === 'GET' &&
+            !options.disableHeadlessFallback &&
+            !options.acceptJsonOrXml
+          ) {
+            const hlRes = await fetchHtmlInHeadlessBrowser(validation.url.toString(), {
+              cookie: effectiveOptions.customCookie,
+              referer: effectiveOptions.customReferer,
+              userAgent: effectiveOptions.customUserAgent,
+              timeoutMs: 14000,
+            });
+            if (hlRes.ok && hlRes.html) {
+              return {
+                finalUrl: hlRes.finalUrl,
+                html: hlRes.html,
+                contentType: 'text/html; charset=utf-8',
+              };
+            }
+            if (hlRes.interactiveChallenge && hlRes.error) {
+              throw new HttpStatusError(hlRes.error, response.status, true);
+            }
+          }
           throw lastStatusError;
         }
 
@@ -248,9 +302,30 @@ async function safeFetchHtml(
         const reader = response.body?.getReader();
         if (!reader) {
           const text = await response.text();
+          const clipped = text.slice(0, MAX_HTML_BYTES);
+          if (
+            httpMethod === 'GET' &&
+            !options.disableHeadlessFallback &&
+            !isJsScript &&
+            isAntiBotChallengeHtml(clipped)
+          ) {
+            const hlRes = await fetchHtmlInHeadlessBrowser(validation.url.toString(), {
+              cookie: effectiveOptions.customCookie,
+              referer: effectiveOptions.customReferer,
+              userAgent: effectiveOptions.customUserAgent,
+              timeoutMs: 14000,
+            });
+            if (hlRes.ok && hlRes.html) {
+              return {
+                finalUrl: hlRes.finalUrl,
+                html: hlRes.html,
+                contentType: 'text/html; charset=utf-8',
+              };
+            }
+          }
           return {
             finalUrl: validation.url.toString(),
-            html: text.slice(0, MAX_HTML_BYTES),
+            html: clipped,
             contentType,
           };
         }
@@ -271,6 +346,26 @@ async function safeFetchHtml(
         }
 
         const html = Buffer.concat(chunks).toString('utf-8');
+        if (
+          httpMethod === 'GET' &&
+          !options.disableHeadlessFallback &&
+          !isJsScript &&
+          isAntiBotChallengeHtml(html)
+        ) {
+          const hlRes = await fetchHtmlInHeadlessBrowser(validation.url.toString(), {
+            cookie: effectiveOptions.customCookie,
+            referer: effectiveOptions.customReferer,
+            userAgent: effectiveOptions.customUserAgent,
+            timeoutMs: 14000,
+          });
+          if (hlRes.ok && hlRes.html) {
+            return {
+              finalUrl: hlRes.finalUrl,
+              html: hlRes.html,
+              contentType: 'text/html; charset=utf-8',
+            };
+          }
+        }
         return { finalUrl: validation.url.toString(), html, contentType };
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') {
@@ -418,23 +513,31 @@ function createServerVerifierFetcher(baseOpts?: {
       }
       await assertResolvedPublicHost(validation.url);
 
+      const cachedHeadless = getCachedHeadlessOriginSession(validation.url.toString());
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const mergedCookie =
-          [baseOpts?.customCookie, opts?.headers?.['Cookie'] || opts?.headers?.['cookie']]
+          [
+            baseOpts?.customCookie,
+            opts?.headers?.['Cookie'] || opts?.headers?.['cookie'],
+            cachedHeadless?.cookie,
+          ]
             .map((s) => (s || '').trim())
             .filter(Boolean)
             .join('; ') || undefined;
 
+        const effectiveUa =
+          opts?.headers?.['User-Agent'] ||
+          baseOpts?.customUserAgent?.trim() ||
+          cachedHeadless?.userAgent ||
+          DEFAULT_VERIFIER_UA;
+
         const headers: Record<string, string> = {
-          'User-Agent':
-            opts?.headers?.['User-Agent'] ||
-            baseOpts?.customUserAgent?.trim() ||
-            DEFAULT_VERIFIER_UA,
+          'User-Agent': effectiveUa,
           Accept:
             opts?.headers?.['Accept'] ||
-            (opts?.acceptJson
+            (opts?.acceptJson || opts?.jsonBody !== undefined
               ? 'application/json, text/javascript, */*; q=0.01'
               : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'),
           'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
@@ -451,7 +554,12 @@ function createServerVerifierFetcher(baseOpts?: {
         }
 
         let requestBody: string | undefined;
-        if (method === 'POST' && opts?.body) {
+        if (method === 'POST' && opts?.jsonBody !== undefined) {
+          headers['Content-Type'] = 'application/json';
+          if (!headers['X-Requested-With']) headers['X-Requested-With'] = 'XMLHttpRequest';
+          if (!headers['Origin']) headers['Origin'] = validation.url.origin;
+          requestBody = JSON.stringify(opts.jsonBody);
+        } else if (method === 'POST' && opts?.body) {
           headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
           if (!headers['X-Requested-With']) headers['X-Requested-With'] = 'XMLHttpRequest';
           if (!headers['Origin']) headers['Origin'] = validation.url.origin;
@@ -500,6 +608,33 @@ function createServerVerifierFetcher(baseOpts?: {
           contentType === 'application/octet-stream'
             ? ''
             : Buffer.from(bytes).toString('utf-8');
+
+        const isBinaryProbe = Boolean(opts?.headers?.['Range'] || (opts?.maxBytes && opts.maxBytes <= 131072));
+        if (
+          method === 'GET' &&
+          !isBinaryProbe &&
+          !opts?.acceptJson &&
+          (response.status === 403 || response.status === 503 || isAntiBotChallengeHtml(text))
+        ) {
+          const hlRes = await fetchHtmlInHeadlessBrowser(validation.url.toString(), {
+            cookie: mergedCookie,
+            referer,
+            userAgent: effectiveUa,
+            timeoutMs: 14000,
+          });
+          if (hlRes.ok && hlRes.html) {
+            return {
+              finalUrl: hlRes.finalUrl,
+              status: 200,
+              contentType: 'text/html; charset=utf-8',
+              text: hlRes.html,
+              setCookies: hlRes.cookies
+                ? hlRes.cookies.split(';').map((s) => s.trim()).filter(Boolean)
+                : rawSetCookies,
+              challengeRefreshed: true,
+            };
+          }
+        }
 
         return {
           finalUrl: validation.url.toString(),
@@ -1714,10 +1849,15 @@ async function createServer(): Promise<void> {
         });
         return { finalUrl: r.finalUrl, body: r.body };
       };
-      const result = await liveSearchSite(site, rawQuery, searchFetcher, {
-        maxCandidates: 9,
-        timeoutMs: 6000,
-      });
+      const result = await withServerTimeout(
+        liveSearchSite(site, rawQuery, searchFetcher, {
+          maxCandidates: 9,
+          timeoutMs: 6000,
+          totalTimeoutMs: 18000,
+        }),
+        20000,
+        '搜索测试超时（20秒），已自动停止'
+      );
       res.json(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '实测搜索请求失败';
@@ -1815,12 +1955,17 @@ async function createServer(): Promise<void> {
         });
         return { finalUrl: r.finalUrl, body: r.body };
       };
-      const result = await sniffAndVerifySearchDirectories(site, rawQuery, searchFetcher, {
-        maxCandidates: 15,
-        concurrency: 3,
-        timeoutMs: 5000,
-        stopAfterVerifiedCount: 3,
-      });
+      const result = await withServerTimeout(
+        sniffAndVerifySearchDirectories(site, rawQuery, searchFetcher, {
+          maxCandidates: 15,
+          concurrency: 3,
+          timeoutMs: 5000,
+          stopAfterVerifiedCount: 3,
+          totalTimeoutMs: 20000,
+        }),
+        22000,
+        '搜索目录嗅探超时（22秒），已自动停止'
+      );
       res.json(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '自动嗅探搜索目录失败';
@@ -1908,24 +2053,28 @@ async function createServer(): Promise<void> {
         customUserAgent,
       });
 
-      const result = await verifySitePlaybackWorkflow(site, fetcher, {
-        query: rawQuery,
-        detailUrl: rawDetailUrl,
-        customCookie,
-        customReferer,
-        customUserAgent,
-        forceBrowserSniff,
-        ...(enableBrowserSniff
-          ? {
-              onBrowserSniffFallback: (url: string) =>
-                sniffPlaybackInHeadlessBrowser(url, {
-                  cookie: [site.searchConfig?.autoCookie, customCookie].filter(Boolean).join('; '),
-                  referer: customReferer || `${site.mainUrl}/`,
-                  userAgent: customUserAgent,
-                }),
-            }
-          : {}),
-      });
+      const result = await withServerTimeout(
+        verifySitePlaybackWorkflow(site, fetcher, {
+          query: rawQuery,
+          detailUrl: rawDetailUrl,
+          customCookie,
+          customReferer,
+          customUserAgent,
+          forceBrowserSniff,
+          ...(enableBrowserSniff
+            ? {
+                onBrowserSniffFallback: (url: string) =>
+                  sniffPlaybackInHeadlessBrowser(url, {
+                    cookie: [site.searchConfig?.autoCookie, customCookie].filter(Boolean).join('; '),
+                    referer: customReferer || `${site.mainUrl}/`,
+                    userAgent: customUserAgent,
+                  }),
+              }
+            : {}),
+        }),
+        35000,
+        '视频解密与分片检验超时（35秒），已自动停止'
+      );
 
       const routeHeadersList = result.verification.routes.map((r) => r.capturedHeaders || {});
       const mediaProxyToken = issueMediaProxyToken(routeHeadersList);

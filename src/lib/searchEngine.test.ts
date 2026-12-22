@@ -872,6 +872,67 @@ test('parseSearchResponse infers root-level code slug pattern and extracts neste
   assert.equal(parsedHtml.items[0].posterUrl, 'https://cdn.example.org/ns-252.jpg');
 });
 
+test('WordPress /?s= search results page is not misclassified as homepage echo', async () => {
+  const homeHtml = `
+    <html><head><title>DemoWP - Free Streaming</title></head><body>
+      <form action="/" method="get"><input name="s" placeholder="Search..." /></form>
+      <div class="result-item"><a href="/jav/ssis-101/">SSIS-101 Home</a><img src="/101.jpg" /></div>
+      <div class="result-item"><a href="/jav/ssis-102/">SSIS-102 Home</a><img src="/102.jpg" /></div>
+      <div class="result-item"><a href="/jav/ssis-103/">SSIS-103 Home</a><img src="/103.jpg" /></div>
+      <div class="result-item"><a href="/jav/ssis-104/">SSIS-104 Home</a><img src="/104.jpg" /></div>
+    </body></html>
+  `;
+  const profile = analyzeHtmlDocument(homeHtml, 'https://wp-demo.example.org');
+
+  const fetcher: GenericSearchFetcher = async (url) => {
+    if (url === 'https://wp-demo.example.org' || url === 'https://wp-demo.example.org/') {
+      return { finalUrl: 'https://wp-demo.example.org/', body: homeHtml, status: 200 };
+    }
+    if (url.includes('/?s=')) {
+      return {
+        finalUrl: url,
+        status: 200,
+        body: `
+          <html><head><title>You searched for SSIS-900 - DemoWP</title></head>
+          <body class="search search-results">
+            <div class="result-item"><a href="/jav/ssis-900/">SSIS-900 Matched Feature</a><img src="/900.jpg" /></div>
+          </body></html>
+        `,
+      };
+    }
+    throw new Error('HTTP 404');
+  };
+
+  const live = await liveSearchSite(profile, 'SSIS-900', fetcher);
+  assert.equal(live.items.length, 1);
+  assert.equal(live.items[0].title, 'SSIS-900 Matched Feature');
+  assert.equal(live.directMatchCount, 1);
+});
+
+test('sniffAndVerifySearchDirectories enforces timeoutMs/totalTimeoutMs and settles cleanly when fetchers stall', async () => {
+  const homeHtml = `
+    <html><head><title>Hung Site</title></head><body>
+      <form action="/search" method="get"><input name="q" /></form>
+      <div class="movie-card"><a href="/m/1">Demo Movie 1</a></div>
+    </body></html>
+  `;
+  const profile = analyzeHtmlDocument(homeHtml, 'https://hung.example.org');
+  const stalledFetcher: GenericSearchFetcher = () => new Promise(() => {});
+
+  const startedAt = Date.now();
+  const res = await sniffAndVerifySearchDirectories(profile, 'Demo', stalledFetcher, {
+    maxCandidates: 4,
+    concurrency: 2,
+    timeoutMs: 80,
+    totalTimeoutMs: 700,
+  });
+  const elapsed = Date.now() - startedAt;
+
+  assert.equal(res.verifiedCount, 0);
+  assert.ok(elapsed < 1500, `Expected fast timeout settlement, took ${elapsed}ms`);
+});
+
+
 
 
 

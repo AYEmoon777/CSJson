@@ -364,7 +364,9 @@ import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.asResponseBody
 import org.json.JSONArray
@@ -1445,7 +1447,7 @@ ${mainPageEntries}
         if (rawText.startsWith("{") || rawText.startsWith("[")) return false
         val stripped = rawText.replace("cf-turnstile-lazy", "", ignoreCase = true)
         return Regex(
-            """(?:/(?:index\\.php/)?verify/index\\.html|mac_verify|verify_img|search_verify|请输入验证码|搜索验证码|输入验证码|图形验证码|安全验证|系统安全验证|人机验证|滑块验证|(?<![a-zA-Z0-9_-])(?:cf-turnstile|g-recaptcha|h-captcha)(?![a-zA-Z0-9_-])|challenges\\.cloudflare\\.com/turnstile|js\\.hcaptcha\\.com|geetest|__cf_chl_opt|cf-browser-verification|<title>[^<]*(?:checking your browser|just a moment)|enable javascript and cookies to continue)""",
+            """(?:/(?:index\\.php/)?verify/index\\.html|mac_verify|verify_img|search_verify|请输入验证码|搜索验证码|输入验证码|图形验证码|安全验证|系统安全验证|人机验证|滑块验证|(?<![a-zA-Z0-9_-])(?:cf-turnstile|g-recaptcha|h-captcha)(?![a-zA-Z0-9_-])|challenges\\.cloudflare\\.com/turnstile|js\\.hcaptcha\\.com|geetest|__?cf_chl_opt|cf-browser-verification|performing security verification|<title>[^<]*(?:checking (?:your )?browser|just a moment)|enable javascript and cookies to continue)""",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(stripped)
     }
@@ -3400,6 +3402,62 @@ ${getTemplatesKt}
         }
     }
 
+    private suspend fun tryResolveEmbedPostStreamApi(
+        embedUrl: String,
+        embedHtml: String,
+        callback: (ExtractorLink) -> Unit,
+        sourceLabel: String = ""
+    ): Boolean {
+        if (!embedHtml.contains("/api/stream", ignoreCase = true)) return false
+        return try {
+            val filecode = Regex("""filecode['"]?\s*[:=]\s*['"]([A-Za-z0-9_-]{6,})['"]""", RegexOption.IGNORE_CASE)
+                .find(embedHtml)?.groupValues?.getOrNull(1)
+                ?: Regex("""/e/([A-Za-z0-9_-]{6,})""", RegexOption.IGNORE_CASE)
+                    .find(embedUrl)?.groupValues?.getOrNull(1)
+                ?: return false
+            val parsed = URL(embedUrl)
+            val embedOrigin = "\${parsed.protocol}://\${parsed.host}"
+            val payloadJson = JSONObject()
+                .put("filecode", filecode)
+                .put("device", "desktop")
+                .put("codecs", JSONArray(listOf("h264", "hevc", "av1")))
+                .toString()
+            val body = payloadJson.toRequestBody("application/json; charset=utf-8".toMediaType())
+            val resp = app.post(
+                "\$embedOrigin/api/stream",
+                headers = buildRequestHeaders(
+                    mapOf(
+                        "Referer" to embedUrl,
+                        "Origin" to embedOrigin,
+                        "Accept" to "application/json",
+                        "Content-Type" to "application/json"
+                    )
+                ),
+                referer = embedUrl,
+                requestBody = body,
+                timeout = 10L
+            )
+            val text = resp.text.trim()
+            if (!text.startsWith("{")) return false
+            val json = JSONObject(text)
+            val streamUrl = sequenceOf("streaming_url", "src", "url", "hls", "m3u8", "file")
+                .map { json.optString(it, "").trim() }
+                .firstOrNull { it.startsWith("http") }
+                ?: return false
+            val prefix = if (sourceLabel.isNotBlank()) "\$sourceLabel " else ""
+            emitStream(
+                streamUrl,
+                "\$embedOrigin/",
+                "\${prefix}Stream-API",
+                callback,
+                extraHeaders = mapOf("Origin" to embedOrigin)
+            )
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private suspend fun inspectEmbedUrl(
         embedUrl: String,
         refererUrl: String,
@@ -3412,7 +3470,7 @@ ${getTemplatesKt}
             emitStream(embedUrl, refererUrl, "\$labelBase Direct", callback)
             return true
         }
-        // Fetch embed iframe HTML first to run data-api HLS resolver + multi-scheme auto-decryption (Packer/StreamTape/atob/AES)
+        // Fetch embed iframe HTML first to run data-api / POST /api/stream HLS resolver + multi-scheme auto-decryption
         val iframeResp = try {
             safeGet(
                 embedUrl,
@@ -3424,6 +3482,9 @@ ${getTemplatesKt}
         }
         if (iframeResp != null) {
             if (tryResolveEmbedDataApi(embedUrl, iframeResp.text, refererUrl, callback, sourceLabel)) {
+                return true
+            }
+            if (tryResolveEmbedPostStreamApi(embedUrl, iframeResp.text, callback, sourceLabel)) {
                 return true
             }
             val (ok, nestedEmbed) = extractStreamsFromHtml(iframeResp.text, iframeResp.document, embedUrl, labelBase, callback)
@@ -3596,6 +3657,47 @@ ${getTemplatesKt}
                 }
             }
 
+            // Stage 0e2: WordPress DooPlay player options (.dooplay_player_option -> wp-admin/admin-ajax.php)
+            if (!found) {
+                val dooOptions = doc.select(".dooplay_player_option[data-post][data-nume][data-type]")
+                for (opt in dooOptions.take(4)) {
+                    val post = opt.attr("data-post").trim()
+                    val nume = opt.attr("data-nume").trim()
+                    val type = opt.attr("data-type").trim().ifBlank { "movie" }
+                    if (post.isBlank() || nume.isBlank() || nume.contains("trailer", ignoreCase = true)) continue
+                    val optLabel = opt.text().replace(Regex("""\\s+"""), " ").trim().ifBlank { "DooPlay" }
+                    try {
+                        val dpResp = app.post(
+                            fixUrl("/wp-admin/admin-ajax.php"),
+                            headers = buildRequestHeaders(ajaxHeaders + mapOf("Referer" to data, "Origin" to mainUrl)),
+                            referer = data,
+                            data = mapOf(
+                                "action" to "doo_player_ajax",
+                                "post" to post,
+                                "nume" to nume,
+                                "type" to type
+                            ),
+                            timeout = 10L
+                        )
+                        val dpText = dpResp.text.trim()
+                        val embedRaw = if (dpText.startsWith("{")) {
+                            val obj = JSONObject(dpText)
+                            obj.optString("embed_url", obj.optString("url", "")).trim()
+                        } else {
+                            Regex("""<iframe[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                                .find(dpText)?.groupValues?.getOrNull(1).orEmpty()
+                        }
+                        val resolvedDp = resolveAgainstBase(embedRaw, data)
+                        if (resolvedDp.startsWith("http") && inspectEmbedUrl(resolvedDp, data, subtitleCallback, callback, optLabel)) {
+                            found = true
+                        }
+                    } catch (_: Throwable) {
+                        // Continue trying remaining DooPlay servers
+                    }
+                }
+                if (found) return true
+            }
+
             // Stages 1-3: player_aaaa, legacy vars, <video>, direct regex, JSON config
             val (pageFound, playerEmbed) = extractStreamsFromHtml(html, doc, data, "", callback)
             found = pageFound
@@ -3644,9 +3746,17 @@ ${getTemplatesKt}
             // Continue to API & WebView fallbacks
         }
 
-        // Stage 4: Recursive iframe & embed URL inspection (built-in extractors + HTML stream scan)
+        // Stage 4: Recursive iframe & embed URL inspection (prefer clean non-f4 hosts ahead of f4splay/f4scdn)
         if (!found && embedUrls.isNotEmpty()) {
-            for (embedUrl in embedUrls.take(3)) {
+            val rankedEmbeds = embedUrls.sortedBy { u ->
+                val low = u.lowercase()
+                when {
+                    low.contains("abjav") || low.contains("vidjav") -> 0
+                    low.contains("f4jav") || low.contains("f4splay") || low.contains("f4scdn") -> 2
+                    else -> 1
+                }
+            }
+            for (embedUrl in rankedEmbeds.take(5)) {
                 if (inspectEmbedUrl(embedUrl, data, subtitleCallback, callback)) {
                     found = true
                     break

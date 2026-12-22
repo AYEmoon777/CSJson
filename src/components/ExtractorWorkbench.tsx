@@ -58,7 +58,7 @@ import {
   type SniffSearchDirectoriesResult,
 } from '../lib/searchEngine';
 import { isLikelyAdOrPreviewStreamUrl, rankAndFilterExtractedStreams } from '../lib/autoDecrypt';
-import { formatDurationLabel } from '../lib/playbackVerifier';
+import { formatDurationLabel, isDisguisedStreamRoute } from '../lib/playbackVerifier';
 import { formatVideoSpecDetails } from '../lib/videoSpecs';
 import {
   buildProfileFromJsonPayload,
@@ -88,6 +88,22 @@ import { PannableCoverImage, SmartPosterImage } from './SmartPosterImage';
 import heroPrismArtwork from '../assets/images/studio_optical_prism_1797802232618.jpg';
 
 const COPY_SOURCE_BOOKMARKLET = `javascript:(function(){var h=document.documentElement.outerHTML;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(h).then(function(){alert('已复制当前网页完整源码，请切回云流源工坊粘贴');}).catch(function(){prompt('请全选复制网页源码：',h);});}else{prompt('请全选复制网页源码：',h);}})();`;
+
+function withUiTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new Error(message)), timeoutMs);
+    promise.then(
+      (val) => {
+        window.clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
 
 interface ExtractorWorkbenchProps {
   sites: ExtractedSiteProfile[];
@@ -397,11 +413,15 @@ export function ExtractorWorkbench({
     setSniffAutoSwitched(null);
     setShowFailedSniffAttempts(false);
     try {
-      const result = await sniffSearchDirectoriesSmart(selectedSite, query, {
-        customCookie,
-        customReferer,
-        customUserAgent,
-      });
+      const result = await withUiTimeout(
+        sniffSearchDirectoriesSmart(selectedSite, query, {
+          customCookie,
+          customReferer,
+          customUserAgent,
+        }),
+        30000,
+        '自动嗅探搜索目录超时（30秒），已自动停止'
+      );
       const persistedSniff = compactSniffResultForStorage(result);
       setSniffResult(result);
       if (!query && result.query) {
@@ -444,11 +464,15 @@ export function ExtractorWorkbench({
     setIsTestingSearch(true);
     setSearchTestError(null);
     try {
-      const result = await testSiteSearchSmart(selectedSite, query, {
-        customCookie,
-        customReferer,
-        customUserAgent,
-      });
+      const result = await withUiTimeout(
+        testSiteSearchSmart(selectedSite, query, {
+          customCookie,
+          customReferer,
+          customUserAgent,
+        }),
+        28000,
+        '搜索接口实测超时（28秒），已自动停止'
+      );
       setSearchTestResult(result);
       setSearchPage(1);
     } catch (err) {
@@ -520,19 +544,23 @@ export function ExtractorWorkbench({
     setPreviewRoute(null);
 
     try {
-      const result = await verifySitePlaybackSmart(
-        selectedSite,
-        {
-          query: effectiveQuery,
-          detailUrl: effectiveDetailUrl,
-          enableBrowserSniff: Boolean(enableBrowserSniff || opts?.forceBrowserSniff),
-          forceBrowserSniff: Boolean(opts?.forceBrowserSniff),
-        },
-        {
-          customCookie,
-          customReferer,
-          customUserAgent,
-        }
+      const result = await withUiTimeout(
+        verifySitePlaybackSmart(
+          selectedSite,
+          {
+            query: effectiveQuery,
+            detailUrl: effectiveDetailUrl,
+            enableBrowserSniff: Boolean(enableBrowserSniff || opts?.forceBrowserSniff),
+            forceBrowserSniff: Boolean(opts?.forceBrowserSniff),
+          },
+          {
+            customCookie,
+            customReferer,
+            customUserAgent,
+          }
+        ),
+        45000,
+        '视频解密与分片检验超时（45秒），已自动停止'
       );
 
       setMediaProxyToken(result.mediaProxyToken);
@@ -858,11 +886,15 @@ export function ExtractorWorkbench({
 
     setIsExtracting(true);
     try {
-      const data = await extractUrlsSmart(validUrls, includeDetailProbe, {
-        customCookie,
-        customReferer,
-        customUserAgent,
-      });
+      const data = await withUiTimeout(
+        extractUrlsSmart(validUrls, includeDetailProbe, {
+          customCookie,
+          customReferer,
+          customUserAgent,
+        }),
+        42000,
+        '自动提取耗时过长已超时（42秒），请检查站点网络或改用源码提取'
+      );
 
       const combinedErrors: ExtractionErrorItem[] = [
         ...invalidLines.map((line) => ({ url: line, error: '网址格式不正确，已跳过' })),
@@ -2021,7 +2053,7 @@ export function ExtractorWorkbench({
           {/* Left Queue Column */}
           <section
             aria-label="已提取站点列表"
-            className="lg:col-span-5 bg-white border border-slate-200 rounded-xl overflow-hidden"
+            className="lg:col-span-5 min-w-0 w-full bg-white border border-slate-200 rounded-xl overflow-hidden"
           >
             <div className="px-4 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3">
               <div className="text-sm font-semibold text-slate-900 tabular-nums">
@@ -2123,7 +2155,7 @@ export function ExtractorWorkbench({
           {selectedSite && (
             <section
               aria-label="站点规则编辑器"
-              className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-6"
+              className="lg:col-span-7 min-w-0 w-full bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-6 overflow-x-hidden"
             >
               <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-slate-100">
                 <div className="min-w-0">
@@ -2899,7 +2931,7 @@ export function ExtractorWorkbench({
 
                   {/* In-App Search -> Decrypt -> Key/Cookie Capture -> Segment Verify -> HLS Preview Module */}
                   <div
-                    className="rounded-md border border-slate-200 bg-slate-50/80 p-3 space-y-2.5"
+                    className="rounded-md border border-slate-200 bg-slate-50/80 p-3 space-y-2.5 min-w-0 overflow-hidden"
                     data-testid="playback-verifier-panel"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3083,7 +3115,7 @@ export function ExtractorWorkbench({
                       const isLongDescription = description.length > 140;
 
                       return (
-                        <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-3 text-xs">
+                        <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-3 text-xs min-w-0 overflow-hidden">
                           {/* Video Detail Card: adaptive wide poster + full-width readable title & metadata (never squished on mobile) */}
                           <div className="space-y-3">
                             <div className="flex flex-row items-start gap-3">
@@ -3388,9 +3420,9 @@ export function ExtractorWorkbench({
                           </div>
 
                           {(pv.decryptionMethods.length > 0 || pv.capturedCookies || pv.bestHeaders?.referer) && (
-                            <div className="rounded bg-slate-50 border border-slate-200/80 px-2.5 py-1.5 space-y-1 text-[11px] text-slate-600">
+                            <div className="rounded bg-slate-50 border border-slate-200/80 px-2.5 py-1.5 space-y-1 text-[11px] text-slate-600 min-w-0 overflow-hidden">
                               {pv.decryptionMethods.length > 0 && (
-                                <div>
+                                <div className="min-w-0 break-words">
                                   <span className="font-medium text-slate-800">解密方式：</span>
                                   <span>{pv.decryptionMethods.join(' + ')}</span>
                                   {pv.usedBrowserSniff && (
@@ -3401,13 +3433,13 @@ export function ExtractorWorkbench({
                                 </div>
                               )}
                               {pv.bestHeaders?.referer && (
-                                <div className="truncate">
+                                <div className="min-w-0 max-w-full truncate">
                                   <span className="font-medium text-slate-800">所需 Referer：</span>
                                   <span className="font-mono">{pv.bestHeaders.referer}</span>
                                 </div>
                               )}
                               {pv.capturedCookies && (
-                                <div className="truncate">
+                                <div className="min-w-0 max-w-full truncate">
                                   <span className="font-medium text-slate-800">捕获 Cookie：</span>
                                   <span className="font-mono">{pv.capturedCookies}</span>
                                 </div>
@@ -3417,22 +3449,23 @@ export function ExtractorWorkbench({
 
                           {visibleRoutesWithIdx.length > 0 ? (
                             <div
-                              className={`space-y-2 overflow-y-auto ${
+                              className={`space-y-2 overflow-y-auto overflow-x-hidden min-w-0 ${
                                 playerPickerRouteIdx !== null ? 'max-h-[440px]' : 'max-h-64'
                               }`}
                             >
                               {visibleRoutesWithIdx.map(({ route, originalIdx }) => {
                                 const isActivePlaying = previewRoute?.rawUrl === route.streamUrl;
+                                const isDisguised = isDisguisedStreamRoute(route);
                                 return (
                                   <div
                                     key={`${route.streamUrl}-${originalIdx}`}
-                                    className={`rounded border p-2 space-y-1 transition-colors ${
+                                    className={`rounded border p-2 space-y-1.5 transition-colors min-w-0 overflow-hidden ${
                                       isActivePlaying
                                         ? 'border-blue-500 bg-blue-50/40'
                                         : 'border-slate-200/80 bg-white'
                                     }`}
                                   >
-                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="space-y-1.5 min-w-0">
                                       <div className="min-w-0 flex flex-wrap items-center gap-1.5">
                                         <span
                                           className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
@@ -3443,12 +3476,20 @@ export function ExtractorWorkbench({
                                         >
                                           {route.playable ? '可播 PASS' : '失败 FAIL'}
                                         </span>
-                                        <span className="font-semibold text-slate-900">
+                                        <span className="font-semibold text-slate-900 break-words">
                                           {route.serverLabel}
                                         </span>
                                         <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 uppercase">
                                           {route.streamType}
                                         </span>
+                                        {isDisguised && (
+                                          <span
+                                            title="该直链后缀为 .txt 或分片带伪装头部，优先建议切换纯净 .m3u8 线路或使用内置预览/CloudStream 插件"
+                                            className="shrink-0 rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800"
+                                          >
+                                            伪装直链
+                                          </span>
+                                        )}
                                         {route.videoSpec?.qualityLabel && (
                                           <span
                                             data-testid="route-quality-badge"
@@ -3471,7 +3512,7 @@ export function ExtractorWorkbench({
                                             {formatDurationLabel(route.durationSeconds)}
                                           </span>
                                         )}
-                                        <span className="text-[11px] text-slate-500">
+                                        <span className="text-[11px] text-slate-500 min-w-0 break-words">
                                           {route.statusText}
                                         </span>
                                       </div>
@@ -3484,7 +3525,7 @@ export function ExtractorWorkbench({
                                             : '';
                                         if (!specDetails && !altLabels) return null;
                                         return (
-                                          <div className="w-full text-[10px] font-mono text-slate-500">
+                                          <div className="w-full min-w-0 break-words text-[10px] font-mono text-slate-500">
                                             {specDetails && <span>规格：{specDetails}</span>}
                                             {altLabels && (
                                               <span className={specDetails ? 'ml-2 text-slate-400' : 'text-slate-400'}>
@@ -3496,7 +3537,7 @@ export function ExtractorWorkbench({
                                       })()}
 
                                       {route.playable && (
-                                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                        <div className="w-full min-w-0 flex flex-wrap items-center gap-1.5">
                                           <button
                                             type="button"
                                             onClick={() =>
@@ -3508,8 +3549,8 @@ export function ExtractorWorkbench({
                                                 : 'bg-blue-600 hover:bg-blue-700'
                                             }`}
                                           >
-                                            <Play className="h-3 w-3" />
-                                            {isActivePlaying ? '正在试播' : '预览试播'}
+                                            <Play className="h-3 w-3 shrink-0" />
+                                            <span>{isActivePlaying ? '正在试播' : '预览试播'}</span>
                                           </button>
                                           <button
                                             type="button"
@@ -3520,8 +3561,8 @@ export function ExtractorWorkbench({
                                             }
                                             className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
                                           >
-                                            <ExternalLink className="h-3 w-3" />
-                                            直开播放页
+                                            <ExternalLink className="h-3 w-3 shrink-0" />
+                                            <span>直开播放页</span>
                                           </button>
                                           <button
                                             type="button"
@@ -3541,11 +3582,11 @@ export function ExtractorWorkbench({
                                             className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 select-none [-webkit-touch-callout:none]"
                                           >
                                             {copiedRouteIdx === originalIdx ? (
-                                              <Check className="h-3 w-3 text-emerald-600" />
+                                              <Check className="h-3 w-3 shrink-0 text-emerald-600" />
                                             ) : (
-                                              <Copy className="h-3 w-3" />
+                                              <Copy className="h-3 w-3 shrink-0" />
                                             )}
-                                            {copiedRouteIdx === originalIdx ? '已复制' : '复制直链'}
+                                            <span>{copiedRouteIdx === originalIdx ? '已复制' : '复制直链'}</span>
                                           </button>
                                           {defaultExternalPlayer && (
                                             <button
@@ -3569,13 +3610,13 @@ export function ExtractorWorkbench({
                                                   defaultExternalPlayer
                                                 );
                                               }}
-                                              className="inline-flex items-center gap-1 rounded border border-emerald-300 bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 select-none [-webkit-touch-callout:none]"
+                                              className="inline-flex min-w-0 max-w-full items-center gap-1 rounded border border-emerald-300 bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 select-none [-webkit-touch-callout:none]"
                                             >
-                                              <Play className="h-3 w-3 fill-current" />
-                                              <span className="max-w-[96px] truncate">
+                                              <Play className="h-3 w-3 shrink-0 fill-current" />
+                                              <span className="max-w-[116px] truncate">
                                                 {defaultExternalPlayer.label}
                                               </span>
-                                              <ChevronDown className="h-3 w-3 opacity-70" />
+                                              <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
                                             </button>
                                           )}
                                         </div>
@@ -3681,10 +3722,10 @@ export function ExtractorWorkbench({
                                       </div>
                                     )}
 
-                                    <div className="text-[11px] font-mono text-slate-500 truncate">
+                                    <div className="min-w-0 max-w-full text-[11px] font-mono text-slate-500 truncate">
                                       {route.streamUrl}
                                     </div>
-                                    <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400">
+                                    <div className="min-w-0 flex flex-wrap items-center gap-2 text-[10px] text-slate-400 break-all">
                                       <span>链路：{route.decryptionChain.join(' → ')}</span>
                                       {route.capturedKeys?.pt && (
                                         <span>pt={route.capturedKeys.pt.slice(0, 10)}…</span>

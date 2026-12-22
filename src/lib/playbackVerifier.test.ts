@@ -2084,6 +2084,216 @@ test('persistent E_ADBLOCK sets adblockBlocked without false challengeExpired or
   clearLearnedSitePlayerMemory(origin);
 });
 
+test('clean .m3u8 ranks ahead of disguised .txt route and is not preempted by early grace exit', async () => {
+  const origin = 'https://clean-vs-txt.test';
+  clearLearnedSitePlayerMemory(origin);
+  const site = createBaseMockSite();
+  site.mainUrl = origin;
+  site.dynamicPlayer = undefined;
+
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const txtUrl = 'https://disguised.example.net/hls/playlist.txt';
+  const cleanUrl = 'https://clean-cdn.example.net/hls/master.m3u8';
+
+  const fetcher: VerifierFetcher = async (url) => {
+    if (url === `${origin}/movie-77`) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<html><body>
+          <h1>Movie 77</h1>
+          <iframe src="https://embed-disguised.example.net/e/1"></iframe>
+          <iframe src="https://embed-clean.example.net/e/2"></iframe>
+        </body></html>`,
+      };
+    }
+    if (url === 'https://embed-disguised.example.net/e/1') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<script>var s="${txtUrl}";</script>`,
+      };
+    }
+    if (url === 'https://embed-clean.example.net/e/2') {
+      // Slower than PIPELINE_EARLY_EXIT_GRACE_MS (180ms) so disguised route would preempt if early exit fired
+      await sleep(260);
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<script>var s="${cleanUrl}";</script>`,
+      };
+    }
+    if (url === txtUrl) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/plain',
+        text: '#EXTM3U\n#EXTINF:600,\nseg0.bmp\n#EXTINF:600,\nseg1.bmp\n#EXT-X-ENDLIST\n',
+      };
+    }
+    if (url === 'https://disguised.example.net/hls/seg0.bmp') {
+      const bmp = new Uint8Array(260);
+      bmp[0] = 0x42;
+      bmp[1] = 0x4d;
+      bmp[54] = 0x47;
+      bmp[54 + 188] = 0x47;
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'image/bmp',
+        text: '',
+        bytes: bmp,
+      };
+    }
+    if (url === cleanUrl) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: '#EXTM3U\n#EXTINF:600,\nseg0.ts\n#EXTINF:600,\nseg1.ts\n#EXT-X-ENDLIST\n',
+      };
+    }
+    if (url === 'https://clean-cdn.example.net/hls/seg0.ts') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'video/mp2t',
+        text: '',
+        bytes: new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x01, 0x02, 0x03]),
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+  };
+
+  const { isDisguisedStreamRoute } = await import('./playbackVerifier.ts');
+  const { verification } = await verifyPlayableStreamsForDetailPage(
+    site,
+    `${origin}/movie-77`,
+    fetcher
+  );
+
+  assert.equal(verification.playableCount, 2);
+  assert.equal(verification.bestStreamUrl, cleanUrl);
+  assert.equal(isDisguisedStreamRoute(verification.routes[0]), false);
+  assert.equal(isDisguisedStreamRoute(verification.routes[1]), true);
+  clearLearnedSitePlayerMemory(origin);
+});
+
+test('resolves WordPress DooPlay .dooplay_player_option and POST /api/stream JSON embeds', async () => {
+  const origin = 'https://wp-dooplay.test';
+  clearLearnedSitePlayerMemory(origin);
+  const site = createBaseMockSite();
+  site.mainUrl = origin;
+  site.dynamicPlayer = undefined;
+
+  let seenApiJsonBody: unknown;
+  const fetcher: VerifierFetcher = async (url, init) => {
+    if (url === `${origin}/jav/ssis-999/`) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<html><body>
+          <h1>SSIS-999</h1>
+          <ul>
+            <li class="dooplay_player_option" data-type="movie" data-post="12345" data-nume="1">Server AB</li>
+          </ul>
+        </body></html>`,
+      };
+    }
+    if (url === `${origin}/wp-admin/admin-ajax.php` && init?.method === 'POST') {
+      assert.equal(init.body?.action, 'doo_player_ajax');
+      assert.equal(init.body?.post, '12345');
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/json',
+        text: JSON.stringify({
+          embed_url: 'https://abjav.example.net/e/abc999xyz',
+          type: 'iframe',
+        }),
+      };
+    }
+    if (url === 'https://abjav.example.net/e/abc999xyz') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<script>const filecode = "abc999xyz"; fetch('/api/stream', { method: 'POST' });</script>`,
+      };
+    }
+    if (url === 'https://abjav.example.net/api/stream' && init?.method === 'POST') {
+      seenApiJsonBody = init.jsonBody;
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/json',
+        text: JSON.stringify({
+          streaming_url: 'https://cdn-ab.example.net/v/abc999xyz/master.m3u8',
+        }),
+      };
+    }
+    if (url === 'https://cdn-ab.example.net/v/abc999xyz/master.m3u8') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: '#EXTM3U\n#EXTINF:720,\nseg0.ts\n#EXTINF:720,\nseg1.ts\n#EXT-X-ENDLIST\n',
+      };
+    }
+    if (url === 'https://cdn-ab.example.net/v/abc999xyz/seg0.ts') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'video/mp2t',
+        text: '',
+        bytes: new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x01, 0x02, 0x03]),
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+  };
+
+  const { verification } = await verifyPlayableStreamsForDetailPage(
+    site,
+    `${origin}/jav/ssis-999/`,
+    fetcher
+  );
+  assert.deepEqual(seenApiJsonBody, {
+    filecode: 'abc999xyz',
+    device: 'desktop',
+    codecs: ['h264', 'hevc', 'av1'],
+  });
+  assert.equal(verification.playableCount, 1);
+  assert.equal(verification.bestStreamUrl, 'https://cdn-ab.example.net/v/abc999xyz/master.m3u8');
+
+  const kt = generateKotlinProvider(site, {
+    name: 'TestRepo',
+    description: 'Desc',
+    author: 'Tester',
+    repositoryUrl: 'https://github.com/a/b',
+    baseRawUrl: 'https://raw.githubusercontent.com/a/b/builds',
+    manifestVersion: 1,
+    apiVersion: 1,
+  });
+  assert.ok(kt.includes('tryResolveEmbedPostStreamApi'));
+  assert.ok(kt.includes('doo_player_ajax'));
+  clearLearnedSitePlayerMemory(origin);
+});
+
+test('detects JAVGG Checking Browser and Turnstile Performing security verification challenges', () => {
+  const javggCheck = '<html><head><title>JAVGG | Checking Browser</title></head><body>Checking your browser before accessing...</body></html>';
+  const turnstileCheck = '<html><head><title>Just a moment...</title></head><body><div>Performing security verification</div></body></html>';
+
+  assert.equal(isAntiBotChallengeHtml(javggCheck), true);
+  assert.equal(isAntiBotChallengeHtml(turnstileCheck), true);
+  assert.equal(isSearchCaptchaPage(javggCheck), true);
+  assert.equal(isSearchCaptchaPage(turnstileCheck), true);
+});
+
+
 
 
 
