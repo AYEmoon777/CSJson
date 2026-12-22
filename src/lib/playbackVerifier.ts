@@ -1397,6 +1397,7 @@ export async function verifyPlayableStreamsForDetailPage(
   let scriptCacheStatus: PlaybackVerificationSummary['scriptCacheStatus'];
   let dynamicSourceMode: 'inline' | 'script' | 'fallback' | undefined = site.dynamicPlayer?.sourceMode;
   let challengeExpired = false;
+  let adblockBlocked = false;
   let dynAuthBlocked403Count = 0;
 
   // Pipelined verification & early-exit state (overlaps segment checks with ongoing discovery)
@@ -1889,6 +1890,7 @@ export async function verifyPlayableStreamsForDetailPage(
         nextToken?: string;
         nextKey?: string;
         isExplicitError: boolean;
+        isAdblockError: boolean;
         diag: string;
       } => {
         const encKeys = Array.from(
@@ -1933,7 +1935,7 @@ export async function verifyPlayableStreamsForDetailPage(
         const isLikelyPlayerString = (raw: string): boolean => {
           const s = raw.trim();
           if (s.length < 6) return false;
-          if (/^(?:ok|true|false|error|success|fail|failed|invalid|denied|not\s*found|\d+)$/i.test(s)) {
+          if (/^(?:ok|true|false|error|success|fail|failed|invalid|denied|not\s*found|e?_?adblock|\d+)$/i.test(s)) {
             return false;
           }
           return true;
@@ -1985,8 +1987,16 @@ export async function verifyPlayableStreamsForDetailPage(
         }
 
         const statusVal = root['status'] ?? root['ok'] ?? root['success'];
+        const codeVal = root['code'];
         const msgVal = root['msg'] ?? root['message'] ?? root['error'] ?? root['reason'];
+        const codeStr = typeof codeVal === 'string' || typeof codeVal === 'number' ? String(codeVal).trim() : '';
+        const msgStr = typeof msgVal === 'string' ? msgVal.trim() : '';
+        const isAdblockError =
+          root['adblock'] === true ||
+          /e?_?adblock|\badblock\b/i.test(codeStr) ||
+          /e?_?adblock|\badblock\b/i.test(msgStr);
         const isExplicitError =
+          isAdblockError ||
           statusVal === false ||
           statusVal === 0 ||
           statusVal === '0' ||
@@ -1994,10 +2004,10 @@ export async function verifyPlayableStreamsForDetailPage(
           statusVal === 'fail' ||
           (typeof root['error'] === 'string' && root['error'].trim().length > 0);
         const keysPreview = Object.keys(root).slice(0, 8).join(',');
-        const msgSnippet =
-          typeof msgVal === 'string' && msgVal.trim()
-            ? `, msg="${msgVal.trim().replace(/\s+/g, ' ').slice(0, 80)}"`
-            : '';
+        const codeSnippet = codeStr ? `, code="${codeStr.slice(0, 32)}"` : '';
+        const msgSnippet = msgStr
+          ? `, msg="${msgStr.replace(/\s+/g, ' ').slice(0, 80)}"`
+          : '';
         const statusSnippet = statusVal !== undefined ? `, status=${String(statusVal).slice(0, 16)}` : '';
         return {
           encRaw,
@@ -2005,7 +2015,8 @@ export async function verifyPlayableStreamsForDetailPage(
           nextToken,
           nextKey,
           isExplicitError,
-          diag: `keys=[${keysPreview}]${statusSnippet}${msgSnippet}`,
+          isAdblockError,
+          diag: `keys=[${keysPreview}]${statusSnippet}${codeSnippet}${msgSnippet}`,
         };
       };
 
@@ -2114,13 +2125,71 @@ export async function verifyPlayableStreamsForDetailPage(
           return score(a.label) - score(b.label);
         });
 
+        // Sniff extra static/window POST params declared around the endpoint in scriptsText (e.g. ab: 0, v: 2, etc.)
+        const extraScriptParams: Record<string, string> = {};
+        const scriptParamKeys: string[] = [];
+        const reservedParamKeys = new Set(
+          [
+            activeDynConfig.episodeParam || 'episode',
+            activeDynConfig.filmIdParam || 'filmId',
+            activeDynConfig.tokenParam || 'pt',
+            'id',
+            'source',
+          ].map((k) => k.toLowerCase())
+        );
+        const combinedScriptSrc = `${scriptsText}\n${detailHtml}`;
+        if (activeDynConfig.endpoint) {
+          const epEsc = escapeRe(activeDynConfig.endpoint);
+          const epBlockMatch = combinedScriptSrc.match(
+            new RegExp(`${epEsc}['"][\\s\\S]{0,600}`, 'i')
+          );
+          if (epBlockMatch?.[0]) {
+            const block = epBlockMatch[0];
+            const objMatch =
+              block.match(/data\s*:\s*\{([^{}]{1,400})\}/i) ||
+              block.match(/\.\s*post\s*\([^,]+,\s*\{([^{}]{1,400})\}/i);
+            const objBody = objMatch?.[1] || '';
+            if (objBody) {
+              const kvRe = /\b([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*(?:'([^']*)'|"([^"]*)"|(\d+(?:\.\d+)?)|(true|false)|window\.([a-zA-Z_][a-zA-Z0-9_]*)|([a-zA-Z_$][a-zA-Z0-9_$.]*))/g;
+              let m: RegExpExecArray | null;
+              while ((m = kvRe.exec(objBody)) !== null) {
+                const k = m[1];
+                if (!k) continue;
+                if (!scriptParamKeys.includes(k)) scriptParamKeys.push(k);
+                if (reservedParamKeys.has(k.toLowerCase())) continue;
+                if (m[2] !== undefined || m[3] !== undefined) {
+                  extraScriptParams[k] = m[2] ?? m[3] ?? '';
+                } else if (m[4] !== undefined) {
+                  extraScriptParams[k] = m[4];
+                } else if (m[5] !== undefined) {
+                  extraScriptParams[k] = m[5] === 'true' ? '1' : '0';
+                } else if (m[6]) {
+                  const winVal = combinedScriptSrc.match(
+                    new RegExp(`window\\.${escapeRe(m[6])}\\s*=\\s*(?:["']([^"']*)["']|(\\d+))`)
+                  );
+                  const resolvedWinVal = winVal?.[1] ?? winVal?.[2];
+                  if (resolvedWinVal !== undefined) {
+                    extraScriptParams[k] = resolvedWinVal;
+                  }
+                }
+              }
+            }
+          }
+        }
+        const scriptParamDiag = scriptParamKeys.length > 0 ? `, scriptParams=[${scriptParamKeys.slice(0, 8).join(',')}]` : '';
+        const adblockBypassStages: Array<{ label: string; extra: Record<string, string> }> = [
+          { label: 'ab=0', extra: { ab: '0' } },
+          { label: 'ab=0,adb=0,adblock=0,noad=1', extra: { ab: '0', adb: '0', adblock: '0', noad: '1' } },
+        ];
+
         const activeEmbedPromises: Array<Promise<void>> = [];
             const processDynProbeInner = async (
               probe: { label: string; filmId: string; epId: string },
               tokenSnapshot: string,
               keySnapshot: string,
               useAltParams = false,
-              isTokenRefreshRetry = false
+              isTokenRefreshRetry = false,
+              abBypassStage = 0
             ): Promise<void> => {
               if (stopDiscovery) return;
               try {
@@ -2131,17 +2200,27 @@ export async function verifyPlayableStreamsForDetailPage(
                       source: probe.filmId,
                     }
                   : {
+                      ...extraScriptParams,
                       [activeDynConfig.episodeParam || 'episode']: probe.epId,
                       [activeDynConfig.filmIdParam || 'filmId']: probe.filmId,
                     };
                 if (tokenSnapshot) {
                   formPayload[activeDynConfig.tokenParam || 'pt'] = tokenSnapshot;
                 }
+                if (abBypassStage > 0) {
+                  const stageCfg = adblockBypassStages[abBypassStage - 1];
+                  if (stageCfg) {
+                    Object.assign(formPayload, stageCfg.extra);
+                  }
+                }
                 const reqHeaders: Record<string, string> = {
                   Accept: 'application/json, text/javascript, */*; q=0.01',
                   Referer: effectiveDetailUrl,
                   Origin: detailOrigin,
                   'X-Requested-With': 'XMLHttpRequest',
+                  'Sec-Fetch-Site': 'same-origin',
+                  'Sec-Fetch-Mode': 'cors',
+                  'Sec-Fetch-Dest': 'empty',
                   ...(csrfMetaToken ? { 'X-CSRF-TOKEN': csrfMetaToken } : {}),
                 };
                 const pRes = await session.request(apiUrl, {
@@ -2248,6 +2327,31 @@ export async function verifyPlayableStreamsForDetailPage(
               usedKey = keySnapshot || extracted.nextKey || '';
               if (extracted.nextKey) {
                 activeKey = extracted.nextKey;
+              }
+
+              if (extracted.isAdblockError || /e?_?adblock|"adblock"\s*:\s*true/i.test(pTrim)) {
+                if (abBypassStage < adblockBypassStages.length) {
+                  const nextStage = abBypassStage + 1;
+                  await processDynProbeInner(
+                    probe,
+                    extracted.nextToken || tokenSnapshot,
+                    usedKey,
+                    useAltParams,
+                    isTokenRefreshRetry,
+                    nextStage
+                  );
+                  return;
+                }
+                adblockBlocked = true;
+                logs.push(
+                  `动态线路 [${probe.label}] 被站点反广告拦截检查拒绝 (E_ADBLOCK, ${extracted.diag}${scriptParamDiag})，非视频资源过期或脚本缺失`
+                );
+                return;
+              }
+              if (abBypassStage > 0) {
+                logs.push(
+                  `动态线路 [${probe.label}] 自动附加反广告绕过参数 (${adblockBypassStages[abBypassStage - 1]?.label}) 已通过 E_ADBLOCK`
+                );
               }
 
               if (!extracted.encRaw) {
@@ -2476,9 +2580,10 @@ export async function verifyPlayableStreamsForDetailPage(
           }
         }
         // Self-healing fallback: if warm memory yielded NO media / NO playable non-ad candidates, broad-scan once!
-        // Skip rescan when the server blocked us with HTTP 403 / expired challenge (the script itself is valid).
+        // Skip rescan when the server blocked us with HTTP 403 / expired challenge or E_ADBLOCK (the script itself is valid).
         if (
           !challengeExpired &&
+          !adblockBlocked &&
           !hasFullLengthPlayableNow() &&
           !candidates.some((c) => !isLikelyAdOrPreviewStreamUrl(c.streamUrl)) &&
           !earlyExitTriggered
@@ -2790,7 +2895,9 @@ export async function verifyPlayableStreamsForDetailPage(
       ? `发现 ${sortedRoutes.length} 条候选流，但分片未通过可播校验（${sortedRoutes[0]?.errorReason || sortedRoutes[0]?.statusText}）`
       : challengeExpired
         ? '人机验证或会话 Cookie 已过期（动态接口返回 HTTP 403），非脚本问题，请重新过人机验证后重试'
-        : '未能在静态或抓流模式中捕获到有效视频流（可能需手动在内置浏览器登录/过人机验证）';
+        : adblockBlocked
+          ? '动态接口返回 E_ADBLOCK（站点反广告拦截检查未通过，非视频资源过期或脚本缺失），可点“内置浏览器打开播测”直接捕流'
+          : '未能在静态或抓流模式中捕获到有效视频流（可能需手动在内置浏览器登录/过人机验证）';
 
   // Persist winning per-site dynamic script memory ONLY after a playable route is verified
   let persistedDynamicPlayer = discoveredDynamicPlayer;
@@ -2856,6 +2963,7 @@ export async function verifyPlayableStreamsForDetailPage(
       capturedCookies,
       usedBrowserSniff,
       ...(challengeExpired && playableCount === 0 ? { challengeExpired: true } : {}),
+      ...(adblockBlocked && playableCount === 0 ? { adblockBlocked: true } : {}),
       ...(displayLearnedScripts.length > 0 ? { learnedScripts: displayLearnedScripts } : {}),
       ...(scriptCacheStatus ? { scriptCacheStatus } : {}),
       summaryText,

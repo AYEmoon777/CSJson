@@ -3133,6 +3133,23 @@ export function ExtractorWorkbench({
                               );
                             })()}
 
+                            {pv.adblockBlocked && !pv.challengeExpired && (
+                              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+                                <span className="leading-snug">
+                                  动态接口返回 <span className="font-mono font-semibold">E_ADBLOCK</span>：站点反广告拦截检查未放行（非资源过期或脚本问题）
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleOpenInAppBrowser(pvDetailUrl || selectedSite.mainUrl)
+                                  }
+                                  className="inline-flex shrink-0 items-center gap-1 rounded bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-700"
+                                >
+                                  内置浏览器打开播测
+                                </button>
+                              </div>
+                            )}
+
                             {/* Per-site adaptive script memory hint */}
                             {pv.scriptCacheStatus && (
                               <div className="flex flex-wrap items-center gap-1.5 text-[11px] pt-1">

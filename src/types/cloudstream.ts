@@ -204,6 +204,7 @@ export interface PlaybackVerificationSummary {
   capturedCookies?: string;
   usedBrowserSniff?: boolean;
   challengeExpired?: boolean;
+  adblockBlocked?: boolean;
   learnedScripts?: string[];
   scriptCacheStatus?: 'memory-hit' | 'learned-new' | 'inline-hit' | 'fallback-relearned';
   summaryText: string;

@@ -1919,6 +1919,171 @@ test('dynamic player refreshes detail tokens once on HTTP 403 and succeeds with 
   clearLearnedSitePlayerMemory(origin);
 });
 
+test('dynamic player auto-bypasses E_ADBLOCK response with ab=0 retry', async () => {
+  const origin = 'https://adblock-pass.test';
+  clearLearnedSitePlayerMemory(origin);
+  const site = createBaseMockSite();
+  site.mainUrl = origin;
+  site.dynamicPlayer = {
+    endpoint: '/ajax/player',
+    method: 'POST',
+    serverButtonSelector: '.switch-source[data-source]',
+    filmIdAttr: 'data-source',
+    episodeAttr: 'data-id',
+    filmIdParam: 'filmId',
+    episodeParam: 'episode',
+    tokenVar: '__pt',
+    tokenParam: 'pt',
+    keyVar: '__pk',
+    encField: 'player_enc',
+    encryption: 'plain',
+    sourceMode: 'inline',
+  };
+
+  const fetcher: VerifierFetcher = async (url, init) => {
+    if (url === `${origin}/dldss-588-rm`) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<html><body>
+          <script>window.__pt="t_ab";</script>
+          <button class="switch-source" data-source="588" data-id="1">FL</button>
+        </body></html>`,
+      };
+    }
+    if (url === `${origin}/ajax/player`) {
+      if (init?.body?.ab !== '0') {
+        return {
+          finalUrl: url,
+          status: 200,
+          contentType: 'application/json',
+          text: JSON.stringify({ status: false, code: 'E_ADBLOCK' }),
+        };
+      }
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/json',
+        text: JSON.stringify({
+          status: true,
+          player_enc: '<iframe src="https://embed.ab.test/v1"></iframe>',
+        }),
+      };
+    }
+    if (url === 'https://embed.ab.test/v1') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: '<script>var src="https://cdn.ab.test/v1/master.m3u8";</script>',
+      };
+    }
+    if (url === 'https://cdn.ab.test/v1/master.m3u8') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: '#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:600,\nseg0.ts\n',
+      };
+    }
+    if (url === 'https://cdn.ab.test/v1/seg0.ts') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'video/mp2t',
+        text: '',
+        bytes: new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x01, 0x02, 0x03]),
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+  };
+
+  const { verification, logs } = await verifyPlayableStreamsForDetailPage(
+    site,
+    `${origin}/dldss-588-rm`,
+    fetcher
+  );
+  assert.equal(verification.playableCount, 1);
+  assert.equal(verification.adblockBlocked, undefined);
+  assert.ok(logs.some((l) => l.includes('已通过 E_ADBLOCK')));
+  clearLearnedSitePlayerMemory(origin);
+});
+
+test('persistent E_ADBLOCK sets adblockBlocked without false challengeExpired or script rescan', async () => {
+  const origin = 'https://adblock-hard.test';
+  clearLearnedSitePlayerMemory(origin);
+  let noiseFetched = false;
+  const site = createBaseMockSite();
+  site.mainUrl = origin;
+  site.dynamicPlayer = {
+    endpoint: '/ajax/player',
+    method: 'POST',
+    serverButtonSelector: '.switch-source[data-source]',
+    filmIdAttr: 'data-source',
+    episodeAttr: 'data-id',
+    filmIdParam: 'filmId',
+    episodeParam: 'episode',
+    tokenVar: '__pt',
+    tokenParam: 'pt',
+    keyVar: '__pk',
+    encField: 'player_enc',
+    encryption: 'base64-xor',
+    sourceScriptUrls: [`${origin}/js/sextb.js`],
+    sourceMode: 'script',
+  };
+
+  const fetcher: VerifierFetcher = async (url) => {
+    if (url === `${origin}/dldss-588-rm`) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<html><head>
+          <script src="/js/sextb.js"></script>
+          <script src="/js/noise.js"></script>
+        </head><body>
+          <script>window.__pt="t_hard";window.__pk="k_hard";</script>
+          <button class="switch-source" data-source="588" data-id="1">FL</button>
+        </body></html>`,
+      };
+    }
+    if (url === `${origin}/js/sextb.js`) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/javascript',
+        text: '$.ajax({ url: "/ajax/player", method: "POST", data: { episode: ep, filmId: f, pt: window.__pt, check: "v1" } });',
+      };
+    }
+    if (url === `${origin}/js/noise.js`) {
+      noiseFetched = true;
+      return { finalUrl: url, status: 200, contentType: 'application/javascript', text: 'var n=1;' };
+    }
+    if (url === `${origin}/ajax/player`) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/json',
+        text: JSON.stringify({ status: false, code: 'E_ADBLOCK', msg: 'Please disable adblock' }),
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+  };
+
+  const { verification, logs } = await verifyPlayableStreamsForDetailPage(
+    site,
+    `${origin}/dldss-588-rm`,
+    fetcher
+  );
+  assert.equal(verification.playableCount, 0);
+  assert.equal(verification.adblockBlocked, true);
+  assert.equal(verification.challengeExpired, undefined);
+  assert.equal(noiseFetched, false);
+  assert.ok(logs.some((l) => l.includes('E_ADBLOCK') && l.includes('scriptParams=[episode,filmId,pt,check]')));
+  clearLearnedSitePlayerMemory(origin);
+});
+
 
 
 
