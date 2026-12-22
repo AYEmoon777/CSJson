@@ -739,7 +739,9 @@ export async function verifySitePlaybackSmart(
   const runOnDevice = async (): Promise<SmartVerifyPlaybackResult> => {
     const challengeAttemptedHosts = new Set<string>();
     const onDeviceFetcher: VerifierFetcher = async (targetUrl, reqOpts) => {
-      const executeFetch = async (retryCount: number) => {
+    const executeFetch = async (
+        retryCount: number
+      ): Promise<import('./playbackVerifier').VerifierFetchResponse | null> => {
         const cap = getCapacitorBridge();
         const nativeHttp = cap?.Plugins?.CapacitorHttp;
         const method = reqOpts?.method || 'GET';
@@ -747,7 +749,7 @@ export async function verifySitePlaybackSmart(
         const hasBody = Boolean(method === 'POST' && reqOpts?.body);
         const hostSession = getEphemeralHostSession(targetUrl);
         const mergedCookie = dedupeCookieHeader(
-          reqOpts?.headers?.['Cookie'],
+          stripEphemeralAntiBotCookies(reqOpts?.headers?.['Cookie']),
           hostSession?.cookies
         );
         // Critical: Turnstile-bound cf_clearance MUST be paired with the exact User-Agent that solved it.
@@ -819,21 +821,24 @@ export async function verifySitePlaybackSmart(
             updateHostSessionExpiryFromHeaders(targetUrl, setCookies);
           }
 
+          const trimmedText = text.trim();
+          const looksLikeJsonBody =
+            trimmedText.startsWith('{') || trimmedText.startsWith('[');
+          const isExplicitCfChallenge =
+            hasCfMitigatedHeader(res.headers) || isAntiBotChallengeHtml(text);
           const isAjax403Challenge =
             !wantBinary &&
             res.status === 403 &&
             (method === 'POST' ||
               Boolean(reqOpts?.acceptJson) ||
               /\/(?:ajax|api)\//i.test(targetUrl)) &&
-            (Boolean(hostSession?.cookies) ||
-              /cf_clearance=/i.test(headers['Cookie'] || '') ||
-              /cloudflare|turnstile|forbidden|access\s*denied|just\s*a\s*moment|captcha/i.test(text) ||
-              !text.trim());
+            !looksLikeJsonBody &&
+            (!trimmedText ||
+              /cloudflare|turnstile|just\s*a\s*moment|captcha|attention\s*required|access\s*denied|forbidden/i.test(
+                trimmedText
+              ));
           const isChallenge =
-            !wantBinary &&
-            (hasCfMitigatedHeader(res.headers) ||
-              isAntiBotChallengeHtml(text) ||
-              isAjax403Challenge);
+            !wantBinary && (isExplicitCfChallenge || isAjax403Challenge);
           if (isChallenge) {
             markEphemeralHostSessionExpired(targetUrl);
           }
@@ -861,7 +866,10 @@ export async function verifySitePlaybackSmart(
               forceFresh: hadCookie,
             });
             if (solved.solved) {
-              return executeFetch(retryCount + 1);
+              const retried = await executeFetch(retryCount + 1);
+              if (retried) {
+                return { ...retried, challengeRefreshed: true };
+              }
             }
           }
 

@@ -57,6 +57,7 @@ export interface VerifierFetchResponse {
   bytes?: Uint8Array;
   setCookies?: string[];
   contentLength?: number;
+  challengeRefreshed?: boolean;
 }
 
 export type VerifierFetcher = (
@@ -2019,7 +2020,7 @@ export async function verifyPlayableStreamsForDetailPage(
         const tokenVarName = activeDynConfig.tokenVar || '__pt';
         const keyVarName = activeDynConfig.keyVar || '__pk';
 
-        const csrfMetaToken = (
+        let csrfMetaToken = (
           $det('meta[name="csrf-token"]').attr('content') ||
           $det('meta[name="x-csrf-token"]').attr('content') ||
           ''
@@ -2033,20 +2034,31 @@ export async function verifyPlayableStreamsForDetailPage(
           '';
         const tokenFallbackRe = /(?:window\.|var\s+|let\s+|const\s+)(?:__pt|_pt|__token|__player_token)\s*=\s*["']([^"']+)["']/;
         const keyFallbackRe = /(?:window\.|var\s+|let\s+|const\s+)(?:__pk|_pk|__key|__player_key)\s*=\s*["']([^"']+)["']/;
-        let activeToken =
-          findVarValue(detailHtml, tokenVarName, tokenFallbackRe) ||
-          findVarValue(scriptsText, tokenVarName, tokenFallbackRe) ||
-          detailHtml.match(/window\[["'](?:__pt|_pt|__token)["']\]\s*=\s*["']([^"']+)["']/)?.[1] ||
-          $det('[data-pt]').first().attr('data-pt')?.trim() ||
-          $det('[data-token]').first().attr('data-token')?.trim() ||
-          '';
-        let activeKey =
-          findVarValue(detailHtml, keyVarName, keyFallbackRe) ||
-          findVarValue(scriptsText, keyVarName, keyFallbackRe) ||
-          detailHtml.match(/window\[["'](?:__pk|_pk|__key)["']\]\s*=\s*["']([^"']+)["']/)?.[1] ||
-          $det('[data-pk]').first().attr('data-pk')?.trim() ||
-          $det('[data-key]').first().attr('data-key')?.trim() ||
-          '';
+        const readTokensFromHtml = (html: string, $doc: cheerio.CheerioAPI) => ({
+          token:
+            findVarValue(html, tokenVarName, tokenFallbackRe) ||
+            findVarValue(scriptsText, tokenVarName, tokenFallbackRe) ||
+            html.match(/window\[["'](?:__pt|_pt|__token)["']\]\s*=\s*["']([^"']+)["']/)?.[1] ||
+            $doc('[data-pt]').first().attr('data-pt')?.trim() ||
+            $doc('[data-token]').first().attr('data-token')?.trim() ||
+            '',
+          key:
+            findVarValue(html, keyVarName, keyFallbackRe) ||
+            findVarValue(scriptsText, keyVarName, keyFallbackRe) ||
+            html.match(/window\[["'](?:__pk|_pk|__key)["']\]\s*=\s*["']([^"']+)["']/)?.[1] ||
+            $doc('[data-pk]').first().attr('data-pk')?.trim() ||
+            $doc('[data-key]').first().attr('data-key')?.trim() ||
+            '',
+          csrf: (
+            $doc('meta[name="csrf-token"]').attr('content') ||
+            $doc('meta[name="x-csrf-token"]').attr('content') ||
+            ''
+          ).trim(),
+        });
+        const initialTokens = readTokensFromHtml(detailHtml, $det);
+        let activeToken = initialTokens.token;
+        let activeKey = initialTokens.key;
+        let didRefreshDetailTokens = false;
 
         const btnProbes: Array<{ label: string; filmId: string; epId: string }> = [];
         try {
@@ -2103,53 +2115,116 @@ export async function verifyPlayableStreamsForDetailPage(
         });
 
         const activeEmbedPromises: Array<Promise<void>> = [];
-        const processDynProbe = async (
-          probe: { label: string; filmId: string; epId: string },
-          tokenSnapshot: string,
-          keySnapshot: string,
-          useAltParams = false
-        ): Promise<void> => {
-          if (stopDiscovery) return;
-          try {
-            const apiUrl = `${detailOrigin}${activeDynConfig.endpoint.startsWith('/') ? '' : '/'}${activeDynConfig.endpoint}`;
-            const formPayload: Record<string, string> = useAltParams
-              ? {
-                  id: probe.epId,
-                  source: probe.filmId,
+            const processDynProbeInner = async (
+              probe: { label: string; filmId: string; epId: string },
+              tokenSnapshot: string,
+              keySnapshot: string,
+              useAltParams = false,
+              isTokenRefreshRetry = false
+            ): Promise<void> => {
+              if (stopDiscovery) return;
+              try {
+                const apiUrl = `${detailOrigin}${activeDynConfig.endpoint.startsWith('/') ? '' : '/'}${activeDynConfig.endpoint}`;
+                const formPayload: Record<string, string> = useAltParams
+                  ? {
+                      id: probe.epId,
+                      source: probe.filmId,
+                    }
+                  : {
+                      [activeDynConfig.episodeParam || 'episode']: probe.epId,
+                      [activeDynConfig.filmIdParam || 'filmId']: probe.filmId,
+                    };
+                if (tokenSnapshot) {
+                  formPayload[activeDynConfig.tokenParam || 'pt'] = tokenSnapshot;
                 }
-              : {
-                  [activeDynConfig.episodeParam || 'episode']: probe.epId,
-                  [activeDynConfig.filmIdParam || 'filmId']: probe.filmId,
+                const reqHeaders: Record<string, string> = {
+                  Accept: 'application/json, text/javascript, */*; q=0.01',
+                  Referer: effectiveDetailUrl,
+                  Origin: detailOrigin,
+                  'X-Requested-With': 'XMLHttpRequest',
+                  ...(csrfMetaToken ? { 'X-CSRF-TOKEN': csrfMetaToken } : {}),
                 };
-            if (tokenSnapshot) {
-              formPayload[activeDynConfig.tokenParam || 'pt'] = tokenSnapshot;
-            }
-            const reqHeaders: Record<string, string> = {
-              Accept: 'application/json, text/javascript, */*; q=0.01',
-              Referer: effectiveDetailUrl,
-              Origin: detailOrigin,
-              'X-Requested-With': 'XMLHttpRequest',
-              ...(csrfMetaToken ? { 'X-CSRF-TOKEN': csrfMetaToken } : {}),
-            };
-            const pRes = await session.request(apiUrl, {
-              method: activeDynConfig.method,
-              body: activeDynConfig.method === 'POST' ? formPayload : undefined,
-              timeoutMs: 3200,
-              acceptJson: true,
-              headers: reqHeaders,
-            });
-            const pTrim = (pRes.text || '').trim();
-            if (pRes.status < 200 || pRes.status >= 400) {
-              logs.push(`动态线路 [${probe.label}] 请求返回 HTTP ${pRes.status}`);
-              if (pRes.status === 403) {
-                dynAuthBlocked403Count += 1;
-                if (isAntiBotChallengeHtml(pTrim) || dynAuthBlocked403Count >= 2) {
-                  challengeExpired = true;
-                  stopDiscovery = true;
+                const pRes = await session.request(apiUrl, {
+                  method: activeDynConfig.method,
+                  body: activeDynConfig.method === 'POST' ? formPayload : undefined,
+                  timeoutMs: 3200,
+                  acceptJson: true,
+                  headers: reqHeaders,
+                });
+                const pTrim = (pRes.text || '').trim();
+                if (pRes.status < 200 || pRes.status >= 400) {
+                  // If HTTP 403 happened while using a page-bound token / CSRF header (or after challenge cookie refresh),
+                  // re-fetch the detail page ONCE so we pick up fresh tokens matching the current session cookie.
+                  if (
+                    pRes.status === 403 &&
+                    !didRefreshDetailTokens &&
+                    !isTokenRefreshRetry &&
+                    (Boolean(tokenSnapshot) || Boolean(csrfMetaToken) || Boolean(pRes.challengeRefreshed))
+                  ) {
+                    didRefreshDetailTokens = true;
+                    try {
+                      // Drop stale anti-bot cookies inside session jar before re-fetching detail page
+                      const prevJar = session.jar.get(detailOrigin);
+                      if (prevJar) {
+                        const kept = stripEphemeralAntiBotCookies(prevJar);
+                        if (kept) session.jar.set(detailOrigin, kept);
+                        else session.jar.delete(detailOrigin);
+                      }
+                      const refRes = await session.request(effectiveDetailUrl, {
+                        timeoutMs: 4500,
+                        headers: { Referer: options?.customReferer || `${site.mainUrl}/` },
+                      });
+                      if (refRes.status >= 200 && refRes.status < 400 && (refRes.text || '').length > 200) {
+                        const $ref = cheerio.load(refRes.text);
+                        const refreshed = readTokensFromHtml(refRes.text, $ref);
+                        const tokenChanged =
+                          (refreshed.token && refreshed.token !== tokenSnapshot) ||
+                          (refreshed.csrf && refreshed.csrf !== csrfMetaToken) ||
+                          Boolean(pRes.challengeRefreshed);
+                        if (tokenChanged) {
+                          if (refreshed.token) activeToken = refreshed.token;
+                          if (refreshed.key) activeKey = refreshed.key;
+                          if (refreshed.csrf) csrfMetaToken = refreshed.csrf;
+                          logs.push('检测到 HTTP 403，已重新拉取详情页同步最新令牌/CSRF 并重试当前线路');
+                          await processDynProbeInner(
+                            probe,
+                            refreshed.token || tokenSnapshot,
+                            refreshed.key || keySnapshot,
+                            useAltParams,
+                            true
+                          );
+                          return;
+                        }
+                      }
+                    } catch {
+                      // fall through to standard 403 reporting
+                    }
+                  }
+
+                  const safeErrPreview = pTrim
+                    .replace(/<[^>]+>/g, ' ')
+                    .replace(/\s+/g, ' ')
+                    .trim()
+                    .slice(0, 80);
+                  const errDiag = `len=${pTrim.length}, pt=${tokenSnapshot ? '有' : '无'}${safeErrPreview ? `, preview="${safeErrPreview}"` : ''}`;
+                  logs.push(`动态线路 [${probe.label}] 请求返回 HTTP ${pRes.status} (${errDiag})`);
+                  if (pRes.status === 403) {
+                    const isLikelyChallenge403 =
+                      isAntiBotChallengeHtml(pTrim) ||
+                      !pTrim.startsWith('{') ||
+                      /\b(?:forbidden|unauthorized|expired|csrf|challenge|turnstile|captcha|access\s*denied)\b/i.test(
+                        pTrim
+                      );
+                    if (isLikelyChallenge403) {
+                      dynAuthBlocked403Count += 1;
+                      if (isAntiBotChallengeHtml(pTrim) || dynAuthBlocked403Count >= 2) {
+                        challengeExpired = true;
+                        stopDiscovery = true;
+                      }
+                    }
+                  }
+                  return;
                 }
-              }
-              return;
-            }
             if (!pTrim) {
               logs.push(`动态线路 [${probe.label}] 返回空内容`);
               return;
@@ -2280,6 +2355,13 @@ export async function verifyPlayableStreamsForDetailPage(
           }
         };
 
+        const processDynProbe = (
+          probe: { label: string; filmId: string; epId: string },
+          tokenSnapshot: string,
+          keySnapshot: string,
+          useAltParams = false
+        ) => processDynProbeInner(probe, tokenSnapshot, keySnapshot, useAltParams, false);
+
         const probesToRun = btnProbes.slice(0, 4);
         if (!activeToken) {
           // No rotating token -> fire ALL /ajax/player probes in parallel!
@@ -2290,7 +2372,14 @@ export async function verifyPlayableStreamsForDetailPage(
           // Rotating token -> step sequentially for /ajax/player, while embeds & verification fly in parallel!
           for (const probe of probesToRun) {
             if (stopDiscovery) {
-              logs.push('已验证可播正片，提前中止剩余动态线路探测以提速');
+              const hasFullPlayable = verifiedRoutes.some(
+                (r) => r.playable && !r.isAdSuspect && !r.isShortClip
+              );
+              logs.push(
+                challengeExpired && !hasFullPlayable
+                  ? '检测到 HTTP 403 验证失效，已提前中止剩余动态线路探测'
+                  : '已验证可播正片，提前中止剩余动态线路探测以提速'
+              );
               break;
             }
             await awaitOrEarlyExit(processDynProbe(probe, activeToken, activeKey));
