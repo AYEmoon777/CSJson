@@ -310,3 +310,99 @@ test('runFullSiteAutoPipeline uses remembered search recipe fast-path when site 
   assert.equal(sniffCalled, 0);
   assert.equal(res.memorizedRecord?.successCount, 2);
 });
+
+test('runFullSiteAutoPipeline recovers automatically from TLS packet header error via silent WebView HTML, or pauses cleanly with browser takeover', async () => {
+  const site = mockProfile();
+
+  // Case 1: silent WebView HTML succeeds -> pipeline finishes end-to-end with zero clicks
+  const autoRecovered = await runFullSiteAutoPipeline({
+    targetUrl: 'https://javgg.net',
+    memoryRecords: [],
+    deps: {
+      extractUrls: async () => ({
+        sites: [],
+        errors: [{ url: 'https://javgg.net', error: 'Unable to parse TLS packet header' }],
+      }),
+      fetchNativeHtml: async () => ({
+        ok: true,
+        url: 'https://javgg.net/',
+        status: 200,
+        html: '<html><body><article>loaded via Blink WebView TLS stack with enough length 12345678901234567890</article></body></html>',
+      }),
+      extractHtml: () => site,
+      sniffSearch: async () => ({
+        query: 'ABC-123',
+        queryAutoPicked: true,
+        sniffedCount: 1,
+        testedCount: 1,
+        verifiedCount: 1,
+        bestAttempt: {
+          template: '/?s={query}',
+          method: 'GET',
+          kind: 'html',
+          source: 'html-form',
+          label: 'WP',
+          status: 'verified',
+          directMatchCount: 1,
+          totalCount: 1,
+          responseType: 'html',
+          sampleItems: site.sampleItems,
+          discoveredConfig: { method: 'GET', responseType: 'html', verified: true },
+          durationMs: 40,
+        },
+        attempts: [],
+        trace: [],
+      }),
+      testSearch: async () => ({
+        query: 'ABC-123',
+        items: site.sampleItems,
+        usedTemplate: '/?s={query}',
+        usedMethod: 'GET',
+        responseType: 'html',
+        directMatchCount: 1,
+        trace: [],
+      }),
+      verifyPlayback: async () => ({
+        verification: {
+          verifiedAt: '2026-12-22T01:00:00.000Z',
+          status: 'playable',
+          playableCount: 1,
+          totalRoutesTested: 1,
+          bestStreamType: 'hls',
+          decryptionMethods: ['direct'],
+          summaryText: '可播',
+          routes: [],
+        },
+        logs: [],
+      }),
+    },
+  });
+  assert.equal(autoRecovered.status, 'success');
+
+  // Case 2: silent WebView unavailable -> escalates to needs_human instead of dead-ending
+  const escalated = await runFullSiteAutoPipeline({
+    targetUrl: 'https://javgg.net',
+    memoryRecords: [],
+    deps: {
+      extractUrls: async () => ({
+        sites: [],
+        errors: [{ url: 'https://javgg.net', error: 'Unable to parse TLS packet header' }],
+      }),
+      fetchNativeHtml: async () => null,
+      extractHtml: () => site,
+      sniffSearch: async () => {
+        throw new Error('should not reach search');
+      },
+      testSearch: async () => {
+        throw new Error('should not reach search');
+      },
+      verifyPlayback: async () => {
+        throw new Error('should not reach decrypt');
+      },
+    },
+  });
+  assert.equal(escalated.status, 'needs_human');
+  assert.equal(escalated.humanAction?.kind, 'verify_site');
+  assert.ok(escalated.humanAction?.title.includes('TLS'));
+});
+

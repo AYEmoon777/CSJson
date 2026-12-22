@@ -252,12 +252,49 @@ async function fetchDirectly(
       ...(hasFormBody && opts?.body ? { data: opts.body } : {}),
     };
 
-    const res =
-      method === 'POST' && nativeHttp.post
-        ? await nativeHttp.post(reqOpts)
-        : method === 'POST' && nativeHttp.request
-          ? await nativeHttp.request({ ...reqOpts, method: 'POST' })
-          : await nativeHttp.get(reqOpts);
+    let res: CapacitorHttpResponse;
+    try {
+      res =
+        method === 'POST' && nativeHttp.post
+          ? await nativeHttp.post(reqOpts)
+          : method === 'POST' && nativeHttp.request
+            ? await nativeHttp.request({ ...reqOpts, method: 'POST' })
+            : await nativeHttp.get(reqOpts);
+    } catch (nativeErr) {
+      const errMsg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr || '');
+      const isTlsOrTransportErr =
+        /tls|ssl|handshake|packet header|reset|eof|socket|protocol|cert|closed|timeout|network/i.test(
+          errMsg
+        );
+      if (
+        isTlsOrTransportErr &&
+        method === 'GET' &&
+        !opts?.acceptJson &&
+        !opts?.acceptJsonOrXml &&
+        isNativePageHtmlAvailable()
+      ) {
+        const hl = await fetchNativePageHtml({
+          url: targetUrl,
+          ua: opts?.profile === 'desktop' ? 'desktop' : 'mobile',
+          cookie: headers['Cookie'],
+          referer: headers['Referer'],
+          timeoutMs: Math.max(timeoutMs, 13000),
+        });
+        if (hl?.ok && hl.html) {
+          return {
+            finalUrl: hl.url || targetUrl,
+            body: hl.html.slice(0, 2 * 1024 * 1024),
+            status: hl.status || 200,
+          };
+        }
+        if (hl?.interactiveChallenge) {
+          throw new Error(
+            '检测到 Cloudflare 交互式人机验证，请点击“打开内置浏览器协助验证”完成勾选后自动继续'
+          );
+        }
+      }
+      throw nativeErr;
+    }
 
     const body = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
     const isChallenge =
@@ -866,23 +903,58 @@ export async function verifySitePlaybackSmart(
             headers['Content-Type'] = 'application/x-www-form-urlencoded';
           }
           const wantBinary = Boolean(reqOpts?.maxBytes && reqOpts.maxBytes <= 131072);
-          const res =
-            method === 'POST' && nativeHttp.post
-              ? await nativeHttp.post({
-                  url: targetUrl,
-                  headers,
-                  data: hasJsonBody ? reqOpts?.jsonBody : reqOpts?.body,
-                  connectTimeout: timeoutMs,
-                  readTimeout: timeoutMs,
-                  responseType: 'text',
-                })
-              : await nativeHttp.get({
-                  url: targetUrl,
-                  headers,
-                  connectTimeout: timeoutMs,
-                  readTimeout: timeoutMs,
-                  responseType: wantBinary ? 'arraybuffer' : 'text',
-                });
+          let res: CapacitorHttpResponse;
+          try {
+            res =
+              method === 'POST' && nativeHttp.post
+                ? await nativeHttp.post({
+                    url: targetUrl,
+                    headers,
+                    data: hasJsonBody ? reqOpts?.jsonBody : reqOpts?.body,
+                    connectTimeout: timeoutMs,
+                    readTimeout: timeoutMs,
+                    responseType: 'text',
+                  })
+                : await nativeHttp.get({
+                    url: targetUrl,
+                    headers,
+                    connectTimeout: timeoutMs,
+                    readTimeout: timeoutMs,
+                    responseType: wantBinary ? 'arraybuffer' : 'text',
+                  });
+          } catch (nativeErr) {
+            const errMsg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr || '');
+            const isTlsOrTransportErr =
+              /tls|ssl|handshake|packet header|reset|eof|socket|protocol|cert|closed|timeout|network/i.test(
+                errMsg
+              );
+            if (
+              retryCount === 0 &&
+              isTlsOrTransportErr &&
+              !wantBinary &&
+              method === 'GET' &&
+              !reqOpts?.acceptJson &&
+              isNativePageHtmlAvailable()
+            ) {
+              const hl = await fetchNativePageHtml({
+                url: targetUrl,
+                ua: effectiveUa.includes('Windows NT') ? 'desktop' : 'mobile',
+                cookie: headers['Cookie'],
+                referer: headers['Referer'],
+                timeoutMs: Math.max(timeoutMs, 13000),
+              });
+              if (hl?.ok && hl.html) {
+                return {
+                  finalUrl: hl.url || targetUrl,
+                  status: hl.status || 200,
+                  contentType: 'text/html; charset=utf-8',
+                  text: hl.html.slice(0, 2 * 1024 * 1024),
+                  challengeRefreshed: true,
+                };
+              }
+            }
+            throw nativeErr;
+          }
           const ct = String(res.headers?.['Content-Type'] || res.headers?.['content-type'] || '').toLowerCase();
           const cr = String(res.headers?.['Content-Range'] || res.headers?.['content-range'] || '');
           const crTotal = cr.match(/\/(\d+)\s*$/)?.[1];

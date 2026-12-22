@@ -25,7 +25,13 @@ import {
   hydrateSiteProfileFromMemory,
   isSitePlayableVerified,
 } from './siteMemory';
-import { stripEphemeralAntiBotCookies, type CapturedBrowserStream } from './nativeBrowser';
+import {
+  fetchNativePageHtml,
+  isNativePageHtmlAvailable,
+  stripEphemeralAntiBotCookies,
+  type CapturedBrowserStream,
+  type NativePageHtmlResult,
+} from './nativeBrowser';
 
 export interface AutoPipelineDeps {
   extractUrls: typeof extractUrlsSmart;
@@ -33,6 +39,7 @@ export interface AutoPipelineDeps {
   sniffSearch: typeof sniffSearchDirectoriesSmart;
   testSearch: typeof testSiteSearchSmart;
   verifyPlayback: typeof verifySitePlaybackSmart;
+  fetchNativeHtml?: (url: string) => Promise<NativePageHtmlResult | null>;
 }
 
 const DEFAULT_DEPS: AutoPipelineDeps = {
@@ -41,6 +48,10 @@ const DEFAULT_DEPS: AutoPipelineDeps = {
   sniffSearch: sniffSearchDirectoriesSmart,
   testSearch: testSiteSearchSmart,
   verifyPlayback: verifySitePlaybackSmart,
+  fetchNativeHtml: (url: string) =>
+    isNativePageHtmlAvailable()
+      ? fetchNativePageHtml({ url, ua: 'mobile', timeoutMs: 13000 })
+      : Promise.resolve(null),
 };
 
 export interface RunAutoPipelineParams {
@@ -67,7 +78,7 @@ export interface RunAutoPipelineParams {
 }
 
 const CHALLENGE_ERROR_RE =
-  /反爬|人机验证|cloudflare|turnstile|captcha|403|503|challenge|attention required|just a moment|cors|跨域/i;
+  /反爬|人机验证|cloudflare|turnstile|captcha|403|503|challenge|attention required|just a moment|cors|跨域|tls|ssl|handshake|packet header|connection reset|econnreset|socket|eof|protocol|cert|超时|timeout|failed to fetch|network/i;
 
 function createInitialSteps(): AutoPipelineStepState[] {
   return [
@@ -292,20 +303,46 @@ export async function runFullSiteAutoPipeline(
           );
         } else {
           const errMsg = batch.errors[0]?.error || '未能抓取目标站点页面';
-          if (CHALLENGE_ERROR_RE.test(errMsg)) {
-            if (memoryHit) {
-              // If we have a remembered profile and extraction hit a challenge, still prompt human verification for fresh session
-              addLog(`[提取] 站点返回反爬拦截（${errMsg}），等待人工协助过人机验证`);
-            } else {
-              addLog(`[提取] 触发反爬/人机拦截：${errMsg}`);
+          const isTlsOrBlocked = CHALLENGE_ERROR_RE.test(errMsg);
+
+          // Automatic silent Chromium/Blink WebView TLS fallback on Android APK before asking the user
+          if (isTlsOrBlocked && deps.fetchNativeHtml) {
+            setStep('extract', 'running', '直连遇 TLS/反爬拦截，正在静默切换 WebView 内核重试...');
+            addLog(`[提取] 直连受阻（${errMsg}），自动尝试静默 WebView 内核抓取`);
+            try {
+              const hl = await deps.fetchNativeHtml(normalizedUrl);
+              if (hl?.ok && hl.html && hl.html.trim().length > 80) {
+                site = deps.extractHtml(hl.url || normalizedUrl, hl.html);
+                addLog(
+                  `[提取] 静默 WebView 内核抓取成功「${site.name}」（匹配 ${site.matchedCardCount} 张卡片）`
+                );
+              } else if (hl?.interactiveChallenge) {
+                addLog('[提取] WebView 检测到交互式 Cloudflare 人机勾选，需人工协助一次');
+              }
+            } catch {
+              // Fall through cleanly to human-assist pause below
             }
-            setStep('extract', 'needs_human', '检测到反爬/人机验证，需在内置浏览器勾选一次后自动继续', Date.now() - t2);
+          }
+
+          if (!site && isTlsOrBlocked) {
+            const isTlsErr = /tls|ssl|handshake|packet header|reset|socket|eof/i.test(errMsg);
+            addLog(`[提取] 暂停等待内置浏览器接管：${errMsg}`);
+            setStep(
+              'extract',
+              'needs_human',
+              isTlsErr
+                ? '直连 TLS 握手受阻，请点击下方按钮由内置浏览器接管页面并自动继续'
+                : '检测到反爬/人机验证，需在内置浏览器勾选一次后自动继续',
+              Date.now() - t2
+            );
             snapshot.status = 'needs_human';
             snapshot.humanAction = {
               kind: 'verify_site',
               url: normalizedUrl,
-              title: '需要协助完成人机验证',
-              reason: `目标站返回反爬拦截（${errMsg}）。请点击下方按钮在内置浏览器中打开并完成勾选/等待首页加载，完成后将自动继续搜索嗅探与视频解密。`,
+              title: isTlsErr ? '直连 TLS 握手受阻，需要内置浏览器接管' : '需要协助完成人机验证',
+              reason: isTlsErr
+                ? `目标站或当前代理拦截了直连 HTTP 的 TLS 握手（${errMsg}）。请点击下方按钮用内置浏览器加载首页，加载完成后点击提取即可无缝继续搜索嗅探与视频解密。`
+                : `目标站返回反爬拦截（${errMsg}）。请点击下方按钮在内置浏览器中打开并完成勾选/等待首页加载，完成后将自动继续搜索嗅探与视频解密。`,
             };
             snapshot.finishedAt = Date.now();
             emit();
@@ -313,10 +350,10 @@ export async function runFullSiteAutoPipeline(
           }
 
           // Non-challenge extraction failure: if memory library has a saved profile, hydrate and try verifying directly
-          if (memoryHit) {
+          if (!site && memoryHit) {
             site = hydrateSiteProfileFromMemory(memoryHit.record);
             addLog(`[提取] 直接抓取失败（${errMsg}），已自动回退使用历史记忆库结构继续验证`);
-          } else {
+          } else if (!site) {
             setStep('extract', 'failed', errMsg, Date.now() - t2);
             snapshot.status = 'failed';
             snapshot.finishedAt = Date.now();

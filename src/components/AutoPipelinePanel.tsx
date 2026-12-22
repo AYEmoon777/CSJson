@@ -181,8 +181,13 @@ export function AutoPipelinePanel({
   }
 
   async function handleHumanAssist() {
-    if (!snapshot?.humanAction) return;
-    const action = snapshot.humanAction;
+    if (!snapshot) return;
+    const action = snapshot.humanAction || {
+      kind: 'verify_site' as const,
+      url: snapshot.targetUrl,
+      title: '内置浏览器接管抓取',
+      reason: '使用内置浏览器接管目标页面并继续',
+    };
 
     const resumeAfterCapture = (capture: {
       url: string;
@@ -373,17 +378,19 @@ export function AutoPipelinePanel({
             )}
           </div>
 
-          {/* Human-in-the-loop assist prompt */}
-          {snapshot.status === 'needs_human' && snapshot.humanAction && (
+          {/* Human-in-the-loop assist prompt (also shown as browser takeover recovery if failed) */}
+          {((snapshot.status === 'needs_human' && snapshot.humanAction) ||
+            snapshot.status === 'failed') && (
             <div className="px-4 py-3.5 bg-amber-50 border-b border-amber-200 space-y-2.5">
               <div className="flex items-start gap-2.5">
                 <Hand className="w-4 h-4 text-amber-700 mt-0.5 shrink-0" aria-hidden="true" />
                 <div className="min-w-0">
                   <p className="text-sm font-semibold text-amber-950">
-                    {snapshot.humanAction.title}
+                    {snapshot.humanAction?.title || '直连抓取受阻，可用内置浏览器接管继续'}
                   </p>
                   <p className="mt-0.5 text-xs sm:text-sm text-amber-900 leading-relaxed">
-                    {snapshot.humanAction.reason}
+                    {snapshot.humanAction?.reason ||
+                      '当前网络直连未通过，点击下方按钮通过内置浏览器打开目标站加载页面，即可接管源码与会话并自动继续后续嗅探和解密。'}
                   </p>
                 </div>
               </div>
