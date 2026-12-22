@@ -233,6 +233,16 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "Resolved release tag=${RELEASE_TAG}, versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}"
 
+      - name: Restore Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('package.json', 'android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
       - name: Build Debug APK
         if: ${{ inputs.build_type == 'debug' }}
         env:
@@ -243,7 +253,27 @@ jobs:
         working-directory: android
         run: |
           set -euo pipefail
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          export GRADLE_OPTS="${GRADLE_OPTS:-} -Dorg.gradle.internal.http.connectionTimeout=120000 -Dorg.gradle.internal.http.socketTimeout=120000 -Dorg.gradle.internal.repository.max.retries=5 -Dorg.gradle.internal.repository.initial.backoff=2000"
+          build_ok=0
+          for attempt in 1 2 3; do
+            echo "Running ./gradlew assembleDebug (attempt ${attempt}/3)..."
+            extra_flags=""
+            if [ "$attempt" -eq 3 ]; then
+              extra_flags="--refresh-dependencies"
+            fi
+            if ./gradlew assembleDebug --no-daemon --stacktrace $extra_flags; then
+              build_ok=1
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "Gradle download/build failed on attempt ${attempt}, retrying in 15s..."
+              sleep 15
+            fi
+          done
+          if [ "$build_ok" -ne 1 ]; then
+            echo "::error::Gradle assembleDebug failed after 3 attempts (check 'Could not resolve' or 'Caused by:' lines above)."
+            exit 1
+          fi
           BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME/build-tools"/* | sort -V | tail -n 1)
           DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
           SIGNED_APK="app/build/outputs/apk/debug/cloudstream-forge-${RELEASE_TAG}-debug.apk"
@@ -303,8 +333,28 @@ jobs:
         run: |
           set -euo pipefail
           BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME/build-tools"/* | sort -V | tail -n 1)
+          export GRADLE_OPTS="${GRADLE_OPTS:-} -Dorg.gradle.internal.http.connectionTimeout=120000 -Dorg.gradle.internal.http.socketTimeout=120000 -Dorg.gradle.internal.repository.max.retries=5 -Dorg.gradle.internal.repository.initial.backoff=2000"
 
-          ./gradlew assembleRelease --no-daemon --stacktrace
+          build_ok=0
+          for attempt in 1 2 3; do
+            echo "Running ./gradlew assembleRelease (attempt ${attempt}/3)..."
+            extra_flags=""
+            if [ "$attempt" -eq 3 ]; then
+              extra_flags="--refresh-dependencies"
+            fi
+            if ./gradlew assembleRelease --no-daemon --stacktrace $extra_flags; then
+              build_ok=1
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "Gradle download/build failed on attempt ${attempt}, retrying in 15s..."
+              sleep 15
+            fi
+          done
+          if [ "$build_ok" -ne 1 ]; then
+            echo "::error::Gradle assembleRelease failed after 3 attempts (check 'Could not resolve' or 'Caused by:' lines above)."
+            exit 1
+          fi
 
           UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
           ALIGNED_APK="app/build/outputs/apk/release/app-release-aligned.apk"
