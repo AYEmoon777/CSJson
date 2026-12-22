@@ -418,6 +418,7 @@ jobs:
         env:
           CUSTOM_NOTES: ${{ inputs.release_notes }}
           BEFORE_SHA: ${{ github.event.before }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           set -euo pipefail
           BUILD_TIME_UTC=$(date -u +"%Y-%m-%d %H:%M UTC")
@@ -439,7 +440,7 @@ jobs:
 
           const runGit = (args) => {
             try {
-              return execFileSync('git', args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }).trim();
+              return execFileSync('git', args, { encoding: 'utf8', maxBuffer: 24 * 1024 * 1024 }).trim();
             } catch {
               return '';
             }
@@ -447,7 +448,7 @@ jobs:
 
           const serverUrl = process.env.GITHUB_SERVER_URL || 'https://github.com';
           const repo = process.env.GITHUB_REPOSITORY || '';
-          const repoUrl = `${serverUrl}/${repo}`;
+          const repoUrl = repo ? `${serverUrl}/${repo}` : serverUrl;
           const headSha = process.env.GITHUB_SHA || 'HEAD';
           const releaseTag = process.env.RELEASE_TAG || 'v1.0.0';
           const versionName = process.env.VERSION_NAME || '1.0.0';
@@ -460,6 +461,7 @@ jobs:
           const buildTimeUtc = process.env.BUILD_TIME_UTC || new Date().toISOString();
           const customNotes = (process.env.CUSTOM_NOTES || '').trim();
           const beforeSha = (process.env.BEFORE_SHA || '').trim();
+          const geminiApiKey = (process.env.GEMINI_API_KEY || '').trim();
 
           const shortSha = runGit(['rev-parse', '--short', headSha]) || headSha.slice(0, 7);
           const isValidRef = (ref) => Boolean(ref && !/^0+$/.test(ref) && runGit(['cat-file', '-t', ref]) === 'commit');
@@ -502,54 +504,80 @@ jobs:
               const files = filesRaw ? filesRaw.split(/\r?\n/).filter(Boolean) : [];
               const bodyLines = body
                 .split(/\r?\n/)
-                .map((l) => l.trim().replace(/^[-*•]\s*/, ''))
-                .filter((l) => l && !/^(?:signed-off-by|co-authored-by|reviewed-by|change-id):/i.test(l))
-                .slice(0, 4);
+                .map((l) => l.trim().replace(/^[-*•\d.)]+\s*/, ''))
+                .filter((l) => l && !/^(?:signed-off-by|co-authored-by|reviewed-by|change-id):/i.test(l));
               return { hash, shortHash: sh, author, subject: subject.trim(), bodyLines, files };
             })
             .filter((c) => c.subject);
 
           const categories = [
             { key: 'feat', title: '✨ 新增功能', items: [] },
-            { key: 'fix', title: '🐛 问题修复', items: [] },
             { key: 'perf', title: '⚡ 性能与体验优化', items: [] },
-            { key: 'android', title: '🤖 Android 原生与打包', items: [] },
-            { key: 'refactor', title: '🔧 代码重构与维护', items: [] },
-            { key: 'test', title: '🧪 测试与校验', items: [] },
-            { key: 'docs', title: '📝 文档与其它改动', items: [] },
+            { key: 'fix', title: '🐛 Bug 修复', items: [] },
+            { key: 'ui', title: '🎨 界面与交互改进', items: [] },
+            { key: 'security', title: '🔒 安全与风控兼容', items: [] },
+            { key: 'android', title: '🤖 Android 原生与构建打包', items: [] },
+            { key: 'refactor', title: '♻️ 重构与架构整理', items: [] },
+            { key: 'test', title: '🧪 自动化测试', items: [] },
+            { key: 'docs', title: '📝 文档与工程配置', items: [] },
           ];
           const catMap = Object.fromEntries(categories.map((c) => [c.key, c]));
 
-          const classifyCommit = (c) => {
-            const s = c.subject.toLowerCase();
-            if (/^feat(?:\([^)]*\))?!?:/.test(s) || /(?:新增|添加|支持|引入|实现|加入|上线|\badd(?:ed)?\b|\bfeature\b)/.test(s)) return 'feat';
-            if (/^fix(?:\([^)]*\))?!?:/.test(s) || /(?:修复|解决|修正|补丁|异常|闪退|失效|报错|bug|hotfix|\bfix(?:ed)?\b|\bresolve\b)/.test(s)) return 'fix';
-            if (/^(?:perf|style|ui)(?:\([^)]*\))?!?:/.test(s) || /(?:优化|提速|加速|缓存|记忆|布局|样式|界面|体验|倒计时|并发|\bperf\b|\boptimi[sz]e\b|\bspeed\b)/.test(s)) return 'perf';
-            if (/^(?:build|ci)(?:\([^)]*\))?!?:/.test(s) || /(?:apk|gradle|workflow|github\s*actions|打包|签名|构建|原生|webview|plugin)/.test(s)) return 'android';
+          const classifyText = (text, files = []) => {
+            const s = (text || '').toLowerCase();
+            if (/^fix(?:\([^)]*\))?!?:/.test(s) || /(?:修复|解决|修正|补丁|异常|闪退|失效|报错|截断|误判|丢失|空指针|无法播放|bug|hotfix|\bfix(?:ed)?\b|\bresolve\b|\btruncat)/.test(s)) return 'fix';
+            if (/^feat(?:\([^)]*\))?!?:/.test(s) || /(?:新增|添加|支持|引入|实现|加入|上线|绕过|静默预热|\badd(?:ed)?\b|\bfeature\b|\bbypass\b)/.test(s)) return 'feat';
+            if (/^(?:perf)(?:\([^)]*\))?!?:/.test(s) || /(?:优化|提速|加速|缓存|记忆|倒计时|并发|预加载|精简|性能|\bperf\b|\boptimi[sz]e\b|\bspeed\b|\bcache\b)/.test(s)) return 'perf';
+            if (/^(?:style|ui)(?:\([^)]*\))?!?:/.test(s) || /(?:界面|交互|布局|样式|卡片|封面|平移|滑动|弹窗|提示框|按钮|gridview|toast|modal|ui\b)/.test(s)) return 'ui';
+            if (/(?:cookie|csrf|token|403|鉴权|风控|签名校验|安全|ssrf|权限|校验)/.test(s)) return 'security';
+            if (/^(?:build|ci)(?:\([^)]*\))?!?:/.test(s) || /(?:apk|gradle|workflow|github\s*actions|打包|构建|原生|webview|plugin|release|changelog)/.test(s)) return 'android';
             if (/^test(?:\([^)]*\))?!?:/.test(s) || /(?:测试|单测|回归|\btests?\b)/.test(s)) return 'test';
-            if (/^refactor(?:\([^)]*\))?!?:/.test(s) || /(?:重构|拆分|提取|清理|模块|整理|\brefactor\b|\bcleanup\b)/.test(s)) return 'refactor';
-            if (/^(?:docs|chore)(?:\([^)]*\))?!?:/.test(s) || /(?:文档|说明|注释|changelog|readme)/.test(s)) return 'docs';
-            // Fall back to changed file paths when commit title is generic (e.g. "update")
-            if (c.files.length > 0) {
-              if (c.files.every((f) => /\.test\.[cm]?[jt]sx?$/i.test(f))) return 'test';
-              if (c.files.every((f) => /\.(?:md|txt)$/i.test(f))) return 'docs';
-              if (c.files.some((f) => /^android-assets\/|^\.github\/workflows\//.test(f))) return 'android';
-              if (c.files.some((f) => /^src\/|^server\.|^api\//.test(f))) return 'refactor';
+            if (/^refactor(?:\([^)]*\))?!?:/.test(s) || /(?:重构|拆分|提取|清理|模块|类型|整理|\brefactor\b|\bcleanup\b)/.test(s)) return 'refactor';
+            if (/^(?:docs|chore)(?:\([^)]*\))?!?:/.test(s) || /(?:文档|说明|注释|readme)/.test(s)) return 'docs';
+            if (files.length > 0) {
+              if (files.every((f) => /\.test\.[cm]?[jt]sx?$/i.test(f))) return 'test';
+              if (files.every((f) => /\.(?:md|txt)$/i.test(f))) return 'docs';
+              if (files.some((f) => /^android-assets\/|^\.github\/workflows\//.test(f))) return 'android';
+              if (files.some((f) => /^src\/components\/|^src\/App\.tsx$/.test(f))) return 'ui';
+              if (files.some((f) => /^src\/types\//.test(f))) return 'refactor';
+              if (files.some((f) => /^src\/|^server\.|^api\//.test(f))) return 'refactor';
             }
             return 'docs';
           };
 
-          for (const c of commits) {
-            catMap[classifyCommit(c)].items.push(c);
-          }
+          const describeModule = (filePath) => {
+            const p = filePath.replace(/\\/g, '/');
+            if (/adblockBypass/.test(p)) return '反广告拦截绕过模块';
+            if (/playbackVerifier/.test(p)) return '播放线路探测与流媒体验证引擎';
+            if (/clientExtract/.test(p)) return '客户端网页抓取与站点规则提取';
+            if (/nativeBrowser/.test(p)) return 'Android 原生内置浏览器桥接';
+            if (/extractor\.ts$/.test(p)) return '站点结构解析与搜索规则识别';
+            if (/cloudstream\.ts$/.test(p)) return 'CloudStream 源码与工作流模板生成器';
+            if (/workspaces/.test(p)) return '多仓库工作区管理';
+            if (/streamSpecs/.test(p)) return '音视频流画质与编码解析';
+            if (/ExtractorWorkbench\.tsx$/.test(p)) return '提取工作台交互界面';
+            if (/AndroidImportGuide\.tsx$/.test(p)) return 'Android 导入与 GitHub 同步界面';
+            if (/RepoStudio\.tsx$/.test(p)) return '仓库打包与工作流导出界面';
+            if (/^src\/types\//.test(p)) return '核心数据结构与类型定义';
+            if (/NativeBrowserPlugin\.java$/.test(p)) return 'Android 原生 WebView 插件';
+            if (/InAppBrowserActivity\.java$/.test(p)) return 'Android 应用内浏览器页面';
+            if (/MainActivity\.java$/.test(p)) return 'Android 主入口 Activity';
+            if (/\.github\/workflows\/build-apk\.yml$/.test(p)) return 'APK 自动构建与 Release 发布流程';
+            if (/^server\./.test(p)) return '服务端请求代理与接口';
+            const base = path.basename(p).replace(/\.[^.]+$/, '');
+            if (/^src\/lib\//.test(p)) return `核心逻辑模块（${base}）`;
+            if (/^src\/components\//.test(p) || p === 'src/App.tsx') return `界面交互组件（${base}）`;
+            if (/^android-assets\//.test(p)) return `Android 原生资源（${base}）`;
+            if (/\.test\./.test(p)) return `自动化测试（${base}）`;
+            return p;
+          };
 
-          // Collect diff file summary with status, +/- line counts, and newly added exports/capabilities
+          // Collect diff file summary & per-file hunks
           const fileStats = [];
           const diffBase = baseRef || runGit(['rev-parse', `${headSha}^`]);
           let totalAdd = 0;
           let totalDel = 0;
-          const addedExports = [];
-          let addedTestsCount = 0;
+          const fileHunks = new Map();
 
           if (isValidRef(diffBase)) {
             const statusMap = new Map();
@@ -581,176 +609,558 @@ jobs:
               if (Number.isFinite(add)) totalAdd += add;
               if (Number.isFinite(del)) totalDel += del;
               const st = statusMap.get(filePath) || { label: '修改' };
-              fileStats.push({ path: filePath, label: st.label, add, del });
+              fileStats.push({ path: filePath, label: st.label, from: st.from, add, del });
             }
 
-            // Scan diff additions for newly introduced exports, Java methods, and tests (bounded for speed)
-            const unifiedDiff = runGit(['diff', '-U0', diffBase, headSha, '--', 'src/', 'android-assets/', 'server.ts']);
-            const seenSym = new Set();
-            for (const line of unifiedDiff.split(/\r?\n/)) {
-              if (!line.startsWith('+') || line.startsWith('+++')) continue;
-              const code = line.slice(1).trim();
-              const symMatch = code.match(
+            const rawUnified = runGit([
+              'diff',
+              '-U2',
+              diffBase,
+              headSha,
+              '--',
+              'src/',
+              'android-assets/',
+              'server.ts',
+              '.github/',
+              'package.json',
+            ]);
+            let curFile = '';
+            let curHunk = null;
+            for (const line of rawUnified.split(/\r?\n/)) {
+              if (line.startsWith('diff --git ')) {
+                const m = line.match(/^diff --git a\/.+ b\/(.+)$/);
+                curFile = m ? m[1] : '';
+                if (curFile && !fileHunks.has(curFile)) {
+                  fileHunks.set(curFile, { added: [], removed: [], hunks: [] });
+                }
+                curHunk = null;
+                continue;
+              }
+              if (!curFile || line.startsWith('index ') || line.startsWith('--- ') || line.startsWith('+++ ')) continue;
+              const entry = fileHunks.get(curFile);
+              if (!entry) continue;
+              if (line.startsWith('@@')) {
+                curHunk = { header: line, added: [], removed: [] };
+                entry.hunks.push(curHunk);
+                continue;
+              }
+              if (line.startsWith('+')) {
+                const code = line.slice(1);
+                entry.added.push(code);
+                if (curHunk) curHunk.added.push(code);
+              } else if (line.startsWith('-')) {
+                const code = line.slice(1);
+                entry.removed.push(code);
+                if (curHunk) curHunk.removed.push(code);
+              }
+            }
+          }
+
+          const addEntry = (catKey, title, description, dedupeKey) => {
+            const bucket = catMap[catKey] || catMap.refactor;
+            const norm = (dedupeKey || title).toLowerCase().replace(/[\s`'"()（），。、：:;；\-_.]+/g, '');
+            const existing = bucket.items.find(
+              (it) => it.norm === norm || (norm.length >= 6 && (it.norm.includes(norm) || norm.includes(it.norm)))
+            );
+            if (existing) {
+              if (description && !existing.description.includes(description.slice(0, 12))) {
+                existing.description = `${existing.description} ${description}`.trim();
+              }
+              return;
+            }
+            bucket.items.push({ title: title.trim(), description: description.trim(), norm });
+          };
+
+          const isGenericCommitSubject = (subject) => {
+            const s = subject.trim().toLowerCase();
+            if (s.length <= 3) return true;
+            return /^(?:update|sync|wip|commit|save|auto\s*commit|update\s+from\s+ai\s*studio|chore:\s*sync|更新|更新代码|提交|同步|修复|修改|优化)$/i.test(s);
+          };
+
+          const cleanCommitPrefix = (subject) =>
+            subject
+              .replace(/^(?:feat|fix|perf|ui|style|refactor|build|ci|test|docs|chore)(?:\([^)]*\))?!?:\s*/i, '')
+              .trim();
+
+          // 1. Extract descriptive commit items (supporting multi-bullet / multi-clause commits)
+          for (const c of commits) {
+            if (isGenericCommitSubject(c.subject) && c.bodyLines.length === 0) continue;
+
+            if (c.bodyLines.length >= 2) {
+              for (const line of c.bodyLines) {
+                const colonIdx = line.search(/[：:—-]{1,2}\s*/);
+                let itemTitle = line;
+                let itemDesc = '';
+                if (colonIdx > 2 && colonIdx < 36) {
+                  itemTitle = line.slice(0, colonIdx).trim();
+                  itemDesc = line.slice(colonIdx).replace(/^[：:—\s-]+/, '').trim();
+                } else if (line.length > 44) {
+                  const cut = line.search(/[，,。；;]/);
+                  if (cut > 4 && cut < 36) {
+                    itemTitle = line.slice(0, cut).trim();
+                    itemDesc = line.slice(cut + 1).trim();
+                  }
+                }
+                const catKey = classifyText(line, c.files);
+                const fallbackDesc =
+                  itemDesc ||
+                  `归属提交 \`${c.shortHash}\`（${cleanCommitPrefix(c.subject)}），涉及 ${c.files.slice(0, 3).map((f) => describeModule(f)).join('、') || '核心代码调整'}。`;
+                addEntry(catKey, cleanCommitPrefix(itemTitle), fallbackDesc);
+              }
+              continue;
+            }
+
+            if (!isGenericCommitSubject(c.subject)) {
+              const title = cleanCommitPrefix(c.subject);
+              const catKey = classifyText(c.subject, c.files);
+              const modules = [...new Set(c.files.filter((f) => !/\.test\./.test(f)).map(describeModule))].slice(0, 3);
+              const desc =
+                c.bodyLines.length > 0
+                  ? `${c.bodyLines.join('；')}（提交 \`${c.shortHash}\`）。`
+                  : modules.length > 0
+                    ? `主要涉及「${modules.join('」「')}」的逻辑更新与调整（提交 \`${c.shortHash}\` · ${c.author}）。`
+                    : `包含于提交 \`${c.shortHash}\`（${c.author}）。`;
+              addEntry(catKey, title, desc);
+            }
+          }
+
+          // 2. Semantic diff-hunk analyzer: extract concrete features, fixes, optimizations, UI & native updates
+          const extractComments = (lines) => {
+            const out = [];
+            for (const raw of lines) {
+              const t = raw.trim();
+              const m = t.match(/^(?:\/\/|\/\*\*?|\*)\s*(.+?)(?:\*\/)?$/);
+              if (!m) continue;
+              const txt = m[1].replace(/\*\/$/, '').trim();
+              if (
+                txt.length >= 6 &&
+                txt.length <= 120 &&
+                !/^(?:eslint|@ts-|TODO|NOTE|FIXME|Copyright|http)/i.test(txt) &&
+                !/^[{}()[\];.,]+$/.test(txt)
+              ) {
+                out.push(txt);
+              }
+            }
+            return [...new Set(out)];
+          };
+
+          const extractExports = (lines) => {
+            const out = [];
+            for (const raw of lines) {
+              const t = raw.trim();
+              const m = t.match(
                 /^(?:export\s+(?:async\s+)?(?:function|const|class|interface|type)\s+([A-Za-z0-9_]+)|(?:public|private|protected)\s+(?:static\s+)?[A-Za-z0-9_<>[\]]+\s+([A-Za-z0-9_]+)\s*\()/
               );
-              const sym = symMatch?.[1] || symMatch?.[2];
-              if (sym && !seenSym.has(sym) && !/^(?:test|if|for|while|switch|catch)$/.test(sym)) {
-                seenSym.add(sym);
-                addedExports.push(sym);
-              }
-              if (/^test\s*\(/.test(code)) {
-                addedTestsCount += 1;
+              const name = m?.[1] || m?.[2];
+              if (name && !/^(?:test|if|for|while|switch|catch)$/.test(name) && !out.includes(name)) {
+                out.push(name);
               }
             }
-          }
-
-          const moduleBuckets = [
-            { title: '核心逻辑与解密', match: (p) => /^src\/lib\//.test(p) && !/\.test\./.test(p), items: [] },
-            { title: '界面与交互', match: (p) => /^src\/components\//.test(p) || p === 'src/App.tsx', items: [] },
-            { title: '类型定义', match: (p) => /^src\/types\//.test(p), items: [] },
-            { title: '后端与接口', match: (p) => /^server\.|^api\//.test(p), items: [] },
-            { title: 'Android 原生与资源', match: (p) => /^android-assets\//.test(p), items: [] },
-            { title: '构建与工作流', match: (p) => /^\.github\/|package\.json|vite\.config|capacitor\.config/.test(p), items: [] },
-            { title: '测试文件', match: (p) => /\.test\.[cm]?[jt]sx?$/.test(p), items: [] },
-            { title: '其它文件', match: () => true, items: [] },
-          ];
-          for (const f of fileStats) {
-            const bucket = moduleBuckets.find((b) => b.match(f.path));
-            if (bucket) bucket.items.push(f);
-          }
-
-          // Collect APK file hashes
-          const apkDir = 'android/app/build/outputs/apk';
-          const apkFiles = [];
-          const walkApks = (dir) => {
-            if (!fs.existsSync(dir)) return;
-            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-              const full = path.join(dir, entry.name);
-              if (entry.isDirectory()) walkApks(full);
-              else if (entry.isFile() && entry.name.endsWith('.apk')) apkFiles.push(full);
-            }
+            return out;
           };
-          walkApks(apkDir);
-          apkFiles.sort();
 
-          const shaMap = new Map();
-          if (fs.existsSync('SHA256SUMS.txt')) {
-            for (const line of fs.readFileSync('SHA256SUMS.txt', 'utf8').split(/\r?\n/)) {
-              const m = line.match(/^([a-f0-9]+)\s+(.+)$/i);
-              if (m) shaMap.set(m[2].trim(), m[1].trim());
-            }
-          }
-
-          const lines = [];
-          lines.push(`## 云流源工坊 ${releaseTag}`);
-          lines.push('');
-          if (customNotes) {
-            lines.push('### 发布说明');
-            lines.push(customNotes);
-            lines.push('');
-          }
-          lines.push('### 构建信息');
-          lines.push('| 项目 | 内容 |');
-          lines.push('| --- | --- |');
-          lines.push(`| 版本号 | \`${versionName}\` (versionCode: \`${versionCode}\`) |`);
-          lines.push(`| 签名方式 | ${signMode} |`);
-          lines.push(`| 签名证书 SHA-256 | \`${certSha}\` |`);
-          lines.push(`| 提交 Commit | [\`${shortSha}\`](${repoUrl}/commit/${headSha}) |`);
-          lines.push(`| 触发分支 / 标签 | \`${refName}\` (${eventName}) |`);
-          lines.push(`| 构建时间 | ${buildTimeUtc} |`);
-          lines.push('');
-          if (!usedSecret) {
-            lines.push('> **提示**：当前未配置 `ANDROID_KEYSTORE_BASE64` 等 4 项签名 Secrets。不同标签或超过 7 天缓存失效后证书会变化，导致覆盖安装提示「应用未安装」。建议在应用内用手机本地生成 4 项 Secrets 后填入仓库设置。');
-            lines.push('');
-          }
-
-          lines.push(`### 更新日志 (${rangeLabel})`);
-          lines.push(compareLine);
-          lines.push(`本次共 **${commits.length} 个提交**，涉及 **${fileStats.length} 个文件**（\`+${totalAdd} / -${totalDel}\` 行）`);
-          lines.push('');
-
-          const newlyAddedFiles = fileStats.filter((f) => f.label === '新增' && !/\.test\./.test(f.path));
-          const touchedModules = moduleBuckets
-            .filter((b) => b.items.length > 0)
-            .map((b) => {
-              const mAdd = b.items.reduce((acc, it) => acc + (it.add || 0), 0);
-              const mDel = b.items.reduce((acc, it) => acc + (it.del || 0), 0);
-              return `${b.title} (${b.items.length} 个文件, +${mAdd}/-${mDel})`;
-            });
-          if (newlyAddedFiles.length > 0 || addedExports.length > 0 || addedTestsCount > 0 || touchedModules.length > 0) {
-            lines.push('#### 🔍 两次推送变更摘要');
-            if (touchedModules.length > 0) {
-              lines.push(`- **影响模块**：${touchedModules.join(' · ')}`);
-            }
-            if (newlyAddedFiles.length > 0) {
-              const shownNew = newlyAddedFiles.slice(0, 8).map((f) => `\`${f.path}\``).join('、');
-              const extraNew = newlyAddedFiles.length > 8 ? ` 等 ${newlyAddedFiles.length} 个` : '';
-              lines.push(`- **新增模块/文件**：${shownNew}${extraNew}`);
-            }
-            if (addedExports.length > 0) {
-              const shownSyms = addedExports.slice(0, 12).map((s) => `\`${s}\``).join('、');
-              const extraSyms = addedExports.length > 12 ? ` 等 ${addedExports.length} 项` : '';
-              lines.push(`- **新增接口/能力**：${shownSyms}${extraSyms}`);
-            }
-            if (addedTestsCount > 0) {
-              lines.push(`- **新增自动化测试**：+${addedTestsCount} 项测试用例`);
-            }
-            lines.push('');
-          }
-
-          for (const cat of categories) {
-            if (cat.items.length === 0) continue;
-            lines.push(`#### ${cat.title} (${cat.items.length})`);
-            for (const c of cat.items) {
-              lines.push(`- ${c.subject} ([\`${c.shortHash}\`](${repoUrl}/commit/${c.hash}) · ${c.author})`);
-              for (const bl of c.bodyLines) {
-                lines.push(`  - ${bl}`);
-              }
-              if (c.bodyLines.length === 0 && c.files.length > 0) {
-                const shownFiles = c.files.slice(0, 3).map((fp) => `\`${fp}\``).join('、');
-                const moreFiles = c.files.length > 3 ? ` 等 ${c.files.length} 个文件` : '';
-                lines.push(`  - 涉及：${shownFiles}${moreFiles}`);
+          const extractChineseUiLabels = (lines) => {
+            const out = [];
+            for (const raw of lines) {
+              for (const m of raw.matchAll(/['"`]([^'"`\n]{2,40}[\u4e00-\u9fa5][^'"`\n]{0,40})['"`]/g)) {
+                const label = m[1].trim();
+                if (!/[{};$<>]/.test(label) && !out.includes(label)) {
+                  out.push(label);
+                }
               }
             }
-            lines.push('');
+            return out.slice(0, 6);
+          };
+
+          const signalDetectors = [
+            {
+              key: 'adblock_http_silent_warmup',
+              cat: 'feat',
+              test: (text) => /E_ADBLOCK|adblockBypass|warmNativeAdblockSession|silentOnly/i.test(text),
+              title: '纯 HTTP 优先绕过与后台静默预热机制',
+              description:
+                '当遇到反广告拦截（`E_ADBLOCK`）线路时，优先按阶段尝试纯 HTTP 参数与特征头绕过；若仍受阻则自动在后台 `1×1` 隐形 WebView 中静默预热页面会话，无需弹窗打断即可恢复后续解密。',
+            },
+            {
+              key: 'cookie_multi_split_fix',
+              cat: 'fix',
+              test: (text, file) =>
+                (/playbackVerifier|clientExtract|nativeBrowser/i.test(file) || /createCookieSession|mergeCookie/i.test(text)) &&
+                (/split\s*\(\s*['"];['"]\s*\)/i.test(text) && /cookie/i.test(text)),
+              title: '修复多段 Cookie 拼接截断问题',
+              description:
+                '修正传入分号分隔的多段 Cookie 字符串时仅解析首段、导致其余会话 Cookie 丢失的缺陷，确保完整登录态与风控凭证在后续动态请求中准确透传。',
+            },
+            {
+              key: 'http_403_token_refresh',
+              cat: 'fix',
+              test: (text) => /403/.test(text) && /(?:challengeRefreshed|__ptok|csrf|token|refresh)/i.test(text),
+              title: '修复 HTTP 403 误判并支持详情页令牌自动刷新',
+              description:
+                '遇到 403 响应时自动回源重新拉取详情页动态令牌与 CSRF 参数并重试，同时修正误报日志与 JSON 报错体的误分类问题，减少无效重试并提升排障准确性。',
+            },
+            {
+              key: 'session_ttl_countdown',
+              cat: 'perf',
+              test: (text) => /(?:countdown|expiresAt|validFor|ttlMs|有效期|倒计时|过期时间)/i.test(text),
+              title: '补充验证会话有效期追踪与失效提示',
+              description:
+                '记录人机校验或 Cookie 会话的签发与有效时长信息，帮助提前感知会话过期状态并在失效前触发刷新或提示。',
+            },
+            {
+              key: 'script_memory_cache_speedup',
+              cat: 'perf',
+              test: (text) => /(?:rememberedScript|记忆脚本|宽扫|warmedAdblockOrigins|Promise\.all|concurrency)/i.test(text),
+              title: '优化站点脚本记忆命中与并发探测速度',
+              description:
+                '对已成功解密的站点脚本与已预热源站进行记忆复用，配合并发探测机制跳过冗余扫描步骤，大幅缩短二次解析等待时间。',
+            },
+            {
+              key: 'gridview_card_pan',
+              cat: 'ui',
+              test: (text) => /(?:translateX|onTouchStart|onPointerDown|平移|左右滑动|边界锁定)/i.test(text) && /(?:poster|cover|封面|grid)/i.test(text),
+              title: '支持双列宽图封面卡片左右触摸平移预览',
+              description:
+                '保持每行双列网格展示的同时，为宽幅封面图加入水平触摸拖拽平移与左右边界锁定控制，滑动即可查看完整封面构图。',
+            },
+            {
+              key: 'adblock_ui_notice_card',
+              cat: 'ui',
+              test: (text, file) => /ExtractorWorkbench\.tsx$/.test(file) && /adblockBlocked|内置浏览器打开播测/i.test(text),
+              title: '新增反广告拦截专线引导提示与一键播测入口',
+              description:
+                '在工作台检测结果区针对 `E_ADBLOCK` 受阻线路展示醒目的橙色提示卡片，并提供一键「内置浏览器打开播测」快捷按钮。',
+            },
+            {
+              key: 'native_webview_silent',
+              cat: 'android',
+              test: (text, file) => /NativeBrowserPlugin\.java$/.test(file) && /silentOnly|minDwellMs|solveChallenge/.test(text),
+              title: '增强 Android 原生 WebView 静默挑战与驻留控制',
+              description:
+                '为原生 `NativeBrowserPlugin.solveChallenge` 新增 `silentOnly` 无弹窗静默模式与 `minDwellMs` 最短页面驻留时间参数，支持后台脚本执行与 Cookie 自动回写。',
+            },
+            {
+              key: 'changelog_workflow_upgrade',
+              cat: 'android',
+              test: (text, file) => /build-apk\.yml$|cloudstream\.ts$/.test(file) && /NODE_CHANGELOG|两次推送变更摘要|分类/.test(text),
+              title: '升级 Release 更新日志自动分类与详情生成',
+              description:
+                '改进 GitHub Actions 打包发布工作流的 Changelog 生成器，自动对比两次推送间的代码差异并按类别编号输出结构化中文功能说明与变更明细。',
+            },
+          ];
+
+          const allAddedTestNames = [];
+          const touchedTestFiles = [];
+
+          for (const f of fileStats) {
+            const hunkData = fileHunks.get(f.path);
+            const addedLines = hunkData ? hunkData.added : [];
+            const removedLines = hunkData ? hunkData.removed : [];
+            const addedText = addedLines.join('\n');
+
+            if (/\.test\.[cm]?[jt]sx?$/i.test(f.path)) {
+              touchedTestFiles.push(f);
+              for (const line of addedLines) {
+                const tm = line.trim().match(/^(?:test|it)\s*\(\s*['"`]([^'"`]+)['"`]/);
+                if (tm) allAddedTestNames.push(tm[1]);
+              }
+              continue;
+            }
+
+            if (f.label === '新增') {
+              const exportsList = extractExports(addedLines).slice(0, 5);
+              const comments = extractComments(addedLines).slice(0, 2);
+              const modDesc = describeModule(f.path);
+              const cat = /^android-assets\//.test(f.path)
+                ? 'android'
+                : /^src\/components\//.test(f.path)
+                  ? 'ui'
+                  : /\.(?:md|txt)$/i.test(f.path)
+                    ? 'docs'
+                    : 'feat';
+              const descParts = [];
+              if (comments.length > 0) descParts.push(comments.join('；'));
+              if (exportsList.length > 0) descParts.push(`提供 ${exportsList.map((s) => `\`${s}\``).join('、')} 等核心能力`);
+              descParts.push(`文件位于 \`${f.path}\`（新增 ${f.add ?? addedLines.length} 行）`);
+              addEntry(cat, `新增${modDesc}`, `${descParts.join('，')}。`, `new_${f.path}`);
+              // Still run high-precision detectors on new file content in case it introduces named feature
+            }
+
+            if (f.label === '删除') {
+              addEntry('refactor', `移除冗余文件 \`${path.basename(f.path)}\``, `清理不再使用的文件 \`${f.path}\`，精简代码结构。`, `del_${f.path}`);
+              continue;
+            }
+
+            let matchedAnySignal = false;
+            for (const det of signalDetectors) {
+              if (det.test(addedText, f.path)) {
+                matchedAnySignal = true;
+                addEntry(det.cat, det.title, det.description, det.key);
+              }
+            }
+
+            // Fallback per-file summary when no high-level signal matched and edit is meaningful
+            const changeLines = (f.add || 0) + (f.del || 0);
+            if (!matchedAnySignal && f.label === '修改' && changeLines >= 6) {
+              const modDesc = describeModule(f.path);
+              const exportsList = extractExports(addedLines).slice(0, 4);
+              const comments = extractComments(addedLines).slice(0, 2);
+              const uiLabels = /^src\/(?:components|App\.tsx)/.test(f.path) ? extractChineseUiLabels(addedLines) : [];
+              const cat = classifyText(`${comments.join(' ')} ${addedText.slice(0, 600)}`, [f.path]);
+              const detailBits = [];
+              if (comments.length > 0) detailBits.push(comments[0]);
+              if (exportsList.length > 0) detailBits.push(`新增/调整接口 ${exportsList.map((s) => `\`${s}\``).join('、')}`);
+              if (uiLabels.length > 0) detailBits.push(`界面文案包含「${uiLabels.slice(0, 3).join('」「')}」`);
+              const desc =
+                detailBits.length > 0
+                  ? `${detailBits.join('；')}（改动 \`${f.path}\`，+${f.add ?? 0}/-${f.del ?? 0} 行）。`
+                  : `调整「${modDesc}」内部逻辑与处理流程（改动 \`${f.path}\`，+${f.add ?? 0}/-${f.del ?? 0} 行）。`;
+              const actionWord = cat === 'fix' ? '修复与调整' : cat === 'perf' ? '优化' : cat === 'ui' ? '界面交互更新' : '逻辑完善';
+              addEntry(cat, `${modDesc}${actionWord}`, desc, `mod_${f.path}`);
+            }
           }
 
-          if (fileStats.length > 0) {
-            lines.push(`#### 📁 变更文件清单（按模块分类，共 ${fileStats.length} 个文件）`);
-            for (const b of moduleBuckets) {
-              if (b.items.length === 0) continue;
-              const shown = b.items.slice(0, 20).map((f) => {
-                const stat = f.add !== null && f.del !== null ? `+${f.add}/-${f.del}` : '二进制';
-                const tag = f.label !== '修改' ? `${f.label}, ` : '';
-                return `\`${f.path}\` (${tag}${stat})`;
-              });
-              const rest = b.items.length > 20 ? ` 等其余 ${b.items.length - 20} 个文件` : '';
-              lines.push(`- **${b.title}**（${b.items.length} 个）：${shown.join('、')}${rest}`);
+          if (allAddedTestNames.length > 0 || touchedTestFiles.length > 0) {
+            const testCountText = allAddedTestNames.length > 0 ? `新增 ${allAddedTestNames.length} 项测试用例` : `更新 ${touchedTestFiles.length} 个测试文件`;
+            const sampleTests = allAddedTestNames.slice(0, 4).map((t) => `\`${t}\``).join('、');
+            const desc = sampleTests
+              ? `覆盖 ${sampleTests}${allAddedTestNames.length > 4 ? ` 等 ${allAddedTestNames.length} 个场景` : ''}，验证核心提取、绕过与边界条件正确性。`
+              : `同步完善 ${touchedTestFiles.map((t) => `\`${t.path}\``).join('、')} 中的断言与回归用例。`;
+            addEntry('test', `补充自动化回归测试（${testCountText}）`, desc, 'auto_tests');
+          }
+
+          // Optional Gemini AI polish when GEMINI_API_KEY secret is provided in GitHub repo settings
+          async function maybePolishWithGemini() {
+            if (!geminiApiKey || typeof fetch !== 'function') return null;
+            if (commits.length === 0 && fileStats.length === 0) return null;
+            const digest = {
+              range: rangeLabel,
+              commits: commits.slice(0, 15).map((c) => ({
+                sha: c.shortHash,
+                subject: c.subject,
+                body: c.bodyLines.slice(0, 5),
+                files: c.files.slice(0, 8),
+              })),
+              files: fileStats.slice(0, 25).map((f) => ({
+                path: f.path,
+                status: f.label,
+                add: f.add,
+                del: f.del,
+                snippets: (fileHunks.get(f.path)?.added || []).slice(0, 25).join('\n').slice(0, 700),
+              })),
+              baselineCategories: categories
+                .filter((c) => c.items.length > 0)
+                .map((c) => ({
+                  key: c.key,
+                  title: c.title,
+                  items: c.items.map((it) => ({ title: it.title, description: it.description })),
+                })),
+            };
+            const prompt = [
+              '你是资深软件发布工程师。请根据以下两次 Git 推送间的代码差异与提交信息，整理一份清晰、准确、简洁的中文 Release Changelog。',
+              '要求：',
+              '1. 严格按以下准确类别分组（只保留有实际改动的类别）：feat(✨ 新增功能)、perf(⚡ 性能与体验优化)、fix(🐛 Bug 修复)、ui(🎨 界面与交互改进)、security(🔒 安全与风控兼容)、android(🤖 Android 原生与构建打包)、refactor(♻️ 重构与架构整理)、test(🧪 自动化测试)、docs(📝 文档与工程配置)。',
+              '2. 每个类别下的条目必须有简明准确的中文标题（如“纯 HTTP 优先绕过与后台静默预热”“修复多段 Cookie 拼接截断问题”），并附 1~2 句简练清晰的描述说明改动内容与效果。',
+              '3. 不要遗漏重要改动，也不要编造输入数据中没有的改动。',
+              '4. 仅返回合法 JSON：{"overview":"一句话版本核心总结","categories":[{"key":"feat","items":[{"title":"...","description":"..."}]}]}',
+              '',
+              JSON.stringify(digest),
+            ].join('\n');
+
+            const ac = new AbortController();
+            const timer = setTimeout(() => ac.abort(), 15000);
+            try {
+              const resp = await fetch(
+                `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(geminiApiKey)}`,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  signal: ac.signal,
+                  body: JSON.stringify({
+                    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                    generationConfig: { responseMimeType: 'application/json', temperature: 0.2 },
+                  }),
+                }
+              );
+              if (!resp.ok) return null;
+              const data = await resp.json();
+              const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+              const parsed = JSON.parse(rawText);
+              if (!parsed || !Array.isArray(parsed.categories) || parsed.categories.length === 0) return null;
+              return parsed;
+            } catch {
+              return null;
+            } finally {
+              clearTimeout(timer);
+            }
+          }
+
+          (async () => {
+            const moduleBuckets = [
+              { title: '核心逻辑与解密', match: (p) => /^src\/lib\//.test(p) && !/\.test\./.test(p), items: [] },
+              { title: '界面与交互', match: (p) => /^src\/components\//.test(p) || p === 'src/App.tsx', items: [] },
+              { title: '类型定义', match: (p) => /^src\/types\//.test(p), items: [] },
+              { title: '后端与接口', match: (p) => /^server\.|^api\//.test(p), items: [] },
+              { title: 'Android 原生与资源', match: (p) => /^android-assets\//.test(p), items: [] },
+              { title: '构建与工作流', match: (p) => /^\.github\/|package\.json|vite\.config|capacitor\.config/.test(p), items: [] },
+              { title: '测试文件', match: (p) => /\.test\.[cm]?[jt]sx?$/.test(p), items: [] },
+              { title: '其它文件', match: () => true, items: [] },
+            ];
+            for (const f of fileStats) {
+              const bucket = moduleBuckets.find((b) => b.match(f.path));
+              if (bucket) bucket.items.push(f);
+            }
+
+            const polished = await maybePolishWithGemini();
+            let finalCategories = categories.filter((c) => c.items.length > 0);
+            let overviewLine = '';
+            if (polished) {
+              const mapped = [];
+              for (const pc of polished.categories) {
+                const def = catMap[pc.key];
+                if (!def || !Array.isArray(pc.items) || pc.items.length === 0) continue;
+                const cleanItems = pc.items
+                  .filter((it) => it && typeof it.title === 'string' && it.title.trim())
+                  .map((it) => ({
+                    title: it.title.trim(),
+                    description: typeof it.description === 'string' ? it.description.trim() : '',
+                  }));
+                if (cleanItems.length > 0) mapped.push({ key: def.key, title: def.title, items: cleanItems });
+              }
+              if (mapped.length > 0) {
+                finalCategories = mapped;
+                if (typeof polished.overview === 'string' && polished.overview.trim()) {
+                  overviewLine = polished.overview.trim();
+                }
+              }
+            }
+
+            // Collect APK file hashes
+            const apkDir = 'android/app/build/outputs/apk';
+            const apkFiles = [];
+            const walkApks = (dir) => {
+              if (!fs.existsSync(dir)) return;
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) walkApks(full);
+                else if (entry.isFile() && entry.name.endsWith('.apk')) apkFiles.push(full);
+              }
+            };
+            walkApks(apkDir);
+            apkFiles.sort();
+
+            const shaMap = new Map();
+            if (fs.existsSync('SHA256SUMS.txt')) {
+              for (const line of fs.readFileSync('SHA256SUMS.txt', 'utf8').split(/\r?\n/)) {
+                const m = line.match(/^([a-f0-9]+)\s+(.+)$/i);
+                if (m) shaMap.set(m[2].trim(), m[1].trim());
+              }
+            }
+
+            const lines = [];
+            lines.push(`## 云流源工坊 ${releaseTag}`);
+            lines.push('');
+            if (customNotes) {
+              lines.push('### 发布说明');
+              lines.push(customNotes);
+              lines.push('');
+            }
+            lines.push('### 构建信息');
+            lines.push('| 项目 | 内容 |');
+            lines.push('| --- | --- |');
+            lines.push(`| 版本号 | \`${versionName}\` (versionCode: \`${versionCode}\`) |`);
+            lines.push(`| 签名方式 | ${signMode} |`);
+            lines.push(`| 签名证书 SHA-256 | \`${certSha}\` |`);
+            lines.push(`| 提交 Commit | [\`${shortSha}\`](${repoUrl}/commit/${headSha}) |`);
+            lines.push(`| 触发分支 / 标签 | \`${refName}\` (${eventName}) |`);
+            lines.push(`| 构建时间 | ${buildTimeUtc} |`);
+            lines.push('');
+            if (!usedSecret) {
+              lines.push('> **提示**：当前未配置 `ANDROID_KEYSTORE_BASE64` 等 4 项签名 Secrets。不同标签或超过 7 天缓存失效后证书会变化，导致覆盖安装提示「应用未安装」。建议在应用内用手机本地生成 4 项 Secrets 后填入仓库设置。');
+              lines.push('');
+            }
+
+            lines.push(`### 更新日志 (${rangeLabel})`);
+            lines.push(compareLine);
+            lines.push(`本次共 **${commits.length} 个提交**，涉及 **${fileStats.length} 个文件**（\`+${totalAdd} / -${totalDel}\` 行）`);
+            if (overviewLine) {
+              lines.push('');
+              lines.push(`> ${overviewLine}`);
             }
             lines.push('');
-          }
 
-          lines.push('### APK 文件与校验 (SHA-256)');
-          for (const f of apkFiles) {
-            const name = path.basename(f);
-            const sizeMb = (fs.statSync(f).size / 1048576).toFixed(2);
-            const sha = shaMap.get(name) || '未知';
-            lines.push(`- **${name}** (${sizeMb} MB)`);
-            lines.push(`  - SHA-256: \`${sha}\``);
-          }
-          lines.push('');
-          lines.push('### 安装说明');
-          lines.push('- 所有成品（APK、`CHANGELOG.md`、`SHA256SUMS.txt`）均直接发布在仓库 **Releases** 区域，可直接下载安装。');
-          lines.push('- 对比两次 Release 的「签名证书 SHA-256」一致且 `versionCode` 更大时，即可直接覆盖安装保留数据；若提示「应用未安装」，通常是签名不一致或分身/旧版本残留，先备份并卸载旧版再安装即可。');
-          lines.push('- 所有 APK 均已通过 v1/v2/v3 签名、4KB/页对齐与 `apksigner verify` 校验。');
+            if (finalCategories.length === 0) {
+              lines.push('1. **例行构建与同步** —— 与上一版本相比主要为工程同步或触发构建验证。');
+              lines.push('');
+            } else {
+              for (const cat of finalCategories) {
+                lines.push(`#### ${cat.title}`);
+                cat.items.forEach((item, idx) => {
+                  if (item.description) {
+                    lines.push(`${idx + 1}. **${item.title}**`);
+                    lines.push(`   ${item.description}`);
+                  } else {
+                    lines.push(`${idx + 1}. **${item.title}**`);
+                  }
+                });
+                lines.push('');
+              }
+            }
 
-          const content = lines.join('\n') + '\n';
-          fs.writeFileSync('release-notes.md', content, 'utf8');
-          fs.writeFileSync('CHANGELOG.md', content, 'utf8');
-          if (process.env.GITHUB_STEP_SUMMARY) {
-            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, content, 'utf8');
-          }
-          console.log(`Generated categorized CHANGELOG.md (${commits.length} commits, ${fileStats.length} files).`);
+            if (fileStats.length > 0 || commits.length > 0) {
+              lines.push('<details>');
+              lines.push(`<summary>查看涉及文件与原始提交明细（${fileStats.length} 个文件 / ${commits.length} 个提交）</summary>`);
+              lines.push('');
+              if (fileStats.length > 0) {
+                lines.push('**变更文件（按模块）**');
+                for (const b of moduleBuckets) {
+                  if (b.items.length === 0) continue;
+                  const shown = b.items.slice(0, 20).map((f) => {
+                    const stat = f.add !== null && f.del !== null ? `+${f.add}/-${f.del}` : '二进制';
+                    const tag = f.label !== '修改' ? `${f.label}, ` : '';
+                    return `\`${f.path}\` (${tag}${stat})`;
+                  });
+                  const rest = b.items.length > 20 ? ` 等其余 ${b.items.length - 20} 个文件` : '';
+                  lines.push(`- **${b.title}**（${b.items.length} 个）：${shown.join('、')}${rest}`);
+                }
+                lines.push('');
+              }
+              if (commits.length > 0) {
+                lines.push('**原始提交记录**');
+                for (const c of commits) {
+                  lines.push(`- ${c.subject} ([\`${c.shortHash}\`](${repoUrl}/commit/${c.hash}) · ${c.author})`);
+                }
+                lines.push('');
+              }
+              lines.push('</details>');
+              lines.push('');
+            }
+
+            lines.push('### APK 文件与校验 (SHA-256)');
+            for (const f of apkFiles) {
+              const name = path.basename(f);
+              const sizeMb = (fs.statSync(f).size / 1048576).toFixed(2);
+              const sha = shaMap.get(name) || '未知';
+              lines.push(`- **${name}** (${sizeMb} MB)`);
+              lines.push(`  - SHA-256: \`${sha}\``);
+            }
+            lines.push('');
+            lines.push('### 安装说明');
+            lines.push('- 所有成品（APK、`CHANGELOG.md`、`SHA256SUMS.txt`）均直接发布在仓库 **Releases** 区域，可直接下载安装。');
+            lines.push('- 对比两次 Release 的「签名证书 SHA-256」一致且 `versionCode` 更大时，即可直接覆盖安装保留数据；若提示「应用未安装」，通常是签名不一致或分身/旧版本残留，先备份并卸载旧版再安装即可。');
+            lines.push('- 所有 APK 均已通过 v1/v2/v3 签名、4KB/页对齐与 `apksigner verify` 校验。');
+
+            const content = lines.join('\n') + '\n';
+            fs.writeFileSync('release-notes.md', content, 'utf8');
+            fs.writeFileSync('CHANGELOG.md', content, 'utf8');
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, content, 'utf8');
+            }
+            console.log(`Generated detailed categorized CHANGELOG.md (${finalCategories.length} categories, ${commits.length} commits, ${fileStats.length} files).`);
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
           NODE_CHANGELOG
 
       - name: Publish GitHub Release

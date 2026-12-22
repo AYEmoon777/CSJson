@@ -1,6 +1,8 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -200,19 +202,78 @@ test('APK GitHub Actions workflow exists and contains Capacitor + Gradle APK bui
     ['generatedYaml', generatedYaml],
   ] as const) {
     assert.ok(yamlText.includes('BEFORE_SHA'), `${label} missing BEFORE_SHA`);
-    assert.ok(yamlText.includes('两次推送变更摘要'), `${label} missing push diff summary`);
-    assert.ok(yamlText.includes('变更文件清单'), `${label} missing changed files inventory`);
+    assert.ok(yamlText.includes('GEMINI_API_KEY'), `${label} missing optional GEMINI_API_KEY`);
     assert.ok(yamlText.includes('✨ 新增功能'), `${label} missing feat category`);
-    assert.ok(yamlText.includes('🐛 问题修复'), `${label} missing fix category`);
     assert.ok(yamlText.includes('⚡ 性能与体验优化'), `${label} missing perf category`);
+    assert.ok(yamlText.includes('🐛 Bug 修复'), `${label} missing fix category`);
+    assert.ok(yamlText.includes('🎨 界面与交互改进'), `${label} missing ui category`);
+    assert.ok(yamlText.includes('查看涉及文件与原始提交明细'), `${label} missing collapsible details`);
     const scriptBody = extractChangelogScript(yamlText);
     assert.doesNotThrow(() => new vm.Script(scriptBody), `${label} NODE_CHANGELOG JS syntax invalid`);
   }
+  const changelogScript = extractChangelogScript(fileYaml);
   assert.equal(
-    extractChangelogScript(fileYaml),
+    changelogScript,
     extractChangelogScript(generatedYaml),
     'fileYaml and generatedYaml NODE_CHANGELOG script should match'
   );
+
+  // End-to-end check on a temporary git repo simulating a generic push between two tags
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'changelog-test-'));
+  try {
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: tmpRepo, encoding: 'utf8' });
+    git('init');
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'user.name', 'Tester');
+    fs.mkdirSync(path.join(tmpRepo, 'src/lib'), { recursive: true });
+    fs.writeFileSync(path.join(tmpRepo, 'src/lib/playbackVerifier.ts'), 'export function createCookieSession(c) { return c.split(\';\')[0]; }\n');
+    git('add', '.');
+    git('commit', '-m', 'chore: init');
+    git('tag', 'v1.0.0');
+
+    // Second push with generic commit title adding E_ADBLOCK silent warm-up + fixing cookie truncation + adding test
+    fs.writeFileSync(
+      path.join(tmpRepo, 'src/lib/adblockBypass.ts'),
+      '/** Pure HTTP first E_ADBLOCK bypass helper */\nexport function isAdblockErrorPayload(s: string) { return s.includes("E_ADBLOCK"); }\n'
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, 'src/lib/playbackVerifier.ts'),
+      'export function createCookieSession(c: string) {\n  // Preserve all semicolon-joined cookies instead of truncating\n  return c.split(\';\').map(x => x.trim()).filter(Boolean);\n}\n'
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, 'src/lib/playbackVerifier.test.ts'),
+      'test(\'auto bypasses E_ADBLOCK and keeps multi-cookie\', () => {});\n'
+    );
+    git('add', '.');
+    git('commit', '-m', 'Update');
+
+    execFileSync(process.execPath, ['-e', changelogScript], {
+      cwd: tmpRepo,
+      env: {
+        ...process.env,
+        GITHUB_SERVER_URL: 'https://github.com',
+        GITHUB_REPOSITORY: 'owner/repo',
+        GITHUB_SHA: 'HEAD',
+        RELEASE_TAG: 'v1.0.1',
+        VERSION_NAME: '1.0.1',
+        VERSION_CODE: '1002',
+        GITHUB_REF_NAME: 'main',
+        GEMINI_API_KEY: '',
+      },
+      encoding: 'utf8',
+    });
+
+    const md = fs.readFileSync(path.join(tmpRepo, 'CHANGELOG.md'), 'utf8');
+    assert.ok(md.includes('#### ✨ 新增功能'));
+    assert.ok(md.includes('1. **新增反广告拦截绕过模块**') || md.includes('1. **纯 HTTP 优先绕过与后台静默预热机制**'));
+    assert.ok(md.includes('纯 HTTP 优先绕过与后台静默预热机制'));
+    assert.ok(md.includes('#### 🐛 Bug 修复'));
+    assert.ok(md.includes('1. **修复多段 Cookie 拼接截断问题**'));
+    assert.ok(md.includes('#### 🧪 自动化测试'));
+    assert.ok(md.includes('auto bypasses E_ADBLOCK and keeps multi-cookie'));
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
 });
 
 test('validateCloudStreamRepo flags placeholder your-username URL as an error', () => {
