@@ -1,4 +1,10 @@
 import { clearAdblockWarmed, markAdblockWarmed } from './adblockBypass';
+import {
+  mergeDiscoveredExternalPlayers,
+  PRESET_EXTERNAL_PLAYERS,
+  SYSTEM_PLAYER_CHOOSER_PKG,
+  type ExternalPlayerApp,
+} from './externalPlayer';
 
 export interface CapturedBrowserStream {
   url: string;
@@ -61,6 +67,17 @@ interface NativeBrowserPluginInterface {
     minDwellMs?: number;
   }) => Promise<NativeChallengeSolveResult | null>;
   clearHostCookies?: (options: { url: string }) => Promise<void>;
+  listExternalPlayers?: () => Promise<{
+    players?: Array<{ packageName: string; label: string }>;
+  } | null>;
+  openExternalPlayer?: (options: {
+    url: string;
+    packageName?: string;
+    title?: string;
+    referer?: string;
+    origin?: string;
+    userAgent?: string;
+  }) => Promise<{ launched?: boolean; packageName?: string; usedChooser?: boolean } | null>;
 }
 
 interface CapacitorWindow extends Window {
@@ -558,4 +575,72 @@ export async function warmNativeAdblockSession(
     cookies: finalRes.cookies,
     userAgent: finalRes.userAgent,
   };
+}
+
+export async function listAvailableExternalPlayers(): Promise<ExternalPlayerApp[]> {
+  const plugin = getNativeBrowserPlugin();
+  if (plugin && typeof plugin.listExternalPlayers === 'function') {
+    try {
+      const res = await plugin.listExternalPlayers();
+      if (res?.players && Array.isArray(res.players)) {
+        return mergeDiscoveredExternalPlayers(res.players);
+      }
+    } catch {
+      // fall through to curated presets
+    }
+  }
+  return PRESET_EXTERNAL_PLAYERS;
+}
+
+export async function launchExternalPlayer(options: {
+  url: string;
+  packageName?: string;
+  title?: string;
+  referer?: string;
+  origin?: string;
+  userAgent?: string;
+}): Promise<{ launched: boolean; usedChooser?: boolean; fallbackCopied?: boolean; reason?: string }> {
+  const trimmedUrl = (options.url || '').trim();
+  try {
+    const parsed = new URL(trimmedUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { launched: false, reason: 'invalid_protocol' };
+    }
+  } catch {
+    return { launched: false, reason: 'invalid_url' };
+  }
+
+  const plugin = getNativeBrowserPlugin();
+  if (plugin && typeof plugin.openExternalPlayer === 'function') {
+    try {
+      const pkg =
+        options.packageName && options.packageName !== SYSTEM_PLAYER_CHOOSER_PKG
+          ? options.packageName
+          : SYSTEM_PLAYER_CHOOSER_PKG;
+      const res = await plugin.openExternalPlayer({
+        url: trimmedUrl,
+        packageName: pkg,
+        title: options.title,
+        referer: options.referer,
+        origin: options.origin,
+        userAgent: options.userAgent,
+      });
+      if (res?.launched) {
+        return { launched: true, usedChooser: Boolean(res.usedChooser) };
+      }
+    } catch {
+      return { launched: false, reason: 'native_launch_failed' };
+    }
+  }
+
+  // Web preview fallback (never call window.open): copy pure stream URL cleanly
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(trimmedUrl);
+      return { launched: false, fallbackCopied: true, reason: 'web_preview' };
+    }
+  } catch {
+    // ignore clipboard fallback error
+  }
+  return { launched: false, reason: 'web_preview' };
 }

@@ -4293,6 +4293,33 @@ jobs:
                 xml = xml.replace("</manifest>", \`\${p}\\n</manifest>\`);
               }
             }
+            if (!xml.includes("<queries>")) {
+              const queriesXml = [
+                "    <queries>",
+                "        <intent>",
+                "            <action android:name=\\"android.intent.action.VIEW\\" />",
+                "            <data android:scheme=\\"https\\" android:mimeType=\\"video/*\\" />",
+                "        </intent>",
+                "        <intent>",
+                "            <action android:name=\\"android.intent.action.VIEW\\" />",
+                "            <data android:scheme=\\"http\\" android:mimeType=\\"video/*\\" />",
+                "        </intent>",
+                "        <package android:name=\\"com.mxtech.videoplayer.ad\\" />",
+                "        <package android:name=\\"com.mxtech.videoplayer.pro\\" />",
+                "        <package android:name=\\"com.mxtech.videoplayer.beta\\" />",
+                "        <package android:name=\\"org.videolan.vlc\\" />",
+                "        <package android:name=\\"is.xyz.mpv\\" />",
+                "        <package android:name=\\"com.brouken.player\\" />",
+                "        <package android:name=\\"dev.anilbeesetti.nextplayer\\" />",
+                "        <package android:name=\\"com.newin.nplayer.pro\\" />",
+                "        <package android:name=\\"com.newin.nplayer.free\\" />",
+                "        <package android:name=\\"org.xbmc.kodi\\" />",
+                "        <package android:name=\\"com.kmplayer\\" />",
+                "        <package android:name=\\"com.video.player.videoplayer\\" />",
+                "    </queries>"
+              ].join("\\n");
+              xml = xml.replace("</manifest>", \`\${queriesXml}\\n</manifest>\`);
+            }
             fs.writeFileSync(manifestPath, xml, "utf8");
 
             const gradlePath = "android/app/build.gradle";

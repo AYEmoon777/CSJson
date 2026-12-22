@@ -201,6 +201,8 @@ test('APK GitHub Actions workflow exists and contains Capacitor + Gradle APK bui
     ['fileYaml', fileYaml],
     ['generatedYaml', generatedYaml],
   ] as const) {
+    assert.ok(yamlText.includes('<queries>'), `${label} missing Android <queries>`);
+    assert.ok(yamlText.includes('org.videolan.vlc'), `${label} missing video player query package`);
     assert.ok(yamlText.includes('BEFORE_SHA'), `${label} missing BEFORE_SHA`);
     assert.ok(yamlText.includes('GEMINI_API_KEY'), `${label} missing optional GEMINI_API_KEY`);
     assert.ok(yamlText.includes('✨ 新增功能'), `${label} missing feat category`);

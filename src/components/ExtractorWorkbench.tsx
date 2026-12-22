@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -70,9 +70,18 @@ import {
   getHostSessionStatus,
   isNativeAutoChallengeAvailable,
   isNativeBrowserAvailable,
+  launchExternalPlayer,
+  listAvailableExternalPlayers,
   openNativeBrowser,
   solveNativeChallenge,
 } from '../lib/nativeBrowser';
+import {
+  clearDefaultExternalPlayer,
+  loadDefaultExternalPlayer,
+  PRESET_EXTERNAL_PLAYERS,
+  saveDefaultExternalPlayer,
+  type ExternalPlayerApp,
+} from '../lib/externalPlayer';
 import { InAppBrowser, type InAppBrowserCapture } from './InAppBrowser';
 import { PlaybackPreviewPlayer } from './PlaybackPreviewPlayer';
 import { PannableCoverImage, SmartPosterImage } from './SmartPosterImage';
@@ -173,6 +182,21 @@ export function ExtractorWorkbench({
   const [mediaProxyToken, setMediaProxyToken] = useState<string | undefined>(undefined);
   const [appliedPlaybackPatch, setAppliedPlaybackPatch] = useState(false);
   const [copiedRouteIdx, setCopiedRouteIdx] = useState<number | null>(null);
+  const [defaultExternalPlayer, setDefaultExternalPlayer] = useState<ExternalPlayerApp | null>(() =>
+    loadDefaultExternalPlayer()
+  );
+  const [availableExternalPlayers, setAvailableExternalPlayers] = useState<ExternalPlayerApp[]>(
+    PRESET_EXTERNAL_PLAYERS
+  );
+  const [isLoadingExternalPlayers, setIsLoadingExternalPlayers] = useState(false);
+  const [playerPickerRouteIdx, setPlayerPickerRouteIdx] = useState<number | null>(null);
+  const [playerActionNotice, setPlayerActionNotice] = useState<{
+    routeIdx: number;
+    text: string;
+  } | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const longPressTriggeredRef = useRef(false);
   const [previewRoute, setPreviewRoute] = useState<{
     src: string;
     rawUrl: string;
@@ -213,12 +237,22 @@ export function ExtractorWorkbench({
     setMediaProxyToken(undefined);
     setAppliedPlaybackPatch(false);
     setPreviewRoute(null);
+    setPlayerPickerRouteIdx(null);
+    setPlayerActionNotice(null);
     setResolvedPosters({});
     setExpandedDescription(false);
     if (selectedSite?.savedSniffResult?.query) {
       setSearchTestQuery(selectedSite.savedSniffResult.query);
     }
   }, [selectedSite?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+      }
+    };
+  }, []);
 
   function compactSniffResultForStorage(
     res: SniffSearchDirectoriesResult
@@ -665,19 +699,120 @@ export function ExtractorWorkbench({
   }
 
   async function handleCopyRouteInfo(route: VerifiedStreamRoute, rIdx: number) {
-    const lines = [route.streamUrl];
-    if (route.capturedHeaders?.referer) lines.push(`Referer: ${route.capturedHeaders.referer}`);
-    if (route.capturedHeaders?.origin) lines.push(`Origin: ${route.capturedHeaders.origin}`);
-    if (route.capturedHeaders?.userAgent) {
-      lines.push(`User-Agent: ${route.capturedHeaders.userAgent}`);
-    }
     try {
-      await navigator.clipboard.writeText(lines.join('\n'));
+      await navigator.clipboard.writeText(route.streamUrl);
       setCopiedRouteIdx(rIdx);
-      setTimeout(() => setCopiedRouteIdx(null), 2000);
+      setTimeout(() => setCopiedRouteIdx((cur) => (cur === rIdx ? null : cur)), 2000);
     } catch {
       // ignore clipboard errors
     }
+  }
+
+  function clearLongPressTimer() {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressOriginRef.current = null;
+  }
+
+  function openExternalPlayerPicker(rIdx: number) {
+    setPlayerPickerRouteIdx(rIdx);
+    setIsLoadingExternalPlayers(true);
+    void listAvailableExternalPlayers()
+      .then((players) => {
+        setAvailableExternalPlayers(players);
+      })
+      .finally(() => {
+        setIsLoadingExternalPlayers(false);
+      });
+  }
+
+  function makeLongPressHandlers(onLongPress: () => void) {
+    return {
+      onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        clearLongPressTimer();
+        longPressTriggeredRef.current = false;
+        longPressOriginRef.current = { x: e.clientX, y: e.clientY };
+        longPressTimerRef.current = window.setTimeout(() => {
+          longPressTriggeredRef.current = true;
+          clearLongPressTimer();
+          onLongPress();
+        }, 450);
+      },
+      onPointerMove: (e: React.PointerEvent<HTMLElement>) => {
+        const origin = longPressOriginRef.current;
+        if (!origin) return;
+        if (Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > 10) {
+          clearLongPressTimer();
+        }
+      },
+      onPointerUp: () => clearLongPressTimer(),
+      onPointerLeave: () => clearLongPressTimer(),
+      onPointerCancel: () => clearLongPressTimer(),
+      onContextMenu: (e: React.MouseEvent<HTMLElement>) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (longPressTriggeredRef.current) {
+          return;
+        }
+        clearLongPressTimer();
+        onLongPress();
+      },
+    };
+  }
+
+  async function handleLaunchExternalPlayer(
+    pv: PlaybackVerificationSummary,
+    route: VerifiedStreamRoute,
+    rIdx: number,
+    player: ExternalPlayerApp
+  ) {
+    setPlayerPickerRouteIdx(null);
+    const title = `${pv.testedTitle || selectedSite?.name || '影片'} · ${route.serverLabel}`;
+    const res = await launchExternalPlayer({
+      url: route.streamUrl,
+      packageName: player.packageName,
+      title,
+      referer: route.capturedHeaders?.referer,
+      origin: route.capturedHeaders?.origin,
+      userAgent: route.capturedHeaders?.userAgent,
+    });
+    const text = res.launched
+      ? `已跳转「${player.label}」播放`
+      : res.fallbackCopied
+        ? `网页预览暂不支持直拉「${player.label}」，已复制纯 HTTP 直链（请在 Android APK 内使用）`
+        : `未能调起「${player.label}」，请检查本机是否已安装该播放器`;
+    setPlayerActionNotice({ routeIdx: rIdx, text });
+    setTimeout(() => {
+      setPlayerActionNotice((cur) => (cur?.routeIdx === rIdx ? null : cur));
+    }, 3000);
+  }
+
+  function handleSetDefaultExternalPlayer(player: ExternalPlayerApp, rIdx: number) {
+    const saved = saveDefaultExternalPlayer(player);
+    setDefaultExternalPlayer(saved);
+    setPlayerPickerRouteIdx(null);
+    setPlayerActionNotice({
+      routeIdx: rIdx,
+      text: `已将「${saved.label}」设为默认播放器，点击芯片即可直接跳转`,
+    });
+    setTimeout(() => {
+      setPlayerActionNotice((cur) => (cur?.routeIdx === rIdx ? null : cur));
+    }, 2800);
+  }
+
+  function handleClearDefaultExternalPlayer(rIdx: number) {
+    clearDefaultExternalPlayer();
+    setDefaultExternalPlayer(null);
+    setPlayerActionNotice({
+      routeIdx: rIdx,
+      text: '已取消默认第三方播放器',
+    });
+    setTimeout(() => {
+      setPlayerActionNotice((cur) => (cur?.routeIdx === rIdx ? null : cur));
+    }, 2200);
   }
 
   const filteredSites = sites.filter((site) => {
@@ -3281,7 +3416,11 @@ export function ExtractorWorkbench({
                           )}
 
                           {visibleRoutesWithIdx.length > 0 ? (
-                            <div className="space-y-2 max-h-64 overflow-y-auto">
+                            <div
+                              className={`space-y-2 overflow-y-auto ${
+                                playerPickerRouteIdx !== null ? 'max-h-[440px]' : 'max-h-64'
+                              }`}
+                            >
                               {visibleRoutesWithIdx.map(({ route, originalIdx }) => {
                                 const isActivePlaying = previewRoute?.rawUrl === route.streamUrl;
                                 return (
@@ -3386,10 +3525,20 @@ export function ExtractorWorkbench({
                                           </button>
                                           <button
                                             type="button"
-                                            onClick={() =>
-                                              void handleCopyRouteInfo(route, originalIdx)
-                                            }
-                                            className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                                            title="点击复制纯 HTTP 直链；长按选择第三方播放器跳转"
+                                            {...makeLongPressHandlers(() =>
+                                              openExternalPlayerPicker(originalIdx)
+                                            )}
+                                            onClick={(e) => {
+                                              if (longPressTriggeredRef.current) {
+                                                longPressTriggeredRef.current = false;
+                                                e.preventDefault();
+                                                e.stopPropagation();
+                                                return;
+                                              }
+                                              void handleCopyRouteInfo(route, originalIdx);
+                                            }}
+                                            className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 select-none [-webkit-touch-callout:none]"
                                           >
                                             {copiedRouteIdx === originalIdx ? (
                                               <Check className="h-3 w-3 text-emerald-600" />
@@ -3398,9 +3547,139 @@ export function ExtractorWorkbench({
                                             )}
                                             {copiedRouteIdx === originalIdx ? '已复制' : '复制直链'}
                                           </button>
+                                          {defaultExternalPlayer && (
+                                            <button
+                                              type="button"
+                                              data-testid={`default-external-player-chip-${originalIdx}`}
+                                              title="点击直接跳转播放；长按更换默认第三方播放器"
+                                              {...makeLongPressHandlers(() =>
+                                                openExternalPlayerPicker(originalIdx)
+                                              )}
+                                              onClick={(e) => {
+                                                if (longPressTriggeredRef.current) {
+                                                  longPressTriggeredRef.current = false;
+                                                  e.preventDefault();
+                                                  e.stopPropagation();
+                                                  return;
+                                                }
+                                                void handleLaunchExternalPlayer(
+                                                  pv,
+                                                  route,
+                                                  originalIdx,
+                                                  defaultExternalPlayer
+                                                );
+                                              }}
+                                              className="inline-flex items-center gap-1 rounded border border-emerald-300 bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 select-none [-webkit-touch-callout:none]"
+                                            >
+                                              <Play className="h-3 w-3 fill-current" />
+                                              <span className="max-w-[96px] truncate">
+                                                {defaultExternalPlayer.label}
+                                              </span>
+                                              <ChevronDown className="h-3 w-3 opacity-70" />
+                                            </button>
+                                          )}
                                         </div>
                                       )}
                                     </div>
+
+                                    {route.playable && playerPickerRouteIdx === originalIdx && (
+                                      <div
+                                        data-testid={`external-player-dropdown-${originalIdx}`}
+                                        className="rounded-md border border-blue-200 bg-slate-50/95 p-2 space-y-1.5"
+                                      >
+                                        <div className="flex items-center justify-between gap-2">
+                                          <div className="text-[11px] font-medium text-slate-800">
+                                            选择第三方播放器跳转
+                                            <span className="ml-1.5 font-normal text-[10px] text-slate-500">
+                                              点击立即播放 · 设为默认后可一键直跳
+                                            </span>
+                                          </div>
+                                          <button
+                                            type="button"
+                                            aria-label="关闭播放器选择"
+                                            onClick={() => setPlayerPickerRouteIdx(null)}
+                                            className="rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
+                                          >
+                                            <X className="h-3.5 w-3.5" />
+                                          </button>
+                                        </div>
+                                        {isLoadingExternalPlayers ? (
+                                          <div className="flex items-center gap-1.5 py-1 text-[11px] text-slate-500">
+                                            <Loader2 className="h-3 w-3 animate-spin" />
+                                            正在读取本机播放器应用...
+                                          </div>
+                                        ) : (
+                                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1">
+                                            {availableExternalPlayers.map((player) => {
+                                              const isDefault =
+                                                defaultExternalPlayer?.packageName ===
+                                                player.packageName;
+                                              return (
+                                                <div
+                                                  key={player.packageName}
+                                                  className={`flex items-center justify-between gap-1.5 rounded border px-2 py-1 text-[11px] ${
+                                                    isDefault
+                                                      ? 'border-emerald-300 bg-emerald-50/80'
+                                                      : 'border-slate-200 bg-white hover:border-blue-300'
+                                                  }`}
+                                                >
+                                                  <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                      void handleLaunchExternalPlayer(
+                                                        pv,
+                                                        route,
+                                                        originalIdx,
+                                                        player
+                                                      )
+                                                    }
+                                                    className="min-w-0 flex-1 flex items-center gap-1.5 text-left font-medium text-slate-800 hover:text-blue-700"
+                                                  >
+                                                    <Play className="h-3 w-3 shrink-0 text-blue-600" />
+                                                    <span className="truncate">{player.label}</span>
+                                                    {player.installed && !player.isChooser && (
+                                                      <span className="shrink-0 rounded bg-slate-100 px-1 py-0.2 text-[9px] text-slate-500">
+                                                        已装
+                                                      </span>
+                                                    )}
+                                                  </button>
+                                                  {isDefault ? (
+                                                    <button
+                                                      type="button"
+                                                      onClick={() =>
+                                                        handleClearDefaultExternalPlayer(originalIdx)
+                                                      }
+                                                      className="shrink-0 rounded border border-emerald-300 bg-white px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 hover:bg-emerald-100"
+                                                    >
+                                                      默认中·取消
+                                                    </button>
+                                                  ) : (
+                                                    <button
+                                                      type="button"
+                                                      onClick={() =>
+                                                        handleSetDefaultExternalPlayer(
+                                                          player,
+                                                          originalIdx
+                                                        )
+                                                      }
+                                                      className="shrink-0 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700"
+                                                    >
+                                                      设为默认
+                                                    </button>
+                                                  )}
+                                                </div>
+                                              );
+                                            })}
+                                          </div>
+                                        )}
+                                      </div>
+                                    )}
+
+                                    {playerActionNotice?.routeIdx === originalIdx && (
+                                      <div className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200/80 rounded px-2 py-1">
+                                        {playerActionNotice.text}
+                                      </div>
+                                    )}
 
                                     <div className="text-[11px] font-mono text-slate-500 truncate">
                                       {route.streamUrl}

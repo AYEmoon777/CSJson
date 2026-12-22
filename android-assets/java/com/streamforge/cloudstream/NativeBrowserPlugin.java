@@ -2,7 +2,12 @@ package com.streamforge.cloudstream;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Handler;
 import android.os.Looper;
@@ -34,8 +39,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
@@ -300,6 +307,157 @@ public class NativeBrowserPlugin extends Plugin {
         }
         clearCookiesForHost(url);
         call.resolve();
+    }
+
+    @PluginMethod
+    public void listExternalPlayers(PluginCall call) {
+        Activity activity = getActivity();
+        if (activity == null) {
+            JSObject empty = new JSObject();
+            empty.put("players", new JSArray());
+            call.resolve(empty);
+            return;
+        }
+        PackageManager pm = activity.getPackageManager();
+        String selfPkg = activity.getPackageName();
+        Map<String, String> found = new LinkedHashMap<>();
+
+        Intent queryIntent = new Intent(Intent.ACTION_VIEW);
+        queryIntent.setDataAndType(Uri.parse("https://example.com/video.m3u8"), "video/*");
+        List<ResolveInfo> resolved = pm.queryIntentActivities(queryIntent, PackageManager.MATCH_DEFAULT_ONLY);
+        if (resolved == null || resolved.isEmpty()) {
+            resolved = pm.queryIntentActivities(queryIntent, 0);
+        }
+        if (resolved != null) {
+            for (ResolveInfo info : resolved) {
+                if (info.activityInfo == null || info.activityInfo.packageName == null) continue;
+                String pkg = info.activityInfo.packageName.trim();
+                if (pkg.isEmpty() || pkg.equals(selfPkg) || found.containsKey(pkg)) continue;
+                CharSequence cs = info.loadLabel(pm);
+                String label = cs != null ? cs.toString().trim() : pkg;
+                found.put(pkg, label.isEmpty() ? pkg : label);
+            }
+        }
+
+        String[] knownPackages = new String[] {
+                "com.mxtech.videoplayer.ad",
+                "com.mxtech.videoplayer.pro",
+                "com.mxtech.videoplayer.beta",
+                "org.videolan.vlc",
+                "is.xyz.mpv",
+                "com.brouken.player",
+                "dev.anilbeesetti.nextplayer",
+                "com.newin.nplayer.pro",
+                "com.newin.nplayer.free",
+                "com.maras.nplayer",
+                "org.xbmc.kodi",
+                "com.kmplayer",
+                "com.video.player.videoplayer",
+                "com.huawei.himovie",
+                "com.miui.video",
+                "com.coloros.video"
+        };
+        for (String pkg : knownPackages) {
+            if (pkg.equals(selfPkg) || found.containsKey(pkg)) continue;
+            try {
+                ApplicationInfo appInfo = pm.getApplicationInfo(pkg, 0);
+                CharSequence cs = pm.getApplicationLabel(appInfo);
+                String label = cs != null ? cs.toString().trim() : pkg;
+                found.put(pkg, label.isEmpty() ? pkg : label);
+            } catch (PackageManager.NameNotFoundException ignored) {
+                // player not installed
+            }
+        }
+
+        JSArray list = new JSArray();
+        for (Map.Entry<String, String> entry : found.entrySet()) {
+            JSObject obj = new JSObject();
+            obj.put("packageName", entry.getKey());
+            obj.put("label", entry.getValue());
+            list.put(obj);
+        }
+        JSObject ret = new JSObject();
+        ret.put("players", list);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void openExternalPlayer(PluginCall call) {
+        String url = call.getString("url", "");
+        if (!isAllowedHttpUrl(url)) {
+            call.reject("Only http/https URLs are allowed");
+            return;
+        }
+        Activity activity = getActivity();
+        if (activity == null) {
+            call.reject("No active Android activity");
+            return;
+        }
+
+        String packageName = call.getString("packageName", "");
+        if (packageName != null) packageName = packageName.trim();
+        String title = call.getString("title", "");
+        String referer = sanitizeHeaderValue(call.getString("referer", ""));
+        String origin = sanitizeHeaderValue(call.getString("origin", ""));
+        String userAgent = sanitizeHeaderValue(call.getString("userAgent", ""));
+
+        Intent intent = new Intent(Intent.ACTION_VIEW);
+        intent.setDataAndType(Uri.parse(url.trim()), "video/*");
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (title != null && !title.trim().isEmpty()) {
+            intent.putExtra("title", title.trim());
+            intent.putExtra(Intent.EXTRA_TITLE, title.trim());
+        }
+
+        ArrayList<String> headers = new ArrayList<>();
+        if (!referer.isEmpty()) {
+            headers.add("Referer");
+            headers.add(referer);
+        }
+        if (!origin.isEmpty()) {
+            headers.add("Origin");
+            headers.add(origin);
+        }
+        if (!userAgent.isEmpty()) {
+            headers.add("User-Agent");
+            headers.add(userAgent);
+        }
+        if (!headers.isEmpty()) {
+            intent.putExtra("headers", headers.toArray(new String[0]));
+        }
+
+        boolean hasSpecificPkg = packageName != null
+                && !packageName.isEmpty()
+                && !"__system_chooser__".equals(packageName);
+
+        JSObject ret = new JSObject();
+        if (hasSpecificPkg) {
+            try {
+                intent.setPackage(packageName);
+                activity.startActivity(intent);
+                ret.put("launched", true);
+                ret.put("packageName", packageName);
+                ret.put("usedChooser", false);
+                call.resolve(ret);
+                return;
+            } catch (ActivityNotFoundException ignored) {
+                intent.setPackage(null);
+            } catch (Exception ex) {
+                intent.setPackage(null);
+            }
+        }
+
+        try {
+            Intent chooser = Intent.createChooser(intent, "选择第三方播放器");
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            activity.startActivity(chooser);
+            ret.put("launched", true);
+            ret.put("packageName", "__system_chooser__");
+            ret.put("usedChooser", true);
+            call.resolve(ret);
+        } catch (Exception ex) {
+            call.reject("无法调起第三方播放器: " + ex.getMessage());
+        }
     }
 
     @PluginMethod
