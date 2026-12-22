@@ -1,4 +1,5 @@
 import { clearAdblockWarmed, markAdblockWarmed } from './adblockBypass';
+import type { BrowserSniffResult } from './playbackVerifier';
 import {
   mergeDiscoveredExternalPlayers,
   PRESET_EXTERNAL_PLAYERS,
@@ -11,6 +12,17 @@ export interface CapturedBrowserStream {
   referer?: string;
   origin?: string;
   streamType: 'hls' | 'mp4' | 'dash';
+}
+
+export interface NativePageHtmlResult {
+  ok: boolean;
+  url: string;
+  status: number;
+  html: string;
+  cookies?: string;
+  userAgent?: string;
+  interactiveChallenge?: boolean;
+  error?: string;
 }
 
 export interface NativeBrowserResult {
@@ -67,6 +79,37 @@ interface NativeBrowserPluginInterface {
     minDwellMs?: number;
   }) => Promise<NativeChallengeSolveResult | null>;
   clearHostCookies?: (options: { url: string }) => Promise<void>;
+  fetchPageHtml?: (options: {
+    url: string;
+    ua?: 'mobile' | 'desktop';
+    cookie?: string;
+    referer?: string;
+    timeoutMs?: number;
+  }) => Promise<NativePageHtmlResult | null>;
+  sniffPlayback?: (options: {
+    url: string;
+    ua?: 'mobile' | 'desktop';
+    cookie?: string;
+    referer?: string;
+    timeoutMs?: number;
+  }) => Promise<{
+    used?: boolean;
+    available?: boolean;
+    error?: string;
+    cookies?: string;
+    userAgent?: string;
+    capturedApis?: Array<{ url: string; method: string; keys: string[] }>;
+    streams?: Array<{
+      streamUrl: string;
+      streamType: 'hls' | 'mp4' | 'dash';
+      embedUrl?: string;
+      referer?: string;
+      origin?: string;
+      userAgent?: string;
+      serverLabel?: string;
+    }>;
+    logs?: string[];
+  } | null>;
   listExternalPlayers?: () => Promise<{
     players?: Array<{ packageName: string; label: string }>;
   } | null>;
@@ -418,6 +461,16 @@ export function isNativeAutoChallengeAvailable(): boolean {
   return Boolean(plugin && typeof plugin.solveChallenge === 'function');
 }
 
+export function isNativePageHtmlAvailable(): boolean {
+  const plugin = getNativeBrowserPlugin();
+  return Boolean(plugin && typeof plugin.fetchPageHtml === 'function');
+}
+
+export function isNativePlaybackSniffAvailable(): boolean {
+  const plugin = getNativeBrowserPlugin();
+  return Boolean(plugin && typeof plugin.sniffPlayback === 'function');
+}
+
 /**
  * Opens the target website inside the real native Android WebView browser
  * (direct phone network, full cookies, JS, Cloudflare challenge support,
@@ -575,6 +628,128 @@ export async function warmNativeAdblockSession(
     cookies: finalRes.cookies,
     userAgent: finalRes.userAgent,
   };
+}
+
+/**
+ * Fetches full rendered HTML inside a hidden 1x1 native Android WebView (full Blink TLS
+ * + WebView cookies) when CapacitorHttp is blocked by TLS fingerprinting despite cf_clearance.
+ */
+export async function fetchNativePageHtml(options: {
+  url: string;
+  ua?: 'mobile' | 'desktop';
+  cookie?: string;
+  referer?: string;
+  timeoutMs?: number;
+}): Promise<NativePageHtmlResult | null> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.fetchPageHtml !== 'function') {
+    return null;
+  }
+  try {
+    const res = await plugin.fetchPageHtml({
+      url: options.url,
+      ua: options.ua || 'mobile',
+      ...(options.cookie ? { cookie: options.cookie } : {}),
+      ...(options.referer ? { referer: options.referer } : {}),
+      timeoutMs: options.timeoutMs ?? 12000,
+    });
+    if (res?.ok && (res.cookies || res.userAgent)) {
+      saveEphemeralHostSession(
+        res.url || options.url,
+        res.cookies,
+        res.userAgent,
+        undefined,
+        { mergeExistingCookies: true, preserveTimestamps: true }
+      );
+    }
+    return res || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Sniffs live media streams (.m3u8/.mp4/.mpd), XHR/fetch JSON responses, and <video>/<source>
+ * elements inside a hidden native Android WebView for encrypted or Turnstile-gated sites.
+ */
+export async function sniffNativePlayback(
+  url: string,
+  options?: {
+    ua?: 'mobile' | 'desktop';
+    cookie?: string;
+    referer?: string;
+    timeoutMs?: number;
+  }
+): Promise<BrowserSniffResult> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.sniffPlayback !== 'function') {
+    return {
+      used: false,
+      available: false,
+      error: 'native_sniff_unavailable',
+      capturedApis: [],
+      streams: [],
+      logs: ['当前客户端不支持内置 WebView 自动抓流'],
+    };
+  }
+  try {
+    const res = await plugin.sniffPlayback({
+      url,
+      ua: options?.ua || 'mobile',
+      ...(options?.cookie ? { cookie: options.cookie } : {}),
+      ...(options?.referer ? { referer: options.referer } : {}),
+      timeoutMs: options?.timeoutMs ?? 10500,
+    });
+    if (!res) {
+      return {
+        used: true,
+        available: true,
+        error: 'empty_result',
+        capturedApis: [],
+        streams: [],
+        logs: ['Android WebView 抓流返回空结果'],
+      };
+    }
+    if (res.cookies || res.userAgent) {
+      saveEphemeralHostSession(url, res.cookies, res.userAgent, undefined, {
+        mergeExistingCookies: true,
+        preserveTimestamps: true,
+      });
+    }
+    const streams = Array.isArray(res.streams)
+      ? res.streams
+          .filter((s) => Boolean(s?.streamUrl))
+          .map((s) => ({
+            streamUrl: s.streamUrl,
+            streamType: s.streamType || 'hls',
+            embedUrl: s.embedUrl,
+            referer: s.referer || url,
+            origin: s.origin,
+            userAgent: s.userAgent || res.userAgent,
+            cookie: res.cookies || options?.cookie,
+            serverLabel: s.serverLabel || 'Android WebView 实时抓流',
+          }))
+      : [];
+    return {
+      used: Boolean(res.used ?? true),
+      available: Boolean(res.available ?? true),
+      error: res.error,
+      cookies: res.cookies,
+      userAgent: res.userAgent,
+      capturedApis: Array.isArray(res.capturedApis) ? res.capturedApis : [],
+      streams,
+      logs: Array.isArray(res.logs) ? res.logs : [],
+    };
+  } catch (err) {
+    return {
+      used: true,
+      available: true,
+      error: err instanceof Error ? err.message : 'native_sniff_error',
+      capturedApis: [],
+      streams: [],
+      logs: ['Android WebView 实时抓流异常'],
+    };
+  }
 }
 
 export async function listAvailableExternalPlayers(): Promise<ExternalPlayerApp[]> {

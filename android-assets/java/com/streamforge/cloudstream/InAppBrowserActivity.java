@@ -73,7 +73,7 @@ public class InAppBrowserActivity extends Activity {
 
     private static final int MAX_CAPTURED_STREAMS = 25;
     private static final Pattern STREAM_URL_PATTERN = Pattern.compile(
-            "(?:\\.m3u8|\\.mp4|\\.mpd|/hls2?/|playlist\\.txt|index\\.txt|master\\.txt|chunklist)(?:[/?#]|$)",
+            "(?:\\.m3u8|\\.mp4|\\.mpd|/hls\\d*/|/v/eyJ|(?:playlist|master|index|chunklist)[^/?#]*\\.txt)(?:[/?#]|$)",
             Pattern.CASE_INSENSITIVE
     );
     private static final Pattern SKIP_STREAM_PATTERN = Pattern.compile(

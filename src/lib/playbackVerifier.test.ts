@@ -2293,6 +2293,85 @@ test('detects JAVGG Checking Browser and Turnstile Performing security verificat
   assert.equal(isSearchCaptchaPage(turnstileCheck), true);
 });
 
+test('verifySitePlaybackWorkflow skips external social sample items and resolves MIRROR /api/stream embeds', async () => {
+  const origin = 'https://mirror-demo.example.net';
+  clearLearnedSitePlayerMemory(origin);
+  const site = createBaseMockSite();
+  site.mainUrl = origin;
+  site.dynamicPlayer = undefined;
+  site.sampleItems = [
+    { title: 'Telegram (New)', url: 'https://t.me/javggclub', posterUrl: '', badge: '' },
+    { title: 'SSIS-777 Real Sample', url: `${origin}/jav/ssis-777/`, posterUrl: '', badge: '' },
+  ];
+
+  const fetchedUrls: string[] = [];
+  const fetcher: VerifierFetcher = async (url, init) => {
+    fetchedUrls.push(`${init?.method || 'GET'} ${url}`);
+    if (url === `${origin}/jav/ssis-777/`) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<html><body>
+          <h1>SSIS-777 Real Sample</h1>
+          <div class="player"><iframe data-lazy-src="https://abjav.dead.example/e/vid777ok"></iframe></div>
+        </body></html>`,
+      };
+    }
+    if (url === 'https://abjav.dead.example/e/vid777ok') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<script>
+          const filecode = "vid777ok";
+          var MIRROR = "https://mirror.live.example/e/vid777ok";
+          fetch('/api/stream', { method: 'POST' });
+        </script>`,
+      };
+    }
+    if (url === 'https://abjav.dead.example/api/stream' && init?.method === 'POST') {
+      return { finalUrl: url, status: 502, contentType: 'text/plain', text: 'bad gateway' };
+    }
+    if (url === 'https://mirror.live.example/api/stream' && init?.method === 'POST') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/json',
+        text: JSON.stringify({
+          streaming_url: 'https://cdn.mirror.example/v/vid777ok/master.m3u8',
+        }),
+      };
+    }
+    if (url === 'https://cdn.mirror.example/v/vid777ok/master.m3u8') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: '#EXTM3U\n#EXTINF:900,\nseg0.ts\n#EXTINF:900,\nseg1.ts\n#EXT-X-ENDLIST\n',
+      };
+    }
+    if (url === 'https://cdn.mirror.example/v/vid777ok/seg0.ts') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'video/mp2t',
+        text: '',
+        bytes: new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x01, 0x02, 0x03]),
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+  };
+
+  const result = await verifySitePlaybackWorkflow(site, fetcher);
+  assert.ok(!fetchedUrls.some((u) => u.includes('t.me')), 'Must never verify Telegram promo URL');
+  assert.equal(result.verification.testedDetailUrl, `${origin}/jav/ssis-777/`);
+  assert.equal(result.verification.playableCount, 1);
+  assert.equal(result.verification.bestStreamUrl, 'https://cdn.mirror.example/v/vid777ok/master.m3u8');
+  clearLearnedSitePlayerMemory(origin);
+});
+
+
 
 
 

@@ -253,8 +253,10 @@ async function safeFetchHtml(
             waf
           );
 
+          const hasHeadlessSession = Boolean(getCachedHeadlessOriginSession(validation.url.toString()));
           // Automatically rotate header profile on strict 403/406/412/503 responses
-          if (retryableBlock && attempt < retryOrder.length - 1) {
+          // Skip second futile Node fetch when we already know this origin needs Chromium Blink context
+          if (retryableBlock && attempt < retryOrder.length - 1 && !hasHeadlessSession) {
             continue;
           }
           if (
@@ -1852,11 +1854,11 @@ async function createServer(): Promise<void> {
       const result = await withServerTimeout(
         liveSearchSite(site, rawQuery, searchFetcher, {
           maxCandidates: 9,
-          timeoutMs: 6000,
-          totalTimeoutMs: 18000,
+          timeoutMs: 7500,
+          totalTimeoutMs: 20000,
         }),
-        20000,
-        '搜索测试超时（20秒），已自动停止'
+        22000,
+        '搜索测试超时（22秒），已自动停止'
       );
       res.json(result);
     } catch (err) {
@@ -1958,13 +1960,13 @@ async function createServer(): Promise<void> {
       const result = await withServerTimeout(
         sniffAndVerifySearchDirectories(site, rawQuery, searchFetcher, {
           maxCandidates: 15,
-          concurrency: 3,
-          timeoutMs: 5000,
+          concurrency: 2,
+          timeoutMs: 7500,
           stopAfterVerifiedCount: 3,
-          totalTimeoutMs: 20000,
+          totalTimeoutMs: 22000,
         }),
-        22000,
-        '搜索目录嗅探超时（22秒），已自动停止'
+        24000,
+        '搜索目录嗅探超时（24秒），已自动停止'
       );
       res.json(result);
     } catch (err) {

@@ -7,6 +7,7 @@ import {
 } from './autoDecrypt.ts';
 import {
   detectDynamicPlayerConfig,
+  isExternalSocialOrPromoUrl,
   normalizeSafeUrl,
   xorDecryptBase64,
 } from './extractor.ts';
@@ -1676,52 +1677,67 @@ export async function verifyPlayableStreamsForDetailPage(
         }
       }
 
-      // 1b) Try POST /api/stream JSON API (e.g. abjav.xyz / Servervidara `/e/{filecode}`)
+      // 1b) Try POST /api/stream JSON API (e.g. abjav.xyz / Servervidara `/e/{filecode}`, including MIRROR fallback)
       if (/\/api\/stream\b/i.test(eHtml)) {
         const fcFromHtml = eHtml.match(/filecode['"]?\s*[:=]\s*['"]([A-Za-z0-9_-]{6,})['"]/i)?.[1];
         const fcFromUrl = new URL(embedUrl).pathname.match(/\/e\/([A-Za-z0-9_-]{6,})/i)?.[1];
         const filecode = fcFromHtml || fcFromUrl;
-        if (filecode) {
+        const mirrorUrl = eHtml.match(/(?:window\.)?(?:MIRROR|mirror_url)\s*=\s*['"](https?:\/\/[^'"]+)['"]/i)?.[1];
+        const apiOrigins = [embedOrigin];
+        if (mirrorUrl) {
           try {
-            const streamApiRes = await session.request(`${embedOrigin}/api/stream`, {
-              method: 'POST',
-              jsonBody: {
-                filecode,
-                device: 'desktop',
-                codecs: ['h264', 'hevc', 'av1'],
-              },
-              timeoutMs: 4000,
-              acceptJson: true,
-              headers: {
-                Referer: embedUrl,
-                Origin: embedOrigin,
-                Accept: 'application/json',
-              },
-            });
-            if (streamApiRes.text?.trim().startsWith('{')) {
-              const sJson = JSON.parse(streamApiRes.text.trim()) as Record<string, unknown>;
-              for (const k of ['streaming_url', 'src', 'url', 'hls', 'm3u8', 'file']) {
-                const v = sJson[k];
-                if (typeof v === 'string' && /^https?:\/\//i.test(v)) {
-                  pushCandidate({
-                    serverLabel: `${serverLabel} POST /api/stream`,
-                    embedUrl,
-                    streamUrl: v,
-                    decryptionChain: [...baseChain, 'POST /api/stream'],
-                    headers: {
-                      referer: `${embedOrigin}/`,
-                      origin: embedOrigin,
-                      userAgent: session.ua,
-                      cookie: session.getCookieFor(v),
-                    },
-                    keys,
-                    source: 'http-decrypt',
-                  });
-                }
-              }
-            }
+            const mo = new URL(mirrorUrl).origin;
+            if (mo && !apiOrigins.includes(mo)) apiOrigins.push(mo);
           } catch {
-            // continue to static decryptors
+            // ignore invalid mirror URL
+          }
+        }
+        if (filecode) {
+          for (const apiOrigin of apiOrigins) {
+            try {
+              const streamApiRes = await session.request(`${apiOrigin}/api/stream`, {
+                method: 'POST',
+                jsonBody: {
+                  filecode,
+                  device: 'desktop',
+                  codecs: ['h264', 'hevc', 'av1'],
+                },
+                timeoutMs: 4000,
+                acceptJson: true,
+                headers: {
+                  Referer: apiOrigin === embedOrigin ? embedUrl : `${apiOrigin}/e/${filecode}`,
+                  Origin: apiOrigin,
+                  Accept: 'application/json',
+                },
+              });
+              if (streamApiRes.text?.trim().startsWith('{')) {
+                const sJson = JSON.parse(streamApiRes.text.trim()) as Record<string, unknown>;
+                let matchedAny = false;
+                for (const k of ['streaming_url', 'src', 'url', 'hls', 'm3u8', 'file']) {
+                  const v = sJson[k];
+                  if (typeof v === 'string' && /^https?:\/\//i.test(v)) {
+                    matchedAny = true;
+                    pushCandidate({
+                      serverLabel: `${serverLabel} POST /api/stream`,
+                      embedUrl,
+                      streamUrl: v,
+                      decryptionChain: [...baseChain, 'POST /api/stream'],
+                      headers: {
+                        referer: `${apiOrigin}/`,
+                        origin: apiOrigin,
+                        userAgent: session.ua,
+                        cookie: session.getCookieFor(v),
+                      },
+                      keys,
+                      source: 'http-decrypt',
+                    });
+                  }
+                }
+                if (matchedAny) break;
+              }
+            } catch {
+              // continue to mirror or static decryptors
+            }
           }
         }
       }
@@ -3018,11 +3034,34 @@ export async function verifyPlayableStreamsForDetailPage(
                 });
               }
               if (stopDiscovery) return;
-              const iframeSkip = /(?:google|doubleclick|facebook|twitter|disqus|ads|analytics|recaptcha)/i;
+              const iframeSkip = /(?:google|doubleclick|facebook|twitter|disqus|ads|analytics|recaptcha|t\.me\/|telegram\.(?:me|dog)|discord\.(?:gg|com))/i;
               const $p = page.$doc || cheerio.load(page.html);
               const iframes = new Set<string>(auto.iframeUrls);
-              $p('iframe[src], iframe[data-src]').each((_, el) => {
-                const src = ($p(el).attr('src') || $p(el).attr('data-src') || '').trim();
+              $p('iframe[src], iframe[data-src], iframe[data-lazy-src], iframe[data-litespeed-src], iframe[data-url]').each((_, el) => {
+                const $el = $p(el);
+                const src = (
+                  $el.attr('src') ||
+                  $el.attr('data-src') ||
+                  $el.attr('data-lazy-src') ||
+                  $el.attr('data-litespeed-src') ||
+                  $el.attr('data-url') ||
+                  ''
+                ).trim();
+                if (!src || src.startsWith('about:') || src.startsWith('javascript:') || iframeSkip.test(src)) {
+                  return;
+                }
+                const abs = normalizeSafeUrl(src, page.url);
+                if (abs && abs !== page.url) iframes.add(abs);
+              });
+              $p('[data-embed], [data-player], [data-player-url], [data-video]').each((_, el) => {
+                const $el = $p(el);
+                const src = (
+                  $el.attr('data-embed') ||
+                  $el.attr('data-player-url') ||
+                  $el.attr('data-player') ||
+                  $el.attr('data-video') ||
+                  ''
+                ).trim();
                 if (!src || src.startsWith('about:') || src.startsWith('javascript:') || iframeSkip.test(src)) {
                   return;
                 }
@@ -3378,9 +3417,11 @@ export async function verifySitePlaybackWorkflow(
     }
   }
 
-  // Step 2: Fall back to first sample item if neither query nor detailUrl was provided
+  // Step 2: Fall back to first real non-social sample item if neither query nor detailUrl was provided
   if (!targetDetailUrl) {
-    const fallbackItem = site.sampleItems[0];
+    const fallbackItem = site.sampleItems.find(
+      (it) => Boolean(it?.url) && !isExternalSocialOrPromoUrl(it.url, it.title)
+    );
     if (!fallbackItem?.url) {
       throw new Error('当前站点没有可用于验证播放的详情页样本，请先输入片名搜索或粘贴详情页网址');
     }

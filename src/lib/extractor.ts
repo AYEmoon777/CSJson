@@ -255,6 +255,30 @@ const CATEGORY_NOISE_CONTAINS_RE =
 const CATEGORY_NOISE_EXACT_RE =
   /^(首页|主页|网站首页|返回首页|推荐|今日推荐|精品推荐|全部|所有|全部影片|全部视频|全部剧集|更多|查看全部|查看更多|尾页|上一页|下一页|最新|最热|热门|排行|排行榜|热榜|榜单|评分|年份|地区|语言|类型|分类|排序|筛选|时间|人气|历史|记录|足迹|收藏|追剧|关注|订阅|消息|通知|设置|账户|账号|会员|充值|福利|活动|公告|资讯|新闻|动态|帮助|客服|关于|联系|反馈|版权|隐私|条款|协议|网址|分享|留言|首页推荐|正在热播|热播|更新|今日更新|本周更新|home|index|all|more|view\s*all|see\s*all|next|prev|previous|last|first|back|top|new|latest|hot|popular|trending|top\s*rated|ranking|rank|history|favorites?|favourites?|watchlist|bookmarks?|saved|collections?|account|profile|settings|member|vip|search|filter|sort|reset|clear|submit|cancel|ok|help|faq|support|contact|about|news|blog|notice|rss|feed|app|apk|pc|mac|hd|bd|4k|1080p|720p|fhd|uhd|(?:fenlei|leixing|pindao|lanmu|biaoqian|quyu|nianfen|zhuanti|type|cat|cate|sort|list|menu|nav|tab|item|vod|channel|show|slug|id)[_-]?\d*)$/i;
 
+const EXTERNAL_SOCIAL_HOST_RE =
+  /(?:^|\.)(?:t\.me|telegram\.me|telegram\.dog|discord\.gg|discord\.com|discordapp\.com|twitter\.com|x\.com|facebook\.com|fb\.com|instagram\.com|youtube\.com|youtu\.be|tiktok\.com|reddit\.com|theporndude\.com|patreon\.com|onlyfans\.com|fansly\.com|vk\.com|line\.me)$/i;
+
+const EXTERNAL_SOCIAL_TITLE_RE =
+  /^(?:telegram|discord|twitter|instagram|facebook|youtube|tiktok|follow\s*us|join\s*(?:our|us|telegram|discord)|官方群|电报群|交流群|联系我们)(?:\s*[([（【][^)\]）】]{1,20}[)\]）】])?$/i;
+
+export function isExternalSocialOrPromoUrl(rawUrl: string, title?: string): boolean {
+  const cleanUrl = (rawUrl || '').trim();
+  if (title && EXTERNAL_SOCIAL_TITLE_RE.test(title.replace(/\s+/g, ' ').trim())) {
+    return true;
+  }
+  if (!cleanUrl) return false;
+  if (/^(?:mailto:|tg:|javascript:)/i.test(cleanUrl)) return true;
+  try {
+    const parsed = new URL(cleanUrl);
+    if (EXTERNAL_SOCIAL_HOST_RE.test(parsed.hostname.toLowerCase())) return true;
+  } catch {
+    if (/(?:^|\/\/)(?:www\.)?(?:t\.me|telegram\.me|discord\.gg|twitter\.com|x\.com|facebook\.com|instagram\.com|youtube\.com|tiktok\.com|theporndude\.com)\b/i.test(cleanUrl)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Strong non-category URL paths (auth, history, downloads, legal, detail/player pages, assets).
  */
@@ -951,7 +975,8 @@ function pickBestCardLink(
   baseUrl: string
 ): { el: cheerio.Cheerio<any>; href: string } {
   if (item.is('a')) {
-    return { el: item, href: normalizeSafeUrl(item.attr('href'), baseUrl) };
+    const selfHref = normalizeSafeUrl(item.attr('href'), baseUrl);
+    return { el: item, href: isExternalSocialOrPromoUrl(selfHref) ? '' : selfHref };
   }
   const links = item.find(linkSelector);
   for (let i = 0; i < links.length; i++) {
@@ -961,10 +986,11 @@ function pickBestCardLink(
     if (!rawHref || rawHref === '#' || /^javascript:/i.test(rawHref)) continue;
     if (/trailer|share|bookmark|fav|like|vote/i.test(cls) || el.attr('data-trailer')) continue;
     const href = normalizeSafeUrl(rawHref, baseUrl);
-    if (href) return { el, href };
+    if (href && !isExternalSocialOrPromoUrl(href)) return { el, href };
   }
   const first = links.first();
-  return { el: first, href: normalizeSafeUrl(first.attr('href'), baseUrl) };
+  const fallbackHref = normalizeSafeUrl(first.attr('href'), baseUrl);
+  return { el: first, href: isExternalSocialOrPromoUrl(fallbackHref) ? '' : fallbackHref };
 }
 
 function detectCardsAndSelectors(
@@ -1021,7 +1047,7 @@ function detectCardsAndSelectors(
         detectedAttr = imgInfo.attr;
       }
 
-      if (idx < 8 && rawTitle && href) {
+      if (idx < 24 && samples.length < 8 && rawTitle && href && !isExternalSocialOrPromoUrl(href, rawTitle)) {
         samples.push({
           title: rawTitle.slice(0, 80),
           url: href,
@@ -1107,7 +1133,7 @@ function detectCardsAndSelectors(
         const imgInfo = extractImageFromNode($, item.find('img').first(), baseUrl);
         if (imgInfo.url) detectedAttr = imgInfo.attr;
 
-        if (title && href) {
+        if (title && href && !isExternalSocialOrPromoUrl(href, title)) {
           samples.push({
             title: title.slice(0, 80),
             url: href,

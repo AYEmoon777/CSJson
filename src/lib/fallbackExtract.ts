@@ -2,6 +2,7 @@ import * as cheerio from 'cheerio';
 import {
   classifyTvType,
   cleanCategoryLabel,
+  isExternalSocialOrPromoUrl,
   isNoiseCategoryLabel,
   normalizeSafeUrl,
 } from './extractor.ts';
@@ -78,7 +79,7 @@ export function extractEmbeddedStructuredData(
     if (items.length >= 10) return;
     if (typeof title !== 'string' || !title.trim()) return;
     const url = typeof rawUrl === 'string' ? normalizeSafeUrl(rawUrl, baseUrl) : '';
-    if (!url || seenUrls.has(url)) return;
+    if (!url || seenUrls.has(url) || isExternalSocialOrPromoUrl(url, title)) return;
     seenUrls.add(url);
     const posterUrl =
       typeof rawPoster === 'string' ? normalizeSafeUrl(rawPoster, baseUrl) : '';

@@ -225,8 +225,8 @@ export function generateKotlinProvider(site: ExtractedSiteProfile, config: RepoC
   const posterSelectorKt = escapeKt(site.selectors.poster?.trim() || 'img');
   const playerIframeSelectorKt = escapeKt(
     site.selectors.playerIframe?.trim()
-      ? `${site.selectors.playerIframe.trim()}, iframe[src], iframe[data-src]`
-      : 'iframe[src], iframe[data-src]'
+      ? `${site.selectors.playerIframe.trim()}, iframe[src], iframe[data-src], iframe[data-lazy-src], iframe[data-litespeed-src]`
+      : 'iframe[src], iframe[data-src], iframe[data-lazy-src], iframe[data-litespeed-src]'
   );
 
   const prefersShortVodDetail = site.sampleItems.some((item) => /\/voddetail\/\d+/i.test(item.url));
@@ -780,6 +780,16 @@ class ${className} : MainAPI() {
         RegexOption.IGNORE_CASE
     )
 
+    private val externalSocialUrlRegex = Regex(
+        """^https?://(?:www\\.|m\\.)?(?:t\\.me|telegram\\.(?:me|dog)|discord\\.(?:gg|com)|discordapp\\.com|twitter\\.com|x\\.com|facebook\\.com|fb\\.com|instagram\\.com|youtube\\.com|youtu\\.be|tiktok\\.com|reddit\\.com|theporndude\\.com|patreon\\.com|onlyfans\\.com|fansly\\.com|vk\\.com|line\\.me)(?:/|\$)|^(?:mailto|tg):""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val socialPromptTitleRegex = Regex(
+        """(?:\\b(?:join|follow)\\s+(?:us|our)?\\s*(?:on\\s+)?(?:telegram|discord|twitter|facebook|instagram)\\b|^telegram\\s*(?:\\(|group|channel|chat|new|vip|club)?\$|^discord\\b|加群|电报群|官方群)""",
+        RegexOption.IGNORE_CASE
+    )
+
     private val adOrPreviewStreamRegex = Regex(
         """(?:https?://(?:sample|preview|trailer|ads?)\\.|preroll|pre-roll|midroll|postroll|vast|vpaid|adbreak|adserver|popunder|commercial|bumper|teaser|sample[-_]?(?:video|clip|mhb)|preview[-_]?video|short[-_]?clip|litevideo|freepv|/(?:ads?|promo|samples?|previews?|trailers?|litevideo|freepv|dmc|short|teaser|clips?)/|[_-](?:preview|trailer|sample|ad|promo)\\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)""",
         RegexOption.IGNORE_CASE
@@ -843,6 +853,7 @@ ${mainPageEntries}
             if (rawHref.isBlank() || rawHref.startsWith("#") || rawHref.startsWith("javascript:", ignoreCase = true)) continue
             if (!detailPathRegex.containsMatchIn(rawHref) || nonDetailLinkRegex.containsMatchIn(rawHref)) continue
             val fullUrl = fixUrl(rawHref)
+            if (externalSocialUrlRegex.containsMatchIn(fullUrl)) continue
             val normKey = fullUrl.trimEnd('/')
             if (normKey in seen) continue
             val imgEl = el.selectFirst("img") ?: el.parent()?.selectFirst("img")
@@ -853,7 +864,7 @@ ${mainPageEntries}
                 el.text()
             )
                 .mapNotNull { it?.replace(Regex("""\\s+"""), " ")?.trim() }
-                .firstOrNull { it.length in 2..120 && !actionTitleNoiseRegex.matches(it) && !adNoiseTitleRegex.containsMatchIn(it) }
+                .firstOrNull { it.length in 2..120 && !actionTitleNoiseRegex.matches(it) && !adNoiseTitleRegex.containsMatchIn(it) && !socialPromptTitleRegex.containsMatchIn(it) }
                 ?: continue
             seen.add(normKey)
             val posterUrl = fixUrlNull(
@@ -990,7 +1001,7 @@ ${mainPageEntries}
                     ?.replace(Regex("""\\s+"""), " ")
                     ?.trim()
             }
-            .firstOrNull { it.isNotEmpty() && !adNoiseTitleRegex.containsMatchIn(it) }
+            .firstOrNull { it.isNotEmpty() && !adNoiseTitleRegex.containsMatchIn(it) && !socialPromptTitleRegex.containsMatchIn(it) }
             ?.take(160)
             ?: return null
 
@@ -1032,6 +1043,7 @@ ${mainPageEntries}
             vodId.isNotBlank() -> buildDetailUrlFromPattern(vodId, rootUrlPattern)
             else -> return null
         }
+        if (externalSocialUrlRegex.containsMatchIn(finalUrl)) return null
 
         val embeddedPic = obj.optJSONObject("_embedded")
             ?.optJSONArray("wp:featuredmedia")
@@ -1344,6 +1356,9 @@ ${mainPageEntries}
             return null
         }
         val href = fixUrl(rawHref)
+        if (externalSocialUrlRegex.containsMatchIn(href)) {
+            return null
+        }
 
         val title = sequenceOf(
             selectFirst(".card__title, .module-card-item-title, .module-poster-item-title, .hl-item-title, .public-list-subtitle, .Title")?.text(),
@@ -1360,6 +1375,7 @@ ${mainPageEntries}
                 it.isNotEmpty() &&
                     !actionTitleNoiseRegex.matches(it) &&
                     !adNoiseTitleRegex.containsMatchIn(it) &&
+                    !socialPromptTitleRegex.containsMatchIn(it) &&
                     !Regex("""^(trailer|watch the trailer|preview|预告|预告片)$""", RegexOption.IGNORE_CASE).matches(it)
             }
             ?.take(160)
@@ -3085,15 +3101,50 @@ ${getTemplatesKt}
             }
         }
 
-        // Stage 2: HTML5 <video> / <source> tags
+        // Stage 2: HTML5 <video> / <source> tags, Video.js data-setup JSON & player data attributes
         if (!found) {
-            val videoSrc = document.selectFirst("video source[src], video[src]")?.attr("src")?.trim()
-            if (!videoSrc.isNullOrBlank()) {
-                val resolvedVideo = resolveAgainstBase(videoSrc, pageUrl)
-                if (resolvedVideo.isNotBlank() && !adOrPreviewStreamRegex.containsMatchIn(resolvedVideo)) {
-                    emitStream(resolvedVideo, pageUrl, "\$labelPrefix Video", callback)
-                    found = true
+            val videoEls = document.select("video source[src], video[src], video, video source, source, [data-setup], [data-file], [data-video], [data-hls]")
+            for (el in videoEls) {
+                val attrSrc = sequenceOf("src", "data-src", "data-file", "data-video", "data-hls", "data-url")
+                    .map { el.attr(it).trim() }
+                    .firstOrNull { it.isNotBlank() && !it.startsWith("blob:", ignoreCase = true) && !it.startsWith("data:", ignoreCase = true) }
+                if (!attrSrc.isNullOrBlank()) {
+                    val resolvedVideo = resolveAgainstBase(attrSrc, pageUrl)
+                    val low = resolvedVideo.lowercase()
+                    val isAsset = Regex("""\\.(?:jpe?g|png|gif|webp|svg|ico|css|js)(?:[?#]|$)""").containsMatchIn(low)
+                    if (resolvedVideo.startsWith("http") && !isAsset && !adOrPreviewStreamRegex.containsMatchIn(resolvedVideo)) {
+                        emitStream(resolvedVideo, pageUrl, "\$labelPrefix Video", callback)
+                        found = true
+                    }
                 }
+                val setupRaw = el.attr("data-setup").trim()
+                if (!found && setupRaw.startsWith("{")) {
+                    try {
+                        val setupJson = JSONObject(setupRaw)
+                        val directSetup = setupJson.optString("src", "").trim()
+                        val sourcesArr = setupJson.optJSONArray("sources")
+                        val list = mutableListOf<String>()
+                        if (directSetup.isNotBlank()) list.add(directSetup)
+                        if (sourcesArr != null) {
+                            for (i in 0 until sourcesArr.length()) {
+                                val sUrl = sourcesArr.optJSONObject(i)?.optString("src", "")?.trim().orEmpty()
+                                if (sUrl.isNotBlank()) list.add(sUrl)
+                            }
+                        }
+                        for (rawU in list) {
+                            if (rawU.startsWith("blob:", ignoreCase = true)) continue
+                            val resolved = resolveAgainstBase(rawU, pageUrl)
+                            if (resolved.startsWith("http") && !adOrPreviewStreamRegex.containsMatchIn(resolved)) {
+                                emitStream(resolved, pageUrl, "\$labelPrefix VideoJS", callback)
+                                found = true
+                                break
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        // ignore malformed data-setup
+                    }
+                }
+                if (found) break
             }
         }
 
@@ -3145,9 +3196,9 @@ ${getTemplatesKt}
                 decodedBlocks.add(decodeEscapedJsText(html))
             }
             if (decodedBlocks.isNotEmpty()) {
-                val absMediaRegex = Regex("""https?://[^"'\\s<>\\\\]+(?:\\.(?:m3u8|mp4|mpd)(?:/[A-Za-z0-9._~%+=-]{8,})?|/(?:playlist|master|index|chunklist)[^"'\\s<>\\\\/]*\\.txt)(?:\\?[^"'\\s<>\\\\]*)?""", RegexOption.IGNORE_CASE)
-                val relMediaRegex = Regex("""['"](/[^"'\\s<>\\\\]+(?:\\.(?:m3u8|mp4|mpd)(?:/[A-Za-z0-9._~%+=-]{8,})?|/(?:playlist|master|index|chunklist)[^"'\\s<>\\\\/]*\\.txt)(?:\\?[^"'\\s<>\\\\]*)?)['"]""", RegexOption.IGNORE_CASE)
-                val iframeRegex = Regex("""<iframe[^>]+src=['"]([^'"]+)['"]""", RegexOption.IGNORE_CASE)
+                val absMediaRegex = Regex("""https?://[^"'\\s<>\\\\]+(?:\\.(?:m3u8|mp4|mpd)(?:/[A-Za-z0-9._~%+=-]{8,})?|/hls\\d*/[^"'\\s<>\\\\]*|/(?:playlist|master|index|chunklist)[^"'\\s<>\\\\/]*\\.txt)(?:\\?[^"'\\s<>\\\\]*)?""", RegexOption.IGNORE_CASE)
+                val relMediaRegex = Regex("""['"](/[^"'\\s<>\\\\]+(?:\\.(?:m3u8|mp4|mpd)(?:/[A-Za-z0-9._~%+=-]{8,})?|/hls\\d*/[^"'\\s<>\\\\]*|/(?:playlist|master|index|chunklist)[^"'\\s<>\\\\/]*\\.txt)(?:\\?[^"'\\s<>\\\\]*)?)['"]""", RegexOption.IGNORE_CASE)
+                val iframeRegex = Regex("""<iframe[^>]+(?:src|data-src|data-lazy-src|data-litespeed-src|data-url)=['"]([^'"]+)['"]""", RegexOption.IGNORE_CASE)
                 val candidates = linkedSetOf<String>()
                 for (rawBlock in decodedBlocks) {
                     val block = decodeEscapedJsText(rawBlock)
@@ -3410,49 +3461,66 @@ ${getTemplatesKt}
     ): Boolean {
         if (!embedHtml.contains("/api/stream", ignoreCase = true)) return false
         return try {
-            val filecode = Regex("""filecode['"]?\s*[:=]\s*['"]([A-Za-z0-9_-]{6,})['"]""", RegexOption.IGNORE_CASE)
+            val filecode = Regex("""filecode['"]?\\s*[:=]\\s*['"]([A-Za-z0-9_-]{6,})['"]""", RegexOption.IGNORE_CASE)
                 .find(embedHtml)?.groupValues?.getOrNull(1)
                 ?: Regex("""/e/([A-Za-z0-9_-]{6,})""", RegexOption.IGNORE_CASE)
                     .find(embedUrl)?.groupValues?.getOrNull(1)
                 ?: return false
             val parsed = URL(embedUrl)
             val embedOrigin = "\${parsed.protocol}://\${parsed.host}"
+            val originsToTry = mutableListOf(embedOrigin)
+            Regex("""(?:window\\.)?(?:MIRROR|mirror_url)\\s*=\\s*['"](https?://[^'"]+)['"]""", RegexOption.IGNORE_CASE)
+                .find(embedHtml)?.groupValues?.getOrNull(1)?.let { mUrl ->
+                    try {
+                        val mp = URL(mUrl)
+                        val mo = "\${mp.protocol}://\${mp.host}"
+                        if (mo !in originsToTry) originsToTry.add(mo)
+                    } catch (_: Throwable) { }
+                }
             val payloadJson = JSONObject()
                 .put("filecode", filecode)
                 .put("device", "desktop")
                 .put("codecs", JSONArray(listOf("h264", "hevc", "av1")))
                 .toString()
-            val body = payloadJson.toRequestBody("application/json; charset=utf-8".toMediaType())
-            val resp = app.post(
-                "\$embedOrigin/api/stream",
-                headers = buildRequestHeaders(
-                    mapOf(
-                        "Referer" to embedUrl,
-                        "Origin" to embedOrigin,
-                        "Accept" to "application/json",
-                        "Content-Type" to "application/json"
+            for (apiOrigin in originsToTry) {
+                try {
+                    val body = payloadJson.toRequestBody("application/json; charset=utf-8".toMediaType())
+                    val refUrl = if (apiOrigin == embedOrigin) embedUrl else "\$apiOrigin/e/\$filecode"
+                    val resp = app.post(
+                        "\$apiOrigin/api/stream",
+                        headers = buildRequestHeaders(
+                            mapOf(
+                                "Referer" to refUrl,
+                                "Origin" to apiOrigin,
+                                "Accept" to "application/json",
+                                "Content-Type" to "application/json"
+                            )
+                        ),
+                        referer = refUrl,
+                        requestBody = body,
+                        timeout = 10L
                     )
-                ),
-                referer = embedUrl,
-                requestBody = body,
-                timeout = 10L
-            )
-            val text = resp.text.trim()
-            if (!text.startsWith("{")) return false
-            val json = JSONObject(text)
-            val streamUrl = sequenceOf("streaming_url", "src", "url", "hls", "m3u8", "file")
-                .map { json.optString(it, "").trim() }
-                .firstOrNull { it.startsWith("http") }
-                ?: return false
-            val prefix = if (sourceLabel.isNotBlank()) "\$sourceLabel " else ""
-            emitStream(
-                streamUrl,
-                "\$embedOrigin/",
-                "\${prefix}Stream-API",
-                callback,
-                extraHeaders = mapOf("Origin" to embedOrigin)
-            )
-            true
+                    val text = resp.text.trim()
+                    if (!text.startsWith("{")) continue
+                    val json = JSONObject(text)
+                    val streamUrl = sequenceOf("streaming_url", "src", "url", "hls", "m3u8", "file")
+                        .map { json.optString(it, "").trim() }
+                        .firstOrNull { it.startsWith("http") }
+                        ?: continue
+                    val prefix = if (sourceLabel.isNotBlank()) "\$sourceLabel " else ""
+                    emitStream(
+                        streamUrl,
+                        "\$apiOrigin/",
+                        "\${prefix}Stream-API",
+                        callback,
+                        extraHeaders = mapOf("Origin" to apiOrigin)
+                    )
+                    return true
+                } catch (_: Throwable) {
+                    // try next mirror origin
+                }
+            }
+            false
         } catch (_: Throwable) {
             false
         }
@@ -3714,15 +3782,33 @@ ${getTemplatesKt}
                 }
             }
 
-            // Collect candidate player iframes (skipping ad/comment/analytics/trailer iframes when better exist)
-            val iframeSkip = Regex("""(google|doubleclick|facebook|twitter|disqus|ads|analytics|beacon|recaptcha)""", RegexOption.IGNORE_CASE)
+            // Collect candidate player iframes (including lazy attributes + data-embed buttons; skip ad/comment/social iframes)
+            val iframeSkip = Regex("""(google|doubleclick|facebook|twitter|disqus|ads|analytics|beacon|recaptcha|t\\.me/|telegram\\.(?:me|dog)|discord\\.(?:gg|com))""", RegexOption.IGNORE_CASE)
             val iframeEls = doc.select("${playerIframeSelectorKt}")
             for (iframe in iframeEls) {
-                val src = iframe.attr("src").ifBlank { iframe.attr("data-src") }.trim()
+                val src = iframe.attr("src")
+                    .ifBlank { iframe.attr("data-src") }
+                    .ifBlank { iframe.attr("data-lazy-src") }
+                    .ifBlank { iframe.attr("data-litespeed-src") }
+                    .ifBlank { iframe.attr("data-url") }
+                    .trim()
                 if (src.isBlank() || src.startsWith("about:") || src.startsWith("javascript:")) continue
                 if (iframeSkip.containsMatchIn(src)) continue
                 val fixed = fixUrl(src)
                 if (fixed != data && fixed !in embedUrls) {
+                    embedUrls.add(fixed)
+                }
+            }
+            for (embedBtn in doc.select("[data-embed], [data-player], [data-player-url], [data-video]")) {
+                val src = embedBtn.attr("data-embed")
+                    .ifBlank { embedBtn.attr("data-player-url") }
+                    .ifBlank { embedBtn.attr("data-player") }
+                    .ifBlank { embedBtn.attr("data-video") }
+                    .trim()
+                if (src.isBlank() || src.startsWith("about:") || src.startsWith("javascript:")) continue
+                if (iframeSkip.containsMatchIn(src)) continue
+                val fixed = fixUrl(src)
+                if (fixed.startsWith("http") && fixed != data && fixed !in embedUrls) {
                     embedUrls.add(fixed)
                 }
             }

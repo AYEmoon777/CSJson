@@ -23,9 +23,13 @@ import {
 import { SAMPLE_SITE_FIXTURES } from './sampleFixtures';
 import { isAntiBotChallengeHtml } from './fallbackExtract';
 import {
+  fetchNativePageHtml,
   getEphemeralHostSession,
   isNativeAutoChallengeAvailable,
+  isNativePageHtmlAvailable,
+  isNativePlaybackSniffAvailable,
   markEphemeralHostSessionExpired,
+  sniffNativePlayback,
   solveNativeChallenge,
   stripEphemeralAntiBotCookies,
   updateHostSessionExpiryFromHeaders,
@@ -258,7 +262,7 @@ async function fetchDirectly(
     const body = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
     const isChallenge =
       hasCfMitigatedHeader(res.headers) ||
-      ((res.status === 403 || res.status === 503) && isAntiBotChallengeHtml(body));
+      isAntiBotChallengeHtml(body);
 
     if (isChallenge && retryCount < 2 && isNativeAutoChallengeAvailable()) {
       const hostSession = getEphemeralHostSession(targetUrl);
@@ -274,6 +278,29 @@ async function fetchDirectly(
       });
       if (solved.solved) {
         return fetchDirectly(targetUrl, opts, extraHeaders, shouldForceFresh ? 2 : retryCount + 1);
+      }
+    }
+
+    if (
+      (isChallenge || res.status === 403 || res.status === 503) &&
+      method === 'GET' &&
+      !opts?.acceptJson &&
+      !opts?.acceptJsonOrXml &&
+      isNativePageHtmlAvailable()
+    ) {
+      const hl = await fetchNativePageHtml({
+        url: targetUrl,
+        ua: opts?.profile === 'desktop' ? 'desktop' : 'mobile',
+        cookie: headers['Cookie'],
+        referer: headers['Referer'],
+        timeoutMs: Math.max(timeoutMs, 11000),
+      });
+      if (hl?.ok && hl.html) {
+        return {
+          finalUrl: hl.url || targetUrl,
+          body: hl.html.slice(0, 2 * 1024 * 1024),
+          status: hl.status || 200,
+        };
       }
     }
 
@@ -938,9 +965,40 @@ export async function verifySitePlaybackSmart(
             });
             if (solved.solved) {
               const retried = await executeFetch(retryCount + 1);
-              if (retried) {
+              if (
+                retried &&
+                retried.status !== 403 &&
+                retried.status !== 503 &&
+                !isAntiBotChallengeHtml(retried.text)
+              ) {
                 return { ...retried, challengeRefreshed: true };
               }
+            }
+          }
+
+          if (
+            retryCount === 0 &&
+            !wantBinary &&
+            method === 'GET' &&
+            !reqOpts?.acceptJson &&
+            (isChallenge || res.status === 403 || res.status === 503) &&
+            isNativePageHtmlAvailable()
+          ) {
+            const hl = await fetchNativePageHtml({
+              url: targetUrl,
+              ua: effectiveUa.includes('Windows NT') ? 'desktop' : 'mobile',
+              cookie: headers['Cookie'],
+              referer: headers['Referer'],
+              timeoutMs: Math.max(timeoutMs, 11000),
+            });
+            if (hl?.ok && hl.html) {
+              return {
+                finalUrl: hl.url || targetUrl,
+                status: hl.status || 200,
+                contentType: 'text/html; charset=utf-8',
+                text: hl.html.slice(0, 2 * 1024 * 1024),
+                challengeRefreshed: true,
+              };
             }
           }
 
@@ -1006,14 +1064,28 @@ export async function verifySitePlaybackSmart(
     };
 
     const siteHostSession = getEphemeralHostSession(detailUrl || site.mainUrl);
+    const mergedPlayCookie =
+      dedupeCookieHeader(requestHeaders?.customCookie, siteHostSession?.cookies) || undefined;
+    const effectivePlayUa =
+      requestHeaders?.customUserAgent?.trim() || siteHostSession?.userAgent || undefined;
     return verifySitePlaybackWorkflow(site, onDeviceFetcher, {
       query,
       detailUrl,
-      customCookie:
-        dedupeCookieHeader(requestHeaders?.customCookie, siteHostSession?.cookies) || undefined,
+      customCookie: mergedPlayCookie,
       customReferer: requestHeaders?.customReferer,
-      customUserAgent:
-        requestHeaders?.customUserAgent?.trim() || siteHostSession?.userAgent || undefined,
+      customUserAgent: effectivePlayUa,
+      forceBrowserSniff: Boolean(params.forceBrowserSniff),
+      ...(isNativePlaybackSniffAvailable() && params.enableBrowserSniff !== false
+        ? {
+            onBrowserSniffFallback: (sniffUrl: string) =>
+              sniffNativePlayback(sniffUrl, {
+                ua: effectivePlayUa?.includes('Windows NT') ? 'desktop' : 'mobile',
+                cookie: mergedPlayCookie,
+                referer: requestHeaders?.customReferer || `${site.mainUrl}/`,
+                timeoutMs: 11000,
+              }),
+          }
+        : {}),
       ...(isNativeAutoChallengeAvailable()
         ? { onWarmAdblockSession: warmNativeAdblockSession }
         : {}),

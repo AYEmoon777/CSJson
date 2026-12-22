@@ -353,3 +353,43 @@ test('autoDecrypt handles WP Rocket base64 scripts, reversed-Base64+XOR server b
   assert.ok(embedRes.methodsUsed.includes('cryptojs-json-aes'));
   assert.deepEqual(embedRes.streamUrls, [targetM3u8]);
 });
+
+test('autoDecrypt extracts Video.js data-setup, <video>/<source> extensionless streams, lazy iframes, and MIRROR declarations', () => {
+  const html = `
+    <html><body>
+      <video id="player" data-setup='{"sources":[{"src":"https://cdn.fc2demo.net/hls/stream999/master","type":"application/x-mpegURL"}]}'>
+        <source src="https://cdn.fc2demo.net/mp4/direct100" type="video/mp4" />
+      </video>
+      <iframe data-lazy-src="https://abjav.example.net/e/lazy123"></iframe>
+      <script>var MIRROR = 'https://bfgouwq.live/e/lazy123';</script>
+      <button data-embed="https://vidjav.example.net/e/btn789">Server 2</button>
+    </body></html>
+  `;
+  const res = autoDecryptPlayerPayload(html, { baseUrl: 'https://javfc2.example.net/watch/5026988' });
+  assert.ok(res.streamUrls.includes('https://cdn.fc2demo.net/hls/stream999/master'));
+  assert.ok(res.streamUrls.includes('https://cdn.fc2demo.net/mp4/direct100'));
+  assert.ok(res.iframeUrls.includes('https://abjav.example.net/e/lazy123'));
+  assert.ok(res.iframeUrls.includes('https://bfgouwq.live/e/lazy123'));
+  assert.ok(res.iframeUrls.includes('https://vidjav.example.net/e/btn789'));
+
+  // Ensure generated Kotlin includes social URL exclusion, VideoJS data-setup, lazy iframe, and MIRROR resolution
+  const sampleSite = analyzeHtmlDocument(
+    '<html><head><title>WP Demo</title></head><body><div class="card"><a href="/v/abc">ABC</a><img src="/1.jpg"/></div><div class="card"><a href="/v/def">DEF</a><img src="/2.jpg"/></div><div class="card"><a href="/v/ghi">GHI</a><img src="/3.jpg"/></div></body></html>',
+    'https://wp-demo.example.net'
+  );
+  const kt = generateKotlinProvider(sampleSite, {
+    name: 'TestRepo',
+    description: 'Test',
+    author: 'Tester',
+    repositoryUrl: 'https://github.com/a/b',
+    baseRawUrl: 'https://raw.githubusercontent.com/a/b/builds',
+    manifestVersion: 1,
+    apiVersion: 1,
+  });
+  assert.match(kt, /externalSocialUrlRegex/);
+  assert.match(kt, /socialPromptTitleRegex/);
+  assert.match(kt, /data-lazy-src/);
+  assert.match(kt, /VideoJS/);
+  assert.match(kt, /MIRROR/);
+});
+

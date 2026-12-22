@@ -17,6 +17,7 @@ import android.webkit.CookieManager;
 import android.webkit.SslErrorHandler;
 import android.webkit.ValueCallback;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -32,6 +33,7 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.json.JSONTokener;
 
@@ -40,11 +42,16 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 /**
  * Capacitor 6 bridge plugin exposing the native Android Chromium WebView browser
@@ -58,10 +65,21 @@ public class NativeBrowserPlugin extends Plugin {
     private static final String DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+    private static final Pattern STREAM_URL_PATTERN = Pattern.compile(
+            "(?:\\.m3u8|\\.mp4|\\.mpd|/hls\\d*/|/v/eyJ|(?:playlist|master|index|chunklist)[^/?#]*\\.txt)(?:[/?#]|$)",
+            Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern SKIP_STREAM_PATTERN = Pattern.compile(
+            "(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|://(?:sample|preview|trailer|ads?)\\.|/thumb|/previews?|/samples?|/trailers?|/litevideo/|/freepv/|/dmc/|/short/|/clips?/|/sprite|/banner|/preroll|/pre-roll|/vast|/vpaid|/adserver|/ads?/|/teaser|/popunder|/commercial|/bumper|doubleclick|googlesyndication|analytics|[_-](?:preview|trailer|sample|ad)\\.(?:mp4|m3u8|webm))",
+            Pattern.CASE_INSENSITIVE
+    );
+    private static final int MAX_CAPTURED_STREAMS = 25;
+
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private WebView silentWebView;
     private Runnable silentPollRunnable;
     private boolean silentActive = false;
+    private final List<WebView> activeHiddenWebViews = Collections.synchronizedList(new ArrayList<WebView>());
 
     private static boolean isAllowedHttpUrl(String url) {
         if (url == null) return false;
@@ -298,6 +316,76 @@ public class NativeBrowserPlugin extends Plugin {
             }
             silentWebView = null;
         }
+    }
+
+    private void destroyHiddenWebView(final WebView wv) {
+        if (wv == null) return;
+        activeHiddenWebViews.remove(wv);
+        try {
+            ViewGroup parent = (ViewGroup) wv.getParent();
+            if (parent != null) {
+                parent.removeView(wv);
+            }
+            wv.stopLoading();
+            wv.destroy();
+        } catch (Exception ignored) {
+            // ignore cleanup failures
+        }
+    }
+
+    private static String normalizeCapturedStreamType(String rawUrl) {
+        String low = rawUrl != null ? rawUrl.toLowerCase(Locale.ROOT) : "";
+        if (low.contains(".mpd")) return "dash";
+        if (low.contains(".mp4") && !low.contains(".m3u8")) return "mp4";
+        return "hls";
+    }
+
+    private void seedMissingCookies(String targetUrl, String cookieHeader) {
+        if (cookieHeader == null || cookieHeader.trim().isEmpty()) return;
+        try {
+            String origin = toOriginHomepage(targetUrl);
+            CookieManager cm = CookieManager.getInstance();
+            String existingRaw = cm.getCookie(origin);
+            LinkedHashSet<String> existingNames = new LinkedHashSet<>();
+            if (existingRaw != null && !existingRaw.isEmpty()) {
+                for (String seg : existingRaw.split(";")) {
+                    String trimmed = seg.trim();
+                    int eq = trimmed.indexOf('=');
+                    if (eq > 0) {
+                        existingNames.add(trimmed.substring(0, eq).trim());
+                    }
+                }
+            }
+            boolean isHttps = origin.toLowerCase(Locale.ROOT).startsWith("https://");
+            for (String seg : cookieHeader.split(";")) {
+                String trimmed = seg.trim();
+                int eq = trimmed.indexOf('=');
+                if (eq <= 0) continue;
+                String name = trimmed.substring(0, eq).trim();
+                if (name.isEmpty() || existingNames.contains(name)) continue;
+                cm.setCookie(origin, trimmed + "; Path=/" + (isHttps ? "; Secure" : ""));
+            }
+            cm.flush();
+        } catch (Exception ignored) {
+            // ignore malformed cookie seed
+        }
+    }
+
+    private static int streamCandidateRank(JSONObject item) {
+        String u = item.optString("streamUrl", "").toLowerCase(Locale.ROOT);
+        String t = item.optString("streamType", "").toLowerCase(Locale.ROOT);
+        boolean isTxt = Pattern.compile("\\.txt(?:[?#]|$)").matcher(u).find();
+        int base;
+        if ("hls".equals(t) || u.contains(".m3u8") || u.contains("/hls") || u.contains("/v/eyj")) {
+            base = 0;
+        } else if ("mp4".equals(t) || u.contains(".mp4")) {
+            base = 1;
+        } else if ("dash".equals(t) || u.contains(".mpd")) {
+            base = 2;
+        } else {
+            base = 3;
+        }
+        return base + (isTxt ? 10 : 0);
     }
 
     @PluginMethod
@@ -812,12 +900,616 @@ public class NativeBrowserPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    /**
+     * Loads a URL inside a hidden 1x1 Chromium WebView using full Blink TLS and existing
+     * WebView cookies, returning rendered document.documentElement.outerHTML.
+     */
+    @SuppressLint("SetJavaScriptEnabled")
+    @PluginMethod
+    public void fetchPageHtml(final PluginCall call) {
+        final String targetUrl = call.getString("url", "");
+        if (!isAllowedHttpUrl(targetUrl)) {
+            call.reject("Only http/https URLs are allowed");
+            return;
+        }
+        final String uaMode = call.getString("ua", "mobile");
+        final String chosenUa = "desktop".equalsIgnoreCase(uaMode) ? DESKTOP_UA : MOBILE_UA;
+        final String cookieHeader = call.getString("cookie", "");
+        final String referer = sanitizeHeaderValue(call.getString("referer", ""));
+        final int requestedTimeout = call.getInt("timeoutMs", 12000);
+        final int timeoutMs = Math.max(4000, Math.min(22000, requestedTimeout));
+
+        final Activity activity = getActivity();
+        if (activity == null || activity.isFinishing()) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("url", targetUrl);
+            ret.put("status", 0);
+            ret.put("html", "");
+            ret.put("error", "activity_unavailable");
+            call.resolve(ret);
+            return;
+        }
+
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                final AtomicBoolean settled = new AtomicBoolean(false);
+                final Runnable[] pollHolder = new Runnable[1];
+                final Runnable[] timeoutHolder = new Runnable[1];
+                final long startedAt = System.currentTimeMillis();
+
+                final WebView wv = new WebView(activity);
+                activeHiddenWebViews.add(wv);
+
+                WebSettings settings = wv.getSettings();
+                settings.setJavaScriptEnabled(true);
+                settings.setDomStorageEnabled(true);
+                settings.setDatabaseEnabled(true);
+                settings.setAllowFileAccess(false);
+                settings.setAllowContentAccess(false);
+                settings.setJavaScriptCanOpenWindowsAutomatically(false);
+                settings.setBlockNetworkImage(true);
+                settings.setUserAgentString(chosenUa);
+
+                CookieManager.getInstance().setAcceptCookie(true);
+                CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
+                seedMissingCookies(targetUrl, cookieHeader);
+
+                wv.setAlpha(0f);
+                wv.setVisibility(View.INVISIBLE);
+                ViewGroup root = activity.findViewById(android.R.id.content);
+                if (root != null) {
+                    root.addView(wv, new FrameLayout.LayoutParams(1, 1));
+                }
+
+                wv.setWebViewClient(new WebViewClient() {
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                        String u = request.getUrl() != null ? request.getUrl().toString() : "";
+                        return !isAllowedHttpUrl(u);
+                    }
+
+                    @Override
+                    public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+                        handler.cancel();
+                    }
+                });
+
+                if (!referer.isEmpty() && isAllowedHttpUrl(referer)) {
+                    Map<String, String> headers = new HashMap<>();
+                    headers.put("Referer", referer);
+                    wv.loadUrl(targetUrl, headers);
+                } else {
+                    wv.loadUrl(targetUrl);
+                }
+
+                final ValueCallback<String> fullHtmlReader = new ValueCallback<String>() {
+                    @Override
+                    public void onReceiveValue(String rawHtmlVal) {
+                        String html = "";
+                        try {
+                            if (rawHtmlVal != null && !"null".equals(rawHtmlVal)) {
+                                Object parsed = new JSONTokener(rawHtmlVal).nextValue();
+                                html = parsed instanceof String ? (String) parsed : rawHtmlVal;
+                            }
+                        } catch (Exception ignored) {
+                            html = rawHtmlVal != null && !"null".equals(rawHtmlVal) ? rawHtmlVal : "";
+                        }
+                        if (!settled.compareAndSet(false, true)) return;
+                        if (pollHolder[0] != null) mainHandler.removeCallbacks(pollHolder[0]);
+                        if (timeoutHolder[0] != null) mainHandler.removeCallbacks(timeoutHolder[0]);
+                        String finalUrl = wv.getUrl() != null ? wv.getUrl() : targetUrl;
+                        String cookies = readCookiesForUrl(finalUrl);
+                        if (cookies.isEmpty()) cookies = readCookiesForUrl(targetUrl);
+                        destroyHiddenWebView(wv);
+                        JSObject ret = new JSObject();
+                        ret.put("ok", html.length() > 80);
+                        ret.put("url", finalUrl);
+                        ret.put("status", html.length() > 80 ? 200 : 500);
+                        ret.put("html", html);
+                        ret.put("cookies", cookies);
+                        ret.put("userAgent", chosenUa);
+                        ret.put("interactiveChallenge", false);
+                        if (html.length() <= 80) {
+                            ret.put("error", "empty_dom");
+                        }
+                        call.resolve(ret);
+                    }
+                };
+
+                pollHolder[0] = new Runnable() {
+                    @Override
+                    public void run() {
+                        if (settled.get() || activity.isFinishing()) {
+                            return;
+                        }
+                        final long elapsed = System.currentTimeMillis() - startedAt;
+                        final String currentUrl = wv.getUrl() != null ? wv.getUrl() : targetUrl;
+                        wv.evaluateJavascript(
+                                "(function(){var h=document.documentElement?document.documentElement.outerHTML:'';return JSON.stringify({t:document.title||'',l:h.length,s:h.slice(0,5500),rs:document.readyState||''});})()",
+                                new ValueCallback<String>() {
+                                    @Override
+                                    public void onReceiveValue(String value) {
+                                        if (settled.get()) return;
+                                        boolean looksPassed = false;
+                                        boolean interactive = false;
+                                        try {
+                                            if (value != null && !"null".equals(value)) {
+                                                Object parsed = new JSONTokener(value).nextValue();
+                                                String jsonStr = parsed instanceof String ? (String) parsed : value;
+                                                JSONObject obj = new JSONObject(jsonStr);
+                                                String t = obj.optString("t", "");
+                                                int len = obj.optInt("l", 0);
+                                                String snippet = obj.optString("s", "");
+                                                String rs = obj.optString("rs", "");
+                                                boolean isChal = looksLikeChallengePage(t, snippet);
+                                                if (len > 350 && !isChal && ("complete".equals(rs) || "interactive".equals(rs) || elapsed > 1200)) {
+                                                    looksPassed = true;
+                                                } else if (elapsed > 2800 && looksLikeInteractiveChallenge(snippet)) {
+                                                    interactive = true;
+                                                }
+                                            }
+                                        } catch (Exception ignored) {
+                                            // keep polling
+                                        }
+
+                                        if (looksPassed) {
+                                            wv.evaluateJavascript(
+                                                    "(function(){return document.documentElement?document.documentElement.outerHTML:'';})()",
+                                                    fullHtmlReader
+                                            );
+                                            return;
+                                        }
+
+                                        if (interactive) {
+                                            if (!settled.compareAndSet(false, true)) return;
+                                            if (pollHolder[0] != null) mainHandler.removeCallbacks(pollHolder[0]);
+                                            if (timeoutHolder[0] != null) mainHandler.removeCallbacks(timeoutHolder[0]);
+                                            String cookies = readCookiesForUrl(currentUrl);
+                                            destroyHiddenWebView(wv);
+                                            JSObject ret = new JSObject();
+                                            ret.put("ok", false);
+                                            ret.put("url", currentUrl);
+                                            ret.put("status", 403);
+                                            ret.put("html", "");
+                                            ret.put("cookies", cookies);
+                                            ret.put("userAgent", chosenUa);
+                                            ret.put("interactiveChallenge", true);
+                                            ret.put("error", "interactive_challenge");
+                                            call.resolve(ret);
+                                            return;
+                                        }
+
+                                        if (pollHolder[0] != null && !settled.get()) {
+                                            mainHandler.postDelayed(pollHolder[0], 500L);
+                                        }
+                                    }
+                                }
+                        );
+                    }
+                };
+
+                timeoutHolder[0] = new Runnable() {
+                    @Override
+                    public void run() {
+                        if (settled.get()) return;
+                        if (pollHolder[0] != null) mainHandler.removeCallbacks(pollHolder[0]);
+                        final String currentUrl = wv.getUrl() != null ? wv.getUrl() : targetUrl;
+                        wv.evaluateJavascript(
+                                "(function(){var h=document.documentElement?document.documentElement.outerHTML:'';return JSON.stringify({t:document.title||'',h:h});})()",
+                                new ValueCallback<String>() {
+                                    @Override
+                                    public void onReceiveValue(String value) {
+                                        if (!settled.compareAndSet(false, true)) return;
+                                        String html = "";
+                                        String t = "";
+                                        try {
+                                            if (value != null && !"null".equals(value)) {
+                                                Object parsed = new JSONTokener(value).nextValue();
+                                                String jsonStr = parsed instanceof String ? (String) parsed : value;
+                                                JSONObject obj = new JSONObject(jsonStr);
+                                                t = obj.optString("t", "");
+                                                html = obj.optString("h", "");
+                                            }
+                                        } catch (Exception ignored) {
+                                            // ignore
+                                        }
+                                        String cookies = readCookiesForUrl(currentUrl);
+                                        if (cookies.isEmpty()) cookies = readCookiesForUrl(targetUrl);
+                                        destroyHiddenWebView(wv);
+                                        boolean ok = html.length() > 350 && !looksLikeChallengePage(t, html.substring(0, Math.min(html.length(), 5500)));
+                                        JSObject ret = new JSObject();
+                                        ret.put("ok", ok);
+                                        ret.put("url", currentUrl);
+                                        ret.put("status", ok ? 200 : 408);
+                                        ret.put("html", ok ? html : "");
+                                        ret.put("cookies", cookies);
+                                        ret.put("userAgent", chosenUa);
+                                        ret.put("interactiveChallenge", looksLikeInteractiveChallenge(html.substring(0, Math.min(html.length(), 5500))));
+                                        if (!ok) {
+                                            ret.put("error", "timeout");
+                                        }
+                                        call.resolve(ret);
+                                    }
+                                }
+                        );
+                    }
+                };
+
+                mainHandler.postDelayed(pollHolder[0], 650L);
+                mainHandler.postDelayed(timeoutHolder[0], timeoutMs);
+            }
+        });
+    }
+
+    /**
+     * Loads a detail/player page inside a hidden Chromium WebView, intercepts network stream
+     * requests (.m3u8/.mp4/.mpd/hls), hooks fetch/XHR JSON responses, scans video/source/data-setup
+     * elements, and returns captured stream candidates compatible with BrowserSniffResult.
+     */
+    @SuppressLint("SetJavaScriptEnabled")
+    @PluginMethod
+    public void sniffPlayback(final PluginCall call) {
+        final String targetUrl = call.getString("url", "");
+        if (!isAllowedHttpUrl(targetUrl)) {
+            call.reject("Only http/https URLs are allowed");
+            return;
+        }
+        final String uaMode = call.getString("ua", "mobile");
+        final String chosenUa = "desktop".equalsIgnoreCase(uaMode) ? DESKTOP_UA : MOBILE_UA;
+        final String cookieHeader = call.getString("cookie", "");
+        final String referer = sanitizeHeaderValue(call.getString("referer", ""));
+        final int requestedTimeout = call.getInt("timeoutMs", 10500);
+        final int timeoutMs = Math.max(5000, Math.min(18000, requestedTimeout));
+
+        final Activity activity = getActivity();
+        if (activity == null || activity.isFinishing()) {
+            JSObject ret = new JSObject();
+            ret.put("used", false);
+            ret.put("available", false);
+            ret.put("error", "activity_unavailable");
+            ret.put("capturedApis", new JSArray());
+            ret.put("streams", new JSArray());
+            ret.put("logs", new JSArray());
+            call.resolve(ret);
+            return;
+        }
+
+        final String sniffBootstrapJs =
+                "(function(){"
+                + "try{"
+                + "if(!window.__sfCapturedStreams)window.__sfCapturedStreams=[];"
+                + "if(!window.__sfCapturedApis)window.__sfCapturedApis=[];"
+                + "var pat=/(?:\\.m3u8|\\.mp4|\\.mpd|\\/hls\\d*\\/|\\/v\\/eyJ|(?:playlist|master|index|chunklist)[^\\/?#]*\\.txt)(?:[\\/?#]|$)/i;"
+                + "var skip=/(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js)(?:[?#]|$)|preview|trailer|thumb|sample|banner|ads?|doubleclick|googlesyndication)/i;"
+                + "function addStream(u,t,lbl){"
+                + "  if(!u||typeof u!=='string')return;"
+                + "  u=u.trim();if(!/^https?:\\/\\//i.test(u))return;"
+                + "  if(skip.test(u))return;"
+                + "  var st=t||(u.indexOf('.mpd')>=0?'dash':(u.indexOf('.mp4')>=0&&u.indexOf('.m3u8')<0?'mp4':'hls'));"
+                + "  window.__sfCapturedStreams.push({streamUrl:u,streamType:st,referer:location.href,origin:location.origin,serverLabel:lbl||'WebView DOM/API 捕流'});"
+                + "}"
+                + "function scanObj(o,d){"
+                + "  if(!o||d>4)return;"
+                + "  if(typeof o==='string'){if(pat.test(o))addStream(o,'','WebView JSON 抓流');return;}"
+                + "  if(Array.isArray(o)){for(var i=0;i<o.length&&i<20;i++)scanObj(o[i],d+1);return;}"
+                + "  if(typeof o==='object'){"
+                + "    var ks=Object.keys(o);"
+                + "    for(var i=0;i<ks.length&&i<40;i++){"
+                + "      var k=ks[i],v=o[k];"
+                + "      if(typeof v==='string'&&(/^https?:\\/\\//i.test(v))&&(pat.test(v)||/^(?:streaming_url|stream_url|hls|hls_url|m3u8|m3u8_url|video_url|play_url|file|src|url)$/i.test(k))){"
+                + "        addStream(v,/m3u8|hls/i.test(k)?'hls':(/mp4/i.test(k)?'mp4':''),'WebView API JSON 抓流');"
+                + "      }else{scanObj(v,d+1);}"
+                + "    }"
+                + "  }"
+                + "}"
+                + "if(!window.__sfSniffPatched){"
+                + "  window.__sfSniffPatched=true;"
+                + "  var origFetch=window.fetch;"
+                + "  if(typeof origFetch==='function'){"
+                + "    window.fetch=function(input,init){"
+                + "      var reqUrl=typeof input==='string'?input:(input&&input.url?input.url:'');"
+                + "      var m=(init&&init.method)||'GET';"
+                + "      return origFetch.apply(this,arguments).then(function(resp){"
+                + "        try{var cl=resp.clone();cl.text().then(function(txt){"
+                + "          if(!txt)return;"
+                + "          try{var j=JSON.parse(txt);window.__sfCapturedApis.push({url:reqUrl,method:m,keys:j&&typeof j==='object'?Object.keys(j).slice(0,12):[]});scanObj(j,0);}catch(e){"
+                + "            var ms=txt.match(/https?:\\/\\/[^\"'\\s<>]+?(?:\\.m3u8|\\.mp4|\\.mpd)(?:[^\"'\\s<>]*)/gi);"
+                + "            if(ms)for(var i=0;i<ms.length;i++)addStream(ms[i],'','WebView Fetch 抓流');"
+                + "          }"
+                + "        }).catch(function(){});}catch(e){}"
+                + "        return resp;"
+                + "      });"
+                + "    };"
+                + "  }"
+                + "  var origOpen=XMLHttpRequest.prototype.open,origSend=XMLHttpRequest.prototype.send;"
+                + "  XMLHttpRequest.prototype.open=function(m,u){this.__sfMethod=m||'GET';this.__sfUrl=u||'';return origOpen.apply(this,arguments);};"
+                + "  XMLHttpRequest.prototype.send=function(){"
+                + "    var xhr=this;"
+                + "    xhr.addEventListener('load',function(){"
+                + "      try{var txt=xhr.responseText||'';if(!txt)return;"
+                + "        try{var j=JSON.parse(txt);window.__sfCapturedApis.push({url:xhr.__sfUrl||'',method:xhr.__sfMethod||'GET',keys:j&&typeof j==='object'?Object.keys(j).slice(0,12):[]});scanObj(j,0);}catch(e){"
+                + "          var ms=txt.match(/https?:\\/\\/[^\"'\\s<>]+?(?:\\.m3u8|\\.mp4|\\.mpd)(?:[^\"'\\s<>]*)/gi);"
+                + "          if(ms)for(var i=0;i<ms.length;i++)addStream(ms[i],'','WebView XHR 抓流');"
+                + "        }"
+                + "      }catch(e){}"
+                + "    });"
+                + "    return origSend.apply(this,arguments);"
+                + "  };"
+                + "}"
+                + "var mediaNodes=document.querySelectorAll('video,video source,source,[data-setup],[data-file],[data-video],[data-src],[data-hls]');"
+                + "for(var i=0;i<mediaNodes.length&&i<40;i++){"
+                + "  var el=mediaNodes[i];"
+                + "  ['src','data-src','data-file','data-video','data-hls','data-url'].forEach(function(a){"
+                + "    var v=el.getAttribute&&el.getAttribute(a);"
+                + "    if(v&&!/^blob:/i.test(v)){"
+                + "      try{var abs=new URL(v,location.href).href;if(pat.test(abs)||el.tagName==='VIDEO'||el.tagName==='SOURCE')addStream(abs,el.getAttribute('type')&&el.getAttribute('type').indexOf('mpegurl')>=0?'hls':'','WebView <video>/<source>');}catch(e){}"
+                + "    }"
+                + "  });"
+                + "  var ds=el.getAttribute&&el.getAttribute('data-setup');"
+                + "  if(ds&&ds.indexOf('{')>=0){try{scanObj(JSON.parse(ds),0);}catch(e){}}"
+                + "}"
+                + "var playEls=document.querySelectorAll('.dooplay_player_option,.vjs-big-play-button,.plyr__control--overlaid,.play-btn,.switch-source,[data-player],[data-embed]');"
+                + "for(var i=0;i<playEls.length&&i<4;i++){"
+                + "  if(!playEls[i].__sfClicked){playEls[i].__sfClicked=true;try{playEls[i].click();}catch(e){}}"
+                + "}"
+                + "}catch(e){}"
+                + "})()";
+
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                final AtomicBoolean settled = new AtomicBoolean(false);
+                final Runnable[] pollHolder = new Runnable[1];
+                final Runnable[] timeoutHolder = new Runnable[1];
+                final long startedAt = System.currentTimeMillis();
+                final long[] firstCleanStreamAt = new long[]{0L};
+
+                final Map<String, JSONObject> capturedStreams = Collections.synchronizedMap(new LinkedHashMap<String, JSONObject>());
+                final List<JSONObject> capturedApis = Collections.synchronizedList(new ArrayList<JSONObject>());
+                final List<String> logs = Collections.synchronizedList(new ArrayList<String>());
+
+                final WebView wv = new WebView(activity);
+                activeHiddenWebViews.add(wv);
+
+                WebSettings settings = wv.getSettings();
+                settings.setJavaScriptEnabled(true);
+                settings.setDomStorageEnabled(true);
+                settings.setDatabaseEnabled(true);
+                settings.setMediaPlaybackRequiresUserGesture(false);
+                settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+                settings.setAllowFileAccess(false);
+                settings.setAllowContentAccess(false);
+                settings.setJavaScriptCanOpenWindowsAutomatically(false);
+                settings.setUserAgentString(chosenUa);
+
+                CookieManager.getInstance().setAcceptCookie(true);
+                CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
+                seedMissingCookies(targetUrl, cookieHeader);
+
+                wv.setAlpha(0f);
+                wv.setVisibility(View.INVISIBLE);
+                ViewGroup root = activity.findViewById(android.R.id.content);
+                if (root != null) {
+                    root.addView(wv, new FrameLayout.LayoutParams(1, 1));
+                }
+
+                wv.setWebViewClient(new WebViewClient() {
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                        String u = request.getUrl() != null ? request.getUrl().toString() : "";
+                        return !isAllowedHttpUrl(u);
+                    }
+
+                    @Override
+                    public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+                        handler.cancel();
+                    }
+
+                    @Override
+                    public void onPageFinished(WebView view, String loadedUrl) {
+                        super.onPageFinished(view, loadedUrl);
+                        if (!settled.get()) {
+                            view.evaluateJavascript(sniffBootstrapJs, null);
+                        }
+                    }
+
+                    @Override
+                    public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                        if (request != null && request.getUrl() != null) {
+                            final String reqUrl = request.getUrl().toString();
+                            if (isAllowedHttpUrl(reqUrl)
+                                    && STREAM_URL_PATTERN.matcher(reqUrl).find()
+                                    && !SKIP_STREAM_PATTERN.matcher(reqUrl).find()
+                                    && capturedStreams.size() < MAX_CAPTURED_STREAMS) {
+                                String reqReferer = targetUrl;
+                                String reqOrigin = "";
+                                Map<String, String> reqHeaders = request.getRequestHeaders();
+                                if (reqHeaders != null) {
+                                    for (Map.Entry<String, String> entry : reqHeaders.entrySet()) {
+                                        if (entry.getKey() == null) continue;
+                                        if ("referer".equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
+                                            reqReferer = entry.getValue();
+                                        } else if ("origin".equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
+                                            reqOrigin = entry.getValue();
+                                        }
+                                    }
+                                }
+                                if (reqOrigin.isEmpty() && !reqReferer.isEmpty()) {
+                                    reqOrigin = toOriginHomepage(reqReferer).replaceAll("/+$", "");
+                                }
+                                try {
+                                    JSONObject item = new JSONObject();
+                                    item.put("streamUrl", reqUrl);
+                                    item.put("streamType", normalizeCapturedStreamType(reqUrl));
+                                    item.put("referer", reqReferer);
+                                    if (!reqOrigin.isEmpty()) item.put("origin", reqOrigin);
+                                    item.put("userAgent", chosenUa);
+                                    item.put("serverLabel", "Android WebView 实时抓流");
+                                    capturedStreams.put(reqUrl, item);
+                                    boolean isTxt = Pattern.compile("\\.txt(?:[?#]|$)").matcher(reqUrl.toLowerCase(Locale.ROOT)).find();
+                                    if (!isTxt && firstCleanStreamAt[0] == 0L) {
+                                        firstCleanStreamAt[0] = System.currentTimeMillis();
+                                    }
+                                } catch (Exception ignored) {
+                                    // ignore JSON record errors
+                                }
+                            }
+                        }
+                        return super.shouldInterceptRequest(view, request);
+                    }
+                });
+
+                if (!referer.isEmpty() && isAllowedHttpUrl(referer)) {
+                    Map<String, String> headers = new HashMap<>();
+                    headers.put("Referer", referer);
+                    wv.loadUrl(targetUrl, headers);
+                } else {
+                    wv.loadUrl(targetUrl);
+                }
+
+                final Runnable finishSniff = new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!settled.compareAndSet(false, true)) return;
+                        if (pollHolder[0] != null) mainHandler.removeCallbacks(pollHolder[0]);
+                        if (timeoutHolder[0] != null) mainHandler.removeCallbacks(timeoutHolder[0]);
+                        String finalUrl = wv.getUrl() != null ? wv.getUrl() : targetUrl;
+                        String cookies = readCookiesForUrl(finalUrl);
+                        if (cookies.isEmpty()) cookies = readCookiesForUrl(targetUrl);
+                        destroyHiddenWebView(wv);
+
+                        List<JSONObject> sorted = new ArrayList<>();
+                        synchronized (capturedStreams) {
+                            sorted.addAll(capturedStreams.values());
+                        }
+                        Collections.sort(sorted, new Comparator<JSONObject>() {
+                            @Override
+                            public int compare(JSONObject a, JSONObject b) {
+                                return Integer.compare(streamCandidateRank(a), streamCandidateRank(b));
+                            }
+                        });
+                        JSArray streamsArr = new JSArray();
+                        for (JSONObject s : sorted) {
+                            streamsArr.put(s);
+                        }
+                        JSArray apisArr = new JSArray();
+                        synchronized (capturedApis) {
+                            for (JSONObject a : capturedApis) {
+                                apisArr.put(a);
+                            }
+                        }
+                        logs.add("Android WebView 实时抓流完成：捕获 " + sorted.size() + " 条流 / " + apisArr.length() + " 个动态接口");
+                        JSArray logsArr = new JSArray();
+                        for (String l : logs) {
+                            logsArr.put(l);
+                        }
+
+                        JSObject ret = new JSObject();
+                        ret.put("used", true);
+                        ret.put("available", true);
+                        ret.put("cookies", cookies);
+                        ret.put("userAgent", chosenUa);
+                        ret.put("streams", streamsArr);
+                        ret.put("capturedApis", apisArr);
+                        ret.put("logs", logsArr);
+                        call.resolve(ret);
+                    }
+                };
+
+                pollHolder[0] = new Runnable() {
+                    @Override
+                    public void run() {
+                        if (settled.get() || activity.isFinishing()) {
+                            return;
+                        }
+                        wv.evaluateJavascript(
+                                "(function(){" + sniffBootstrapJs + ";"
+                                        + "var s=window.__sfCapturedStreams||[];window.__sfCapturedStreams=[];"
+                                        + "var a=window.__sfCapturedApis||[];window.__sfCapturedApis=[];"
+                                        + "return JSON.stringify({s:s,a:a});})()",
+                                new ValueCallback<String>() {
+                                    @Override
+                                    public void onReceiveValue(String value) {
+                                        if (settled.get()) return;
+                                        try {
+                                            if (value != null && !"null".equals(value)) {
+                                                Object parsed = new JSONTokener(value).nextValue();
+                                                String jsonStr = parsed instanceof String ? (String) parsed : value;
+                                                JSONObject obj = new JSONObject(jsonStr);
+                                                JSONArray sArr = obj.optJSONArray("s");
+                                                if (sArr != null) {
+                                                    for (int i = 0; i < sArr.length(); i++) {
+                                                        JSONObject it = sArr.optJSONObject(i);
+                                                        if (it == null) continue;
+                                                        String u = it.optString("streamUrl", "");
+                                                        if (!isAllowedHttpUrl(u) || SKIP_STREAM_PATTERN.matcher(u).find()) continue;
+                                                        if (capturedStreams.size() >= MAX_CAPTURED_STREAMS) break;
+                                                        if (!it.has("userAgent")) it.put("userAgent", chosenUa);
+                                                        capturedStreams.put(u, it);
+                                                        boolean isTxt = Pattern.compile("\\.txt(?:[?#]|$)").matcher(u.toLowerCase(Locale.ROOT)).find();
+                                                        if (!isTxt && firstCleanStreamAt[0] == 0L) {
+                                                            firstCleanStreamAt[0] = System.currentTimeMillis();
+                                                        }
+                                                    }
+                                                }
+                                                JSONArray aArr = obj.optJSONArray("a");
+                                                if (aArr != null) {
+                                                    for (int i = 0; i < aArr.length() && capturedApis.size() < 20; i++) {
+                                                        JSONObject it = aArr.optJSONObject(i);
+                                                        if (it != null) capturedApis.add(it);
+                                                    }
+                                                }
+                                            }
+                                        } catch (Exception ignored) {
+                                            // keep polling
+                                        }
+
+                                        long now = System.currentTimeMillis();
+                                        if (firstCleanStreamAt[0] > 0L && (now - firstCleanStreamAt[0]) >= 1400L) {
+                                            finishSniff.run();
+                                            return;
+                                        }
+                                        if ((now - startedAt) >= timeoutMs) {
+                                            finishSniff.run();
+                                            return;
+                                        }
+                                        if (pollHolder[0] != null && !settled.get()) {
+                                            mainHandler.postDelayed(pollHolder[0], 650L);
+                                        }
+                                    }
+                                }
+                        );
+                    }
+                };
+
+                timeoutHolder[0] = new Runnable() {
+                    @Override
+                    public void run() {
+                        finishSniff.run();
+                    }
+                };
+
+                mainHandler.postDelayed(pollHolder[0], 1100L);
+                mainHandler.postDelayed(timeoutHolder[0], timeoutMs);
+            }
+        });
+    }
+
     @Override
     protected void handleOnDestroy() {
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
                 cleanupSilentWebView();
+                List<WebView> snapshot;
+                synchronized (activeHiddenWebViews) {
+                    snapshot = new ArrayList<>(activeHiddenWebViews);
+                }
+                for (WebView wv : snapshot) {
+                    destroyHiddenWebView(wv);
+                }
             }
         });
         super.handleOnDestroy();

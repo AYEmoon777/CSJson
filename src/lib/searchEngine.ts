@@ -1,6 +1,6 @@
 import * as cheerio from 'cheerio';
 import { pinyin } from 'pinyin-pro';
-import { normalizeSafeUrl } from './extractor.ts';
+import { isExternalSocialOrPromoUrl, normalizeSafeUrl } from './extractor.ts';
 import type {
   ExtractedSelectors,
   ExtractedSiteProfile,
@@ -145,7 +145,7 @@ export function isAdOrNoiseTitle(title: string): boolean {
  * Matches a query against a URL only when the URL is a real video detail page (never `/search/...` or `/advertise`).
  */
 export function urlMatchesDetailQuery(url: string, query: string): boolean {
-  if (!url || !query || NON_DETAIL_LINK_RE.test(url)) return false;
+  if (!url || !query || NON_DETAIL_LINK_RE.test(url) || isExternalSocialOrPromoUrl(url)) return false;
   return matchesSearchQuery(url, query);
 }
 
@@ -1235,7 +1235,7 @@ export function buildSearchCandidates(
     );
   const isWordPress =
     /wordpress|dooplay/i.test(profile.cmsType || '') ||
-    Boolean(html && /wp-content|dooplay|wp-json/i.test(html));
+    Boolean(html && /wp-content|dooplay|wp-json|wp-includes|name=["']s["']/i.test(html));
   const isSeaCms = Boolean(html && /seacms|search\.php\?searchword=/i.test(html));
 
   // 1. Existing verified config comes first
@@ -1437,6 +1437,13 @@ export function buildSearchCandidates(
       source: 'cms-preset',
     });
     push({
+      template: '/search/{query}',
+      method: 'GET',
+      kind: 'html',
+      label: 'WordPress /search/{query} 目录',
+      source: 'cms-preset',
+    });
+    push({
       template: '/wp-json/wp/v2/posts?search={query}&per_page=20&_embed=1',
       method: 'GET',
       kind: 'json',
@@ -1465,15 +1472,15 @@ export function buildSearchCandidates(
 
   // 6. Universal Chinese & English video-site search directories
   const universal: SearchCandidate[] = [
-    { template: '/ajax/search', method: 'POST', paramName: 'q', kind: 'json', label: 'AJAX POST /ajax/search JSON 探测', source: 'universal' },
-    { template: '/api/search', method: 'POST', paramName: 'q', kind: 'json', label: 'AJAX POST /api/search JSON 探测', source: 'universal' },
+    { template: '/?s={query}', method: 'GET', kind: 'html', label: '通用 /?s= 目录', source: 'universal' },
     { template: '/search/{query}', method: 'GET', kind: 'html', label: '通用 /search/{query} 目录', source: 'universal' },
     { template: '/search?q={query}', method: 'GET', kind: 'html', label: '通用 /search?q= 目录', source: 'universal' },
     { template: '/search?wd={query}', method: 'GET', kind: 'html', label: '通用 /search?wd= 目录', source: 'universal' },
     { template: '/search?keyword={query}', method: 'GET', kind: 'html', label: '通用 /search?keyword= 目录', source: 'universal' },
     { template: '/search/{query}.html', method: 'GET', kind: 'html', label: '静态 /search/{query}.html 目录', source: 'universal' },
     { template: '/search.html?wd={query}', method: 'GET', kind: 'html', label: '静态 /search.html?wd= 目录', source: 'universal' },
-    { template: '/?s={query}', method: 'GET', kind: 'html', label: '通用 /?s= 目录', source: 'universal' },
+    { template: '/ajax/search', method: 'POST', paramName: 'q', kind: 'json', label: 'AJAX POST /ajax/search JSON 探测', source: 'universal' },
+    { template: '/api/search', method: 'POST', paramName: 'q', kind: 'json', label: 'AJAX POST /api/search JSON 探测', source: 'universal' },
     { template: '/index.php/ajax/suggest?mid=1&wd={query}&limit=20', method: 'GET', kind: 'json', label: 'MacCMS 联想接口探测', source: 'universal' },
     { template: '/api.php/provide/vod/?ac=detail&wd={query}', method: 'GET', kind: 'json', label: 'MacCMS JSON 接口探测', source: 'universal' },
     { template: '/vodsearch/{query}-------------.html', method: 'GET', kind: 'html', label: 'MacCMS 伪静态目录探测', source: 'universal' },
@@ -1675,7 +1682,7 @@ function parseJsonSearchBody(
       if (!title || isAdOrNoiseTitle(title)) continue;
 
       const url = resolveDetailUrlFromJsonItem(rec, baseUrl, detailUrlPattern);
-      if (!url || NON_DETAIL_LINK_RE.test(url) || seen.has(url)) continue;
+      if (!url || NON_DETAIL_LINK_RE.test(url) || isExternalSocialOrPromoUrl(url, title) || seen.has(url)) continue;
       seen.add(url);
 
       const embedded = rec['_embedded'] as Record<string, unknown> | undefined;
@@ -1855,8 +1862,9 @@ function extractCardFromElement(
   }
 
   if (!bestAnchor) return null;
-  const fullUrl = normalizeSafeUrl(bestAnchor.attr('href'), baseUrl);
-  if (!fullUrl) return null;
+    const fullUrl = normalizeSafeUrl(bestAnchor.attr('href'), baseUrl);
+    if (!fullUrl || isExternalSocialOrPromoUrl(fullUrl)) return null;
+    if (isExternalSocialOrPromoUrl(fullUrl, bestAnchor.attr('title'))) return null;
 
   const titleCandidates: Array<string | undefined> = [];
   if (siteSelectors?.title) {
@@ -1885,7 +1893,7 @@ function extractCardFromElement(
     .map((t) => (t || '').replace(/\s+/g, ' ').trim())
     .find((t) => t.length >= 1 && t.length <= 120 && !isAdOrNoiseTitle(t));
 
-  if (!title) return null;
+  if (!title || isExternalSocialOrPromoUrl(fullUrl, title)) return null;
 
   const isPlaceholderPoster = (val: string) =>
     !val ||
@@ -2129,12 +2137,12 @@ export function parseSearchResponse(
       if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('javascript:')) return;
       if (!DETAIL_LINK_HINT_RE.test(rawHref) || NON_DETAIL_LINK_RE.test(rawHref)) return;
       const fullUrl = normalizeSafeUrl(rawHref, baseUrl);
-      if (!fullUrl || seen.has(fullUrl)) return;
+      if (!fullUrl || seen.has(fullUrl) || isExternalSocialOrPromoUrl(fullUrl)) return;
       const img = a.find('img').first().length > 0 ? a.find('img').first() : a.parent().find('img').first();
       const title = [a.attr('title'), img.attr('alt'), a.text()]
         .map((t) => (t || '').replace(/\s+/g, ' ').trim())
         .find((t) => t.length >= 2 && t.length <= 120 && !isAdOrNoiseTitle(t));
-      if (!title) return;
+      if (!title || isExternalSocialOrPromoUrl(fullUrl, title)) return;
       seen.add(fullUrl);
       const fallbackPosterRaw = [
         img.attr('data-original'),

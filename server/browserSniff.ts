@@ -12,12 +12,26 @@ const ORIGIN_SESSION_TTL_MS = 15 * 60 * 1000;
 const MAX_ORIGIN_SESSIONS = 30;
 const INTERACTIVE_BLOCK_TTL_MS = 60 * 1000;
 const MAX_INTERACTIVE_BLOCKS = 50;
+const CONTEXT_POOL_TTL_MS = 10 * 60 * 1000;
+const MAX_CONTEXT_POOL = 8;
 
 const originSessionCache = new Map<
   string,
   { cookies: string; userAgent: string; fetchedAt: number }
 >();
 const interactiveChallengeBlockCache = new Map<string, number>();
+
+type PlaywrightModule = typeof import('playwright-core');
+type PlaywrightBrowser = Awaited<ReturnType<PlaywrightModule['chromium']['launch']>>;
+type PlaywrightContext = Awaited<ReturnType<PlaywrightBrowser['newContext']>>;
+
+let sharedBrowser: PlaywrightBrowser | null = null;
+let sharedBrowserLaunchPromise: Promise<PlaywrightBrowser> | null = null;
+const originLocks = new Map<string, Promise<unknown>>();
+const originContextPool = new Map<
+  string,
+  { context: PlaywrightContext; userAgent: string; createdAt: number; lastUsedAt: number }
+>();
 
 export interface HeadlessHtmlResult {
   ok: boolean;
@@ -31,6 +45,65 @@ export interface HeadlessHtmlResult {
 }
 
 const inFlightOriginHtml = new Map<string, Promise<HeadlessHtmlResult>>();
+
+function isExplicitInteractiveChallenge(html: string): boolean {
+  if (!html) return false;
+  const cleaned = html.replace(/cf-turnstile-lazy/gi, '');
+  return /(?:(?<![a-z0-9_-])(?:cf-turnstile|h-captcha|g-recaptcha)(?![a-z0-9_-])|challenges\.cloudflare\.com\/turnstile|js\.hcaptcha\.com|google\.com\/recaptcha|performing security verification|verify you are human|just a moment|checking your browser)/i.test(
+    cleaned
+  );
+}
+
+function runWithOriginLock<T>(origin: string, fn: () => Promise<T>): Promise<T> {
+  const prev = originLocks.get(origin) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  const tail = next.then(
+    () => undefined,
+    () => undefined
+  );
+  originLocks.set(origin, tail);
+  tail.finally(() => {
+    if (originLocks.get(origin) === tail) {
+      originLocks.delete(origin);
+    }
+  });
+  return next;
+}
+
+async function getSharedPlaywrightBrowser(
+  playwright: PlaywrightModule,
+  executablePath: string
+): Promise<PlaywrightBrowser> {
+  if (sharedBrowser && sharedBrowser.isConnected()) {
+    return sharedBrowser;
+  }
+  if (sharedBrowserLaunchPromise) {
+    return sharedBrowserLaunchPromise;
+  }
+  sharedBrowserLaunchPromise = playwright.chromium
+    .launch({
+      executablePath,
+      headless: true,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-blink-features=AutomationControlled',
+      ],
+    })
+    .then((b) => {
+      sharedBrowser = b;
+      b.on('disconnected', () => {
+        if (sharedBrowser === b) sharedBrowser = null;
+        originContextPool.clear();
+      });
+      return b;
+    })
+    .finally(() => {
+      sharedBrowserLaunchPromise = null;
+    });
+  return sharedBrowserLaunchPromise;
+}
 
 function saveOriginSession(origin: string, cookies: string, userAgent: string): void {
   if (!cookies.trim()) return;
@@ -201,6 +274,9 @@ export async function fetchHtmlInHeadlessBrowser(
     };
   }
   const origin = check.url.origin;
+  if (opts?.cookie?.includes('cf_clearance=')) {
+    interactiveChallengeBlockCache.delete(origin);
+  }
   if (isInteractiveChallengeBlocked(origin)) {
     return {
       ok: false,
@@ -218,7 +294,7 @@ export async function fetchHtmlInHeadlessBrowser(
     return existingFlight;
   }
 
-  const task = (async (): Promise<HeadlessHtmlResult> => {
+  const task = runWithOriginLock(origin, async (): Promise<HeadlessHtmlResult> => {
     try {
       const host = check.url!.hostname.replace(/^\[|\]$/g, '');
       const records = await dns.lookup(host, { all: true, verbatim: true });
@@ -252,7 +328,7 @@ export async function fetchHtmlInHeadlessBrowser(
       };
     }
 
-    let playwright: typeof import('playwright-core');
+    let playwright: PlaywrightModule;
     try {
       playwright = await import('playwright-core');
     } catch {
@@ -268,7 +344,7 @@ export async function fetchHtmlInHeadlessBrowser(
     const userAgent = opts?.userAgent?.trim() || DEFAULT_SNIFF_UA;
     const timeoutMs = Math.min(opts?.timeoutMs ?? 14000, 16000);
     const publicHostCache = new Map<string, boolean>();
-    let browser: Awaited<ReturnType<typeof playwright.chromium.launch>> | null = null;
+    const contextKey = `${origin}::${userAgent}`;
 
     const isHostPublicSafe = async (rawUrl: string): Promise<boolean> => {
       const v = validatePublicUrl(rawUrl);
@@ -287,31 +363,33 @@ export async function fetchHtmlInHeadlessBrowser(
       }
     };
 
-    try {
-      browser = await playwright.chromium.launch({
-        executablePath,
-        headless: true,
-        args: [
-          '--no-sandbox',
-          '--disable-setuid-sandbox',
-          '--disable-dev-shm-usage',
-          '--disable-blink-features=AutomationControlled',
-        ],
-      });
+    const getOrCreateOriginContext = async (): Promise<PlaywrightContext> => {
+      const now = Date.now();
+      for (const [k, entry] of originContextPool.entries()) {
+        if (now - entry.createdAt > CONTEXT_POOL_TTL_MS) {
+          originContextPool.delete(k);
+          await entry.context.close().catch(() => {});
+        }
+      }
+      const existing = originContextPool.get(contextKey);
+      if (existing) {
+        existing.lastUsedAt = now;
+        return existing.context;
+      }
+      while (originContextPool.size >= MAX_CONTEXT_POOL) {
+        const oldestKey = originContextPool.keys().next().value;
+        if (!oldestKey) break;
+        const oldEntry = originContextPool.get(oldestKey);
+        originContextPool.delete(oldestKey);
+        if (oldEntry) await oldEntry.context.close().catch(() => {});
+      }
 
+      const browser = await getSharedPlaywrightBrowser(playwright, executablePath);
       const context = await browser.newContext({
         userAgent,
         viewport: { width: 1280, height: 800 },
         ignoreHTTPSErrors: false,
-        ...(opts?.referer ? { extraHTTPHeaders: { Referer: opts.referer } } : {}),
       });
-
-      if (opts?.cookie?.trim()) {
-        const parsedCookies = parseCookieHeaderToPlaywrightCookies(opts.cookie, targetUrl);
-        if (parsedCookies.length > 0) {
-          await context.addCookies(parsedCookies).catch(() => {});
-        }
-      }
 
       await context.route('**/*', async (route) => {
         const reqUrl = route.request().url();
@@ -332,11 +410,32 @@ export async function fetchHtmlInHeadlessBrowser(
         await route.continue().catch(() => {});
       });
 
-      const page = await context.newPage();
-      await page.goto(targetUrl, {
+      originContextPool.set(contextKey, {
+        context,
+        userAgent,
+        createdAt: now,
+        lastUsedAt: now,
+      });
+      return context;
+    };
+
+    let page: Awaited<ReturnType<PlaywrightContext['newPage']>> | null = null;
+    try {
+      const context = await getOrCreateOriginContext();
+      if (opts?.cookie?.trim()) {
+        const parsedCookies = parseCookieHeaderToPlaywrightCookies(opts.cookie, targetUrl);
+        if (parsedCookies.length > 0) {
+          await context.addCookies(parsedCookies).catch(() => {});
+        }
+      }
+
+      page = await context.newPage();
+      const resp = await page.goto(targetUrl, {
         waitUntil: 'domcontentloaded',
         timeout: Math.min(timeoutMs, 12000),
+        ...(opts?.referer ? { referer: opts.referer } : {}),
       });
+      let navStatus = resp?.status() ?? 200;
 
       let html = await page.content().catch(() => '');
       const waitDeadline = Date.now() + 8000;
@@ -344,8 +443,17 @@ export async function fetchHtmlInHeadlessBrowser(
         if (html.length > 400 && !isAntiBotChallengeHtml(html)) {
           break;
         }
-        await page.waitForTimeout(600);
-        html = await page.content().catch(() => '');
+        if (navStatus >= 400 && html.length > 0 && !isAntiBotChallengeHtml(html)) {
+          break;
+        }
+        await page.waitForTimeout(550);
+        try {
+          html = await page.content();
+        } catch {
+          // Handle mid-navigation Execution context destroyed cleanly while Cloudflare redirects
+          await page.waitForLoadState('domcontentloaded', { timeout: 2500 }).catch(() => {});
+          html = await page.content().catch(() => '');
+        }
       }
 
       const finalUrl = page.url() || targetUrl;
@@ -356,15 +464,17 @@ export async function fetchHtmlInHeadlessBrowser(
         .map((c) => `${c.name}=${c.value}`)
         .join('; ');
 
-      const stillChallenge = isAntiBotChallengeHtml(html) || html.length < 200;
+      const stillChallenge = isAntiBotChallengeHtml(html);
       if (stillChallenge) {
-        markInteractiveChallengeBlocked(origin);
+        if (isExplicitInteractiveChallenge(html)) {
+          markInteractiveChallengeBlocked(origin);
+        }
         return {
           ok: false,
           finalUrl,
           html,
           status: 403,
-          interactiveChallenge: true,
+          interactiveChallenge: isExplicitInteractiveChallenge(html),
           cookies: relevantCookies || undefined,
           userAgent,
           error: '目标站点开启了交互式 Cloudflare 人机验证（无头浏览器无法自动点选），请用内置浏览器手动通过验证或粘贴源码提取',
@@ -376,14 +486,19 @@ export async function fetchHtmlInHeadlessBrowser(
       }
 
       return {
-        ok: true,
+        ok: html.length > 0,
         finalUrl,
         html,
-        status: 200,
+        status: navStatus >= 400 ? navStatus : 200,
         cookies: relevantCookies || undefined,
         userAgent,
       };
     } catch (err) {
+      const deadEntry = originContextPool.get(contextKey);
+      if (deadEntry) {
+        originContextPool.delete(contextKey);
+        await deadEntry.context.close().catch(() => {});
+      }
       return {
         ok: false,
         finalUrl: targetUrl,
@@ -392,11 +507,11 @@ export async function fetchHtmlInHeadlessBrowser(
         error: err instanceof Error ? err.message : '无头浏览器抓取页面失败',
       };
     } finally {
-      if (browser) {
-        await browser.close().catch(() => {});
+      if (page) {
+        await page.close().catch(() => {});
       }
     }
-  })();
+  });
 
   inFlightOriginHtml.set(dedupeKey, task);
   try {
@@ -434,6 +549,9 @@ export async function sniffPlaybackInHeadlessBrowser(
     };
   }
 
+  if (opts?.cookie?.includes('cf_clearance=')) {
+    interactiveChallengeBlockCache.delete(check.url.origin);
+  }
   if (isInteractiveChallengeBlocked(check.url.origin)) {
     return {
       used: false,
@@ -498,7 +616,7 @@ export async function sniffPlaybackInHeadlessBrowser(
   const userAgent = opts?.userAgent?.trim() || DEFAULT_SNIFF_UA;
   const timeoutMs = opts?.timeoutMs ?? 20000;
   const publicHostCache = new Map<string, boolean>();
-  let browser: Awaited<ReturnType<typeof playwright.chromium.launch>> | null = null;
+  let sniffContext: PlaywrightContext | null = null;
 
   const isHostPublicSafe = async (rawUrl: string): Promise<boolean> => {
     const v = validatePublicUrl(rawUrl);
@@ -518,26 +636,20 @@ export async function sniffPlaybackInHeadlessBrowser(
   };
 
   try {
-    browser = await playwright.chromium.launch({
-      executablePath,
-      headless: true,
-      args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-blink-features=AutomationControlled',
-      ],
-    });
+    const browser = await getSharedPlaywrightBrowser(playwright, executablePath);
 
-    const context = await browser.newContext({
+    sniffContext = await browser.newContext({
       userAgent,
       viewport: { width: 1280, height: 800 },
       ignoreHTTPSErrors: false,
       ...(opts?.referer ? { extraHTTPHeaders: { Referer: opts.referer } } : {}),
     });
+    const context = sniffContext;
 
-    if (opts?.cookie?.trim()) {
-      const parsedCookies = parseCookieHeaderToPlaywrightCookies(opts.cookie, detailUrl);
+    const cachedOrigin = originSessionCache.get(check.url.origin);
+    const seedCookie = [cachedOrigin?.cookies, opts?.cookie].filter(Boolean).join('; ');
+    if (seedCookie.trim()) {
+      const parsedCookies = parseCookieHeaderToPlaywrightCookies(seedCookie, detailUrl);
       if (parsedCookies.length > 0) {
         await context.addCookies(parsedCookies).catch(() => {});
       }
@@ -659,11 +771,18 @@ export async function sniffPlaybackInHeadlessBrowser(
               method: resp.request().method(),
               keys,
             });
-            for (const candidateKey of ['streaming_url', 'src', 'url', 'file', 'playUrl', 'm3u8']) {
+            for (const candidateKey of ['streaming_url', 'src', 'url', 'file', 'playUrl', 'm3u8', 'hls']) {
               const val = json[candidateKey];
-              if (typeof val === 'string' && /^https?:\/\//i.test(val) && STREAM_URL_RE.test(val)) {
+              const isExplicitStreamKey = candidateKey === 'streaming_url' || candidateKey === 'm3u8' || candidateKey === 'hls';
+              if (
+                typeof val === 'string' &&
+                /^https?:\/\//i.test(val) &&
+                !/\.(?:jpe?g|png|gif|webp|svg|css|js|ico|woff2?)(?:[?#]|$)/i.test(val) &&
+                (isExplicitStreamKey || STREAM_URL_RE.test(val))
+              ) {
                 recordStream({
                   url: val,
+                  contentType: isExplicitStreamKey ? 'application/vnd.apple.mpegurl' : undefined,
                   referer: reqHeaders['referer'] || frameUrl || detailUrl,
                   origin: reqHeaders['origin'] || (() => {
                     try {
@@ -691,11 +810,17 @@ export async function sniffPlaybackInHeadlessBrowser(
     // Wait out automatic Cloudflare JS browser checks before probing players
     const chlDeadline = Date.now() + 7000;
     while (Date.now() < chlDeadline) {
-      const currentHtml = await page.content().catch(() => '');
+      let currentHtml = '';
+      try {
+        currentHtml = await page.content();
+      } catch {
+        await page.waitForLoadState('domcontentloaded', { timeout: 2500 }).catch(() => {});
+        currentHtml = await page.content().catch(() => '');
+      }
       if (currentHtml.length > 400 && !isAntiBotChallengeHtml(currentHtml)) {
         break;
       }
-      await page.waitForTimeout(600);
+      await page.waitForTimeout(550);
     }
 
     // Wait briefly for initial player scripts / XHRs to fire
@@ -737,7 +862,46 @@ export async function sniffPlaybackInHeadlessBrowser(
     }
 
     if (streams.length === 0) {
-      await page.waitForTimeout(2000);
+      await page.waitForTimeout(1600);
+    }
+
+    // Also inspect DOM across main & child frames for <video>, <source>, and Video.js data-setup
+    if (streams.length === 0) {
+      for (const frame of page.frames()) {
+        try {
+          const domUrls = await frame.evaluate(() => {
+            const out: string[] = [];
+            document.querySelectorAll('video, source').forEach((el) => {
+              const s = el.getAttribute('src') || el.getAttribute('data-src') || (el as HTMLVideoElement).currentSrc || '';
+              if (s && s.startsWith('http')) out.push(s);
+              const ds = el.getAttribute('data-setup');
+              if (ds) {
+                try {
+                  const cfg = JSON.parse(ds) as { src?: string; sources?: Array<{ src?: string }> };
+                  if (cfg.src && cfg.src.startsWith('http')) out.push(cfg.src);
+                  if (Array.isArray(cfg.sources)) {
+                    cfg.sources.forEach((srcObj) => {
+                      if (srcObj?.src && srcObj.src.startsWith('http')) out.push(srcObj.src);
+                    });
+                  }
+                } catch {}
+              }
+            });
+            return out;
+          });
+          const fUrl = frame.url() || detailUrl;
+          for (const u of domUrls) {
+            recordStream({
+              url: u,
+              referer: fUrl,
+              embedUrl: fUrl !== detailUrl ? fUrl : undefined,
+              serverLabel: 'DOM 视频标签捕获',
+            });
+          }
+        } catch {
+          // ignore cross-origin or detached frame evaluation errors
+        }
+      }
     }
 
     const cookiesList = await context.cookies().catch(() => []);
@@ -749,7 +913,7 @@ export async function sniffPlaybackInHeadlessBrowser(
     const finalHtml = await page.content().catch(() => '');
     if (relevantCookies && !isAntiBotChallengeHtml(finalHtml)) {
       saveOriginSession(check.url.origin, relevantCookies, userAgent);
-    } else if (streams.length === 0 && isAntiBotChallengeHtml(finalHtml)) {
+    } else if (streams.length === 0 && isAntiBotChallengeHtml(finalHtml) && isExplicitInteractiveChallenge(finalHtml)) {
       markInteractiveChallengeBlocked(check.url.origin);
     }
 
@@ -791,8 +955,8 @@ export async function sniffPlaybackInHeadlessBrowser(
       logs,
     };
   } finally {
-    if (browser) {
-      await browser.close().catch(() => {});
+    if (sniffContext) {
+      await sniffContext.close().catch(() => {});
     }
   }
 }

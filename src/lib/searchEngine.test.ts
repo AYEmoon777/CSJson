@@ -932,6 +932,57 @@ test('sniffAndVerifySearchDirectories enforces timeoutMs/totalTimeoutMs and sett
   assert.ok(elapsed < 1500, `Expected fast timeout settlement, took ${elapsed}ms`);
 });
 
+test('extractor and searchEngine filter external social links (Telegram/Discord) and prioritize WordPress /?s= before POST ajax probes', async () => {
+  const { buildSearchCandidates } = await import('./searchEngine.ts');
+  const homeHtml = `
+    <html><head>
+      <title>JavGG Demo</title>
+      <link rel="stylesheet" href="/wp-content/themes/dooplay/style.css" />
+    </head><body>
+      <div class="movies-list">
+        <article class="item">
+          <a href="https://t.me/javggclub">Telegram (New)</a>
+        </article>
+        <article class="item">
+          <a href="https://discord.gg/demo">Join Discord</a>
+        </article>
+        <article class="item">
+          <a href="/jav/dldss-420/"><img src="/d1.jpg" alt="DLDSS-420 Real Movie" /><h3>DLDSS-420 Real Movie</h3></a>
+        </article>
+        <article class="item">
+          <a href="/jav/dldss-421/"><img src="/d2.jpg" alt="DLDSS-421 Second Movie" /><h3>DLDSS-421 Second Movie</h3></a>
+        </article>
+        <article class="item">
+          <a href="/jav/dldss-422/"><img src="/d3.jpg" alt="DLDSS-422 Third Movie" /><h3>DLDSS-422 Third Movie</h3></a>
+        </article>
+      </div>
+    </body></html>
+  `;
+
+  const profile = analyzeHtmlDocument(homeHtml, 'https://javgg-demo.example.net');
+  assert.ok(profile.sampleItems.length >= 3);
+  assert.ok(
+    profile.sampleItems.every((it) => !it.url.includes('t.me') && !it.url.includes('discord.gg')),
+    'Sample items must exclude Telegram/Discord promo cards'
+  );
+
+  const parsedSearch = parseSearchResponse(
+    homeHtml,
+    'https://javgg-demo.example.net/?s=DLDSS',
+    'https://javgg-demo.example.net',
+    'DLDSS'
+  );
+  assert.ok(parsedSearch.items.length === 3);
+  assert.ok(parsedSearch.items.every((it) => !it.url.includes('t.me') && !it.url.includes('discord.gg')));
+
+  const candidates = buildSearchCandidates(profile, 'DLDSS');
+  const wpIdx = candidates.findIndex((c) => c.method === 'GET' && c.template === '/?s={query}');
+  const ajaxPostIdx = candidates.findIndex((c) => c.method === 'POST' && c.template === '/ajax/search');
+  assert.ok(wpIdx >= 0, 'Expected /?s={query} WordPress candidate');
+  assert.ok(ajaxPostIdx === -1 || wpIdx < ajaxPostIdx, 'Expected WordPress /?s={query} before generic POST /ajax/search');
+});
+
+
 
 
 

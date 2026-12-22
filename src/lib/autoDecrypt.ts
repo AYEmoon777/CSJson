@@ -785,29 +785,94 @@ function collectMediaUrlsFromText(
 ): void {
   if (!text) return;
   const normalized = decodeEscapedJsText(text);
+  const skipStaticAssetRe = /\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)/i;
+  const socialSkipRe = /(?:t\.me\/|telegram\.(?:me|dog)|discord\.(?:gg|com)|google|doubleclick|facebook|ads|analytics)/i;
 
-  // Absolute .m3u8 / .mp4 / .mpd (including tokenized paths like `/vod-master.m3u8/<token>`) and obfuscated .txt HLS playlists
-  for (const m of normalized.matchAll(/https?:\/\/[^"'\s<>\\]+(?:\.(?:m3u8|mp4|mpd)(?:\/[A-Za-z0-9._~%+=-]{8,})?|\/(?:playlist|master|index|chunklist)[^"'\s<>\\/]*\.txt)(?:\?[^"'\s<>\\]*)?/gi)) {
+  // Absolute .m3u8 / .mp4 / .mpd (including tokenized paths like `/vod-master.m3u8/<token>`), `/hls\d*/` and obfuscated .txt HLS playlists
+  for (const m of normalized.matchAll(/https?:\/\/[^"'\s<>\\]+(?:\.(?:m3u8|mp4|mpd)(?:\/[A-Za-z0-9._~%+=-]{8,})?|\/hls\d*\/[^"'\s<>\\]*|\/(?:playlist|master|index|chunklist)[^"'\s<>\\/]*\.txt)(?:\?[^"'\s<>\\]*)?/gi)) {
     const u = m[0].trim();
-    if (!/preview|thumb|sprite|banner/i.test(u) && !isLikelyAdOrPreviewStreamUrl(u)) {
+    if (!skipStaticAssetRe.test(u) && !/preview|thumb|sprite|banner/i.test(u) && !isLikelyAdOrPreviewStreamUrl(u)) {
       streams.add(u);
     }
   }
 
   // Relative .m3u8 / .mp4 / .txt HLS paths inside JS objects (e.g. `"hls4":"/stream/.../master.m3u8"`)
   if (baseUrl) {
-    for (const m of normalized.matchAll(/['"](\/[^"'\s<>\\]+(?:\.(?:m3u8|mp4|mpd)(?:\/[A-Za-z0-9._~%+=-]{8,})?|\/(?:playlist|master|index|chunklist)[^"'\s<>\\/]*\.txt)(?:\?[^"'\s<>\\]*)?)['"]/gi)) {
+    for (const m of normalized.matchAll(/['"](\/[^"'\s<>\\]+(?:\.(?:m3u8|mp4|mpd)(?:\/[A-Za-z0-9._~%+=-]{8,})?|\/hls\d*\/[^"'\s<>\\]*|\/(?:playlist|master|index|chunklist)[^"'\s<>\\/]*\.txt)(?:\?[^"'\s<>\\]*)?)['"]/gi)) {
       const resolved = resolveMaybeRelative(m[1], baseUrl);
-      if (resolved && !/preview|thumb|sprite/i.test(resolved) && !isLikelyAdOrPreviewStreamUrl(resolved)) {
+      if (resolved && !skipStaticAssetRe.test(resolved) && !/preview|thumb|sprite|banner/i.test(resolved) && !isLikelyAdOrPreviewStreamUrl(resolved)) {
         streams.add(resolved);
       }
     }
   }
 
-  // Nested iframe embeds
-  for (const m of normalized.matchAll(/<iframe[^>]+src=['"]([^'"]+)['"]/gi)) {
+  // HTML5 <video> / <source> tags (accepts extensionless CDN streams unless image/css/js/ad)
+  for (const m of normalized.matchAll(/<(?:video|source)\b[^>]+(?:src|data-src|data-file|data-url)\s*=\s*['"]([^'"]+)['"]/gi)) {
+    const rawSrc = m[1].trim();
+    if (!rawSrc || /^(?:blob:|data:|about:|javascript:)/i.test(rawSrc)) continue;
+    const resolved = resolveMaybeRelative(rawSrc, baseUrl);
+    if (resolved && !skipStaticAssetRe.test(resolved) && !/preview|thumb|sprite|banner/i.test(resolved) && !isLikelyAdOrPreviewStreamUrl(resolved)) {
+      streams.add(resolved);
+    }
+  }
+
+  // Video.js data-setup='{"sources":[{"src":"..."}]}' attributes
+  for (const m of normalized.matchAll(/data-setup\s*=\s*(?:"([^"]*\{[^"]*)"|'([^']*\{[^']*)')/gi)) {
+    const rawJson = (m[1] ?? m[2] ?? '')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#039;|&#39;/gi, "'")
+      .replace(/&amp;/gi, '&')
+      .trim();
+    if (!rawJson.startsWith('{')) continue;
+    try {
+      const obj = JSON.parse(rawJson) as {
+        src?: unknown;
+        sources?: Array<{ src?: unknown }>;
+      };
+      const urlsToCheck: unknown[] = [
+        obj.src,
+        ...(Array.isArray(obj.sources) ? obj.sources.map((s) => s?.src) : []),
+      ];
+      for (const candidate of urlsToCheck) {
+        if (typeof candidate !== 'string' || /^(?:blob:|data:)/i.test(candidate.trim())) continue;
+        const resolved = resolveMaybeRelative(candidate, baseUrl);
+        if (resolved && !skipStaticAssetRe.test(resolved) && !/preview|thumb|sprite|banner/i.test(resolved) && !isLikelyAdOrPreviewStreamUrl(resolved)) {
+          streams.add(resolved);
+        }
+      }
+    } catch {
+      // ignore malformed data-setup JSON
+    }
+  }
+
+  // Player selector data attributes (data-embed, data-player, data-video, data-file, data-hls)
+  for (const m of normalized.matchAll(/data-(embed|player|player-url|video|file|hls)\s*=\s*['"]((?:https?:|\/\/|\/)[^'"]+)['"]/gi)) {
+    const attrName = m[1].toLowerCase();
+    const resolved = resolveMaybeRelative(m[2], baseUrl);
+    if (!resolved || skipStaticAssetRe.test(resolved) || socialSkipRe.test(resolved)) continue;
+    if (
+      /\.(?:m3u8|mp4|mpd)(?:[/?#]|$)|\/hls\d*\//i.test(resolved) ||
+      attrName === 'hls' ||
+      attrName === 'file'
+    ) {
+      if (!isLikelyAdOrPreviewStreamUrl(resolved)) streams.add(resolved);
+    } else {
+      iframes.add(resolved);
+    }
+  }
+
+  // Explicit embed mirror variables (`var MIRROR = 'https://...'`)
+  for (const m of normalized.matchAll(/(?:window\.)?(?:MIRROR|mirror_url|backup_embed)\s*=\s*['"]((?:https?:|\/\/)[^'"]+)['"]/gi)) {
     const resolved = resolveMaybeRelative(m[1], baseUrl);
-    if (resolved && !/google|doubleclick|facebook|ads|analytics/i.test(resolved)) {
+    if (resolved && !socialSkipRe.test(resolved) && !skipStaticAssetRe.test(resolved)) {
+      iframes.add(resolved);
+    }
+  }
+
+  // Nested iframe embeds (including WordPress lazy-loaded iframes)
+  for (const m of normalized.matchAll(/<iframe[^>]+(?:src|data-src|data-lazy-src|data-litespeed-src|data-url)\s*=\s*['"]([^'"]+)['"]/gi)) {
+    const resolved = resolveMaybeRelative(m[1], baseUrl);
+    if (resolved && !/^(?:about:|javascript:)/i.test(resolved) && !socialSkipRe.test(resolved)) {
       iframes.add(resolved);
     }
   }
