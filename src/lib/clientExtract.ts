@@ -24,6 +24,7 @@ import { SAMPLE_SITE_FIXTURES } from './sampleFixtures';
 import { apiUrl } from './api';
 import type {
   BatchExtractResponse,
+  CapturedStreamHeaders,
   ExtractedSiteProfile,
   ExtractionErrorItem,
 } from '../types/cloudstream';
@@ -568,6 +569,34 @@ export function buildMediaProxyUrl(
     params.set('token', mediaProxyToken);
   }
   return apiUrl(`/api/media-proxy?${params.toString()}`);
+}
+
+/**
+ * Ensures an opaque media-proxy session token exists on Web (or when an explicit backend is set)
+ * so persisted playbackVerification routes retain their captured Referer/Origin/Cookie across reloads.
+ */
+export async function ensureMediaProxySession(
+  routes: CapturedStreamHeaders[]
+): Promise<string | undefined> {
+  const endpoint = apiUrl('/api/media-proxy/session');
+  const hasExplicitBackend = /^https?:\/\//i.test(endpoint);
+  if (isNativeAndroidApp() && !hasExplicitBackend) {
+    return undefined;
+  }
+  try {
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ routes }),
+    });
+    if (!resp.ok) return undefined;
+    const data = (await resp.json()) as { mediaProxyToken?: string };
+    return typeof data.mediaProxyToken === 'string' && data.mediaProxyToken
+      ? data.mediaProxyToken
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**

@@ -684,7 +684,8 @@ async function createServer(): Promise<void> {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Type');
       if (req.method === 'OPTIONS') {
         res.status(204).end();
         return;
@@ -1928,6 +1929,38 @@ async function createServer(): Promise<void> {
     }
   });
 
+  app.post('/api/media-proxy/session', (req, res) => {
+    const rawRoutes = Array.isArray(req.body?.routes) ? req.body.routes.slice(0, 20) : [];
+    const sanitizeHeaderVal = (val: unknown, maxLen: number): string | undefined => {
+      if (typeof val !== 'string') return undefined;
+      const cleaned = val.replace(/[\r\n\0]+/g, ' ').trim();
+      return cleaned ? cleaned.slice(0, maxLen) : undefined;
+    };
+    const sanitizeUrlHeader = (val: unknown): string | undefined => {
+      const cleaned = sanitizeHeaderVal(val, 512);
+      if (!cleaned) return undefined;
+      const check = validatePublicUrl(cleaned);
+      return check.ok && check.url ? check.url.toString() : undefined;
+    };
+
+    const sanitizedRoutes: CapturedStreamHeaders[] = rawRoutes.map((entry: unknown) => {
+      const obj = entry && typeof entry === 'object' ? (entry as Record<string, unknown>) : {};
+      const referer = sanitizeUrlHeader(obj['referer']);
+      const origin = sanitizeUrlHeader(obj['origin']);
+      const cookie = sanitizeHeaderVal(obj['cookie'], 4096);
+      const userAgent = sanitizeHeaderVal(obj['userAgent'], 512);
+      return {
+        ...(referer ? { referer } : {}),
+        ...(origin ? { origin } : {}),
+        ...(cookie ? { cookie } : {}),
+        ...(userAgent ? { userAgent } : {}),
+      };
+    });
+
+    const mediaProxyToken = issueMediaProxyToken(sanitizedRoutes);
+    res.json({ mediaProxyToken });
+  });
+
   // SSRF-safe media preview proxy for hls.js (injects stored session Referer/Origin/Cookie without
   // leaking secrets into query strings, rewrites HLS playlist URIs, and normalizes disguised TS MIME).
   app.get('/api/media-proxy', async (req, res) => {
@@ -2006,7 +2039,13 @@ async function createServer(): Promise<void> {
         }
 
         if (!upstream.ok && upstream.status !== 206) {
-          res.status(upstream.status).json({ error: `上游媒体服务器返回 HTTP ${upstream.status}` });
+          const hint =
+            upstream.status === 401 || upstream.status === 403 || upstream.status === 410
+              ? '（可能防盗链拒绝、时效链接过期，或流链接绑定了验证时的 IP/ASN）'
+              : '';
+          res.status(upstream.status).json({
+            error: `上游媒体服务器返回 HTTP ${upstream.status}${hint}`,
+          });
           return;
         }
 

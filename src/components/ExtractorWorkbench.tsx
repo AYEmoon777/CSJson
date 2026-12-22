@@ -28,17 +28,20 @@ import {
 } from 'lucide-react';
 import {
   ALL_TV_TYPES,
+  type CapturedStreamHeaders,
   type ExtractedSiteProfile,
   type ExtractionErrorItem,
   type ExtractionToolStep,
   type PlaybackVerificationSummary,
   type TvType,
+  type VerifiedStreamRoute,
 } from '../types/cloudstream';
 import { apiUrl } from '../lib/api';
 import { classifyTvType, parseUrlBatch, proofreadCategories } from '../lib/extractor';
 import { SAMPLE_SITE_FIXTURES } from '../lib/sampleFixtures';
 import {
   buildMediaProxyUrl,
+  ensureMediaProxySession,
   extractHtmlLocally,
   extractUrlsSmart,
   sniffSearchDirectoriesSmart,
@@ -136,10 +139,14 @@ export function ExtractorWorkbench({
   const [showPlaybackLogs, setShowPlaybackLogs] = useState(false);
   const [mediaProxyToken, setMediaProxyToken] = useState<string | undefined>(undefined);
   const [appliedPlaybackPatch, setAppliedPlaybackPatch] = useState(false);
+  const [copiedRouteIdx, setCopiedRouteIdx] = useState<number | null>(null);
   const [previewRoute, setPreviewRoute] = useState<{
     src: string;
+    rawUrl: string;
     streamType: 'hls' | 'mp4' | 'dash';
     title: string;
+    requestHeaders?: CapturedStreamHeaders;
+    embedUrl?: string;
   } | null>(null);
 
   const selectedSite = sites.find((s) => s.id === selectedSiteId) || sites[0] || null;
@@ -496,6 +503,46 @@ export function ExtractorWorkbench({
       },
     }));
     setAppliedPlaybackPatch(true);
+  }
+
+  async function handleOpenPreview(
+    pv: PlaybackVerificationSummary,
+    route: VerifiedStreamRoute,
+    rIdx: number
+  ) {
+    let activeToken = mediaProxyToken;
+    if (!activeToken) {
+      activeToken = await ensureMediaProxySession(
+        pv.routes.map((r) => r.capturedHeaders || {})
+      );
+      if (activeToken) {
+        setMediaProxyToken(activeToken);
+      }
+    }
+    setPreviewRoute({
+      src: buildMediaProxyUrl(route.streamUrl, activeToken, rIdx),
+      rawUrl: route.streamUrl,
+      streamType: route.streamType,
+      title: `${pv.testedTitle || selectedSite?.name || '影片'} · ${route.serverLabel}`,
+      requestHeaders: route.capturedHeaders,
+      embedUrl: route.embedUrl,
+    });
+  }
+
+  async function handleCopyRouteInfo(route: VerifiedStreamRoute, rIdx: number) {
+    const lines = [route.streamUrl];
+    if (route.capturedHeaders?.referer) lines.push(`Referer: ${route.capturedHeaders.referer}`);
+    if (route.capturedHeaders?.origin) lines.push(`Origin: ${route.capturedHeaders.origin}`);
+    if (route.capturedHeaders?.userAgent) {
+      lines.push(`User-Agent: ${route.capturedHeaders.userAgent}`);
+    }
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      setCopiedRouteIdx(rIdx);
+      setTimeout(() => setCopiedRouteIdx(null), 2000);
+    } catch {
+      // ignore clipboard errors
+    }
   }
 
   const filteredSites = sites.filter((site) => {
@@ -2544,24 +2591,40 @@ export function ExtractorWorkbench({
                                     </div>
 
                                     {route.playable && (
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          setPreviewRoute({
-                                            src: buildMediaProxyUrl(
-                                              route.streamUrl,
-                                              mediaProxyToken,
-                                              rIdx
-                                            ),
-                                            streamType: route.streamType,
-                                            title: `${pv.testedTitle || selectedSite.name} · ${route.serverLabel}`,
-                                          })
-                                        }
-                                        className="shrink-0 inline-flex items-center gap-1 rounded bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-700"
-                                      >
-                                        <Play className="h-3 w-3" />
-                                        预览试播
-                                      </button>
+                                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleOpenPreview(pv, route, rIdx)}
+                                          className="inline-flex items-center gap-1 rounded bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-700"
+                                        >
+                                          <Play className="h-3 w-3" />
+                                          预览试播
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            void handleOpenInAppBrowser(
+                                              route.embedUrl || route.streamUrl
+                                            )
+                                          }
+                                          className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                                        >
+                                          <ExternalLink className="h-3 w-3" />
+                                          直开播放页
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleCopyRouteInfo(route, rIdx)}
+                                          className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                                        >
+                                          {copiedRouteIdx === rIdx ? (
+                                            <Check className="h-3 w-3 text-emerald-600" />
+                                          ) : (
+                                            <Copy className="h-3 w-3" />
+                                          )}
+                                          {copiedRouteIdx === rIdx ? '已复制' : '复制直链'}
+                                        </button>
+                                      </div>
                                     )}
                                   </div>
 
@@ -2614,8 +2677,16 @@ export function ExtractorWorkbench({
                     {previewRoute && (
                       <PlaybackPreviewPlayer
                         src={previewRoute.src}
+                        rawUrl={previewRoute.rawUrl}
                         streamType={previewRoute.streamType}
                         title={previewRoute.title}
+                        requestHeaders={previewRoute.requestHeaders}
+                        embedUrl={previewRoute.embedUrl}
+                        onOpenEmbed={() =>
+                          void handleOpenInAppBrowser(
+                            previewRoute.embedUrl || previewRoute.rawUrl
+                          )
+                        }
                         onClose={() => setPreviewRoute(null)}
                       />
                     )}

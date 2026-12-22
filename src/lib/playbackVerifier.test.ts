@@ -12,6 +12,12 @@ import {
   verifySitePlaybackWorkflow,
   type VerifierFetcher,
 } from './playbackVerifier.ts';
+import {
+  buildHlsNativeHeaders,
+  createCapacitorHlsLoaderClass,
+  decodeCapacitorBinaryData,
+  unwrapBmpDisguisedTs,
+} from './hlsNativeBridge.ts';
 import type { ExtractedSiteProfile } from '../types/cloudstream.ts';
 
 function createBaseMockSite(overrides?: Partial<ExtractedSiteProfile>): ExtractedSiteProfile {
@@ -411,3 +417,148 @@ test('verifySitePlaybackWorkflow invokes browser sniff fallback when static HTTP
   assert.equal(result.verification.capturedCookies, 'cf_clearance=demo_cookie_val');
   assert.equal(result.verification.suggestedSitePatch?.autoCookie, 'cf_clearance=demo_cookie_val');
 });
+
+test('decodeCapacitorBinaryData and unwrapBmpDisguisedTs strip BMP wrapper before MPEG-TS sync bytes', () => {
+  const raw = new Uint8Array(256);
+  raw[0] = 0x42; // 'B'
+  raw[1] = 0x4d; // 'M'
+  raw[54] = 0x47;
+  raw[54 + 188] = 0x47;
+  raw[55] = 0x40;
+
+  const b64 = Buffer.from(raw).toString('base64');
+  const decoded = decodeCapacitorBinaryData(b64);
+  assert.equal(decoded.byteLength, 256);
+
+  const unwrapped = unwrapBmpDisguisedTs(decoded);
+  assert.equal(unwrapped[0], 0x47);
+  assert.equal(unwrapped.byteLength, 256 - 54);
+});
+
+test('buildHlsNativeHeaders constructs Referer/Origin/Cookie and exclusive rangeEnd header', () => {
+  const hdrs = buildHlsNativeHeaders({
+    captured: {
+      referer: 'https://ryderjet.com/v/abc',
+      cookie: 'cf_gate=1',
+      userAgent: 'TestUA/1.0',
+    },
+    rangeStart: 0,
+    rangeEnd: 1024,
+    includeReferer: true,
+  });
+  assert.equal(hdrs['Referer'], 'https://ryderjet.com/v/abc');
+  assert.equal(hdrs['Origin'], 'https://ryderjet.com');
+  assert.equal(hdrs['Cookie'], 'cf_gate=1');
+  assert.equal(hdrs['User-Agent'], 'TestUA/1.0');
+  assert.equal(hdrs['Range'], 'bytes=0-1023');
+
+  const stripped = buildHlsNativeHeaders({
+    captured: { referer: 'https://ryderjet.com/', origin: 'https://ryderjet.com' },
+    includeReferer: false,
+  });
+  assert.equal(stripped['Referer'], undefined);
+  assert.equal(stripped['Origin'], undefined);
+});
+
+test('CapacitorHlsLoader loads playlists/segments via native client, strips BMP, and retries 403 without Referer', async () => {
+  const tsPayload = new Uint8Array(240);
+  tsPayload[0] = 0x42;
+  tsPayload[1] = 0x4d;
+  tsPayload[32] = 0x47;
+  tsPayload[32 + 188] = 0x47;
+  const tsB64 = Buffer.from(tsPayload).toString('base64');
+
+  const seenCalls: Array<{ url: string; referer?: string; responseType?: string }> = [];
+  const LoaderCls = createCapacitorHlsLoaderClass(
+    { referer: 'https://ryderjet.com/', cookie: 'k=v' },
+    {
+      get: async (opts) => {
+        seenCalls.push({
+          url: opts.url,
+          referer: opts.headers?.['Referer'],
+          responseType: opts.responseType,
+        });
+        if (opts.url.endsWith('master.m3u8')) {
+          return {
+            status: 200,
+            url: opts.url,
+            headers: { 'Content-Type': 'application/vnd.apple.mpegurl' },
+            data: '#EXTM3U\n#EXT-X-TARGETDURATION:6\nseg0.png\n',
+          };
+        }
+        if (opts.headers?.['Referer']) {
+          return {
+            status: 403,
+            url: opts.url,
+            headers: {} as Record<string, string>,
+            data: '',
+          };
+        }
+        return {
+          status: 200,
+          url: opts.url,
+          headers: { 'Content-Type': 'image/png' },
+          data: tsB64,
+        };
+      },
+    }
+  );
+
+  const playlistLoader = new LoaderCls({});
+  const playlistText = await new Promise<string>((resolve, reject) => {
+    playlistLoader.load(
+      { url: 'https://cdn.example.com/master.m3u8', responseType: 'text' } as never,
+      { timeout: 5000 } as never,
+      {
+        onSuccess: (resp) => resolve(String(resp.data || '')),
+        onError: (err) => reject(new Error(err.text)),
+        onTimeout: () => reject(new Error('timeout')),
+      }
+    );
+  });
+  assert.match(playlistText, /^#EXTM3U/);
+
+  const segLoader = new LoaderCls({});
+  const segBuf = await new Promise<ArrayBuffer>((resolve, reject) => {
+    segLoader.load(
+      { url: 'https://cdn2.example.com/seg0.png', responseType: 'arraybuffer' } as never,
+      { timeout: 5000 } as never,
+      {
+        onSuccess: (resp) => resolve(resp.data as ArrayBuffer),
+        onError: (err) => reject(new Error(err.text)),
+        onTimeout: () => reject(new Error('timeout')),
+      }
+    );
+  });
+  const segBytes = new Uint8Array(segBuf);
+  assert.equal(segBytes[0], 0x47);
+  assert.equal(segBytes.byteLength, 240 - 32);
+  assert.equal(seenCalls.length, 3);
+  assert.equal(seenCalls[1].referer, 'https://ryderjet.com/');
+  assert.equal(seenCalls[2].referer, undefined);
+});
+
+test('CapacitorHlsLoader rejects HTML responses instead of passing HTML to hls.js', async () => {
+  const LoaderCls = createCapacitorHlsLoaderClass(undefined, {
+    get: async (opts) => ({
+      status: 200,
+      url: opts.url,
+      headers: { 'Content-Type': 'text/plain' },
+      data: '<!DOCTYPE html><html><body>Access Denied</body></html>',
+    }),
+  });
+  const loader = new LoaderCls({});
+  const errCode = await new Promise<number>((resolve) => {
+    loader.load(
+      { url: 'https://cdn.example.com/master.m3u8', responseType: 'text' } as never,
+      { timeout: 5000 } as never,
+      {
+        onSuccess: () => resolve(200),
+        onError: (err) => resolve(err.code),
+        onTimeout: () => resolve(-1),
+      }
+    );
+  });
+  assert.equal(errCode, 502);
+});
+
