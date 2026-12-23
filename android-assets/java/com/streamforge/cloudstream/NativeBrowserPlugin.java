@@ -971,6 +971,15 @@ public class NativeBrowserPlugin extends Plugin {
                     }
 
                     @Override
+                    public void onPageFinished(WebView view, String url) {
+                        super.onPageFinished(view, url);
+                        if (!settled.get() && pollHolder[0] != null) {
+                            mainHandler.removeCallbacks(pollHolder[0]);
+                            mainHandler.postDelayed(pollHolder[0], 120L);
+                        }
+                    }
+
+                    @Override
                     public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
                         handler.cancel();
                     }
@@ -1027,7 +1036,21 @@ public class NativeBrowserPlugin extends Plugin {
                         final long elapsed = System.currentTimeMillis() - startedAt;
                         final String currentUrl = wv.getUrl() != null ? wv.getUrl() : targetUrl;
                         wv.evaluateJavascript(
-                                "(function(){var h=document.documentElement?document.documentElement.outerHTML:'';return JSON.stringify({t:document.title||'',l:h.length,s:h.slice(0,5500),rs:document.readyState||''});})()",
+                                "(function(){"
+                                        + "try{"
+                                        + "if(!window.__sfGateClicked){"
+                                        + "  var btns=document.querySelectorAll('button,a.btn,a.button,[role=\"button\"],input[type=\"button\"],input[type=\"submit\"]');"
+                                        + "  for(var i=0;i<btns.length&&i<30;i++){"
+                                        + "    var el=btns[i];var txt=((el.innerText||el.value||'')+' '+(el.className||'')+' '+(el.id||'')).toLowerCase();"
+                                        + "    var href=(el.getAttribute&&el.getAttribute('href'))||'';"
+                                        + "    if((!href||href==='#'||href.indexOf('javascript:')===0)&&/(18\\+|over\\s*18|i\\s*am\\s*18|enter\\s*site|agree|accept\\s*all|confirm\\s*age|已满\\s*18|继续访问|同意并进入)/.test(txt)&&!/(leave|exit|cancel|decline|reject|离开|退出)/.test(txt)){"
+                                        + "      window.__sfGateClicked=true;try{el.click();}catch(e){}break;"
+                                        + "    }"
+                                        + "  }"
+                                        + "}"
+                                        + "}catch(e){}"
+                                        + "var h=document.documentElement?document.documentElement.outerHTML:'';"
+                                        + "return JSON.stringify({t:document.title||'',l:h.length,s:h.slice(0,5500),rs:document.readyState||''});})()",
                                 new ValueCallback<String>() {
                                     @Override
                                     public void onReceiveValue(String value) {
@@ -1044,9 +1067,9 @@ public class NativeBrowserPlugin extends Plugin {
                                                 String snippet = obj.optString("s", "");
                                                 String rs = obj.optString("rs", "");
                                                 boolean isChal = looksLikeChallengePage(t, snippet);
-                                                if (len > 350 && !isChal && ("complete".equals(rs) || "interactive".equals(rs) || elapsed > 1200)) {
+                                                if (len > 350 && !isChal && ("complete".equals(rs) || "interactive".equals(rs) || elapsed > 900)) {
                                                     looksPassed = true;
-                                                } else if (elapsed > 2800 && looksLikeInteractiveChallenge(snippet)) {
+                                                } else if (elapsed > 1800 && looksLikeInteractiveChallenge(snippet)) {
                                                     interactive = true;
                                                 }
                                             }
@@ -1082,7 +1105,7 @@ public class NativeBrowserPlugin extends Plugin {
                                         }
 
                                         if (pollHolder[0] != null && !settled.get()) {
-                                            mainHandler.postDelayed(pollHolder[0], 500L);
+                                            mainHandler.postDelayed(pollHolder[0], 260L);
                                         }
                                     }
                                 }
@@ -1137,7 +1160,7 @@ public class NativeBrowserPlugin extends Plugin {
                     }
                 };
 
-                mainHandler.postDelayed(pollHolder[0], 650L);
+                mainHandler.postDelayed(pollHolder[0], 300L);
                 mainHandler.postDelayed(timeoutHolder[0], timeoutMs);
             }
         });
@@ -1237,7 +1260,26 @@ public class NativeBrowserPlugin extends Plugin {
                 + "    });"
                 + "    return origSend.apply(this,arguments);"
                 + "  };"
+                + "  try{"
+                + "    var srcDesc=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'src');"
+                + "    if(srcDesc&&srcDesc.set){"
+                + "      Object.defineProperty(HTMLMediaElement.prototype,'src',{configurable:true,get:srcDesc.get,set:function(val){"
+                + "        if(typeof val==='string'&&!/^blob:/i.test(val)){try{addStream(new URL(val,location.href).href,'','WebView Media.src 劫持');}catch(e){}}"
+                + "        return srcDesc.set.call(this,val);"
+                + "      }});"
+                + "    }"
+                + "  }catch(e){}"
+                + "  try{"
+                + "    if(window.Hls&&window.Hls.prototype&&typeof window.Hls.prototype.loadSource==='function'){"
+                + "      var origHlsLoad=window.Hls.prototype.loadSource;"
+                + "      window.Hls.prototype.loadSource=function(u){try{if(typeof u==='string')addStream(new URL(u,location.href).href,'hls','WebView Hls.js 劫持');}catch(e){}return origHlsLoad.apply(this,arguments);};"
+                + "    }"
+                + "  }catch(e){}"
                 + "}"
+                + "try{if(window.player_aaaa)scanObj(window.player_aaaa,0);}catch(e){}"
+                + "try{if(typeof window.jwplayer==='function'){var jp=window.jwplayer();if(jp&&typeof jp.getPlaylist==='function')scanObj(jp.getPlaylist(),0);}}catch(e){}"
+                + "try{if(window.videojs&&typeof window.videojs.getPlayers==='function'){var vps=window.videojs.getPlayers();Object.keys(vps||{}).forEach(function(k){var p=vps[k];if(p&&typeof p.currentSrc==='function')addStream(p.currentSrc(),'','WebView Video.js 运行时');});}}catch(e){}"
+                + "try{if(window.performance&&typeof performance.getEntriesByType==='function'){var rs=performance.getEntriesByType('resource')||[];for(var ri=0;ri<rs.length&&ri<120;ri++){if(rs[ri]&&rs[ri].name&&pat.test(rs[ri].name))addStream(rs[ri].name,'','WebView Resource 监控');}}}catch(e){}"
                 + "var mediaNodes=document.querySelectorAll('video,video source,source,[data-setup],[data-file],[data-video],[data-src],[data-hls]');"
                 + "for(var i=0;i<mediaNodes.length&&i<40;i++){"
                 + "  var el=mediaNodes[i];"
@@ -1250,8 +1292,8 @@ public class NativeBrowserPlugin extends Plugin {
                 + "  var ds=el.getAttribute&&el.getAttribute('data-setup');"
                 + "  if(ds&&ds.indexOf('{')>=0){try{scanObj(JSON.parse(ds),0);}catch(e){}}"
                 + "}"
-                + "var playEls=document.querySelectorAll('.dooplay_player_option,.vjs-big-play-button,.plyr__control--overlaid,.play-btn,.switch-source,[data-player],[data-embed]');"
-                + "for(var i=0;i<playEls.length&&i<4;i++){"
+                + "var playEls=document.querySelectorAll('.dooplay_player_option,.vjs-big-play-button,.plyr__control--overlaid,.jw-display-icon-container,.play-btn,.switch-source,.server-item,.mirror-btn,.btn-server,[data-player],[data-embed],[data-server],[data-mirror],button[aria-label*=\"Play\"],button[aria-label*=\"play\"]');"
+                + "for(var i=0;i<playEls.length&&i<6;i++){"
                 + "  if(!playEls[i].__sfClicked){playEls[i].__sfClicked=true;try{playEls[i].click();}catch(e){}}"
                 + "}"
                 + "}catch(e){}"
@@ -1467,7 +1509,7 @@ public class NativeBrowserPlugin extends Plugin {
                                         }
 
                                         long now = System.currentTimeMillis();
-                                        if (firstCleanStreamAt[0] > 0L && (now - firstCleanStreamAt[0]) >= 1400L) {
+                                        if (firstCleanStreamAt[0] > 0L && (now - firstCleanStreamAt[0]) >= 900L) {
                                             finishSniff.run();
                                             return;
                                         }
@@ -1476,7 +1518,7 @@ public class NativeBrowserPlugin extends Plugin {
                                             return;
                                         }
                                         if (pollHolder[0] != null && !settled.get()) {
-                                            mainHandler.postDelayed(pollHolder[0], 650L);
+                                            mainHandler.postDelayed(pollHolder[0], 400L);
                                         }
                                     }
                                 }
@@ -1491,7 +1533,7 @@ public class NativeBrowserPlugin extends Plugin {
                     }
                 };
 
-                mainHandler.postDelayed(pollHolder[0], 1100L);
+                mainHandler.postDelayed(pollHolder[0], 550L);
                 mainHandler.postDelayed(timeoutHolder[0], timeoutMs);
             }
         });

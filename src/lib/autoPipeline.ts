@@ -1,4 +1,5 @@
 import type {
+  AutoPipelineBrainProfile,
   AutoPipelineSnapshot,
   AutoPipelineStepId,
   AutoPipelineStepState,
@@ -18,6 +19,7 @@ import {
   type OptionalExtractHeaders,
   type SmartVerifyPlaybackResult,
 } from './clientExtract';
+import { parseSearchResponse } from './searchEngine';
 import {
   applyMemoryRecipeToSite,
   buildMemoryRecordFromSite,
@@ -25,6 +27,15 @@ import {
   hydrateSiteProfileFromMemory,
   isSitePlayableVerified,
 } from './siteMemory';
+import {
+  applyTransferLearningRecipe,
+  buildWebViewSearchCandidates,
+  extractSiteDna,
+  findSimilarSiteMemory,
+  getHostTransportPolicy,
+  recordHostHttpFailure,
+  recordHostHttpSuccess,
+} from './smartBrain';
 import {
   fetchNativePageHtml,
   isNativePageHtmlAvailable,
@@ -50,7 +61,7 @@ const DEFAULT_DEPS: AutoPipelineDeps = {
   verifyPlayback: verifySitePlaybackSmart,
   fetchNativeHtml: (url: string) =>
     isNativePageHtmlAvailable()
-      ? fetchNativePageHtml({ url, ua: 'mobile', timeoutMs: 13000 })
+      ? fetchNativePageHtml({ url, ua: 'mobile', timeoutMs: 11000 })
       : Promise.resolve(null),
 };
 
@@ -59,6 +70,10 @@ export interface RunAutoPipelineParams {
   query?: string;
   memoryRecords: SiteMemoryRecord[];
   requestHeaders?: OptionalExtractHeaders;
+  /** 'turbo-single' enables parallel HTTP+WebView racing & auto-popup hint; 'silent-batch' runs quietly in background */
+  mode?: 'turbo-single' | 'silent-batch';
+  /** Force Chromium WebView first for Stage 2 & playback on tough Cloudflare/TLS-blocked domains */
+  preferWebView?: boolean;
   /** Optional pre-extracted site when resuming directly at search/decrypt stage */
   resumeSite?: ExtractedSiteProfile;
   /** Optional HTML captured by user in built-in browser after solving interactive challenge */
@@ -82,11 +97,11 @@ const CHALLENGE_ERROR_RE =
 
 function createInitialSteps(): AutoPipelineStepState[] {
   return [
-    { id: 'memory', label: '1. 记忆库匹配', status: 'pending', detail: '等待检索历史成功方案' },
-    { id: 'extract', label: '2. 站点抓取提取', status: 'pending', detail: '等待抓取页面结构与 CMS 规则' },
-    { id: 'search', label: '3. 搜索目录嗅探', status: 'pending', detail: '等待嗅探并实测可用搜索目录' },
-    { id: 'decrypt', label: '4. 多策略解密播测', status: 'pending', detail: '等待解密视频直链并校验真实分片' },
-    { id: 'memorize', label: '5. 自动写入记忆库', status: 'pending', detail: '验证可播后自动保存完整方案组合' },
+    { id: 'memory', label: '1. 记忆库与基因检索', status: 'pending', detail: '等待检索精确记忆与跨站相似模板' },
+    { id: 'extract', label: '2. 竞速抓站与结构画像', status: 'pending', detail: '等待多通道竞速获取页面结构与 DNA 画像' },
+    { id: 'search', label: '3. 智能目录嗅探与实测', status: 'pending', detail: '等待自适应选择最佳通道实测搜索目录' },
+    { id: 'decrypt', label: '4. 多策略解密与内核捕流', status: 'pending', detail: '等待动态决策解密视频直链并校验真实分片' },
+    { id: 'memorize', label: '5. 自动沉淀记忆库', status: 'pending', detail: '验证可播后自动保存完整方案组合供复用' },
   ];
 }
 
@@ -99,7 +114,6 @@ function pickAutoQuery(site: ExtractedSiteProfile, userQuery?: string): string {
   if (trimmed) return trimmed;
   const firstTitle = (site.sampleItems[0]?.title || '').trim();
   if (firstTitle) {
-    // Prefer code-like token (e.g. ABC-123 / FC2-PPV-123456) or short meaningful prefix
     const codeMatch = firstTitle.match(/\b([A-Z]{2,6}-?\d{2,7})\b/i);
     if (codeMatch?.[1]) return codeMatch[1];
     const compact = firstTitle.replace(/[【】\[\]()（）《》]/g, ' ').trim();
@@ -189,6 +203,135 @@ function buildVerificationFromCapturedStreams(
   };
 }
 
+interface ExtractRaceResult {
+  site?: ExtractedSiteProfile;
+  rawHtml?: string;
+  channel: 'http' | 'webview' | 'none';
+  httpError?: string;
+  interactiveChallenge?: boolean;
+}
+
+/**
+ * Races Fast-HTTP extraction against Chromium WebView DOM capture simultaneously so
+ * the faster healthy channel wins in ~1-2s instead of waiting 10s+ for TLS/403 timeouts.
+ */
+async function raceExtractChannels(params: {
+  url: string;
+  deps: AutoPipelineDeps;
+  requestHeaders?: OptionalExtractHeaders;
+  webviewOnly: boolean;
+}): Promise<ExtractRaceResult> {
+  const { url, deps, requestHeaders, webviewOnly } = params;
+
+  const runWebView = async (): Promise<ExtractRaceResult> => {
+    if (!deps.fetchNativeHtml) return { channel: 'none' };
+    try {
+      const hl = await deps.fetchNativeHtml(url);
+      if (hl?.ok && hl.html && hl.html.trim().length > 80) {
+        const parsed = deps.extractHtml(hl.url || url, hl.html);
+        return {
+          site: { ...parsed, extractionStrategy: 'WebView Chromium 极速渲染提取' },
+          rawHtml: hl.html,
+          channel: 'webview',
+        };
+      }
+      if (hl?.interactiveChallenge) {
+        return {
+          channel: 'none',
+          interactiveChallenge: true,
+          httpError: '检测到 Cloudflare 交互式人机勾选验证',
+        };
+      }
+      return { channel: 'none', httpError: hl?.error };
+    } catch (err) {
+      return {
+        channel: 'none',
+        httpError: err instanceof Error ? err.message : 'WebView 抓取异常',
+      };
+    }
+  };
+
+  if (webviewOnly && deps.fetchNativeHtml) {
+    const wvRes = await runWebView();
+    if (wvRes.site || wvRes.interactiveChallenge) {
+      return wvRes;
+    }
+    // If webview didn't return anything (e.g. non-native env), fall through to HTTP
+  }
+
+  const runHttp = async (): Promise<ExtractRaceResult> => {
+    try {
+      const batch = await deps.extractUrls([url], true, requestHeaders);
+      if (batch.sites.length > 0) {
+        return { site: batch.sites[0], channel: 'http' };
+      }
+      return {
+        channel: 'none',
+        httpError: batch.errors[0]?.error || '未能抓取目标站点页面',
+      };
+    } catch (err) {
+      return {
+        channel: 'none',
+        httpError: err instanceof Error ? err.message : '抓取目标网站异常',
+      };
+    }
+  };
+
+  // When native WebView is not available (e.g., Web preview or mock without fetchNativeHtml), just run HTTP
+  if (!deps.fetchNativeHtml) {
+    return runHttp();
+  }
+
+  // Parallel Speculative Race: whichever returns a valid site FIRST wins immediately!
+  return new Promise<ExtractRaceResult>((resolve) => {
+    let settled = false;
+    let remaining = 2;
+    let lastHttpError: string | undefined;
+    let sawInteractiveChallenge = false;
+
+    const finishIfWinner = (res: ExtractRaceResult, isFromHttp: boolean) => {
+      if (res.site) {
+        if (isFromHttp) {
+          recordHostHttpSuccess(url);
+        } else if (lastHttpError && CHALLENGE_ERROR_RE.test(lastHttpError)) {
+          recordHostHttpFailure(url, lastHttpError);
+        }
+        if (!settled) {
+          settled = true;
+          resolve({
+            ...res,
+            ...(lastHttpError ? { httpError: lastHttpError } : {}),
+          });
+        }
+        return;
+      }
+
+      if (isFromHttp && res.httpError) {
+        lastHttpError = res.httpError;
+        if (CHALLENGE_ERROR_RE.test(res.httpError)) {
+          recordHostHttpFailure(url, res.httpError);
+        }
+      }
+      if (res.interactiveChallenge) {
+        sawInteractiveChallenge = true;
+      }
+
+      remaining -= 1;
+      if (remaining <= 0 && !settled) {
+        settled = true;
+        resolve({
+          channel: 'none',
+          httpError: lastHttpError || res.httpError || '未能抓取目标站点页面',
+          interactiveChallenge: sawInteractiveChallenge,
+        });
+      }
+    };
+
+    void runHttp().then((res) => finishIfWinner(res, true));
+    void runWebView().then((res) => finishIfWinner(res, false));
+  });
+}
+
 export async function runFullSiteAutoPipeline(
   params: RunAutoPipelineParams
 ): Promise<AutoPipelineSnapshot> {
@@ -196,15 +339,24 @@ export async function runFullSiteAutoPipeline(
   const startedAt = Date.now();
   const steps = createInitialSteps();
   const logs: string[] = [];
+  const mode = params.mode || 'turbo-single';
 
   const check = validateClientHttpUrl(params.targetUrl);
   const normalizedUrl = check.ok && check.url ? check.url.toString() : params.targetUrl.trim();
+
+  const initialHostPolicy = getHostTransportPolicy(normalizedUrl);
+  const brainProfile: AutoPipelineBrainProfile = {
+    cmsFamily: '探测中',
+    transportPolicy: params.preferWebView ? 'webview-first' : initialHostPolicy.policy,
+    decisions: [],
+  };
 
   const snapshot: AutoPipelineSnapshot = {
     status: 'running',
     targetUrl: normalizedUrl,
     query: (params.query || '').trim(),
     steps,
+    brainProfile,
     logs,
     startedAt,
   };
@@ -213,8 +365,20 @@ export async function runFullSiteAutoPipeline(
     params.onProgress?.({
       ...snapshot,
       steps: snapshot.steps.map((s) => ({ ...s })),
+      brainProfile: snapshot.brainProfile
+        ? {
+            ...snapshot.brainProfile,
+            decisions: [...snapshot.brainProfile.decisions],
+          }
+        : undefined,
       logs: [...snapshot.logs],
     });
+  };
+
+  const addDecision = (text: string) => {
+    brainProfile.decisions.push(text);
+    snapshot.logs.push(`[大脑决策] ${text}`);
+    emit();
   };
 
   const setStep = (
@@ -248,9 +412,9 @@ export async function runFullSiteAutoPipeline(
     return snapshot;
   }
 
-  // ── STAGE 1: Site Memory Library Lookup ──
+  // ── STAGE 1: Exact/Root Memory Recall + Policy Pre-Warm ──
   const t1 = Date.now();
-  setStep('memory', 'running', '正在检索历史网站记忆库...');
+  setStep('memory', 'running', '正在检索历史网站记忆库与历史通道画像...');
   const memoryHit = findMatchingSiteMemory(params.memoryRecords, normalizedUrl);
   if (memoryHit) {
     snapshot.matchedMemory = {
@@ -260,18 +424,28 @@ export async function runFullSiteAutoPipeline(
       matchType: memoryHit.matchType,
       solutionSummary: memoryHit.record.solutionSummary,
     };
+    if (memoryHit.record.requiresWebView || memoryHit.record.usedBrowserSniff) {
+      brainProfile.transportPolicy = 'webview-first';
+      addDecision(`记忆命中 ${memoryHit.record.domain}，历史标记需 WebView 通道，直接跳过低效直连重试`);
+    } else {
+      addDecision(`记忆命中 ${memoryHit.record.domain}，预加载已验证搜索与解密方案`);
+    }
     setStep(
       'memory',
       'success',
       `命中${memoryHit.matchType === 'exact' ? '本站' : '同根域名'}方案：${memoryHit.record.solutionSummary}`,
       Date.now() - t1
     );
-    addLog(
-      `[记忆库] 命中 ${memoryHit.record.domain}（历史成功 ${memoryHit.record.successCount} 次）：${memoryHit.record.solutionSummary}`
-    );
   } else {
-    setStep('memory', 'warning', '记忆库暂无记录，将启动全自动探索流程', Date.now() - t1);
-    addLog('[记忆库] 未命中历史方案，启用自动探测模式');
+    if (brainProfile.transportPolicy === 'webview-first') {
+      addDecision(`本站当前会话已触发 HTTP 熔断（${initialHostPolicy.reason || '用户指定 WebView 优先'}），直连 WebView Chromium 内核`);
+    }
+    setStep(
+      'memory',
+      'warning',
+      '未精确命中，抓取页面后将自动启动跨站基因相似度匹配',
+      Date.now() - t1
+    );
   }
 
   if (isAbortError(params.signal)) {
@@ -281,79 +455,98 @@ export async function runFullSiteAutoPipeline(
     return snapshot;
   }
 
-  // ── STAGE 2: Smart Site Extraction ──
+  // ── STAGE 2: Parallel Multi-Channel Racing + DNA Profiling + Transfer Learning ──
   let site: ExtractedSiteProfile | undefined = params.resumeSite;
+  let capturedRawHtml: string | undefined = params.humanCapturedHtml;
   const t2 = Date.now();
 
   if (site && params.resumeStage === 'decrypt') {
+    brainProfile.cmsFamily = extractSiteDna(site).cmsFamily;
+    brainProfile.winningChannel = '复用已提取站点';
     setStep('extract', 'success', `复用已提取站点「${site.name}」`, 0);
   } else {
-    setStep('extract', 'running', '正在抓取站点结构、分类与播放器指纹...');
+    const useWebViewOnly = Boolean(
+      params.preferWebView ||
+        brainProfile.transportPolicy === 'webview-first' ||
+        memoryHit?.record.requiresWebView
+    );
+    setStep(
+      'extract',
+      'running',
+      params.humanCapturedHtml
+        ? '正在解析内置浏览器回传的已验证源码...'
+        : useWebViewOnly
+          ? '已直切 WebView Chromium 内核极速拉取页面 DOM...'
+          : '正在多通道并发竞速抓取（高速 HTTP ∥ Chromium WebView 内核）...'
+    );
+
     try {
       if (params.humanCapturedHtml && params.humanCapturedHtml.trim().length > 80) {
-        const parsed = deps.extractHtml(params.humanCapturedUrl || normalizedUrl, params.humanCapturedHtml);
-        site = parsed;
-        addLog(`[提取] 已使用内置浏览器验证后的页面源码解析「${parsed.name}」（匹配 ${parsed.matchedCardCount} 条卡片）`);
+        site = deps.extractHtml(params.humanCapturedUrl || normalizedUrl, params.humanCapturedHtml);
+        brainProfile.winningChannel = '内置浏览器人工协助 DOM';
+        addDecision(`已秒级接管内置浏览器回传 DOM（${params.humanCapturedHtml.length.toLocaleString()} 字符），直接解析站点骨架`);
       } else {
-        const batch = await deps.extractUrls([normalizedUrl], true, params.requestHeaders);
-        if (batch.sites.length > 0) {
-          site = batch.sites[0];
-          addLog(
-            `[提取] 自动提取成功「${site.name}」(${site.cmsType})，匹配 ${site.matchedCardCount} 张影片卡片`
-          );
-        } else {
-          const errMsg = batch.errors[0]?.error || '未能抓取目标站点页面';
-          const isTlsOrBlocked = CHALLENGE_ERROR_RE.test(errMsg);
+        const race = await raceExtractChannels({
+          url: normalizedUrl,
+          deps,
+          requestHeaders: params.requestHeaders,
+          webviewOnly: useWebViewOnly,
+        });
 
-          // Automatic silent Chromium/Blink WebView TLS fallback on Android APK before asking the user
-          if (isTlsOrBlocked && deps.fetchNativeHtml) {
-            setStep('extract', 'running', '直连遇 TLS/反爬拦截，正在静默切换 WebView 内核重试...');
-            addLog(`[提取] 直连受阻（${errMsg}），自动尝试静默 WebView 内核抓取`);
-            try {
-              const hl = await deps.fetchNativeHtml(normalizedUrl);
-              if (hl?.ok && hl.html && hl.html.trim().length > 80) {
-                site = deps.extractHtml(hl.url || normalizedUrl, hl.html);
-                addLog(
-                  `[提取] 静默 WebView 内核抓取成功「${site.name}」（匹配 ${site.matchedCardCount} 张卡片）`
-                );
-              } else if (hl?.interactiveChallenge) {
-                addLog('[提取] WebView 检测到交互式 Cloudflare 人机勾选，需人工协助一次');
-              }
-            } catch {
-              // Fall through cleanly to human-assist pause below
+        if (race.site) {
+          site = race.site;
+          capturedRawHtml = race.rawHtml;
+          if (race.channel === 'webview') {
+            brainProfile.winningChannel = 'Chromium WebView 竞速胜出';
+            if (race.httpError) {
+              brainProfile.transportPolicy = 'webview-first';
+              addDecision(`WebView 内核 ${((Date.now() - t2) / 1000).toFixed(1)}s 极速胜出；HTTP 直连遇阻（${race.httpError}）已自动熔断，后续阶段自动避坑`);
+            } else {
+              addDecision(`WebView 内核 ${((Date.now() - t2) / 1000).toFixed(1)}s 极速返回完整渲染 DOM`);
             }
+          } else {
+            brainProfile.winningChannel = '高速 HTTP 直连胜出';
+            addDecision(`高速 HTTP 直连 ${((Date.now() - t2) / 1000).toFixed(1)}s 胜出，识别 ${site.matchedCardCount} 条影片卡片`);
           }
+        } else {
+          const errMsg = race.httpError || '未能抓取目标站点页面';
+          const isTlsOrBlocked = Boolean(race.interactiveChallenge) || CHALLENGE_ERROR_RE.test(errMsg);
 
-          if (!site && isTlsOrBlocked) {
+          if (isTlsOrBlocked) {
+            recordHostHttpFailure(normalizedUrl, errMsg);
+            brainProfile.transportPolicy = 'webview-first';
             const isTlsErr = /tls|ssl|handshake|packet header|reset|socket|eof/i.test(errMsg);
-            addLog(`[提取] 暂停等待内置浏览器接管：${errMsg}`);
-            setStep(
-              'extract',
-              'needs_human',
-              isTlsErr
-                ? '直连 TLS 握手受阻，请点击下方按钮由内置浏览器接管页面并自动继续'
-                : '检测到反爬/人机验证，需在内置浏览器勾选一次后自动继续',
-              Date.now() - t2
-            );
+            const title = race.interactiveChallenge
+              ? '检测到交互式人机勾选，需点击屏幕过一次验证'
+              : isTlsErr
+                ? '直连 TLS 握手受阻，需切换内置浏览器接管'
+                : '需要协助完成人机验证';
+            const reason = race.interactiveChallenge
+              ? '目标站弹出 Cloudflare Turnstile 人机勾选框，请在内置浏览器中勾选一次，通过后软件立即接管并自动完成后续嗅探与解密。'
+              : isTlsErr
+                ? `目标站或网络代理拦截了直连 HTTP 的 TLS 握手（${errMsg}）。打开内置浏览器即可 1~2 秒加载首页并无缝继续。`
+                : `目标站返回反爬拦截（${errMsg}）。在内置浏览器中打开页面过一次验证即可无缝继续。`;
+
+            addDecision(`抓取受阻（${errMsg}），自动切换至人机协作模式（${mode === 'turbo-single' ? '单站模式可自动弹出内置浏览器' : '批量静默模式已入队待处理'}）`);
+            setStep('extract', 'needs_human', title, Date.now() - t2);
             snapshot.status = 'needs_human';
             snapshot.humanAction = {
               kind: 'verify_site',
               url: normalizedUrl,
-              title: isTlsErr ? '直连 TLS 握手受阻，需要内置浏览器接管' : '需要协助完成人机验证',
-              reason: isTlsErr
-                ? `目标站或当前代理拦截了直连 HTTP 的 TLS 握手（${errMsg}）。请点击下方按钮用内置浏览器加载首页，加载完成后点击提取即可无缝继续搜索嗅探与视频解密。`
-                : `目标站返回反爬拦截（${errMsg}）。请点击下方按钮在内置浏览器中打开并完成勾选/等待首页加载，完成后将自动继续搜索嗅探与视频解密。`,
+              title,
+              reason,
+              autoTriggerBrowser: mode === 'turbo-single',
             };
             snapshot.finishedAt = Date.now();
             emit();
             return snapshot;
           }
 
-          // Non-challenge extraction failure: if memory library has a saved profile, hydrate and try verifying directly
-          if (!site && memoryHit) {
+          if (memoryHit) {
             site = hydrateSiteProfileFromMemory(memoryHit.record);
-            addLog(`[提取] 直接抓取失败（${errMsg}），已自动回退使用历史记忆库结构继续验证`);
-          } else if (!site) {
+            brainProfile.winningChannel = '记忆库离线骨架兜底';
+            addDecision(`首页直抓失败（${errMsg}），自动调用记忆库骨架直接进入后续验证`);
+          } else {
             setStep('extract', 'failed', errMsg, Date.now() - t2);
             snapshot.status = 'failed';
             snapshot.finishedAt = Date.now();
@@ -364,41 +557,63 @@ export async function runFullSiteAutoPipeline(
         }
       }
 
-      if (site && memoryHit) {
-        site = applyMemoryRecipeToSite(site, memoryHit.record);
-        addLog('[提取] 已自动注入历史记忆库中的搜索规则与动态播放器配置');
-      }
-
       if (site) {
+        const dna = extractSiteDna(site, capturedRawHtml);
+        brainProfile.cmsFamily = dna.cmsFamily;
+
+        if (memoryHit) {
+          site = applyMemoryRecipeToSite(site, memoryHit.record);
+        } else {
+          // Cross-site Transfer Learning from History Site Memory Library!
+          const transfer = findSimilarSiteMemory(params.memoryRecords, site, capturedRawHtml);
+          if (transfer) {
+            site = applyTransferLearningRecipe(site, transfer);
+            brainProfile.transferMatch = {
+              domain: transfer.record.domain,
+              name: transfer.record.name,
+              score: transfer.score,
+              traits: transfer.matchedTraits,
+            };
+            addDecision(
+              `跨站基因迁移命中：与历史站点 ${transfer.record.domain} 相似度 ${transfer.score}%（${transfer.matchedTraits.join(' / ')}），已迁移其搜索与解密策略`
+            );
+            setStep(
+              'memory',
+              'success',
+              `跨站迁移命中「${transfer.record.name}」(相似度 ${transfer.score}%)`,
+              Date.now() - t1
+            );
+          }
+        }
+
+        if (brainProfile.transportPolicy === 'webview-first') {
+          site = { ...site, requiresWebView: true };
+        }
+
         snapshot.site = site;
         params.onSiteReady?.(site);
         setStep(
           'extract',
           'success',
-          `${site.name} · ${site.cmsType} · 识别 ${site.matchedCardCount} 条影片`,
+          `${site.name} · ${site.cmsType} · ${brainProfile.winningChannel || '解析完成'}（${site.matchedCardCount} 条影片）`,
           Date.now() - t2
         );
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '抓取目标网站异常';
-      if (CHALLENGE_ERROR_RE.test(msg)) {
-        setStep('extract', 'needs_human', '需要人工在内置浏览器过人机验证后继续', Date.now() - t2);
-        snapshot.status = 'needs_human';
-        snapshot.humanAction = {
-          kind: 'verify_site',
-          url: normalizedUrl,
-          title: '需要协助完成人机验证',
-          reason: `抓取阶段触发反爬验证（${msg}）。点击下方按钮打开内置浏览器过一下验证，返回后将自动继续。`,
-        };
-        snapshot.finishedAt = Date.now();
-        addLog(`[提取] 暂停等待人工验证：${msg}`);
-        emit();
-        return snapshot;
-      }
-      setStep('extract', 'failed', msg, Date.now() - t2);
-      snapshot.status = 'failed';
+      recordHostHttpFailure(normalizedUrl, msg);
+      brainProfile.transportPolicy = 'webview-first';
+      setStep('extract', 'needs_human', '抓取异常，需切换内置浏览器接管后自动继续', Date.now() - t2);
+      snapshot.status = 'needs_human';
+      snapshot.humanAction = {
+        kind: 'verify_site',
+        url: normalizedUrl,
+        title: '需要内置浏览器协助抓取',
+        reason: `抓取阶段受阻（${msg}），点击按钮用内置浏览器加载首页即可秒级接管继续。`,
+        autoTriggerBrowser: mode === 'turbo-single',
+      };
       snapshot.finishedAt = Date.now();
-      addLog(`[提取] 异常终止：${msg}`);
+      addLog(`[提取] 暂停等待内置浏览器接管：${msg}`);
       emit();
       return snapshot;
     }
@@ -417,7 +632,7 @@ export async function runFullSiteAutoPipeline(
     return snapshot;
   }
 
-  // ── STAGE 3: Automated Search Directory Sniffing & Verification ──
+  // ── STAGE 3: Adaptive Search Directory Discovery (Fast-Path + HTTP Sniff + WebView Search Rescue) ──
   const t3 = Date.now();
   let effectiveQuery = pickAutoQuery(site, params.query);
   let targetDetailUrl: string | undefined = params.resumeDetailUrl;
@@ -426,30 +641,87 @@ export async function runFullSiteAutoPipeline(
   if (params.resumeStage === 'decrypt' && targetDetailUrl) {
     setStep('search', 'success', '复用已定位影片详情页，直接进入解密实测', 0);
   } else {
-    setStep('search', 'running', '正在自动嗅探并验证有效搜索目录...');
+    setStep('search', 'running', '正在根据站点通道画像选择最佳搜片路径...');
     let searchVerified = false;
 
-    // Fast-path: if memory or extraction already provided a verified search template, test it directly first
-    if (site.searchUrlTemplate && site.searchConfig?.verified && effectiveQuery) {
+    const tryWebViewSearchRescue = async (): Promise<boolean> => {
+      if (!deps.fetchNativeHtml || !effectiveQuery || !site) return false;
+      const candidates = buildWebViewSearchCandidates(site, effectiveQuery);
+      for (const cand of candidates) {
+        if (isAbortError(params.signal)) return false;
+        try {
+          const hl = await deps.fetchNativeHtml(cand.url);
+          if (!hl?.ok || !hl.html) continue;
+          const parsed = parseSearchResponse(
+            hl.html,
+            hl.url || cand.url,
+            site.mainUrl,
+            effectiveQuery,
+            site.selectors
+          );
+          if (parsed.items.length > 0) {
+            site = {
+              ...site,
+              searchUrlTemplate: cand.template,
+              requiresWebView: true,
+              searchConfig: {
+                method: 'GET',
+                responseType: parsed.responseType,
+                verified: true,
+                verifiedQuery: effectiveQuery,
+                verifiedCount: parsed.directMatchCount || parsed.items.length,
+                listItemSelector: parsed.matchedSelector || site.selectors.listItem,
+                detailUrlPattern: parsed.detailUrlPattern,
+              },
+            };
+            snapshot.site = site;
+            params.onSiteReady?.(site);
+            targetDetailUrl = targetDetailUrl || parsed.items[0].url;
+            targetTitle = parsed.items[0].title;
+            addDecision(`WebView 内核搜片成功：${cand.template} 实测命中 ${parsed.items.length} 条影片`);
+            setStep(
+              'search',
+              'success',
+              `WebView 内核搜索命中 ${cand.template}（${parsed.items.length} 条结果）`,
+              Date.now() - t3
+            );
+            return true;
+          }
+        } catch {
+          // try next candidate
+        }
+      }
+      return false;
+    };
+
+    // Decision A: If HTTP is already circuit-broken (webview-first) and we have WebView, run WebView Search FIRST!
+    if (brainProfile.transportPolicy === 'webview-first' && deps.fetchNativeHtml && effectiveQuery) {
+      addDecision('检测到本站直连 HTTP 已熔断，跳过无效 HTTP 目录探测，直接由 WebView 内核实测搜索目录');
+      searchVerified = await tryWebViewSearchRescue();
+    }
+
+    // Decision B: Memory/extracted verified search fast-path
+    if (!searchVerified && site.searchUrlTemplate && site.searchConfig?.verified && effectiveQuery) {
       try {
         const fastTest = await deps.testSearch(site, effectiveQuery, params.requestHeaders);
         if (fastTest.items.length > 0) {
           searchVerified = true;
           targetDetailUrl = targetDetailUrl || fastTest.items[0]?.url;
           targetTitle = fastTest.items[0]?.title;
+          addDecision(`记忆搜索目录极速验证通过：${fastTest.usedTemplate}（跳过批量试探）`);
           setStep(
             'search',
             'success',
             `记忆目录极速命中「${effectiveQuery}」(${fastTest.items.length} 条 · ${fastTest.usedTemplate})`,
             Date.now() - t3
           );
-          addLog(`[搜索] 复用已验证目录 ${fastTest.usedTemplate}，直接搜到 ${fastTest.items.length} 部影片`);
         }
       } catch {
-        // Fall through to full directory sniffing
+        // Fall through to directory sniff
       }
     }
 
+    // Decision C: Full multi-directory sniffing
     if (!searchVerified) {
       try {
         const sniff = await deps.sniffSearch(site, effectiveQuery, params.requestHeaders);
@@ -478,6 +750,7 @@ export async function runFullSiteAutoPipeline(
             targetDetailUrl = targetDetailUrl || best.sampleItems[0].url;
             targetTitle = best.sampleItems[0].title;
           }
+          searchVerified = true;
           setStep(
             'search',
             'success',
@@ -491,28 +764,39 @@ export async function runFullSiteAutoPipeline(
           site = { ...site, savedSniffResult: sniff };
           snapshot.site = site;
           params.onSiteReady?.(site);
+
+          // Decision D: HTTP sniff returned 0 hits -> try WebView Search Rescue!
+          if (!searchVerified && brainProfile.transportPolicy !== 'webview-first' && deps.fetchNativeHtml) {
+            searchVerified = await tryWebViewSearchRescue();
+          }
+
+          if (!searchVerified) {
+            if (!targetDetailUrl && site.sampleItems[0]?.url) {
+              targetDetailUrl = site.sampleItems[0].url;
+              targetTitle = site.sampleItems[0].title;
+            }
+            setStep(
+              'search',
+              'warning',
+              `搜索目录暂未直接命中，已智能切用首页样本影片直通解密`,
+              Date.now() - t3
+            );
+            addDecision('搜索目录受限或未命中关键词，智能回退选取首页实采影片详情页继续解密');
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '搜索目录嗅探超时';
+        if (!searchVerified && deps.fetchNativeHtml) {
+          searchVerified = await tryWebViewSearchRescue();
+        }
+        if (!searchVerified) {
           if (!targetDetailUrl && site.sampleItems[0]?.url) {
             targetDetailUrl = site.sampleItems[0].url;
             targetTitle = site.sampleItems[0].title;
           }
-          setStep(
-            'search',
-            'warning',
-            `已探测 ${sniff.testedCount} 个目录暂未直接命中，已自动改用首页样本影片继续解密`,
-            Date.now() - t3
-          );
-          addLog(
-            `[搜索] 未直接命中有效搜索目录（已测 ${sniff.testedCount} 个），回退使用首页影片进行解密实测`
-          );
+          setStep('search', 'warning', `目录嗅探遇阻（${msg}），已改用样本影片继续解密`, Date.now() - t3);
+          addLog(`[搜索] 嗅探异常（${msg}），回退使用样本详情页`);
         }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '搜索目录嗅探超时';
-        if (!targetDetailUrl && site.sampleItems[0]?.url) {
-          targetDetailUrl = site.sampleItems[0].url;
-          targetTitle = site.sampleItems[0].title;
-        }
-        setStep('search', 'warning', `目录嗅探遇阻（${msg}），尝试直接解密样本影片`, Date.now() - t3);
-        addLog(`[搜索] 嗅探异常（${msg}），继续尝试样本页解密`);
       }
     }
   }
@@ -528,14 +812,26 @@ export async function runFullSiteAutoPipeline(
     return snapshot;
   }
 
-  // ── STAGE 4: Multi-Strategy Decryption & Live Playback Verification ──
+  // ── STAGE 4: Dynamic Strategy Decryption & Runtime WebView Media Magnet ──
   const t4 = Date.now();
-  setStep('decrypt', 'running', '正在并发执行静态/动态接口解密、分片校验与真机抓流兜底...');
+  const preferDirectSniff = Boolean(
+    brainProfile.transportPolicy === 'webview-first' ||
+      params.preferWebView ||
+      memoryHit?.record.usedBrowserSniff ||
+      site.requiresWebView
+  );
+
+  setStep(
+    'decrypt',
+    'running',
+    preferDirectSniff
+      ? '已决策直启 WebView 运行时内核捕流 + 自动触发播放（跳过低效 TLS 重试）...'
+      : '正在并发执行静态/动态接口解密、分片字节校验与真机抓流兜底...'
+  );
 
   let finalVerification: PlaybackVerificationSummary | undefined;
   let verifyResult: SmartVerifyPlaybackResult | undefined;
 
-  // If human already captured live video streams directly in the built-in browser, use them first!
   if (params.humanCapturedStreams && params.humanCapturedStreams.length > 0) {
     const capturedPv = buildVerificationFromCapturedStreams(
       params.humanCapturedStreams,
@@ -545,19 +841,23 @@ export async function runFullSiteAutoPipeline(
     );
     if (capturedPv) {
       finalVerification = capturedPv;
-      addLog(`[解密] 直接采用内置浏览器捕获到的 ${capturedPv.playableCount} 条实时播放流`);
+      addDecision(`直接采用内置浏览器实时拦截到的 ${capturedPv.playableCount} 条正片播放流`);
     }
   }
 
   if (!finalVerification) {
     try {
+      if (preferDirectSniff) {
+        addDecision('根据本站通道画像（WebView 优先/历史抓流），首轮直接启用强制浏览器内核抓流 + 运行时 Media/Hls 劫持');
+      }
+
       verifyResult = await deps.verifyPlayback(
         site,
         {
           query: effectiveQuery || undefined,
           detailUrl: targetDetailUrl,
           enableBrowserSniff: true,
-          forceBrowserSniff: false,
+          forceBrowserSniff: preferDirectSniff,
         },
         params.requestHeaders
       );
@@ -569,15 +869,16 @@ export async function runFullSiteAutoPipeline(
       snapshot.mediaProxyToken = verifyResult.mediaProxyToken;
       finalVerification = verifyResult.verification;
 
-      // Auto-escalate to forced browser/WebView live network sniffing if HTTP decryption returned 0 playable routes
+      // Auto-escalate if first pass didn't force browser sniff and returned 0 playable routes
       if (
         finalVerification.playableCount === 0 &&
+        !preferDirectSniff &&
         !finalVerification.usedBrowserSniff &&
         !finalVerification.challengeExpired &&
         !isAbortError(params.signal)
       ) {
-        setStep('decrypt', 'running', '纯 HTTP 解密未命中，自动升级至真机/浏览器实时抓流兜底...');
-        addLog('[解密] 纯 HTTP 解密暂未命中可播流，自动升级至强制浏览器实时抓流');
+        setStep('decrypt', 'running', '纯 HTTP 解密未命中，智能升级至 WebView 运行时捕流引擎...');
+        addDecision('纯 HTTP 解密未命中正片流，自动升级至 WebView 实时网络拦截 + HTMLMediaElement/Hls.js 运行时捕流');
         const forced = await deps.verifyPlayback(
           site,
           {
@@ -590,10 +891,13 @@ export async function runFullSiteAutoPipeline(
         );
         if (forced.logs?.length) {
           for (const line of forced.logs.slice(-4)) {
-            addLog(`[抓流兜底] ${line}`);
+            addLog(`[内核捕流] ${line}`);
           }
         }
-        if (forced.verification.playableCount > 0 || forced.verification.routes.length > finalVerification.routes.length) {
+        if (
+          forced.verification.playableCount > 0 ||
+          forced.verification.routes.length > finalVerification.routes.length
+        ) {
           verifyResult = forced;
           finalVerification = forced.verification;
           snapshot.mediaProxyToken = forced.mediaProxyToken || snapshot.mediaProxyToken;
@@ -603,14 +907,15 @@ export async function runFullSiteAutoPipeline(
       const msg = err instanceof Error ? err.message : '播放解密实测异常';
       addLog(`[解密] 异常：${msg}`);
       if (CHALLENGE_ERROR_RE.test(msg)) {
-        setStep('decrypt', 'needs_human', '播放解密触发人机验证，请点击按钮在内置浏览器协助解锁', Date.now() - t4);
+        setStep('decrypt', 'needs_human', '播放解密触发人机验证，需在内置浏览器点击解锁', Date.now() - t4);
         snapshot.status = 'needs_human';
         snapshot.site = site;
         snapshot.humanAction = {
           kind: 'verify_playback',
           url: targetDetailUrl || site.mainUrl,
           title: '需要人工协助解锁播放流',
-          reason: `解密播放页时触发反爬拦截（${msg}）。点击下方按钮在内置浏览器打开影片页并点击播放，捕获到播放流或验证 Cookie 后将自动继续。`,
+          reason: `解密播放页时触发反爬拦截（${msg}）。在内置浏览器打开影片页点击播放，拦截到直链或过验证后自动继续。`,
+          autoTriggerBrowser: mode === 'turbo-single',
         };
         snapshot.finishedAt = Date.now();
         emit();
@@ -647,18 +952,19 @@ export async function runFullSiteAutoPipeline(
       const reasonDetail = finalVerification?.challengeExpired
         ? 'Cloudflare / 人机验证会话已过期，需要重新勾选一次。'
         : finalVerification?.adblockBlocked
-          ? '目标站存在交互式防广告检测，需要在内置浏览器中点击一下播放按钮预热。'
-          : '自动 HTTP 解密与后台抓流暂未捕获到正片播放流，请在内置浏览器中打开影片页点击播放以实时拦截播放直链。';
-      setStep('decrypt', 'needs_human', '等待在内置浏览器协助点击/过验证以捕获播放流', Date.now() - t4);
+          ? '目标站存在交互式防广告检测，需要在内置浏览器中点一下播放按钮预热。'
+          : '后台静默抓流未拦截到正片直链（可能是需要手动点击播放或滑块验证），在内置浏览器点击播放即可实时捕获并自动完成。';
+      setStep('decrypt', 'needs_human', '等待在内置浏览器协助点击播放/过验证以拦截直链', Date.now() - t4);
       snapshot.status = 'needs_human';
       snapshot.humanAction = {
         kind: 'verify_playback',
         url: detailTarget,
-        title: '需要人工协助完成验证或点击播放',
+        title: '需要人工协助点播放或过人机验证',
         reason: reasonDetail,
+        autoTriggerBrowser: mode === 'turbo-single',
       };
       snapshot.finishedAt = Date.now();
-      addLog(`[解密] 暂停等待人工协助：${reasonDetail}`);
+      addDecision(`进入人机协作接管：${reasonDetail}`);
       emit();
       return snapshot;
     }
@@ -685,7 +991,7 @@ export async function runFullSiteAutoPipeline(
 
   // ── STAGE 5: Auto-Memorize Winning Solution Combination ──
   const t5 = Date.now();
-  setStep('memorize', 'running', '正在沉淀本站完整解决方案组合至历史记忆库...');
+  setStep('memorize', 'running', '正在沉淀本站完整解决方案组合与基因画像至历史记忆库...');
   const savedRecord = buildMemoryRecordFromSite(site, memoryHit?.record);
   if (savedRecord) {
     snapshot.memorizedRecord = savedRecord;
@@ -693,7 +999,7 @@ export async function runFullSiteAutoPipeline(
     setStep(
       'memorize',
       'success',
-      `已自动记住方案组合（累计成功 ${savedRecord.successCount} 次 · 可随时搜索/导出/导入）`,
+      `已自动记住完整方案组合（累计成功 ${savedRecord.successCount} 次 · 可供本域与相似新站复用）`,
       Date.now() - t5
     );
     addLog(`[记忆库] 已自动保存「${savedRecord.name}」(${savedRecord.domain})：${savedRecord.solutionSummary}`);

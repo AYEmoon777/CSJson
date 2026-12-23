@@ -540,6 +540,21 @@ export interface AutoPipelineHumanAction {
   url: string;
   title: string;
   reason: string;
+  /** Hint for Single-Site Turbo mode to automatically pop the built-in browser */
+  autoTriggerBrowser?: boolean;
+}
+
+export interface AutoPipelineBrainProfile {
+  cmsFamily: string;
+  transportPolicy: 'http-race' | 'webview-first';
+  winningChannel?: string;
+  transferMatch?: {
+    domain: string;
+    name: string;
+    score: number;
+    traits: string[];
+  };
+  decisions: string[];
 }
 
 export interface AutoPipelineSnapshot {
@@ -554,6 +569,7 @@ export interface AutoPipelineSnapshot {
     matchType: 'exact' | 'root-domain';
     solutionSummary: string;
   };
+  brainProfile?: AutoPipelineBrainProfile;
   site?: ExtractedSiteProfile;
   humanAction?: AutoPipelineHumanAction;
   memorizedRecord?: SiteMemoryRecord;
