@@ -152,6 +152,14 @@ interface NativeBrowserPluginInterface {
   isFloatingPipRunning?: () => Promise<{
     running?: boolean;
     canDrawOverlays?: boolean;
+    muted?: boolean;
+    positionMs?: number;
+  } | null>;
+  setFloatingPipMuted?: (options: {
+    muted: boolean;
+  }) => Promise<{
+    ok?: boolean;
+    muted?: boolean;
   } | null>;
   requestOverlayPermission?: () => Promise<{
     canDrawOverlays?: boolean;
@@ -173,6 +181,8 @@ interface NativeBrowserPluginInterface {
   } | null>;
   stopFloatingPip?: () => Promise<{
     stopped?: boolean;
+    muted?: boolean;
+    positionMs?: number;
   } | null>;
   addListener?: (
     eventName: string,
@@ -992,6 +1002,8 @@ export async function installDownloadedNativeApk(): Promise<NativeApkInstallResu
 export interface NativeOverlayStatus {
   running: boolean;
   canDrawOverlays: boolean;
+  muted?: boolean;
+  positionMs?: number;
 }
 
 export interface NativeFloatingPipResult {
@@ -1020,9 +1032,24 @@ export async function getNativeOverlayStatus(): Promise<NativeOverlayStatus> {
     return {
       running: Boolean(res?.running),
       canDrawOverlays: Boolean(res?.canDrawOverlays),
+      ...(typeof res?.muted === 'boolean' ? { muted: res.muted } : {}),
+      ...(typeof res?.positionMs === 'number' && Number.isFinite(res.positionMs)
+        ? { positionMs: Math.max(0, Math.round(res.positionMs)) }
+        : {}),
     };
   } catch {
     return { running: false, canDrawOverlays: false };
+  }
+}
+
+export async function setNativeFloatingPipMuted(muted: boolean): Promise<boolean> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.setFloatingPipMuted !== 'function') return false;
+  try {
+    const res = await plugin.setFloatingPipMuted({ muted });
+    return Boolean(res?.ok);
+  } catch {
+    return false;
   }
 }
 
@@ -1107,13 +1134,19 @@ export async function startNativeFloatingPip(options: {
   }
 }
 
-export async function stopNativeFloatingPip(): Promise<void> {
+export async function stopNativeFloatingPip(): Promise<{ muted?: boolean; positionMs?: number }> {
   const plugin = getNativeBrowserPlugin();
-  if (!plugin || typeof plugin.stopFloatingPip !== 'function') return;
+  if (!plugin || typeof plugin.stopFloatingPip !== 'function') return {};
   try {
-    await plugin.stopFloatingPip();
+    const res = await plugin.stopFloatingPip();
+    return {
+      ...(typeof res?.muted === 'boolean' ? { muted: res.muted } : {}),
+      ...(typeof res?.positionMs === 'number' && Number.isFinite(res.positionMs)
+        ? { positionMs: Math.max(0, Math.round(res.positionMs)) }
+        : {}),
+    };
   } catch {
-    // ignore stop errors
+    return {};
   }
 }
 

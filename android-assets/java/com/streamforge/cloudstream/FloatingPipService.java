@@ -9,10 +9,15 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
 import android.media.MediaPlayer;
@@ -22,6 +27,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.provider.Settings;
+import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -32,14 +38,35 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URL;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * System-level floating overlay video player (SYSTEM_ALERT_WINDOW) that stays
@@ -48,10 +75,17 @@ import java.util.Map;
  * Audio independence: uses android.media.MediaPlayer directly WITHOUT calling
  * AudioManager.requestAudioFocus(), so playback never interrupts, ducks, or
  * competes with music, podcasts, calls, or other apps' audio focus.
+ *
+ * Stream compatibility: runs an ephemeral loopback HTTP proxy (127.0.0.1) so
+ * Referer/Origin/Cookie/User-Agent headers survive every HLS sub-playlist,
+ * key, and segment fetch, CDN 400/403 retries without Referer/Origin, BMP
+ * wrapper headers are stripped, and disguised MIME types (font/woff,
+ * image/png, etc.) are served as clean video/mp2t or video/mp4 to MediaPlayer.
  */
 public class FloatingPipService extends Service {
     public static final String ACTION_START = "com.streamforge.cloudstream.action.START_PIP";
     public static final String ACTION_STOP = "com.streamforge.cloudstream.action.STOP_PIP";
+    public static final String ACTION_SET_MUTED = "com.streamforge.cloudstream.action.SET_MUTED";
 
     public static final String EXTRA_STREAM_URL = "extra_stream_url";
     public static final String EXTRA_TITLE = "extra_title";
@@ -69,14 +103,35 @@ public class FloatingPipService extends Service {
     private static final int HEADER_HEIGHT_DP = 32;
     private static final int FOOTER_HEIGHT_DP = 20;
     private static final int SAFE_MARGIN_DP = 8;
+    private static final int MAX_PLAYLIST_BYTES = 4 * 1024 * 1024;
+    private static final Pattern URI_ATTR_PATTERN = Pattern.compile("(URI\\s*=\\s*\")([^\"]+)(\")", Pattern.CASE_INSENSITIVE);
 
     private static volatile boolean sRunning = false;
+    private static volatile boolean sMuted = false;
+    private static volatile int sLastPositionMs = 0;
 
     public static boolean isRunning() {
         return sRunning;
     }
 
+    public static boolean isMutedState() {
+        return sMuted;
+    }
+
+    public static int getCurrentPositionMs() {
+        return sLastPositionMs;
+    }
+
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Runnable positionSyncRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!sRunning) return;
+            syncLastPosition();
+            mainHandler.postDelayed(this, 800L);
+        }
+    };
+
     private WindowManager windowManager;
     private WindowManager.LayoutParams wmParams;
     private LinearLayout rootView;
@@ -84,8 +139,8 @@ public class FloatingPipService extends Service {
     private TextureView textureView;
     private ProgressBar loadingSpinner;
     private TextView titleView;
-    private TextView playPauseBtn;
-    private TextView muteBtn;
+    private ImageView playPauseBtn;
+    private ImageView muteBtn;
     private TextView ratioLabelView;
     private TextView errorView;
 
@@ -95,13 +150,22 @@ public class FloatingPipService extends Service {
 
     private String currentUrl = "";
     private String currentTitle = "悬浮试播";
-    private Map<String, String> currentHeaders = new HashMap<>();
-    private boolean isMuted = false;
+    private volatile Map<String, String> currentHeaders = new HashMap<>();
+    private volatile boolean isMuted = false;
     private boolean isPrepared = false;
     private boolean isPausedByUser = false;
     private int pendingSeekMs = 0;
     private float aspectRatio = 16f / 9f;
     private int currentWidthPx = 0;
+
+    // Ephemeral loopback proxy state
+    private ServerSocket proxyServer;
+    private ExecutorService proxyExecutor;
+    private Thread proxyAcceptThread;
+    private volatile boolean proxyActive = false;
+    private int proxyPort = 0;
+    private String proxyToken = "";
+    private volatile String lastProxyError = "";
 
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
@@ -132,7 +196,14 @@ public class FloatingPipService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null || ACTION_STOP.equals(intent.getAction())) {
+            syncLastPosition();
             stopSelfClean();
+            return START_NOT_STICKY;
+        }
+
+        if (ACTION_SET_MUTED.equals(intent.getAction())) {
+            boolean muted = intent.getBooleanExtra(EXTRA_MUTED, isMuted);
+            setMutedInternal(muted);
             return START_NOT_STICKY;
         }
 
@@ -152,8 +223,11 @@ public class FloatingPipService extends Service {
         String title = intent.getStringExtra(EXTRA_TITLE);
         currentTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : "悬浮试播";
         isMuted = intent.getBooleanExtra(EXTRA_MUTED, false);
+        sMuted = isMuted;
         pendingSeekMs = Math.max(0, intent.getIntExtra(EXTRA_START_MS, 0));
+        sLastPositionMs = pendingSeekMs;
         isPausedByUser = false;
+        lastProxyError = "";
 
         Map<String, String> headers = new HashMap<>();
         String referer = intent.getStringExtra(EXTRA_REFERER);
@@ -161,13 +235,22 @@ public class FloatingPipService extends Service {
         String ua = intent.getStringExtra(EXTRA_USER_AGENT);
         String cookie = intent.getStringExtra(EXTRA_COOKIE);
         if (referer != null && !referer.trim().isEmpty()) headers.put("Referer", referer.trim());
-        if (origin != null && !origin.trim().isEmpty()) headers.put("Origin", origin.trim());
+        if (origin != null && !origin.trim().isEmpty()) {
+            headers.put("Origin", origin.trim());
+        } else if (referer != null && !referer.trim().isEmpty()) {
+            try {
+                URL refUrl = new URL(referer.trim());
+                headers.put("Origin", refUrl.getProtocol() + "://" + refUrl.getAuthority());
+            } catch (Exception ignored) {
+            }
+        }
         if (ua != null && !ua.trim().isEmpty()) headers.put("User-Agent", ua.trim());
         if (cookie != null && !cookie.trim().isEmpty()) headers.put("Cookie", cookie.trim());
         currentHeaders = headers;
 
         int requestedWidthDp = intent.getIntExtra(EXTRA_WIDTH_DP, 260);
         promoteToForeground();
+        ensureProxyStarted();
 
         if (rootView == null) {
             buildOverlayView(requestedWidthDp);
@@ -177,12 +260,557 @@ public class FloatingPipService extends Service {
             if (loadingSpinner != null) loadingSpinner.setVisibility(View.VISIBLE);
             updateMuteButton();
             updatePlayPauseButton();
+            updateRatioLabel();
         }
 
         sRunning = true;
+        mainHandler.removeCallbacks(positionSyncRunnable);
+        mainHandler.postDelayed(positionSyncRunnable, 800L);
         startPlaybackIfSurfaceReady();
         return START_NOT_STICKY;
     }
+
+    private void setMutedInternal(boolean muted) {
+        isMuted = muted;
+        sMuted = muted;
+        applyVolume();
+        updateMuteButton();
+        updateRatioLabel();
+    }
+
+    private void syncLastPosition() {
+        if (mediaPlayer != null && isPrepared) {
+            try {
+                int pos = mediaPlayer.getCurrentPosition();
+                if (pos >= 0) {
+                    sLastPositionMs = pos;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    // --- Ephemeral local loopback proxy (fixes disguised MIME, BMP TS & Referer/Cookie on HLS sub-requests) ---
+
+    private synchronized void ensureProxyStarted() {
+        if (proxyActive && proxyServer != null && !proxyServer.isClosed()) {
+            return;
+        }
+        stopProxy();
+        try {
+            proxyToken = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+            proxyServer = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+            proxyPort = proxyServer.getLocalPort();
+            proxyExecutor = Executors.newFixedThreadPool(4);
+            proxyActive = true;
+
+            proxyAcceptThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    while (proxyActive) {
+                        try {
+                            final Socket socket = proxyServer.accept();
+                            ExecutorService exec = proxyExecutor;
+                            if (exec != null && !exec.isShutdown()) {
+                                exec.submit(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        handleProxyClient(socket);
+                                    }
+                                });
+                            } else {
+                                safeClose(socket);
+                            }
+                        } catch (IOException e) {
+                            if (!proxyActive) break;
+                        }
+                    }
+                }
+            }, "FloatingPipProxy");
+            proxyAcceptThread.setDaemon(true);
+            proxyAcceptThread.start();
+        } catch (Exception e) {
+            lastProxyError = "本地转发启动失败";
+            stopProxy();
+        }
+    }
+
+    private synchronized void stopProxy() {
+        proxyActive = false;
+        if (proxyServer != null) {
+            try {
+                proxyServer.close();
+            } catch (Exception ignored) {
+            }
+            proxyServer = null;
+        }
+        if (proxyExecutor != null) {
+            proxyExecutor.shutdownNow();
+            proxyExecutor = null;
+        }
+        proxyAcceptThread = null;
+        proxyPort = 0;
+    }
+
+    private String buildProxyUrl(String targetUrl, boolean isPlaylistHint) {
+        String encoded = Base64.encodeToString(
+                targetUrl.getBytes(StandardCharsets.UTF_8),
+                Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING
+        );
+        String route = isPlaylistHint ? "p" : "s";
+        return "http://127.0.0.1:" + proxyPort + "/" + proxyToken + "/" + route + "?u=" + encoded;
+    }
+
+    private void handleProxyClient(Socket socket) {
+        try {
+            socket.setSoTimeout(15000);
+            BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII)
+            );
+            String requestLine = reader.readLine();
+            if (requestLine == null || requestLine.isEmpty()) {
+                safeClose(socket);
+                return;
+            }
+            String[] parts = requestLine.split(" ");
+            if (parts.length < 2) {
+                safeClose(socket);
+                return;
+            }
+            String method = parts[0].toUpperCase(Locale.US);
+            String rawPath = parts[1];
+
+            String rangeHeader = null;
+            String line;
+            while ((line = reader.readLine()) != null && !line.isEmpty()) {
+                int colon = line.indexOf(':');
+                if (colon > 0) {
+                    String name = line.substring(0, colon).trim().toLowerCase(Locale.US);
+                    if ("range".equals(name)) {
+                        rangeHeader = line.substring(colon + 1).trim();
+                    }
+                }
+            }
+
+            OutputStream out = new BufferedOutputStream(socket.getOutputStream());
+            if (!"GET".equals(method) && !"HEAD".equals(method)) {
+                writeSimpleError(out, 405, "Method Not Allowed");
+                return;
+            }
+
+            String expectedPrefix = "/" + proxyToken + "/";
+            if (!rawPath.startsWith(expectedPrefix)) {
+                writeSimpleError(out, 403, "Forbidden");
+                return;
+            }
+
+            int qIdx = rawPath.indexOf('?');
+            String query = qIdx >= 0 ? rawPath.substring(qIdx + 1) : "";
+            String encodedTarget = extractQueryParam(query, "u");
+            if (encodedTarget == null || encodedTarget.isEmpty()) {
+                writeSimpleError(out, 400, "Missing target URL");
+                return;
+            }
+
+            String targetUrl;
+            try {
+                byte[] decoded = Base64.decode(
+                        encodedTarget,
+                        Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING
+                );
+                targetUrl = new String(decoded, StandardCharsets.UTF_8);
+            } catch (Exception e) {
+                writeSimpleError(out, 400, "Invalid target URL");
+                return;
+            }
+
+            if (!isAllowedHttpUrl(targetUrl)) {
+                writeSimpleError(out, 400, "Unsupported scheme");
+                return;
+            }
+
+            forwardUpstream(targetUrl, rangeHeader, "HEAD".equals(method), out);
+        } catch (Exception ignored) {
+            // Client closed early (e.g., seek or stop)
+        } finally {
+            safeClose(socket);
+        }
+    }
+
+    private void forwardUpstream(String initialUrl, String rangeHeader, boolean headOnly, OutputStream out) throws IOException {
+        HttpResult res = openUpstreamWithFallback(initialUrl, rangeHeader, true);
+        if (res == null || res.conn == null) {
+            lastProxyError = "网络请求超时";
+            writeSimpleError(out, 502, "Upstream failed");
+            return;
+        }
+
+        // Retry without Referer/Origin on cross-host CDN 400/403 (mirrors hlsNativeBridge.ts)
+        if ((res.status == 400 || res.status == 403)
+                && (currentHeaders.containsKey("Referer") || currentHeaders.containsKey("Origin"))) {
+            res.conn.disconnect();
+            HttpResult retry = openUpstreamWithFallback(initialUrl, rangeHeader, false);
+            if (retry != null && retry.conn != null) {
+                res = retry;
+            }
+        }
+
+        HttpURLConnection conn = res.conn;
+        try {
+            int status = res.status;
+            String finalUrl = res.finalUrl;
+            String contentType = conn.getContentType();
+            if (contentType == null) contentType = "";
+            String lowerCt = contentType.toLowerCase(Locale.US);
+
+            if (status < 200 || status >= 400) {
+                lastProxyError = "CDN 返回 HTTP " + status;
+                writeSimpleError(out, status >= 400 ? status : 502, "Upstream HTTP " + status);
+                return;
+            }
+
+            if (lowerCt.contains("text/html") || lowerCt.contains("application/xhtml")) {
+                lastProxyError = "上游返回 HTML 拦截页";
+                writeSimpleError(out, 502, "HTML error response");
+                return;
+            }
+
+            if (headOnly) {
+                long len = getContentLengthCompat(conn);
+                StringBuilder hdr = new StringBuilder();
+                hdr.append("HTTP/1.1 ").append(status).append(status == 206 ? " Partial Content\r\n" : " OK\r\n");
+                hdr.append("Content-Type: ").append(contentType.isEmpty() ? "application/octet-stream" : contentType).append("\r\n");
+                if (len >= 0) hdr.append("Content-Length: ").append(len).append("\r\n");
+                String acceptRanges = conn.getHeaderField("Accept-Ranges");
+                if (acceptRanges != null && !acceptRanges.isEmpty()) {
+                    hdr.append("Accept-Ranges: ").append(acceptRanges).append("\r\n");
+                }
+                hdr.append("Connection: close\r\n\r\n");
+                out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                return;
+            }
+
+            BufferedInputStream in = new BufferedInputStream(conn.getInputStream(), 16384);
+            // Peek up to 4096 bytes to detect M3U8 playlists, HTML errors, disguised MIME & BMP-wrapped MPEG-TS
+            byte[] peek = new byte[4096];
+            int peekLen = readUpTo(in, peek);
+
+            if (peekLen <= 0) {
+                writeSimpleError(out, 502, "Empty upstream body");
+                return;
+            }
+
+            if (looksLikeHtmlBytes(peek, peekLen)) {
+                lastProxyError = "分片返回 HTML 报错页";
+                writeSimpleError(out, 502, "HTML snippet response");
+                return;
+            }
+
+            boolean urlLooksM3u8 = finalUrl.toLowerCase(Locale.US).contains(".m3u8");
+            boolean ctLooksM3u8 = lowerCt.contains("mpegurl") || lowerCt.contains("x-mpegurl");
+            boolean bodyLooksM3u8 = startsWithExtM3u(peek, peekLen);
+
+            if (bodyLooksM3u8 || (ctLooksM3u8 && !isBinaryMediaMagic(peek, peekLen)) || (urlLooksM3u8 && peek[0] == '#')) {
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                bos.write(peek, 0, peekLen);
+                byte[] buf = new byte[8192];
+                int n;
+                while (bos.size() < MAX_PLAYLIST_BYTES && (n = in.read(buf)) != -1) {
+                    bos.write(buf, 0, n);
+                }
+                String rawPlaylist = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+                String rewritten = rewriteM3u8Playlist(rawPlaylist, finalUrl);
+                byte[] outBytes = rewritten.getBytes(StandardCharsets.UTF_8);
+                String hdr = "HTTP/1.1 200 OK\r\n"
+                        + "Content-Type: application/vnd.apple.mpegurl\r\n"
+                        + "Content-Length: " + outBytes.length + "\r\n"
+                        + "Cache-Control: no-store\r\n"
+                        + "Connection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.write(outBytes);
+                out.flush();
+                return;
+            }
+
+            // Unwrap BMP-disguised MPEG-TS header if present
+            int stripOffset = findBmpWrappedTsOffset(peek, peekLen);
+            String resolvedCt = resolveMediaContentType(peek, stripOffset, peekLen, lowerCt, finalUrl);
+            long upstreamLen = getContentLengthCompat(conn);
+            long outLen = (upstreamLen >= 0) ? Math.max(0L, upstreamLen - stripOffset) : -1L;
+
+            StringBuilder hdr = new StringBuilder();
+            hdr.append("HTTP/1.1 ").append(status).append(status == 206 ? " Partial Content\r\n" : " OK\r\n");
+            hdr.append("Content-Type: ").append(resolvedCt).append("\r\n");
+            if (outLen >= 0) {
+                hdr.append("Content-Length: ").append(outLen).append("\r\n");
+            }
+            if (stripOffset == 0) {
+                String contentRange = conn.getHeaderField("Content-Range");
+                if (contentRange != null && !contentRange.isEmpty()) {
+                    hdr.append("Content-Range: ").append(contentRange).append("\r\n");
+                }
+                String acceptRanges = conn.getHeaderField("Accept-Ranges");
+                if (acceptRanges != null && !acceptRanges.isEmpty()) {
+                    hdr.append("Accept-Ranges: ").append(acceptRanges).append("\r\n");
+                }
+            }
+            hdr.append("Connection: close\r\n\r\n");
+            out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
+
+            out.write(peek, stripOffset, peekLen - stripOffset);
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                out.write(buf, 0, n);
+            }
+            out.flush();
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private static class HttpResult {
+        HttpURLConnection conn;
+        int status;
+        String finalUrl;
+    }
+
+    private HttpResult openUpstreamWithFallback(String urlStr, String rangeHeader, boolean includeReferer) {
+        String current = urlStr;
+        for (int hops = 0; hops < 6; hops++) {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(current);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(15000);
+                conn.setRequestMethod("GET");
+                conn.setRequestProperty("Accept", "*/*");
+                String ua = currentHeaders.get("User-Agent");
+                conn.setRequestProperty("User-Agent", (ua != null && !ua.isEmpty())
+                        ? ua
+                        : "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36");
+                if (includeReferer) {
+                    String ref = currentHeaders.get("Referer");
+                    if (ref != null && !ref.isEmpty()) conn.setRequestProperty("Referer", ref);
+                    String origin = currentHeaders.get("Origin");
+                    if (origin != null && !origin.isEmpty()) conn.setRequestProperty("Origin", origin);
+                }
+                String cookie = currentHeaders.get("Cookie");
+                if (cookie != null && !cookie.isEmpty()) {
+                    conn.setRequestProperty("Cookie", cookie);
+                }
+                if (rangeHeader != null && !rangeHeader.isEmpty()) {
+                    conn.setRequestProperty("Range", rangeHeader);
+                }
+
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    if (loc == null || loc.isEmpty()) return null;
+                    current = resolveRelativeUrl(current, loc);
+                    if (!isAllowedHttpUrl(current)) return null;
+                    continue;
+                }
+                HttpResult result = new HttpResult();
+                result.conn = conn;
+                result.status = code;
+                result.finalUrl = current;
+                return result;
+            } catch (Exception e) {
+                if (conn != null) conn.disconnect();
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private String rewriteM3u8Playlist(String content, String baseUrl) {
+        StringBuilder out = new StringBuilder(content.length() + 1024);
+        String[] lines = content.split("\\r?\\n");
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            String trimmed = line.trim();
+            if (trimmed.isEmpty()) {
+                out.append('\n');
+                continue;
+            }
+            if (trimmed.startsWith("#")) {
+                if (trimmed.contains("URI=\"") || trimmed.contains("URI =\"")) {
+                    Matcher m = URI_ATTR_PATTERN.matcher(line);
+                    StringBuffer sb = new StringBuffer();
+                    while (m.find()) {
+                        String rawUri = m.group(2);
+                        String abs = resolveRelativeUrl(baseUrl, rawUri);
+                        if (isAllowedHttpUrl(abs)) {
+                            boolean isPl = abs.toLowerCase(Locale.US).contains(".m3u8");
+                            String proxied = buildProxyUrl(abs, isPl);
+                            m.appendReplacement(sb, Matcher.quoteReplacement(m.group(1) + proxied + m.group(3)));
+                        } else {
+                            m.appendReplacement(sb, Matcher.quoteReplacement(m.group(0)));
+                        }
+                    }
+                    m.appendTail(sb);
+                    out.append(sb).append('\n');
+                } else {
+                    out.append(line).append('\n');
+                }
+            } else {
+                String abs = resolveRelativeUrl(baseUrl, trimmed);
+                if (isAllowedHttpUrl(abs)) {
+                    boolean isPl = abs.toLowerCase(Locale.US).contains(".m3u8");
+                    out.append(buildProxyUrl(abs, isPl)).append('\n');
+                } else {
+                    out.append(line).append('\n');
+                }
+            }
+        }
+        return out.toString();
+    }
+
+    private static long getContentLengthCompat(HttpURLConnection conn) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            return conn.getContentLengthLong();
+        }
+        String raw = conn.getHeaderField("Content-Length");
+        if (raw != null && !raw.trim().isEmpty()) {
+            try {
+                return Long.parseLong(raw.trim());
+            } catch (Exception ignored) {
+            }
+        }
+        return conn.getContentLength();
+    }
+
+    private static String resolveRelativeUrl(String baseUrl, String relative) {
+        try {
+            return new URL(new URL(baseUrl), relative).toString();
+        } catch (Exception e) {
+            return relative;
+        }
+    }
+
+    private static boolean isAllowedHttpUrl(String url) {
+        if (url == null) return false;
+        String low = url.trim().toLowerCase(Locale.US);
+        return low.startsWith("http://") || low.startsWith("https://");
+    }
+
+    private static String extractQueryParam(String query, String key) {
+        if (query == null || query.isEmpty()) return null;
+        String[] pairs = query.split("&");
+        for (String pair : pairs) {
+            int eq = pair.indexOf('=');
+            if (eq > 0 && key.equals(pair.substring(0, eq))) {
+                try {
+                    return URLDecoder.decode(pair.substring(eq + 1), "UTF-8");
+                } catch (Exception e) {
+                    return pair.substring(eq + 1);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static int readUpTo(InputStream in, byte[] target) throws IOException {
+        int total = 0;
+        while (total < target.length) {
+            int n = in.read(target, total, target.length - total);
+            if (n == -1) break;
+            total += n;
+        }
+        return total;
+    }
+
+    private static boolean startsWithExtM3u(byte[] bytes, int len) {
+        int i = 0;
+        // Skip optional UTF-8 BOM
+        if (len >= 3 && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF) {
+            i = 3;
+        }
+        while (i < len && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n')) {
+            i++;
+        }
+        if (i + 7 > len) return false;
+        String head = new String(bytes, i, 7, StandardCharsets.US_ASCII);
+        return "#EXTM3U".equalsIgnoreCase(head);
+    }
+
+    private static boolean looksLikeHtmlBytes(byte[] bytes, int len) {
+        int sampleLen = Math.min(len, 256);
+        String sample = new String(bytes, 0, sampleLen, StandardCharsets.UTF_8).trim().toLowerCase(Locale.US);
+        return sample.startsWith("<!doctype") || sample.startsWith("<html") || sample.startsWith("<head");
+    }
+
+    private static boolean isBinaryMediaMagic(byte[] bytes, int len) {
+        if (len >= 1 && (bytes[0] & 0xFF) == 0x47) return true;
+        if (len >= 8 && bytes[4] == 'f' && bytes[5] == 't' && bytes[6] == 'y' && bytes[7] == 'p') return true;
+        return false;
+    }
+
+    private static int findBmpWrappedTsOffset(byte[] bytes, int len) {
+        if (len > 32 && bytes[0] == 0x42 && bytes[1] == 0x4D) {
+            int limit = Math.min(len - 1, 4096);
+            for (int i = 14; i < limit; i++) {
+                if ((bytes[i] & 0xFF) == 0x47
+                        && (i + 188 >= len || (bytes[i + 188] & 0xFF) == 0x47)) {
+                    return i;
+                }
+            }
+        }
+        return 0;
+    }
+
+    private static String resolveMediaContentType(byte[] bytes, int offset, int len, String lowerCt, String url) {
+        int avail = len - offset;
+        if (avail >= 1 && (bytes[offset] & 0xFF) == 0x47) {
+            return "video/mp2t";
+        }
+        if (avail >= 8 && bytes[offset + 4] == 'f' && bytes[offset + 5] == 't'
+                && bytes[offset + 6] == 'y' && bytes[offset + 7] == 'p') {
+            return "video/mp4";
+        }
+        if (avail >= 8 && bytes[offset + 4] == 'm' && bytes[offset + 5] == 'o'
+                && bytes[offset + 6] == 'o' && bytes[offset + 7] == 'f') {
+            return "video/mp4";
+        }
+        if (avail >= 4 && (bytes[offset] & 0xFF) == 0x1A && (bytes[offset + 1] & 0xFF) == 0x45
+                && (bytes[offset + 2] & 0xFF) == 0xDF && (bytes[offset + 3] & 0xFF) == 0xA3) {
+            return "video/webm";
+        }
+        if (lowerCt.startsWith("video/") || lowerCt.startsWith("audio/")) {
+            return lowerCt.split(";")[0].trim();
+        }
+        if (url != null && url.toLowerCase(Locale.US).contains(".mp4")) {
+            return "video/mp4";
+        }
+        return "application/octet-stream";
+    }
+
+    private static void writeSimpleError(OutputStream out, int code, String msg) throws IOException {
+        byte[] body = msg.getBytes(StandardCharsets.UTF_8);
+        String hdr = "HTTP/1.1 " + code + " " + msg + "\r\n"
+                + "Content-Type: text/plain\r\n"
+                + "Content-Length: " + body.length + "\r\n"
+                + "Connection: close\r\n\r\n";
+        out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+        out.write(body);
+        out.flush();
+    }
+
+    private static void safeClose(Socket s) {
+        if (s != null) {
+            try {
+                s.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    // --- Foreground service notification ---
 
     private void createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -245,6 +873,101 @@ public class FloatingPipService extends Service {
         }
     }
 
+    // --- Crisp tintable vector-style Drawables (avoids inconsistent Android emoji colors) ---
+
+    private static class OverlayIconDrawable extends Drawable {
+        static final int PLAY = 1;
+        static final int PAUSE = 2;
+        static final int VOLUME_ON = 3;
+        static final int VOLUME_OFF = 4;
+
+        private final int type;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private int color = Color.WHITE;
+
+        OverlayIconDrawable(int type, int color) {
+            this.type = type;
+            this.color = color;
+            paint.setColor(color);
+        }
+
+        void setIconColor(int c) {
+            this.color = c;
+            paint.setColor(c);
+            invalidateSelf();
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            int w = getBounds().width();
+            int h = getBounds().height();
+            float cx = w * 0.5f;
+            float cy = h * 0.5f;
+            float s = Math.min(w, h) * 0.30f;
+
+            paint.setColor(color);
+            if (type == PLAY) {
+                paint.setStyle(Paint.Style.FILL);
+                Path p = new Path();
+                p.moveTo(cx - s * 0.65f, cy - s * 0.9f);
+                p.lineTo(cx + s * 0.95f, cy);
+                p.lineTo(cx - s * 0.65f, cy + s * 0.9f);
+                p.close();
+                canvas.drawPath(p, paint);
+            } else if (type == PAUSE) {
+                paint.setStyle(Paint.Style.FILL);
+                float barW = s * 0.42f;
+                float gap = s * 0.30f;
+                canvas.drawRoundRect(cx - gap * 0.5f - barW, cy - s * 0.85f, cx - gap * 0.5f, cy + s * 0.85f, 2f, 2f, paint);
+                canvas.drawRoundRect(cx + gap * 0.5f, cy - s * 0.85f, cx + gap * 0.5f + barW, cy + s * 0.85f, 2f, 2f, paint);
+            } else {
+                // Speaker body
+                paint.setStyle(Paint.Style.FILL);
+                Path speaker = new Path();
+                speaker.moveTo(cx - s * 0.95f, cy - s * 0.36f);
+                speaker.lineTo(cx - s * 0.42f, cy - s * 0.36f);
+                speaker.lineTo(cx + s * 0.08f, cy - s * 0.85f);
+                speaker.lineTo(cx + s * 0.08f, cy + s * 0.85f);
+                speaker.lineTo(cx - s * 0.42f, cy + s * 0.36f);
+                speaker.lineTo(cx - s * 0.95f, cy + s * 0.36f);
+                speaker.close();
+                canvas.drawPath(speaker, paint);
+
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(Math.max(2f, s * 0.20f));
+                paint.setStrokeCap(Paint.Cap.ROUND);
+                if (type == VOLUME_ON) {
+                    canvas.drawArc(cx - s * 0.15f, cy - s * 0.48f, cx + s * 0.55f, cy + s * 0.48f, -50f, 100f, false, paint);
+                    canvas.drawArc(cx - s * 0.20f, cy - s * 0.84f, cx + s * 0.92f, cy + s * 0.84f, -50f, 100f, false, paint);
+                } else {
+                    float x1 = cx + s * 0.32f;
+                    float x2 = cx + s * 0.92f;
+                    float y1 = cy - s * 0.35f;
+                    float y2 = cy + s * 0.35f;
+                    canvas.drawLine(x1, y1, x2, y2, paint);
+                    canvas.drawLine(x2, y1, x1, y2, paint);
+                }
+            }
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            paint.setAlpha(alpha);
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter colorFilter) {
+            paint.setColorFilter(colorFilter);
+        }
+
+        @Override
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
+    }
+
+    // --- Overlay View ---
+
     @SuppressLint("ClickableViewAccessibility")
     private void buildOverlayView(int requestedWidthDp) {
         DisplayMetrics dm = getResources().getDisplayMetrics();
@@ -273,14 +996,14 @@ public class FloatingPipService extends Service {
 
         rootView = new LinearLayout(this);
         rootView.setOrientation(LinearLayout.VERTICAL);
-        rootView.setBackground(roundedBg(Color.parseColor("#F0020617"), Color.parseColor("#66475569"), 10));
+        rootView.setBackground(roundedBg(Color.parseColor("#F5020617"), Color.parseColor("#66475569"), 10));
         rootView.setClipToOutline(true);
 
         // --- Header Bar (draggable across entire screen) ---
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setBackgroundColor(Color.parseColor("#F20F172A"));
+        header.setBackgroundColor(Color.parseColor("#F50F172A"));
         header.setPadding(dp(8), 0, dp(4), 0);
 
         titleView = new TextView(this);
@@ -291,7 +1014,9 @@ public class FloatingPipService extends Service {
         titleView.setSingleLine(true);
         header.addView(titleView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        playPauseBtn = createOverlayIconBtn("⏸");
+        playPauseBtn = new ImageView(this);
+        playPauseBtn.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        playPauseBtn.setImageDrawable(new OverlayIconDrawable(OverlayIconDrawable.PAUSE, Color.WHITE));
         playPauseBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -300,15 +1025,13 @@ public class FloatingPipService extends Service {
         });
         header.addView(playPauseBtn, new LinearLayout.LayoutParams(dp(28), dp(HEADER_HEIGHT_DP)));
 
-        muteBtn = createOverlayIconBtn("🔊");
+        muteBtn = new ImageView(this);
+        muteBtn.setScaleType(ImageView.ScaleType.FIT_CENTER);
         updateMuteButton();
         muteBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                isMuted = !isMuted;
-                applyVolume();
-                updateMuteButton();
-                updateRatioLabel();
+                setMutedInternal(!isMuted);
             }
         });
         header.addView(muteBtn, new LinearLayout.LayoutParams(dp(28), dp(HEADER_HEIGHT_DP)));
@@ -317,12 +1040,12 @@ public class FloatingPipService extends Service {
         returnBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                syncLastPosition();
                 Intent open = new Intent(FloatingPipService.this, MainActivity.class);
                 open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
                 try {
                     startActivity(open);
                 } catch (Exception ignored) {
-                    // ignore
                 }
                 stopSelfClean();
             }
@@ -334,6 +1057,7 @@ public class FloatingPipService extends Service {
         closeBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                syncLastPosition();
                 stopSelfClean();
             }
         });
@@ -391,7 +1115,7 @@ public class FloatingPipService extends Service {
 
         errorView = new TextView(this);
         errorView.setTextColor(Color.parseColor("#FDE68A"));
-        errorView.setBackgroundColor(Color.parseColor("#E60F172A"));
+        errorView.setBackgroundColor(Color.parseColor("#F50F172A"));
         errorView.setTextSize(10f);
         errorView.setGravity(Gravity.CENTER);
         errorView.setPadding(dp(8), dp(8), dp(8), dp(8));
@@ -420,7 +1144,7 @@ public class FloatingPipService extends Service {
         LinearLayout footer = new LinearLayout(this);
         footer.setOrientation(LinearLayout.HORIZONTAL);
         footer.setGravity(Gravity.CENTER_VERTICAL);
-        footer.setBackgroundColor(Color.parseColor("#F20F172A"));
+        footer.setBackgroundColor(Color.parseColor("#F50F172A"));
 
         TextView leftGrip = new TextView(this);
         leftGrip.setText("◣");
@@ -638,7 +1362,6 @@ public class FloatingPipService extends Service {
         try {
             windowManager.updateViewLayout(rootView, wmParams);
         } catch (Exception ignored) {
-            // view might already be detached
         }
     }
 
@@ -646,10 +1369,18 @@ public class FloatingPipService extends Service {
         if (videoSurface == null || currentUrl.isEmpty()) return;
         releaseMediaPlayer();
         isPrepared = false;
+        lastProxyError = "";
         if (loadingSpinner != null) loadingSpinner.setVisibility(View.VISIBLE);
         if (errorView != null) errorView.setVisibility(View.GONE);
 
         try {
+            ensureProxyStarted();
+            boolean isPlaylistHint = currentUrl.toLowerCase(Locale.US).contains(".m3u8")
+                    || currentUrl.toLowerCase(Locale.US).contains("/api/stream");
+            String playUrl = (proxyActive && proxyPort > 0)
+                    ? buildProxyUrl(currentUrl, isPlaylistHint)
+                    : currentUrl;
+
             MediaPlayer mp = new MediaPlayer();
             // Intentionally NO AudioManager.requestAudioFocus() — audio stays independent of other apps!
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -659,7 +1390,11 @@ public class FloatingPipService extends Service {
                         .build());
             }
             mp.setSurface(videoSurface);
-            mp.setDataSource(this, Uri.parse(currentUrl), currentHeaders);
+            if (playUrl.startsWith("http://127.0.0.1:")) {
+                mp.setDataSource(this, Uri.parse(playUrl));
+            } else {
+                mp.setDataSource(this, Uri.parse(playUrl), currentHeaders);
+            }
             mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                 @Override
                 public void onPrepared(MediaPlayer player) {
@@ -689,12 +1424,15 @@ public class FloatingPipService extends Service {
             mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
                 @Override
                 public boolean onError(MediaPlayer player, int what, int extra) {
+                    final String detail = (lastProxyError != null && !lastProxyError.isEmpty())
+                            ? lastProxyError
+                            : ("系统解码异常 (" + what + "/" + extra + ")");
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
                             if (loadingSpinner != null) loadingSpinner.setVisibility(View.GONE);
                             if (errorView != null) {
-                                errorView.setText("系统内核暂无法解此加密/防盗链流\n点右上角 ↗ 回应用观看");
+                                errorView.setText("无法播放：" + detail + "\n点右上角 ↗ 回应用观看");
                                 errorView.setVisibility(View.VISIBLE);
                             }
                         }
@@ -714,7 +1452,10 @@ public class FloatingPipService extends Service {
         } catch (Exception e) {
             if (loadingSpinner != null) loadingSpinner.setVisibility(View.GONE);
             if (errorView != null) {
-                errorView.setText("悬浮播放启动失败\n点右上角 ↗ 回应用观看");
+                String reason = e.getMessage() != null && !e.getMessage().isEmpty()
+                        ? e.getMessage()
+                        : "启动异常";
+                errorView.setText("悬浮播放启动失败：" + reason + "\n点右上角 ↗ 回应用观看");
                 errorView.setVisibility(View.VISIBLE);
             }
         }
@@ -750,6 +1491,7 @@ public class FloatingPipService extends Service {
                 mediaPlayer.start();
                 isPausedByUser = false;
             }
+            syncLastPosition();
             updatePlayPauseButton();
         } catch (Exception ignored) {
         }
@@ -762,13 +1504,18 @@ public class FloatingPipService extends Service {
             playing = mediaPlayer != null && isPrepared && mediaPlayer.isPlaying();
         } catch (Exception ignored) {
         }
-        playPauseBtn.setText(playing ? "⏸" : "▶");
+        playPauseBtn.setImageDrawable(new OverlayIconDrawable(
+                playing ? OverlayIconDrawable.PAUSE : OverlayIconDrawable.PLAY,
+                Color.WHITE
+        ));
     }
 
     private void updateMuteButton() {
         if (muteBtn == null) return;
-        muteBtn.setText(isMuted ? "🔇" : "🔊");
-        muteBtn.setTextColor(isMuted ? Color.parseColor("#FCD34D") : Color.WHITE);
+        muteBtn.setImageDrawable(new OverlayIconDrawable(
+                isMuted ? OverlayIconDrawable.VOLUME_OFF : OverlayIconDrawable.VOLUME_ON,
+                isMuted ? Color.parseColor("#FCD34D") : Color.WHITE
+        ));
     }
 
     private void updateRatioLabel() {
@@ -815,7 +1562,9 @@ public class FloatingPipService extends Service {
 
     private void stopSelfClean() {
         sRunning = false;
+        mainHandler.removeCallbacks(positionSyncRunnable);
         releaseMediaPlayer();
+        stopProxy();
         removeOverlayView();
         if (videoSurface != null) {
             videoSurface.release();
@@ -831,7 +1580,9 @@ public class FloatingPipService extends Service {
     @Override
     public void onDestroy() {
         sRunning = false;
+        mainHandler.removeCallbacks(positionSyncRunnable);
         releaseMediaPlayer();
+        stopProxy();
         removeOverlayView();
         if (videoSurface != null) {
             videoSurface.release();

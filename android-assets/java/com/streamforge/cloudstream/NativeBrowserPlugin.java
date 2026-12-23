@@ -1904,6 +1904,27 @@ public class NativeBrowserPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("running", FloatingPipService.isRunning());
         ret.put("canDrawOverlays", canDraw);
+        ret.put("muted", FloatingPipService.isMutedState());
+        ret.put("positionMs", FloatingPipService.getCurrentPositionMs());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void setFloatingPipMuted(PluginCall call) {
+        final boolean muted = call.getBoolean("muted", false);
+        Context ctx = getContext();
+        if (ctx != null && FloatingPipService.isRunning()) {
+            try {
+                Intent svc = new Intent(ctx, FloatingPipService.class);
+                svc.setAction(FloatingPipService.ACTION_SET_MUTED);
+                svc.putExtra(FloatingPipService.EXTRA_MUTED, muted);
+                ctx.startService(svc);
+            } catch (Exception ignored) {
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        ret.put("muted", muted);
         call.resolve(ret);
     }
 
@@ -2000,6 +2021,8 @@ public class NativeBrowserPlugin extends Plugin {
 
     @PluginMethod
     public void stopFloatingPip(PluginCall call) {
+        boolean lastMuted = FloatingPipService.isMutedState();
+        int lastPositionMs = FloatingPipService.getCurrentPositionMs();
         Context ctx = getContext();
         if (ctx != null) {
             try {
@@ -2015,6 +2038,8 @@ public class NativeBrowserPlugin extends Plugin {
         }
         JSObject ret = new JSObject();
         ret.put("stopped", true);
+        ret.put("muted", lastMuted);
+        ret.put("positionMs", lastPositionMs);
         call.resolve(ret);
     }
 

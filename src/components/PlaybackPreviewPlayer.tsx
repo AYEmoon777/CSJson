@@ -24,6 +24,7 @@ import {
 import {
   getNativeOverlayStatus,
   isNativeFloatingPipAvailable,
+  setNativeFloatingPipMuted,
   startNativeFloatingPip,
   stopNativeFloatingPip,
 } from '../lib/nativeBrowser';
@@ -109,6 +110,8 @@ export function PlaybackPreviewPlayer({
 
   const aspectRatioRef = useRef(16 / 9);
   const pipRectRef = useRef<PipRect | null>(null);
+  const isPhoneOverlayActiveRef = useRef(false);
+  const suppressNativeMuteEchoRef = useRef(false);
   const dragStateRef = useRef<{
     pointerId: number;
     startX: number;
@@ -313,7 +316,13 @@ export function PlaybackPreviewPlayer({
         }
       }
     };
-    const syncMute = () => setIsMuted(video.muted || video.volume === 0);
+    const syncMute = () => {
+      const nextMuted = video.muted || video.volume === 0;
+      setIsMuted(nextMuted);
+      if (isPhoneOverlayActiveRef.current && !suppressNativeMuteEchoRef.current) {
+        void setNativeFloatingPipMuted(nextMuted);
+      }
+    };
     const syncPlay = () => setIsPlaying(!video.paused && !video.ended);
     const onEnterPip = () => setIsSystemPip(true);
     const onLeavePip = () => setIsSystemPip(false);
@@ -420,15 +429,62 @@ export function PlaybackPreviewPlayer({
     return () => window.removeEventListener('resize', handleViewportResize);
   }, [isFloating, applyFloatingRect, getHeaderHeight]);
 
-  // Sync native Android overlay running state when returning to the app
+  const applyLocalMuteFromOverlay = useCallback((muted: boolean) => {
+    const video = videoRef.current;
+    suppressNativeMuteEchoRef.current = true;
+    try {
+      if (video) {
+        video.muted = muted;
+        if (!muted && video.volume === 0) {
+          video.volume = 1;
+        }
+      }
+      setIsMuted(muted);
+    } finally {
+      window.setTimeout(() => {
+        suppressNativeMuteEchoRef.current = false;
+      }, 0);
+    }
+  }, []);
+
+  const applyLocalPositionFromOverlay = useCallback((positionMs?: number) => {
+    const video = videoRef.current;
+    if (!video || typeof positionMs !== 'number' || !Number.isFinite(positionMs) || positionMs <= 0) {
+      return;
+    }
+    const targetSec = positionMs / 1000;
+    try {
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        video.currentTime = Math.min(targetSec, Math.max(0, video.duration - 0.5));
+      } else {
+        video.currentTime = targetSec;
+      }
+    } catch {
+      // ignore seek before metadata is loaded
+    }
+  }, []);
+
+  // Keep ref in sync for event listeners
+  useEffect(() => {
+    isPhoneOverlayActiveRef.current = isPhoneOverlayActive;
+  }, [isPhoneOverlayActive]);
+
+  // Sync native Android overlay running state, mute state & playback position when active or returning
   useEffect(() => {
     if (!nativeFloatingPipAvailable) return;
     let cancelled = false;
     const syncOverlay = async () => {
       const statusInfo = await getNativeOverlayStatus();
-      if (!cancelled) {
-        setIsPhoneOverlayActive(statusInfo.running);
+      if (cancelled) return;
+      const wasActive = isPhoneOverlayActiveRef.current;
+      if (typeof statusInfo.muted === 'boolean' && (statusInfo.running || wasActive)) {
+        applyLocalMuteFromOverlay(statusInfo.muted);
       }
+      if (wasActive && !statusInfo.running) {
+        applyLocalPositionFromOverlay(statusInfo.positionMs);
+      }
+      isPhoneOverlayActiveRef.current = statusInfo.running;
+      setIsPhoneOverlayActive(statusInfo.running);
     };
     void syncOverlay();
     const onVisChange = () => {
@@ -437,11 +493,24 @@ export function PlaybackPreviewPlayer({
       }
     };
     document.addEventListener('visibilitychange', onVisChange);
+    const pollTimer = isPhoneOverlayActive
+      ? window.setInterval(() => {
+          void syncOverlay();
+        }, 900)
+      : null;
     return () => {
       cancelled = true;
       document.removeEventListener('visibilitychange', onVisChange);
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+      }
     };
-  }, [nativeFloatingPipAvailable]);
+  }, [
+    nativeFloatingPipAvailable,
+    isPhoneOverlayActive,
+    applyLocalMuteFromOverlay,
+    applyLocalPositionFromOverlay,
+  ]);
 
   // Ensure system PiP exits cleanly if user closes the preview player
   useEffect(() => {
@@ -458,13 +527,14 @@ export function PlaybackPreviewPlayer({
   function handleToggleMute() {
     const video = videoRef.current;
     if (!video) return;
-    if (video.muted || video.volume === 0) {
-      video.muted = false;
-      if (video.volume === 0) video.volume = 1;
-      setIsMuted(false);
-    } else {
-      video.muted = true;
-      setIsMuted(true);
+    const nextMuted = !(video.muted || video.volume === 0);
+    video.muted = nextMuted;
+    if (!nextMuted && video.volume === 0) {
+      video.volume = 1;
+    }
+    setIsMuted(nextMuted);
+    if (isPhoneOverlayActiveRef.current) {
+      void setNativeFloatingPipMuted(nextMuted);
     }
   }
 
@@ -515,8 +585,13 @@ export function PlaybackPreviewPlayer({
     if (!nativeFloatingPipAvailable) return;
     setOverlayHint(null);
     if (isPhoneOverlayActive) {
-      await stopNativeFloatingPip();
+      const lastState = await stopNativeFloatingPip();
+      isPhoneOverlayActiveRef.current = false;
       setIsPhoneOverlayActive(false);
+      if (typeof lastState.muted === 'boolean') {
+        applyLocalMuteFromOverlay(lastState.muted);
+      }
+      applyLocalPositionFromOverlay(lastState.positionMs);
       void videoRef.current?.play().catch(() => {});
       return;
     }
@@ -535,6 +610,7 @@ export function PlaybackPreviewPlayer({
 
     setPhoneOverlayStarting(true);
     try {
+      const effectiveMuted = Boolean(video?.muted || video?.volume === 0 || isMuted);
       const res = await startNativeFloatingPip({
         url: displayStreamUrl,
         title: title || '悬浮试播',
@@ -542,11 +618,12 @@ export function PlaybackPreviewPlayer({
         origin: requestHeaders?.origin,
         userAgent: requestHeaders?.userAgent,
         cookie: requestHeaders?.cookie,
-        muted: isMuted,
+        muted: effectiveMuted,
         startPositionMs,
         widthDp,
       });
       if (res.started) {
+        isPhoneOverlayActiveRef.current = true;
         setIsPhoneOverlayActive(true);
         setIsFloating(false);
         return;
@@ -564,8 +641,13 @@ export function PlaybackPreviewPlayer({
   }
 
   async function handleStopPhoneOverlayOnly() {
-    await stopNativeFloatingPip();
+    const lastState = await stopNativeFloatingPip();
+    isPhoneOverlayActiveRef.current = false;
     setIsPhoneOverlayActive(false);
+    if (typeof lastState.muted === 'boolean') {
+      applyLocalMuteFromOverlay(lastState.muted);
+    }
+    applyLocalPositionFromOverlay(lastState.positionMs);
   }
 
   function handleCyclePipPresetSize() {
