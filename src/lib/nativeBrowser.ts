@@ -68,6 +68,8 @@ interface NativeBrowserPluginInterface {
     url: string;
     ua?: 'mobile' | 'desktop';
     forceFresh?: boolean;
+    autoCloseOnPass?: boolean;
+    autoCaptureHtml?: boolean;
   }): Promise<NativeBrowserResult | null>;
   solveChallenge?: (options: {
     url: string;
@@ -146,6 +148,31 @@ interface NativeBrowserPluginInterface {
     installedPromptOpened?: boolean;
     fileName?: string;
     error?: string;
+  } | null>;
+  isFloatingPipRunning?: () => Promise<{
+    running?: boolean;
+    canDrawOverlays?: boolean;
+  } | null>;
+  requestOverlayPermission?: () => Promise<{
+    canDrawOverlays?: boolean;
+  } | null>;
+  startFloatingPip?: (options: {
+    url: string;
+    title?: string;
+    referer?: string;
+    origin?: string;
+    userAgent?: string;
+    cookie?: string;
+    muted?: boolean;
+    startPositionMs?: number;
+    widthDp?: number;
+  }) => Promise<{
+    started?: boolean;
+    needsPermission?: boolean;
+    canDrawOverlays?: boolean;
+  } | null>;
+  stopFloatingPip?: () => Promise<{
+    stopped?: boolean;
   } | null>;
   addListener?: (
     eventName: string,
@@ -510,6 +537,8 @@ export async function openNativeBrowser(options: {
   url: string;
   ua?: 'mobile' | 'desktop';
   forceFresh?: boolean;
+  autoCloseOnPass?: boolean;
+  autoCaptureHtml?: boolean;
 }): Promise<NativeBrowserResult | null> {
   const plugin = getNativeBrowserPlugin();
   if (!plugin) return null;
@@ -520,6 +549,8 @@ export async function openNativeBrowser(options: {
     url: options.url,
     ua: options.ua || 'mobile',
     ...(options.forceFresh ? { forceFresh: true } : {}),
+    ...(options.autoCloseOnPass ? { autoCloseOnPass: true } : {}),
+    ...(options.autoCaptureHtml ? { autoCaptureHtml: true } : {}),
   });
   if (!result || !result.url) return null;
   if (result.cookies || result.userAgent) {
@@ -957,4 +988,133 @@ export async function installDownloadedNativeApk(): Promise<NativeApkInstallResu
     error: res?.error,
   };
 }
+
+export interface NativeOverlayStatus {
+  running: boolean;
+  canDrawOverlays: boolean;
+}
+
+export interface NativeFloatingPipResult {
+  started: boolean;
+  needsPermission: boolean;
+  canDrawOverlays: boolean;
+  error?: string;
+}
+
+/**
+ * Returns true when running inside the Android APK that supports true
+ * screen-top floating overlay playback (SYSTEM_ALERT_WINDOW + independent audio).
+ */
+export function isNativeFloatingPipAvailable(): boolean {
+  const plugin = getNativeBrowserPlugin();
+  return Boolean(plugin && typeof plugin.startFloatingPip === 'function');
+}
+
+export async function getNativeOverlayStatus(): Promise<NativeOverlayStatus> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.isFloatingPipRunning !== 'function') {
+    return { running: false, canDrawOverlays: false };
+  }
+  try {
+    const res = await plugin.isFloatingPipRunning();
+    return {
+      running: Boolean(res?.running),
+      canDrawOverlays: Boolean(res?.canDrawOverlays),
+    };
+  } catch {
+    return { running: false, canDrawOverlays: false };
+  }
+}
+
+export async function requestNativeOverlayPermission(): Promise<{ canDrawOverlays: boolean }> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.requestOverlayPermission !== 'function') {
+    return { canDrawOverlays: false };
+  }
+  try {
+    const res = await plugin.requestOverlayPermission();
+    return { canDrawOverlays: Boolean(res?.canDrawOverlays) };
+  } catch {
+    return { canDrawOverlays: false };
+  }
+}
+
+export async function startNativeFloatingPip(options: {
+  url: string;
+  title?: string;
+  referer?: string;
+  origin?: string;
+  userAgent?: string;
+  cookie?: string;
+  muted?: boolean;
+  startPositionMs?: number;
+  widthDp?: number;
+}): Promise<NativeFloatingPipResult> {
+  const trimmedUrl = (options.url || '').trim();
+  try {
+    const parsed = new URL(trimmedUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return {
+        started: false,
+        needsPermission: false,
+        canDrawOverlays: false,
+        error: '仅支持 http/https 视频流地址',
+      };
+    }
+  } catch {
+    return {
+      started: false,
+      needsPermission: false,
+      canDrawOverlays: false,
+      error: '视频流地址格式无效',
+    };
+  }
+
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.startFloatingPip !== 'function') {
+    return {
+      started: false,
+      needsPermission: false,
+      canDrawOverlays: false,
+      error: '当前版本暂不支持手机桌面最上层悬浮窗，请更新 APK 后重试',
+    };
+  }
+
+  try {
+    const res = await plugin.startFloatingPip({
+      url: trimmedUrl,
+      title: options.title || '悬浮试播',
+      ...(options.referer ? { referer: options.referer } : {}),
+      ...(options.origin ? { origin: options.origin } : {}),
+      ...(options.userAgent ? { userAgent: options.userAgent } : {}),
+      ...(options.cookie ? { cookie: options.cookie } : {}),
+      muted: Boolean(options.muted),
+      startPositionMs: Math.max(0, Math.round(options.startPositionMs || 0)),
+      widthDp: Math.max(160, Math.min(480, Math.round(options.widthDp || 260))),
+    });
+    return {
+      started: Boolean(res?.started),
+      needsPermission: Boolean(res?.needsPermission),
+      canDrawOverlays: Boolean(res?.canDrawOverlays),
+    };
+  } catch (err) {
+    return {
+      started: false,
+      needsPermission: false,
+      canDrawOverlays: true,
+      error: err instanceof Error ? err.message : '启动手机悬浮窗失败',
+    };
+  }
+}
+
+export async function stopNativeFloatingPip(): Promise<void> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.stopFloatingPip !== 'function') return;
+  try {
+    await plugin.stopFloatingPip();
+  } catch {
+    // ignore stop errors
+  }
+}
+
 

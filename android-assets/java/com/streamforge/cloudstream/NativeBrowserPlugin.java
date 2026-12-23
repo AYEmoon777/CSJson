@@ -3,6 +3,7 @@ package com.streamforge.cloudstream;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
@@ -25,6 +26,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import android.widget.Toast;
 
 import androidx.activity.result.ActivityResult;
 import androidx.core.content.FileProvider;
@@ -626,11 +628,15 @@ public class NativeBrowserPlugin extends Plugin {
         }
         String ua = call.getString("ua", "mobile");
         boolean forceFresh = call.getBoolean("forceFresh", false);
+        boolean autoCloseOnPass = call.getBoolean("autoCloseOnPass", false);
+        boolean autoCaptureHtml = call.getBoolean("autoCaptureHtml", false);
 
         Intent intent = new Intent(getContext(), InAppBrowserActivity.class);
         intent.putExtra(InAppBrowserActivity.EXTRA_URL, url);
         intent.putExtra(InAppBrowserActivity.EXTRA_UA, ua);
         intent.putExtra(InAppBrowserActivity.EXTRA_FORCE_FRESH, forceFresh);
+        intent.putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_PASS, autoCloseOnPass);
+        intent.putExtra(InAppBrowserActivity.EXTRA_AUTO_CAPTURE_HTML, autoCaptureHtml);
         startActivityForResult(call, intent, "handleBrowserResult");
     }
 
@@ -1888,6 +1894,128 @@ public class NativeBrowserPlugin extends Plugin {
                 }
             }
         }).start();
+    }
+
+    @PluginMethod
+    public void isFloatingPipRunning(PluginCall call) {
+        Context ctx = getContext();
+        boolean canDraw = Build.VERSION.SDK_INT < Build.VERSION_CODES.M
+                || (ctx != null && Settings.canDrawOverlays(ctx));
+        JSObject ret = new JSObject();
+        ret.put("running", FloatingPipService.isRunning());
+        ret.put("canDrawOverlays", canDraw);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void requestOverlayPermission(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Context unavailable");
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(ctx)) {
+            try {
+                Intent intent = new Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + ctx.getPackageName())
+                );
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(intent);
+            } catch (Exception e) {
+                call.reject("无法打开悬浮窗权限设置页: " + e.getMessage());
+                return;
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("canDrawOverlays", Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(ctx));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void startFloatingPip(PluginCall call) {
+        final Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Context unavailable");
+            return;
+        }
+        final String streamUrl = call.getString("url", "").trim();
+        if (!isAllowedHttpUrl(streamUrl)) {
+            call.reject("Only http/https stream URLs are allowed");
+            return;
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(ctx)) {
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    Toast.makeText(ctx, "请先开启「显示在其他应用上层」权限后再点桌面悬浮", Toast.LENGTH_LONG).show();
+                }
+            });
+            try {
+                Intent permIntent = new Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + ctx.getPackageName())
+                );
+                permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(permIntent);
+            } catch (Exception ignored) {
+                // ignore if device lacks settings screen
+            }
+            JSObject ret = new JSObject();
+            ret.put("started", false);
+            ret.put("needsPermission", true);
+            ret.put("canDrawOverlays", false);
+            call.resolve(ret);
+            return;
+        }
+
+        Intent svc = new Intent(ctx, FloatingPipService.class);
+        svc.setAction(FloatingPipService.ACTION_START);
+        svc.putExtra(FloatingPipService.EXTRA_STREAM_URL, streamUrl);
+        svc.putExtra(FloatingPipService.EXTRA_TITLE, call.getString("title", "悬浮试播"));
+        svc.putExtra(FloatingPipService.EXTRA_REFERER, call.getString("referer", ""));
+        svc.putExtra(FloatingPipService.EXTRA_ORIGIN, call.getString("origin", ""));
+        svc.putExtra(FloatingPipService.EXTRA_USER_AGENT, call.getString("userAgent", MOBILE_UA));
+        svc.putExtra(FloatingPipService.EXTRA_COOKIE, call.getString("cookie", ""));
+        svc.putExtra(FloatingPipService.EXTRA_MUTED, call.getBoolean("muted", false));
+        svc.putExtra(FloatingPipService.EXTRA_START_MS, Math.max(0, call.getInt("startPositionMs", 0)));
+        svc.putExtra(FloatingPipService.EXTRA_WIDTH_DP, Math.max(160, Math.min(480, call.getInt("widthDp", 260))));
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ctx.startForegroundService(svc);
+            } else {
+                ctx.startService(svc);
+            }
+            JSObject ret = new JSObject();
+            ret.put("started", true);
+            ret.put("needsPermission", false);
+            ret.put("canDrawOverlays", true);
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("启动屏幕悬浮窗失败: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void stopFloatingPip(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx != null) {
+            try {
+                Intent svc = new Intent(ctx, FloatingPipService.class);
+                svc.setAction(FloatingPipService.ACTION_STOP);
+                ctx.startService(svc);
+            } catch (Exception ignored) {
+                try {
+                    ctx.stopService(new Intent(ctx, FloatingPipService.class));
+                } catch (Exception ignored2) {
+                }
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("stopped", true);
+        call.resolve(ret);
     }
 
     @Override

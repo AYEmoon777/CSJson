@@ -62,6 +62,7 @@ public class InAppBrowserActivity extends Activity {
     public static final String EXTRA_URL = "extra_url";
     public static final String EXTRA_UA = "extra_ua";
     public static final String EXTRA_AUTO_CLOSE_ON_PASS = "extra_auto_close_on_pass";
+    public static final String EXTRA_AUTO_CAPTURE_HTML = "extra_auto_capture_html";
     public static final String EXTRA_FORCE_FRESH = "extra_force_fresh";
     public static final String RESULT_URL = "result_url";
     public static final String RESULT_TITLE = "result_title";
@@ -95,6 +96,7 @@ public class InAppBrowserActivity extends Activity {
     private Button forwardBtn;
     private boolean isDesktopMode = false;
     private boolean autoCloseOnPass = false;
+    private boolean autoCaptureHtml = false;
     private boolean autoCloseFinished = false;
     private final Handler challengeHandler = new Handler(Looper.getMainLooper());
     private Runnable challengePollRunnable;
@@ -127,6 +129,10 @@ public class InAppBrowserActivity extends Activity {
         String extraUa = getIntent().getStringExtra(EXTRA_UA);
         isDesktopMode = "desktop".equalsIgnoreCase(extraUa);
         autoCloseOnPass = getIntent().getBooleanExtra(EXTRA_AUTO_CLOSE_ON_PASS, false);
+        autoCaptureHtml = getIntent().getBooleanExtra(EXTRA_AUTO_CAPTURE_HTML, false);
+        if (autoCaptureHtml) {
+            autoCloseOnPass = true;
+        }
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -326,7 +332,9 @@ public class InAppBrowserActivity extends Activity {
 
         if (autoCloseOnPass) {
             TextView banner = new TextView(this);
-            banner.setText("已打开网站首页进行人机验证，完成勾选后将自动返回并继续搜索");
+            banner.setText(autoCaptureHtml
+                    ? "正在加载页面，完成后将自动回填源码并退出内置浏览器"
+                    : "已打开网站首页进行人机验证，完成勾选后将自动返回并继续搜索");
             banner.setTextSize(12f);
             banner.setTextColor(Color.parseColor("#1D4ED8"));
             banner.setBackgroundColor(Color.parseColor("#EFF6FF"));
@@ -498,22 +506,27 @@ public class InAppBrowserActivity extends Activity {
                         "(function(){var h=document.documentElement?document.documentElement.outerHTML:'';"
                                 + "var clean=h.replace(/data:image\\/[^\"'\\s>]+/gi,'data:img');"
                                 + "var cf=Boolean(window._cf_chl_opt||document.querySelector('script[src*=\"/cdn-cgi/challenge-platform/\"],iframe[src*=\"challenges.cloudflare.com\"],#challenge-error-text,#challenge-running,.cf-turnstile'));"
-                                + "return JSON.stringify({t:document.title||'',l:h.length,s:clean.slice(0,8000),cf:cf});})()",
+                                + "return JSON.stringify({t:document.title||'',l:h.length,r:document.readyState||'',s:clean.slice(0,8000),cf:cf});})()",
                         new ValueCallback<String>() {
                             @Override
                             public void onReceiveValue(String value) {
                                 if (autoCloseFinished || isFinishing()) return;
                                 boolean looksPassed = false;
+                                boolean docReady = false;
+                                int htmlLen = 0;
                                 try {
                                     if (value != null && !"null".equals(value)) {
                                         Object parsed = new JSONTokener(value).nextValue();
                                         String jsonStr = parsed instanceof String ? (String) parsed : value;
                                         JSONObject obj = new JSONObject(jsonStr);
                                         String t = obj.optString("t", "");
-                                        int len = obj.optInt("l", 0);
+                                        htmlLen = obj.optInt("l", 0);
+                                        String readyState = obj.optString("r", "");
+                                        docReady = "complete".equalsIgnoreCase(readyState);
                                         String snippet = obj.optString("s", "");
                                         boolean domCf = obj.optBoolean("cf", false);
-                                        if (len > 300 && !domCf && !looksLikeChallengePage(t, snippet)) {
+                                        int minLen = autoCaptureHtml ? 600 : 300;
+                                        if (htmlLen > minLen && !domCf && !looksLikeChallengePage(t, snippet)) {
                                             looksPassed = true;
                                         }
                                     }
@@ -523,24 +536,26 @@ public class InAppBrowserActivity extends Activity {
                                 if (looksPassed) {
                                     stablePassCount[0] += 1;
                                     String cookies = readCookiesForUrl(currentUrl);
-                                    // Wait until cf_clearance lands OR 2 consecutive passing checks so redirects finish cleanly
-                                    if (cookies.contains("cf_clearance=") || stablePassCount[0] >= 2) {
+                                    boolean readyToExit = autoCaptureHtml
+                                            ? ((docReady && stablePassCount[0] >= 1 && htmlLen > 800) || stablePassCount[0] >= 2)
+                                            : (cookies.contains("cf_clearance=") || stablePassCount[0] >= 2);
+                                    if (readyToExit) {
                                         autoCloseFinished = true;
                                         challengePollRunnable = null;
                                         CookieManager.getInstance().flush();
-                                        captureDomAndFinish("challenge_solved");
+                                        captureDomAndFinish(autoCaptureHtml ? "extract" : "challenge_solved");
                                         return;
                                     }
                                 } else {
                                     stablePassCount[0] = 0;
                                 }
-                                challengeHandler.postDelayed(challengePollRunnable, 950L);
+                                challengeHandler.postDelayed(challengePollRunnable, autoCaptureHtml ? 700L : 950L);
                             }
                         }
                 );
             }
         };
-        challengeHandler.postDelayed(challengePollRunnable, 1200L);
+        challengeHandler.postDelayed(challengePollRunnable, autoCaptureHtml ? 850L : 1200L);
     }
 
     private Button createIconBtn(String label) {

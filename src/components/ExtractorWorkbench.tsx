@@ -1520,7 +1520,12 @@ export function ExtractorWorkbench({
     setSearchTestError(null);
     if (isNativeBrowserAvailable()) {
       try {
-        const res = await openNativeBrowser({ url: targetUrl, ua: 'mobile' });
+        const res = await openNativeBrowser({
+          url: targetUrl,
+          ua: 'mobile',
+          autoCloseOnPass: true,
+          autoCaptureHtml: true,
+        });
         if (!res) return;
         const notes = syncBrowserSessionEphemeral({
           url: res.url || targetUrl,
@@ -1590,10 +1595,12 @@ export function ExtractorWorkbench({
             return;
           }
         }
-        // If browser only passed the challenge or synced cookies without HTML results, retry automatically
+        // If browser only passed the challenge or returned empty/partial HTML with cookies, retry automatically
         if (res.action === 'challenge_solved' || res.cookies) {
           void handleTestSiteSearch(query);
+          return;
         }
+        setSearchTestError('已自动抓回并退出内置浏览器，但未解析出匹配影片，可点击「自动嗅探目录」或切换关键词再试');
         return;
       } catch {
         // Fall through to web browser modal if native call throws
@@ -3244,8 +3251,8 @@ export function ExtractorWorkbench({
                               <Compass className="h-3.5 w-3.5" />
                               <span>
                                 {searchTestResult.captchaDetected
-                                  ? '内置浏览器打开并抓回搜索结果'
-                                  : '内置浏览器查看搜索页'}
+                                  ? '一键打开内置浏览器自动抓回并退出'
+                                  : '内置浏览器自动抓回搜索结果'}
                               </span>
                             </button>
                             {searchTestResult.trace.length > 0 && (

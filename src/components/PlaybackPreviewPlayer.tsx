@@ -7,6 +7,7 @@ import {
   Copy,
   ExternalLink,
   GripHorizontal,
+  Layers,
   Loader2,
   Maximize2,
   Pause,
@@ -20,6 +21,12 @@ import {
   createCapacitorHlsLoaderClass,
   getNativeHttpClient,
 } from '../lib/hlsNativeBridge';
+import {
+  getNativeOverlayStatus,
+  isNativeFloatingPipAvailable,
+  startNativeFloatingPip,
+  stopNativeFloatingPip,
+} from '../lib/nativeBrowser';
 import {
   clampPipRect,
   formatAspectRatioLabel,
@@ -94,6 +101,9 @@ export function PlaybackPreviewPlayer({
   const [isPlaying, setIsPlaying] = useState(false);
   const [isFloating, setIsFloating] = useState(false);
   const [isSystemPip, setIsSystemPip] = useState(false);
+  const [isPhoneOverlayActive, setIsPhoneOverlayActive] = useState(false);
+  const [phoneOverlayStarting, setPhoneOverlayStarting] = useState(false);
+  const [overlayHint, setOverlayHint] = useState<string | null>(null);
   const [videoDims, setVideoDims] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [resizeIndicator, setResizeIndicator] = useState<string | null>(null);
 
@@ -138,6 +148,10 @@ export function PlaybackPreviewPlayer({
     typeof document !== 'undefined' && Boolean(document.pictureInPictureEnabled);
   const systemPipSupported =
     standardPipSupported || Boolean(getWebkitPipVideo(videoRef.current));
+
+  const nativeFloatingPipAvailable = isNativeFloatingPipAvailable();
+  const canLaunchPhoneOverlay =
+    nativeFloatingPipAvailable && /^https?:\/\//i.test(displayStreamUrl);
 
   const ratioLabel = formatAspectRatioLabel(videoDims.w, videoDims.h);
 
@@ -406,6 +420,29 @@ export function PlaybackPreviewPlayer({
     return () => window.removeEventListener('resize', handleViewportResize);
   }, [isFloating, applyFloatingRect, getHeaderHeight]);
 
+  // Sync native Android overlay running state when returning to the app
+  useEffect(() => {
+    if (!nativeFloatingPipAvailable) return;
+    let cancelled = false;
+    const syncOverlay = async () => {
+      const statusInfo = await getNativeOverlayStatus();
+      if (!cancelled) {
+        setIsPhoneOverlayActive(statusInfo.running);
+      }
+    };
+    void syncOverlay();
+    const onVisChange = () => {
+      if (document.visibilityState === 'visible') {
+        void syncOverlay();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisChange);
+    };
+  }, [nativeFloatingPipAvailable]);
+
   // Ensure system PiP exits cleanly if user closes the preview player
   useEffect(() => {
     return () => {
@@ -472,6 +509,63 @@ export function PlaybackPreviewPlayer({
     } catch {
       setIsFloating(true);
     }
+  }
+
+  async function handleTogglePhoneOverlay() {
+    if (!nativeFloatingPipAvailable) return;
+    setOverlayHint(null);
+    if (isPhoneOverlayActive) {
+      await stopNativeFloatingPip();
+      setIsPhoneOverlayActive(false);
+      void videoRef.current?.play().catch(() => {});
+      return;
+    }
+
+    const video = videoRef.current;
+    const startPositionMs =
+      video && Number.isFinite(video.currentTime) && video.currentTime > 0
+        ? Math.round(video.currentTime * 1000)
+        : 0;
+    const preferredW = loadPreferredPipWidth();
+    const widthDp = Math.max(180, Math.min(360, Math.round(preferredW ?? 260)));
+
+    if (video && !video.paused) {
+      video.pause();
+    }
+
+    setPhoneOverlayStarting(true);
+    try {
+      const res = await startNativeFloatingPip({
+        url: displayStreamUrl,
+        title: title || '悬浮试播',
+        referer: requestHeaders?.referer,
+        origin: requestHeaders?.origin,
+        userAgent: requestHeaders?.userAgent,
+        cookie: requestHeaders?.cookie,
+        muted: isMuted,
+        startPositionMs,
+        widthDp,
+      });
+      if (res.started) {
+        setIsPhoneOverlayActive(true);
+        setIsFloating(false);
+        return;
+      }
+      if (res.needsPermission) {
+        setOverlayHint('已打开系统设置，请允许「显示在其他应用上层」权限后返回再点「手机悬浮」');
+        return;
+      }
+      if (res.error) {
+        setOverlayHint(res.error);
+      }
+    } finally {
+      setPhoneOverlayStarting(false);
+    }
+  }
+
+  async function handleStopPhoneOverlayOnly() {
+    await stopNativeFloatingPip();
+    setIsPhoneOverlayActive(false);
   }
 
   function handleCyclePipPresetSize() {
@@ -840,6 +934,38 @@ export function PlaybackPreviewPlayer({
               {!isFloating && <span className="hidden sm:inline">画中画</span>}
             </button>
 
+            {/* Native Android phone screen-top floating overlay (independent audio focus) */}
+            {canLaunchPhoneOverlay && !errorMsg && (
+              <button
+                type="button"
+                data-testid="preview-phone-overlay-btn"
+                disabled={phoneOverlayStarting}
+                onClick={() => void handleTogglePhoneOverlay()}
+                aria-label={isPhoneOverlayActive ? '关闭手机桌面悬浮' : '手机桌面最上层悬浮'}
+                title={
+                  isPhoneOverlayActive
+                    ? '关闭手机屏幕最上层悬浮并回到这里播放'
+                    : '在手机屏幕最上层悬浮播放（切到桌面/其他应用仍置顶，独立音频不抢占其他软件焦点）'
+                }
+                className={`inline-flex items-center gap-1 rounded transition-colors disabled:opacity-60 ${
+                  isFloating ? 'p-1' : 'px-1.5 py-1 text-[11px]'
+                } ${
+                  isPhoneOverlayActive
+                    ? 'bg-emerald-600/30 text-emerald-300 hover:bg-emerald-600/40 border border-emerald-500/40'
+                    : 'bg-indigo-600/80 hover:bg-indigo-600 text-white'
+                }`}
+              >
+                {phoneOverlayStarting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                ) : (
+                  <Layers className="h-3.5 w-3.5 shrink-0" />
+                )}
+                {!isFloating && (
+                  <span>{isPhoneOverlayActive ? '悬浮中' : '手机悬浮'}</span>
+                )}
+              </button>
+            )}
+
             {/* System / desktop PiP (floats above desktop, other tabs & apps when supported) */}
             {systemPipSupported && !errorMsg && status === 'ready' && (
               <button
@@ -910,6 +1036,27 @@ export function PlaybackPreviewPlayer({
           </div>
         </div>
 
+        {/* Permission / error notice banner for phone screen-top overlay */}
+        {overlayHint && (
+          <div
+            data-testid="phone-overlay-hint"
+            className="flex items-start justify-between gap-2 border-b border-amber-500/30 bg-amber-950/80 px-2.5 py-1.5 text-[11px] text-amber-200"
+          >
+            <div className="flex items-start gap-1.5 min-w-0">
+              <AlertTriangle className="h-3.5 w-3.5 text-amber-400 shrink-0 mt-0.5" />
+              <span className="leading-snug">{overlayHint}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setOverlayHint(null)}
+              aria-label="关闭提示"
+              className="p-0.5 text-amber-300/80 hover:text-amber-100 shrink-0"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+
         {/* Body: error panel or aspect-ratio-locked video */}
         {errorMsg ? (
           <div className="p-3 sm:p-4 flex items-start gap-2.5 text-xs text-amber-200 bg-slate-900/95">
@@ -968,8 +1115,44 @@ export function PlaybackPreviewPlayer({
               className="w-full h-full object-contain"
             />
 
+            {/* Clear status overlay when popped out into Android screen-top floating overlay */}
+            {isPhoneOverlayActive && (
+              <div
+                data-testid="phone-overlay-active"
+                className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/92 px-4 text-center"
+              >
+                <Layers className="h-6 w-6 text-emerald-400" />
+                <div className="space-y-0.5">
+                  <div className="text-xs font-medium text-white">
+                    已在手机屏幕最上层悬浮播放
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    独立音频播放，不抢占音乐或其他应用的播放焦点
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleTogglePhoneOverlay()}
+                    className="inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white transition-colors"
+                  >
+                    <Maximize2 className="h-3 w-3" />
+                    回到这里播放
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleStopPhoneOverlayOnly()}
+                    className="inline-flex items-center gap-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition-colors"
+                  >
+                    <X className="h-3 w-3" />
+                    关闭桌面悬浮
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Clear status overlay when popped out into system/desktop PiP */}
-            {isSystemPip && (
+            {!isPhoneOverlayActive && isSystemPip && (
               <div
                 data-testid="system-pip-overlay"
                 className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/90 px-4 text-center"

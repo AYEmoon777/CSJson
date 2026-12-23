@@ -4479,9 +4479,17 @@ jobs:
               const activityTag = "        <activity android:name=\\".InAppBrowserActivity\\" android:configChanges=\\"orientation|screenSize|keyboardHidden\\" android:exported=\\"false\\" android:theme=\\"@android:style/Theme.Material.Light.NoActionBar\\" />\\n";
               xml = xml.replace("</application>", \`\${activityTag}    </application>\`);
             }
+            if (!xml.includes(".FloatingPipService")) {
+              const serviceTag = "        <service android:name=\\".FloatingPipService\\" android:exported=\\"false\\" android:foregroundServiceType=\\"mediaPlayback\\" />\\n";
+              xml = xml.replace("</application>", \`\${serviceTag}    </application>\`);
+            }
             const perms = [
               "    <uses-permission android:name=\\"android.permission.WRITE_EXTERNAL_STORAGE\\" />",
-              "    <uses-permission android:name=\\"android.permission.READ_EXTERNAL_STORAGE\\" />"
+              "    <uses-permission android:name=\\"android.permission.READ_EXTERNAL_STORAGE\\" />",
+              "    <uses-permission android:name=\\"android.permission.REQUEST_INSTALL_PACKAGES\\" />",
+              "    <uses-permission android:name=\\"android.permission.SYSTEM_ALERT_WINDOW\\" />",
+              "    <uses-permission android:name=\\"android.permission.FOREGROUND_SERVICE\\" />",
+              "    <uses-permission android:name=\\"android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK\\" />"
             ];
             for (const p of perms) {
               const permName = p.match(/android:name="([^"]+)"/)[1];
