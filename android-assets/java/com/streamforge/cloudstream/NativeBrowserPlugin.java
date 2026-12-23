@@ -97,6 +97,7 @@ public class NativeBrowserPlugin extends Plugin {
         return combined.contains("just a moment")
                 || combined.contains("checking your browser")
                 || combined.contains("checking browser")
+                || combined.contains("please wait while we validate your connection")
                 || combined.contains("performing security verification")
                 || combined.contains("attention required")
                 || combined.contains("cf-browser-verification")
@@ -113,6 +114,7 @@ public class NativeBrowserPlugin extends Plugin {
         String low = htmlSnippet.toLowerCase(Locale.ROOT);
         return low.contains("cf-turnstile")
                 || low.contains("challenges.cloudflare.com/turnstile")
+                || low.contains("challenges.cloudflare.com/cdn-cgi")
                 || low.contains("h-captcha")
                 || low.contains("g-recaptcha");
     }
@@ -715,7 +717,11 @@ public class NativeBrowserPlugin extends Plugin {
                         final String currentUrl = wv.getUrl() != null ? wv.getUrl() : targetUrl;
 
                         wv.evaluateJavascript(
-                                "(function(){var h=document.documentElement?document.documentElement.outerHTML:'';return JSON.stringify({t:document.title||'',l:h.length,s:h.slice(0,5500)});})()",
+                                "(function(){var h=document.documentElement?document.documentElement.outerHTML:'';"
+                                        + "var clean=h.replace(/data:image\\/[^\"'\\s>]+/gi,'data:img');"
+                                        + "var cf=Boolean(window._cf_chl_opt||document.querySelector('script[src*=\"/cdn-cgi/challenge-platform/\"],iframe[src*=\"challenges.cloudflare.com\"],#challenge-error-text,#challenge-running,.cf-turnstile'));"
+                                        + "var icf=Boolean(document.querySelector('iframe[src*=\"challenges.cloudflare.com\"],.cf-turnstile,input[name=\"cf-turnstile-response\"]'));"
+                                        + "return JSON.stringify({t:document.title||'',l:h.length,s:clean.slice(0,8000),cf:cf,icf:icf});})()",
                                 new ValueCallback<String>() {
                                     @Override
                                     public void onReceiveValue(String value) {
@@ -731,10 +737,12 @@ public class NativeBrowserPlugin extends Plugin {
                                                 String t = obj.optString("t", "");
                                                 int len = obj.optInt("l", 0);
                                                 String snippet = obj.optString("s", "");
-                                                boolean isChal = looksLikeChallengePage(t, snippet);
+                                                boolean domCf = obj.optBoolean("cf", false);
+                                                boolean domIcf = obj.optBoolean("icf", false);
+                                                boolean isChal = domCf || looksLikeChallengePage(t, snippet);
                                                 if (len > 300 && !isChal) {
                                                     looksPassed = true;
-                                                } else if (elapsed > 2800 && looksLikeInteractiveChallenge(snippet)) {
+                                                } else if (elapsed > 2800 && (domIcf || looksLikeInteractiveChallenge(snippet))) {
                                                     interactive = true;
                                                 }
                                             }
@@ -1050,7 +1058,10 @@ public class NativeBrowserPlugin extends Plugin {
                                         + "}"
                                         + "}catch(e){}"
                                         + "var h=document.documentElement?document.documentElement.outerHTML:'';"
-                                        + "return JSON.stringify({t:document.title||'',l:h.length,s:h.slice(0,5500),rs:document.readyState||''});})()",
+                                        + "var clean=h.replace(/data:image\\/[^\"'\\s>]+/gi,'data:img');"
+                                        + "var cf=Boolean(window._cf_chl_opt||document.querySelector('script[src*=\"/cdn-cgi/challenge-platform/\"],iframe[src*=\"challenges.cloudflare.com\"],#challenge-error-text,#challenge-running,.cf-turnstile'));"
+                                        + "var icf=Boolean(document.querySelector('iframe[src*=\"challenges.cloudflare.com\"],.cf-turnstile,input[name=\"cf-turnstile-response\"]'));"
+                                        + "return JSON.stringify({t:document.title||'',l:h.length,s:clean.slice(0,8000),rs:document.readyState||'',cf:cf,icf:icf});})()",
                                 new ValueCallback<String>() {
                                     @Override
                                     public void onReceiveValue(String value) {
@@ -1066,10 +1077,12 @@ public class NativeBrowserPlugin extends Plugin {
                                                 int len = obj.optInt("l", 0);
                                                 String snippet = obj.optString("s", "");
                                                 String rs = obj.optString("rs", "");
-                                                boolean isChal = looksLikeChallengePage(t, snippet);
+                                                boolean domCf = obj.optBoolean("cf", false);
+                                                boolean domIcf = obj.optBoolean("icf", false);
+                                                boolean isChal = domCf || looksLikeChallengePage(t, snippet);
                                                 if (len > 350 && !isChal && ("complete".equals(rs) || "interactive".equals(rs) || elapsed > 900)) {
                                                     looksPassed = true;
-                                                } else if (elapsed > 1800 && looksLikeInteractiveChallenge(snippet)) {
+                                                } else if (elapsed > 1800 && (domIcf || looksLikeInteractiveChallenge(snippet))) {
                                                     interactive = true;
                                                 }
                                             }
@@ -1120,13 +1133,20 @@ public class NativeBrowserPlugin extends Plugin {
                         if (pollHolder[0] != null) mainHandler.removeCallbacks(pollHolder[0]);
                         final String currentUrl = wv.getUrl() != null ? wv.getUrl() : targetUrl;
                         wv.evaluateJavascript(
-                                "(function(){var h=document.documentElement?document.documentElement.outerHTML:'';return JSON.stringify({t:document.title||'',h:h});})()",
+                                "(function(){var h=document.documentElement?document.documentElement.outerHTML:'';"
+                                        + "var clean=h.replace(/data:image\\/[^\"'\\s>]+/gi,'data:img');"
+                                        + "var cf=Boolean(window._cf_chl_opt||document.querySelector('script[src*=\"/cdn-cgi/challenge-platform/\"],iframe[src*=\"challenges.cloudflare.com\"],#challenge-error-text,#challenge-running,.cf-turnstile'));"
+                                        + "var icf=Boolean(document.querySelector('iframe[src*=\"challenges.cloudflare.com\"],.cf-turnstile,input[name=\"cf-turnstile-response\"]'));"
+                                        + "return JSON.stringify({t:document.title||'',h:h,s:clean.slice(0,8000),cf:cf,icf:icf});})()",
                                 new ValueCallback<String>() {
                                     @Override
                                     public void onReceiveValue(String value) {
                                         if (!settled.compareAndSet(false, true)) return;
                                         String html = "";
                                         String t = "";
+                                        String cleanSnippet = "";
+                                        boolean domCf = false;
+                                        boolean domIcf = false;
                                         try {
                                             if (value != null && !"null".equals(value)) {
                                                 Object parsed = new JSONTokener(value).nextValue();
@@ -1134,14 +1154,22 @@ public class NativeBrowserPlugin extends Plugin {
                                                 JSONObject obj = new JSONObject(jsonStr);
                                                 t = obj.optString("t", "");
                                                 html = obj.optString("h", "");
+                                                cleanSnippet = obj.optString("s", "");
+                                                domCf = obj.optBoolean("cf", false);
+                                                domIcf = obj.optBoolean("icf", false);
                                             }
                                         } catch (Exception ignored) {
                                             // ignore
                                         }
+                                        if (cleanSnippet.isEmpty() && !html.isEmpty()) {
+                                            cleanSnippet = html.replaceAll("data:image/[^\"'\\s>]+", "data:img");
+                                            cleanSnippet = cleanSnippet.substring(0, Math.min(cleanSnippet.length(), 8000));
+                                        }
                                         String cookies = readCookiesForUrl(currentUrl);
                                         if (cookies.isEmpty()) cookies = readCookiesForUrl(targetUrl);
                                         destroyHiddenWebView(wv);
-                                        boolean ok = html.length() > 350 && !looksLikeChallengePage(t, html.substring(0, Math.min(html.length(), 5500)));
+                                        boolean isChal = domCf || looksLikeChallengePage(t, cleanSnippet);
+                                        boolean ok = html.length() > 350 && !isChal;
                                         JSObject ret = new JSObject();
                                         ret.put("ok", ok);
                                         ret.put("url", currentUrl);
@@ -1149,9 +1177,9 @@ public class NativeBrowserPlugin extends Plugin {
                                         ret.put("html", ok ? html : "");
                                         ret.put("cookies", cookies);
                                         ret.put("userAgent", chosenUa);
-                                        ret.put("interactiveChallenge", looksLikeInteractiveChallenge(html.substring(0, Math.min(html.length(), 5500))));
+                                        ret.put("interactiveChallenge", domIcf || looksLikeInteractiveChallenge(cleanSnippet));
                                         if (!ok) {
-                                            ret.put("error", "timeout");
+                                            ret.put("error", isChal ? "challenge_timeout" : "timeout");
                                         }
                                         call.resolve(ret);
                                     }
@@ -1204,8 +1232,19 @@ public class NativeBrowserPlugin extends Plugin {
                 + "try{"
                 + "if(!window.__sfCapturedStreams)window.__sfCapturedStreams=[];"
                 + "if(!window.__sfCapturedApis)window.__sfCapturedApis=[];"
+                + "if(!window.__sfCapturedEmbeds)window.__sfCapturedEmbeds=[];"
                 + "var pat=/(?:\\.m3u8|\\.mp4|\\.mpd|\\/hls\\d*\\/|\\/v\\/eyJ|(?:playlist|master|index|chunklist)[^\\/?#]*\\.txt)(?:[\\/?#]|$)/i;"
                 + "var skip=/(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js)(?:[?#]|$)|preview|trailer|thumb|sample|banner|ads?|doubleclick|googlesyndication)/i;"
+                + "var embedSkip=/(?:google|doubleclick|facebook|twitter|disqus|ads|analytics|recaptcha|challenges\\.cloudflare|t\\.me\\/|telegram\\.|discord\\.)/i;"
+                + "function addEmbed(u){"
+                + "  if(!u||typeof u!=='string')return;"
+                + "  var m=u.match(/<iframe[^>]+src=[\"']([^\"']+)[\"']/i);"
+                + "  if(m&&m[1])u=m[1];"
+                + "  u=u.trim();if(!u||u.indexOf('about:')===0||u.indexOf('javascript:')===0)return;"
+                + "  try{u=new URL(u,location.href).href;}catch(e){return;}"
+                + "  if(!/^https?:\\/\\//i.test(u)||embedSkip.test(u)||u===location.href)return;"
+                + "  if(window.__sfCapturedEmbeds.indexOf(u)<0&&window.__sfCapturedEmbeds.length<12)window.__sfCapturedEmbeds.push(u);"
+                + "}"
                 + "function addStream(u,t,lbl){"
                 + "  if(!u||typeof u!=='string')return;"
                 + "  u=u.trim();if(!/^https?:\\/\\//i.test(u))return;"
@@ -1215,12 +1254,13 @@ public class NativeBrowserPlugin extends Plugin {
                 + "}"
                 + "function scanObj(o,d){"
                 + "  if(!o||d>4)return;"
-                + "  if(typeof o==='string'){if(pat.test(o))addStream(o,'','WebView JSON 抓流');return;}"
+                + "  if(typeof o==='string'){if(pat.test(o))addStream(o,'','WebView JSON 抓流');else if(/<iframe/i.test(o))addEmbed(o);return;}"
                 + "  if(Array.isArray(o)){for(var i=0;i<o.length&&i<20;i++)scanObj(o[i],d+1);return;}"
                 + "  if(typeof o==='object'){"
                 + "    var ks=Object.keys(o);"
                 + "    for(var i=0;i<ks.length&&i<40;i++){"
                 + "      var k=ks[i],v=o[k];"
+                + "      if(typeof v==='string'&&/^(?:embed_url|embed|iframe|iframe_url|player_url)$/i.test(k)){addEmbed(v);}"
                 + "      if(typeof v==='string'&&(/^https?:\\/\\//i.test(v))&&(pat.test(v)||/^(?:streaming_url|stream_url|hls|hls_url|m3u8|m3u8_url|video_url|play_url|file|src|url)$/i.test(k))){"
                 + "        addStream(v,/m3u8|hls/i.test(k)?'hls':(/mp4/i.test(k)?'mp4':''),'WebView API JSON 抓流');"
                 + "      }else{scanObj(v,d+1);}"
@@ -1238,6 +1278,7 @@ public class NativeBrowserPlugin extends Plugin {
                 + "        try{var cl=resp.clone();cl.text().then(function(txt){"
                 + "          if(!txt)return;"
                 + "          try{var j=JSON.parse(txt);window.__sfCapturedApis.push({url:reqUrl,method:m,keys:j&&typeof j==='object'?Object.keys(j).slice(0,12):[]});scanObj(j,0);}catch(e){"
+                + "            if(/<iframe/i.test(txt))addEmbed(txt);"
                 + "            var ms=txt.match(/https?:\\/\\/[^\"'\\s<>]+?(?:\\.m3u8|\\.mp4|\\.mpd)(?:[^\"'\\s<>]*)/gi);"
                 + "            if(ms)for(var i=0;i<ms.length;i++)addStream(ms[i],'','WebView Fetch 抓流');"
                 + "          }"
@@ -1253,6 +1294,7 @@ public class NativeBrowserPlugin extends Plugin {
                 + "    xhr.addEventListener('load',function(){"
                 + "      try{var txt=xhr.responseText||'';if(!txt)return;"
                 + "        try{var j=JSON.parse(txt);window.__sfCapturedApis.push({url:xhr.__sfUrl||'',method:xhr.__sfMethod||'GET',keys:j&&typeof j==='object'?Object.keys(j).slice(0,12):[]});scanObj(j,0);}catch(e){"
+                + "          if(/<iframe/i.test(txt))addEmbed(txt);"
                 + "          var ms=txt.match(/https?:\\/\\/[^\"'\\s<>]+?(?:\\.m3u8|\\.mp4|\\.mpd)(?:[^\"'\\s<>]*)/gi);"
                 + "          if(ms)for(var i=0;i<ms.length;i++)addStream(ms[i],'','WebView XHR 抓流');"
                 + "        }"
@@ -1280,6 +1322,11 @@ public class NativeBrowserPlugin extends Plugin {
                 + "try{if(typeof window.jwplayer==='function'){var jp=window.jwplayer();if(jp&&typeof jp.getPlaylist==='function')scanObj(jp.getPlaylist(),0);}}catch(e){}"
                 + "try{if(window.videojs&&typeof window.videojs.getPlayers==='function'){var vps=window.videojs.getPlayers();Object.keys(vps||{}).forEach(function(k){var p=vps[k];if(p&&typeof p.currentSrc==='function')addStream(p.currentSrc(),'','WebView Video.js 运行时');});}}catch(e){}"
                 + "try{if(window.performance&&typeof performance.getEntriesByType==='function'){var rs=performance.getEntriesByType('resource')||[];for(var ri=0;ri<rs.length&&ri<120;ri++){if(rs[ri]&&rs[ri].name&&pat.test(rs[ri].name))addStream(rs[ri].name,'','WebView Resource 监控');}}}catch(e){}"
+                + "var ifrNodes=document.querySelectorAll('iframe[src],iframe[data-src],iframe[data-lazy-src],iframe[data-litespeed-src],[data-embed],[data-player-url]');"
+                + "for(var ii=0;ii<ifrNodes.length&&ii<20;ii++){"
+                + "  var ie=ifrNodes[ii];"
+                + "  ['src','data-src','data-lazy-src','data-litespeed-src','data-embed','data-player-url'].forEach(function(a){var v=ie.getAttribute&&ie.getAttribute(a);if(v)addEmbed(v);});"
+                + "}"
                 + "var mediaNodes=document.querySelectorAll('video,video source,source,[data-setup],[data-file],[data-video],[data-src],[data-hls]');"
                 + "for(var i=0;i<mediaNodes.length&&i<40;i++){"
                 + "  var el=mediaNodes[i];"
@@ -1292,9 +1339,13 @@ public class NativeBrowserPlugin extends Plugin {
                 + "  var ds=el.getAttribute&&el.getAttribute('data-setup');"
                 + "  if(ds&&ds.indexOf('{')>=0){try{scanObj(JSON.parse(ds),0);}catch(e){}}"
                 + "}"
-                + "var playEls=document.querySelectorAll('.dooplay_player_option,.vjs-big-play-button,.plyr__control--overlaid,.jw-display-icon-container,.play-btn,.switch-source,.server-item,.mirror-btn,.btn-server,[data-player],[data-embed],[data-server],[data-mirror],button[aria-label*=\"Play\"],button[aria-label*=\"play\"]');"
-                + "for(var i=0;i<playEls.length&&i<6;i++){"
-                + "  if(!playEls[i].__sfClicked){playEls[i].__sfClicked=true;try{playEls[i].click();}catch(e){}}"
+                + "var playEls=document.querySelectorAll('.dooplay_player_option,ul#playeroptionsul li,[id^=\"option-\"],[data-post][data-nume],ul.tabs li a,.tab-btn,.vjs-big-play-button,.plyr__control--overlaid,.jw-display-icon-container,.play-btn,.switch-source,.server-item,.mirror-btn,.btn-server,[data-player],[data-embed],[data-server],[data-mirror],button[aria-label*=\"Play\"],button[aria-label*=\"play\"]');"
+                + "var clickedThisTick=0;"
+                + "for(var i=0;i<playEls.length&&i<10&&clickedThisTick<2;i++){"
+                + "  var pe=playEls[i];"
+                + "  var pNume=(pe.getAttribute&&pe.getAttribute('data-nume'))||'';"
+                + "  if(/trailer/i.test(pNume))continue;"
+                + "  if(!pe.__sfClicked){pe.__sfClicked=true;clickedThisTick++;try{pe.click();}catch(e){}}"
                 + "}"
                 + "}catch(e){}"
                 + "})()";
@@ -1310,6 +1361,7 @@ public class NativeBrowserPlugin extends Plugin {
 
                 final Map<String, JSONObject> capturedStreams = Collections.synchronizedMap(new LinkedHashMap<String, JSONObject>());
                 final List<JSONObject> capturedApis = Collections.synchronizedList(new ArrayList<JSONObject>());
+                final Set<String> capturedEmbeds = Collections.synchronizedSet(new LinkedHashSet<String>());
                 final List<String> logs = Collections.synchronizedList(new ArrayList<String>());
 
                 final WebView wv = new WebView(activity);
@@ -1382,16 +1434,18 @@ public class NativeBrowserPlugin extends Plugin {
                                     reqOrigin = toOriginHomepage(reqReferer).replaceAll("/+$", "");
                                 }
                                 try {
+                                    String sType = normalizeCapturedStreamType(reqUrl);
                                     JSONObject item = new JSONObject();
                                     item.put("streamUrl", reqUrl);
-                                    item.put("streamType", normalizeCapturedStreamType(reqUrl));
+                                    item.put("streamType", sType);
                                     item.put("referer", reqReferer);
                                     if (!reqOrigin.isEmpty()) item.put("origin", reqOrigin);
                                     item.put("userAgent", chosenUa);
                                     item.put("serverLabel", "Android WebView 实时抓流");
                                     capturedStreams.put(reqUrl, item);
                                     boolean isTxt = Pattern.compile("\\.txt(?:[?#]|$)").matcher(reqUrl.toLowerCase(Locale.ROOT)).find();
-                                    if (!isTxt && firstCleanStreamAt[0] == 0L) {
+                                    boolean isStreamingManifest = "hls".equals(sType) || "dash".equals(sType);
+                                    if (!isTxt && isStreamingManifest && firstCleanStreamAt[0] == 0L) {
                                         firstCleanStreamAt[0] = System.currentTimeMillis();
                                     }
                                 } catch (Exception ignored) {
@@ -1442,7 +1496,13 @@ public class NativeBrowserPlugin extends Plugin {
                                 apisArr.put(a);
                             }
                         }
-                        logs.add("Android WebView 实时抓流完成：捕获 " + sorted.size() + " 条流 / " + apisArr.length() + " 个动态接口");
+                        JSArray embedsArr = new JSArray();
+                        synchronized (capturedEmbeds) {
+                            for (String em : capturedEmbeds) {
+                                embedsArr.put(em);
+                            }
+                        }
+                        logs.add("Android WebView 实时抓流完成：捕获 " + sorted.size() + " 条流 / " + apisArr.length() + " 个动态接口 / " + embedsArr.length() + " 个嵌入播放器");
                         JSArray logsArr = new JSArray();
                         for (String l : logs) {
                             logsArr.put(l);
@@ -1455,6 +1515,7 @@ public class NativeBrowserPlugin extends Plugin {
                         ret.put("userAgent", chosenUa);
                         ret.put("streams", streamsArr);
                         ret.put("capturedApis", apisArr);
+                        ret.put("embeds", embedsArr);
                         ret.put("logs", logsArr);
                         call.resolve(ret);
                     }
@@ -1470,7 +1531,8 @@ public class NativeBrowserPlugin extends Plugin {
                                 "(function(){" + sniffBootstrapJs + ";"
                                         + "var s=window.__sfCapturedStreams||[];window.__sfCapturedStreams=[];"
                                         + "var a=window.__sfCapturedApis||[];window.__sfCapturedApis=[];"
-                                        + "return JSON.stringify({s:s,a:a});})()",
+                                        + "var e=window.__sfCapturedEmbeds||[];window.__sfCapturedEmbeds=[];"
+                                        + "return JSON.stringify({s:s,a:a,e:e});})()",
                                 new ValueCallback<String>() {
                                     @Override
                                     public void onReceiveValue(String value) {
@@ -1489,9 +1551,11 @@ public class NativeBrowserPlugin extends Plugin {
                                                         if (!isAllowedHttpUrl(u) || SKIP_STREAM_PATTERN.matcher(u).find()) continue;
                                                         if (capturedStreams.size() >= MAX_CAPTURED_STREAMS) break;
                                                         if (!it.has("userAgent")) it.put("userAgent", chosenUa);
+                                                        String sType = it.optString("streamType", normalizeCapturedStreamType(u));
                                                         capturedStreams.put(u, it);
                                                         boolean isTxt = Pattern.compile("\\.txt(?:[?#]|$)").matcher(u.toLowerCase(Locale.ROOT)).find();
-                                                        if (!isTxt && firstCleanStreamAt[0] == 0L) {
+                                                        boolean isStreamingManifest = "hls".equals(sType) || "dash".equals(sType);
+                                                        if (!isTxt && isStreamingManifest && firstCleanStreamAt[0] == 0L) {
                                                             firstCleanStreamAt[0] = System.currentTimeMillis();
                                                         }
                                                     }
@@ -1501,6 +1565,13 @@ public class NativeBrowserPlugin extends Plugin {
                                                     for (int i = 0; i < aArr.length() && capturedApis.size() < 20; i++) {
                                                         JSONObject it = aArr.optJSONObject(i);
                                                         if (it != null) capturedApis.add(it);
+                                                    }
+                                                }
+                                                JSONArray eArr = obj.optJSONArray("e");
+                                                if (eArr != null) {
+                                                    for (int i = 0; i < eArr.length() && capturedEmbeds.size() < 12; i++) {
+                                                        String em = eArr.optString(i, "");
+                                                        if (isAllowedHttpUrl(em)) capturedEmbeds.add(em);
                                                     }
                                                 }
                                             }
@@ -1518,7 +1589,7 @@ public class NativeBrowserPlugin extends Plugin {
                                             return;
                                         }
                                         if (pollHolder[0] != null && !settled.get()) {
-                                            mainHandler.postDelayed(pollHolder[0], 400L);
+                                            mainHandler.postDelayed(pollHolder[0], 450L);
                                         }
                                     }
                                 }

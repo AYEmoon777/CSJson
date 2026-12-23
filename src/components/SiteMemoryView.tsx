@@ -17,6 +17,7 @@ import {
   searchSiteMemoryRecords,
 } from '../lib/siteMemory';
 import { downloadTextFile } from '../lib/exporter';
+import { SiteCheckBadges } from './SiteCheckBadges';
 
 interface SiteMemoryViewProps {
   records: SiteMemoryRecord[];
@@ -48,15 +49,29 @@ export function SiteMemoryView({
   onNotify,
 }: SiteMemoryViewProps) {
   const [query, setQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'both' | 'playback_only'>('all');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
   const [isExporting, setIsExporting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const filteredRecords = useMemo(
-    () => searchSiteMemoryRecords(records, query),
-    [records, query]
+  const dualVerifiedCount = useMemo(
+    () => records.filter((r) => Boolean(r.searchVerified || r.searchConfig?.verified) && r.playbackVerified !== false).length,
+    [records]
   );
+
+  const filteredRecords = useMemo(() => {
+    const byQuery = searchSiteMemoryRecords(records, query);
+    if (statusFilter === 'both') {
+      return byQuery.filter(
+        (r) => Boolean(r.searchVerified || r.searchConfig?.verified) && r.playbackVerified !== false
+      );
+    }
+    if (statusFilter === 'playback_only') {
+      return byQuery.filter((r) => !Boolean(r.searchVerified || r.searchConfig?.verified));
+    }
+    return byQuery;
+  }, [records, query, statusFilter]);
 
   async function handleExportJson() {
     if (records.length === 0) {
@@ -158,35 +173,77 @@ export function SiteMemoryView({
           </div>
         </div>
 
-        {/* Search input & concise metadata line */}
-        <div className="mt-4 flex flex-col sm:flex-row sm:items-center gap-3">
-          <div className="relative flex-1">
-            <Search
-              className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-              aria-hidden="true"
-            />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="输入站名、域名、CMS、搜索目录或解密方式查询..."
-              className="w-full h-10 rounded-lg border border-slate-300 bg-white pl-9 pr-9 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
-            />
-            {query && (
+        {/* Search input, verification filter & concise metadata line */}
+        <div className="mt-4 flex flex-col gap-3">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+            <div className="relative flex-1">
+              <Search
+                className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="输入站名、域名、CMS、搜索目录或解密方式查询..."
+                className="w-full h-10 rounded-lg border border-slate-300 bg-white pl-9 pr-9 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery('')}
+                  aria-label="清空查询"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 rounded"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+            <div className="text-xs text-slate-500 tabular-nums whitespace-nowrap shrink-0">
+              已记忆 <span className="font-semibold text-slate-800">{records.length}</span> 个站点 ·
+              双✓全通 <span className="font-semibold text-emerald-700">{dualVerifiedCount}</span> ·
+              当前匹配 <span className="font-semibold text-slate-800">{filteredRecords.length}</span> 条
+            </div>
+          </div>
+
+          {records.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="text-slate-400 mr-1">状态筛选：</span>
               <button
                 type="button"
-                onClick={() => setQuery('')}
-                aria-label="清空查询"
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 rounded"
+                onClick={() => setStatusFilter('all')}
+                className={`px-2.5 py-1 rounded-md border font-medium transition-colors tabular-nums ${
+                  statusFilter === 'all'
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                }`}
               >
-                <X className="w-4 h-4" />
+                全部 ({records.length})
               </button>
-            )}
-          </div>
-          <div className="text-xs text-slate-500 tabular-nums whitespace-nowrap shrink-0">
-            已记忆 <span className="font-semibold text-slate-800">{records.length}</span> 个站点 ·
-            当前匹配 <span className="font-semibold text-slate-800">{filteredRecords.length}</span> 条
-          </div>
+              <button
+                type="button"
+                onClick={() => setStatusFilter('both')}
+                className={`px-2.5 py-1 rounded-md border font-medium transition-colors tabular-nums ${
+                  statusFilter === 'both'
+                    ? 'bg-emerald-700 text-white border-emerald-700'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-emerald-50/60 hover:text-emerald-800'
+                }`}
+              >
+                目录✓ + 播放✓ ({dualVerifiedCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setStatusFilter('playback_only')}
+                className={`px-2.5 py-1 rounded-md border font-medium transition-colors tabular-nums ${
+                  statusFilter === 'playback_only'
+                    ? 'bg-sky-700 text-white border-sky-700'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-sky-50/60 hover:text-sky-800'
+                }`}
+              >
+                仅播放✓ / 待补目录 ({Math.max(0, records.length - dualVerifiedCount)})
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -239,13 +296,24 @@ export function SiteMemoryView({
               >
                 <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-3">
                   <div className="min-w-0 flex-1 space-y-2">
-                    <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
                       <h2 className="text-base font-semibold text-slate-900 break-words">
                         {rec.name}
                       </h2>
-                      <span className="font-mono text-xs text-slate-500 break-all">
-                        {rec.mainUrl}
-                      </span>
+                      <SiteCheckBadges
+                        searchVerified={Boolean(rec.searchVerified || rec.searchConfig?.verified)}
+                        playbackVerified={rec.playbackVerified !== false}
+                        size="md"
+                        searchHint={rec.searchUrlTemplate || undefined}
+                        playbackHint={
+                          rec.bestStreamType
+                            ? `${rec.bestStreamType.toUpperCase()} · ${rec.playableCount}/${rec.totalRoutesTested} 条可播`
+                            : undefined
+                        }
+                      />
+                    </div>
+                    <div className="font-mono text-xs text-slate-500 break-all">
+                      {rec.mainUrl}
                     </div>
 
                     <p className="text-xs text-slate-500 tabular-nums">

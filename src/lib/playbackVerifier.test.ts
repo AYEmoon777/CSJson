@@ -2371,6 +2371,135 @@ test('verifySitePlaybackWorkflow skips external social sample items and resolves
   clearLearnedSitePlayerMemory(origin);
 });
 
+test('isAntiBotChallengeHtml detects javgg-style 435KB base64-prefixed Cloudflare challenge page', async () => {
+  const { isAntiBotChallengeHtml } = await import('./fallbackExtract');
+  const hugeBase64 = 'A'.repeat(20_000);
+  const html = `<!doctype html><html><head><title>javgg.net</title></head><body><img src="data:image/png;base64,${hugeBase64}"><h1>Please wait while we validate your connection.</h1><script>window._cf_chl_opt={cZone:'javgg.net'};</script><a href="https://t.me/javggclub">Telegram (New)</a></body></html>`;
+  assert.equal(isAntiBotChallengeHtml(html), true);
+});
+
+test('verifyPlayableStreamsForDetailPage falls back to DooPlay v2 REST API and marks trailer-only captures as partial', async () => {
+  const origin = 'https://dooplay-v2.example';
+  const site = createBaseMockSite();
+  site.mainUrl = origin;
+
+  let restCalled = false;
+  const fetcher: VerifierFetcher = async (url, init) => {
+    if (url === `${origin}/jav/start-695/`) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `
+          <html><body>
+            <h1>START-695</h1>
+            <ul>
+              <li class="dooplay_player_option" data-type="movie" data-post="914186" data-nume="1">Server 1</li>
+            </ul>
+          </body></html>
+        `,
+      };
+    }
+    if (url === `${origin}/wp-admin/admin-ajax.php` && init?.method === 'POST') {
+      return { finalUrl: url, status: 400, contentType: 'text/plain', text: '0' };
+    }
+    if (url === `${origin}/wp-json/dooplayer/v2/914186/movie/1`) {
+      restCalled = true;
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/json',
+        text: JSON.stringify({
+          embed_url: '<iframe src="https://embed.dooplay-v2.example/e/start-695"></iframe>',
+          type: 'iframe',
+        }),
+      };
+    }
+    if (url === 'https://embed.dooplay-v2.example/e/start-695') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<script>const hls = "https://cdn.dooplay-v2.example/hls/start-695/master.m3u8";</script>`,
+      };
+    }
+    if (url === 'https://cdn.dooplay-v2.example/hls/start-695/master.m3u8') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: '#EXTM3U\n#EXTINF:600,\nseg0.ts\n#EXTINF:600,\nseg1.ts\n#EXT-X-ENDLIST\n',
+      };
+    }
+    if (url === 'https://cdn.dooplay-v2.example/hls/start-695/seg0.ts') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'video/mp2t',
+        text: '',
+        bytes: new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x01, 0x02, 0x03]),
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+  };
+
+  const { verification } = await verifyPlayableStreamsForDetailPage(
+    site,
+    `${origin}/jav/start-695/`,
+    fetcher
+  );
+  assert.equal(restCalled, true);
+  assert.equal(verification.status, 'playable');
+  assert.equal(verification.bestStreamUrl, 'https://cdn.dooplay-v2.example/hls/start-695/master.m3u8');
+
+  // Verify trailer-only MP4 (5.9 MB) reports status 'partial' instead of falsely claiming 'playable'
+  const trailerFetcher: VerifierFetcher = async (url) => {
+    if (url === `${origin}/jav/trailer-only/`) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: '<html><body><h1>Trailer Only</h1></body></html>',
+      };
+    }
+    if (url === 'https://cdn.dooplay-v2.example/short-5mb.mp4') {
+      return {
+        finalUrl: url,
+        status: 206,
+        contentType: 'video/mp4',
+        contentLength: 5_900_000,
+        text: '',
+        bytes: new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]),
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: '' };
+  };
+
+  const trailerResult = await verifyPlayableStreamsForDetailPage(
+    site,
+    `${origin}/jav/trailer-only/`,
+    trailerFetcher,
+    {
+      onBrowserSniffFallback: async () => ({
+        used: true,
+        available: true,
+        capturedApis: [],
+        streams: [
+          {
+            streamUrl: 'https://cdn.dooplay-v2.example/short-5mb.mp4',
+            streamType: 'mp4',
+            serverLabel: 'WebView Fetch 抓流',
+          },
+        ],
+        logs: [],
+      }),
+    }
+  );
+  assert.equal(trailerResult.verification.status, 'partial');
+  assert.equal(trailerResult.verification.routes[0].isShortClip, true);
+});
+
+
 
 
 

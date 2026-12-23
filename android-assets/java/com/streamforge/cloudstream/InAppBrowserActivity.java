@@ -468,6 +468,7 @@ public class InAppBrowserActivity extends Activity {
         if (combined.contains("just a moment")
                 || combined.contains("checking your browser")
                 || combined.contains("checking browser")
+                || combined.contains("please wait while we validate your connection")
                 || combined.contains("performing security verification")
                 || combined.contains("attention required")
                 || combined.contains("cf-browser-verification")
@@ -494,7 +495,10 @@ public class InAppBrowserActivity extends Activity {
                 }
                 final String currentUrl = webView.getUrl() != null ? webView.getUrl() : initialUrl;
                 webView.evaluateJavascript(
-                        "(function(){var h=document.documentElement?document.documentElement.outerHTML:'';return JSON.stringify({t:document.title||'',l:h.length,s:h.slice(0,5500)});})()",
+                        "(function(){var h=document.documentElement?document.documentElement.outerHTML:'';"
+                                + "var clean=h.replace(/data:image\\/[^\"'\\s>]+/gi,'data:img');"
+                                + "var cf=Boolean(window._cf_chl_opt||document.querySelector('script[src*=\"/cdn-cgi/challenge-platform/\"],iframe[src*=\"challenges.cloudflare.com\"],#challenge-error-text,#challenge-running,.cf-turnstile'));"
+                                + "return JSON.stringify({t:document.title||'',l:h.length,s:clean.slice(0,8000),cf:cf});})()",
                         new ValueCallback<String>() {
                             @Override
                             public void onReceiveValue(String value) {
@@ -508,7 +512,8 @@ public class InAppBrowserActivity extends Activity {
                                         String t = obj.optString("t", "");
                                         int len = obj.optInt("l", 0);
                                         String snippet = obj.optString("s", "");
-                                        if (len > 300 && !looksLikeChallengePage(t, snippet)) {
+                                        boolean domCf = obj.optBoolean("cf", false);
+                                        if (len > 300 && !domCf && !looksLikeChallengePage(t, snippet)) {
                                             looksPassed = true;
                                         }
                                     }

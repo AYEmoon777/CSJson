@@ -108,6 +108,7 @@ interface NativeBrowserPluginInterface {
       userAgent?: string;
       serverLabel?: string;
     }>;
+    embeds?: string[];
     logs?: string[];
   } | null>;
   listExternalPlayers?: () => Promise<{
@@ -730,6 +731,9 @@ export async function sniffNativePlayback(
             serverLabel: s.serverLabel || 'Android WebView 实时抓流',
           }))
       : [];
+    const embeds = Array.isArray(res.embeds)
+      ? res.embeds.filter((u): u is string => typeof u === 'string' && /^https?:\/\//i.test(u))
+      : [];
     return {
       used: Boolean(res.used ?? true),
       available: Boolean(res.available ?? true),
@@ -738,6 +742,7 @@ export async function sniffNativePlayback(
       userAgent: res.userAgent,
       capturedApis: Array.isArray(res.capturedApis) ? res.capturedApis : [],
       streams,
+      ...(embeds.length > 0 ? { embeds } : {}),
       logs: Array.isArray(res.logs) ? res.logs : [],
     };
   } catch (err) {

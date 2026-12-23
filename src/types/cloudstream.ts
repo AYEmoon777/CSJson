@@ -502,6 +502,10 @@ export interface SiteMemoryRecord {
   testedDetailUrl?: string;
   playableCount: number;
   totalRoutesTested: number;
+  /** Whether a usable search directory has been sniffed & verified for this site */
+  searchVerified: boolean;
+  /** Whether a real full-length playable stream has been decrypted & verified for this site */
+  playbackVerified: boolean;
   summaryText: string;
   firstMemorizedAt: string;
   lastVerifiedAt: string;

@@ -87,7 +87,14 @@ import {
 import { AutoPipelinePanel } from './AutoPipelinePanel';
 import { InAppBrowser, type InAppBrowserCapture } from './InAppBrowser';
 import { PlaybackPreviewPlayer } from './PlaybackPreviewPlayer';
+import { SiteCheckBadges } from './SiteCheckBadges';
 import { PannableCoverImage, SmartPosterImage } from './SmartPosterImage';
+import {
+  findMatchingSiteMemory,
+  isSitePlayableVerified,
+  isSitePlaybackTrailerOnly,
+  isSiteSearchVerified,
+} from '../lib/siteMemory';
 import heroPrismArtwork from '../assets/images/studio_optical_prism_1797802232618.jpg';
 
 const COPY_SOURCE_BOOKMARKLET = `javascript:(function(){var h=document.documentElement.outerHTML;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(h).then(function(){alert('已复制当前网页完整源码，请切回云流源工坊粘贴');}).catch(function(){prompt('请全选复制网页源码：',h);});}else{prompt('请全选复制网页源码：',h);}})();`;
@@ -122,6 +129,7 @@ interface ExtractorWorkbenchProps {
   pendingAutoRun?: { url: string; query?: string; triggerId: number } | null;
   onConsumePendingAutoRun?: () => void;
   onMemorizeSite?: (site: ExtractedSiteProfile) => void;
+  onSyncSiteMemorySearch?: (site: ExtractedSiteProfile) => void;
   onGoToMemory?: () => void;
 }
 
@@ -155,6 +163,7 @@ export function ExtractorWorkbench({
   pendingAutoRun = null,
   onConsumePendingAutoRun,
   onMemorizeSite,
+  onSyncSiteMemorySearch,
   onGoToMemory,
 }: ExtractorWorkbenchProps) {
   const [newCatName, setNewCatName] = useState('');
@@ -407,29 +416,51 @@ export function ExtractorWorkbench({
     savedSniff?: SniffSearchDirectoriesResult
   ) {
     if (!selectedSite) return;
-    onUpdateSite(selectedSite.id, (prev) => ({
-      ...prev,
-      searchUrlTemplate: attempt.template,
-      apiEndpoint: attempt.discoveredApiEndpoint || prev.apiEndpoint,
-      searchConfig: {
-        ...prev.searchConfig,
-        ...(attempt.discoveredConfig || {}),
-        method: attempt.method,
-        paramName: attempt.paramName,
-        listItemSelector: attempt.matchedSelector || prev.searchConfig?.listItemSelector,
-        responseType: attempt.responseType,
-        verified: attempt.status === 'verified',
-        verifiedQuery: queryUsed,
-        verifiedCount: attempt.directMatchCount,
-        detailUrlPattern: attempt.detailUrlPattern || prev.searchConfig?.detailUrlPattern,
-      },
-      ...(savedSniff ? { savedSniffResult: savedSniff } : {}),
-      toolSteps: upsertSearchToolStep(
-        prev.toolSteps,
-        attempt.status === 'verified' ? 'success' : 'partial',
-        `${attempt.method} ${attempt.template}${attempt.paramName ? ` (${attempt.paramName})` : ''} ${attempt.status === 'verified' ? '实测通过' : '部分匹配'} · 关键词「${queryUsed}」命中 ${attempt.directMatchCount}/${attempt.totalCount} 条`
-      ),
-    }));
+    let updatedSnapshot: ExtractedSiteProfile | null = null;
+    onUpdateSite(selectedSite.id, (prev) => {
+      const next: ExtractedSiteProfile = {
+        ...prev,
+        searchUrlTemplate: attempt.template,
+        apiEndpoint: attempt.discoveredApiEndpoint || prev.apiEndpoint,
+        searchConfig: {
+          ...prev.searchConfig,
+          ...(attempt.discoveredConfig || {}),
+          method: attempt.method,
+          paramName: attempt.paramName,
+          listItemSelector: attempt.matchedSelector || prev.searchConfig?.listItemSelector,
+          responseType: attempt.responseType,
+          verified: attempt.status === 'verified',
+          verifiedQuery: queryUsed,
+          verifiedCount: attempt.directMatchCount,
+          detailUrlPattern: attempt.detailUrlPattern || prev.searchConfig?.detailUrlPattern,
+        },
+        ...(savedSniff ? { savedSniffResult: savedSniff } : {}),
+        toolSteps: upsertSearchToolStep(
+          prev.toolSteps,
+          attempt.status === 'verified' ? 'success' : 'partial',
+          `${attempt.method} ${attempt.template}${attempt.paramName ? ` (${attempt.paramName})` : ''} ${attempt.status === 'verified' ? '实测通过' : '部分匹配'} · 关键词「${queryUsed}」命中 ${attempt.directMatchCount}/${attempt.totalCount} 条`
+        ),
+      };
+      updatedSnapshot = next;
+      return next;
+    });
+    if (attempt.status === 'verified') {
+      const syncTarget: ExtractedSiteProfile = updatedSnapshot || {
+        ...selectedSite,
+        searchUrlTemplate: attempt.template,
+        searchConfig: {
+          ...selectedSite.searchConfig,
+          ...(attempt.discoveredConfig || {}),
+          method: attempt.method,
+          paramName: attempt.paramName,
+          responseType: attempt.responseType,
+          verified: true,
+          verifiedQuery: queryUsed,
+          verifiedCount: attempt.directMatchCount,
+        },
+      };
+      onSyncSiteMemorySearch?.(syncTarget);
+    }
   }
 
   async function handleSniffSearchDirectories(overrideQuery?: string) {
@@ -505,6 +536,27 @@ export function ExtractorWorkbench({
       );
       setSearchTestResult(result);
       setSearchPage(1);
+      if (result.items.length > 0 && !selectedSite.searchConfig?.verified) {
+        const verifiedSite: ExtractedSiteProfile = {
+          ...selectedSite,
+          searchConfig: {
+            ...(selectedSite.searchConfig || { method: 'GET', responseType: 'html' }),
+            verified: true,
+            verifiedQuery: query,
+            verifiedCount: result.items.length,
+          },
+        };
+        onUpdateSite(selectedSite.id, (prev) => ({
+          ...prev,
+          searchConfig: {
+            ...(prev.searchConfig || { method: 'GET', responseType: 'html' }),
+            verified: true,
+            verifiedQuery: query,
+            verifiedCount: result.items.length,
+          },
+        }));
+        onSyncSiteMemorySearch?.(verifiedSite);
+      }
     } catch (err) {
       setSearchTestResult(null);
       setSearchTestError(
@@ -2156,100 +2208,165 @@ export function ExtractorWorkbench({
             aria-label="已提取站点列表"
             className="lg:col-span-5 min-w-0 w-full bg-white border border-slate-200 rounded-xl overflow-hidden"
           >
-            <div className="px-4 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3">
-              <div className="text-sm font-semibold text-slate-900 tabular-nums">
-                已提取站点 ({sites.filter((s) => s.enabled).length}/{sites.length} 已启用)
-              </div>
-              <div className="relative w-40 sm:w-44">
-                <Search
-                  className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                  aria-hidden="true"
-                />
-                <input
-                  type="text"
-                  value={searchFilter}
-                  onChange={(e) => setSearchFilter(e.target.value)}
-                  aria-label="筛选已提取站点"
-                  placeholder="筛选站点..."
-                  className="w-full pl-8 pr-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:border-blue-600 focus:outline-none"
-                />
-              </div>
-            </div>
+            {(() => {
+              const siteCheckMap = new Map<
+                string,
+                {
+                  searchVerified: boolean;
+                  playbackVerified: boolean;
+                  playbackTrailerOnly: boolean;
+                  fromMemory: boolean;
+                }
+              >();
+              let searchOkTotal = 0;
+              let playbackOkTotal = 0;
+              for (const s of sites) {
+                const memHit = findMatchingSiteMemory(memoryRecords, s);
+                const exactMem = memHit?.matchType === 'exact' ? memHit.record : null;
+                const liveSearchOk = isSiteSearchVerified(s);
+                const livePlayOk = isSitePlayableVerified(s);
+                const searchOk = liveSearchOk || Boolean(exactMem?.searchVerified || exactMem?.searchConfig?.verified);
+                const playOk = livePlayOk || Boolean(exactMem && exactMem.playbackVerified !== false);
+                const trailerOnly = !playOk && isSitePlaybackTrailerOnly(s);
+                if (searchOk) searchOkTotal++;
+                if (playOk) playbackOkTotal++;
+                siteCheckMap.set(s.id, {
+                  searchVerified: searchOk,
+                  playbackVerified: playOk,
+                  playbackTrailerOnly: trailerOnly,
+                  fromMemory: Boolean(exactMem && (!livePlayOk || !liveSearchOk)),
+                });
+              }
 
-            <ul className="divide-y divide-slate-100" data-testid="extracted-site-list">
-              {filteredSites.map((site) => {
-                const isSelected = selectedSite?.id === site.id;
-                return (
-                  <li
-                    key={site.id}
-                    className={`px-4 py-3 flex items-center gap-3 transition-colors ${
-                      isSelected ? 'bg-blue-50/60' : 'hover:bg-slate-50'
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={site.enabled}
-                      aria-label={`启用 ${site.name}`}
-                      onChange={() =>
-                        onUpdateSite(site.id, (prev) => ({ ...prev, enabled: !prev.enabled }))
-                      }
-                      className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600 shrink-0"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => onSelectSite(site.id)}
-                      className="flex-1 min-w-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-sm font-semibold text-slate-900 truncate">
-                          {site.name}
-                        </span>
-                        <span className="text-xs font-mono text-slate-500 tabular-nums shrink-0">
-                          {site.matchedCardCount} 项
-                        </span>
+              return (
+                <>
+                  <div className="px-4 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-slate-900 tabular-nums">
+                        已提取站点 ({sites.filter((s) => s.enabled).length}/{sites.length} 已启用)
                       </div>
-                      <div className="mt-0.5 text-xs text-slate-500 truncate">
-                        <span>{site.cmsType}</span>
-                        <span aria-hidden="true"> · </span>
-                        <span className="font-mono">{site.language}</span>
-                        <span aria-hidden="true"> · </span>
-                        <span>
-                          {site.sourceMode === 'sample'
-                            ? '示例解析'
-                            : site.sourceMode === 'html'
-                              ? '源码解析'
-                              : '在线抓取'}
-                        </span>
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        try {
-                          const siteHost = new URL(site.mainUrl).hostname.toLowerCase();
-                          if (
-                            customCookieHost &&
-                            (siteHost === customCookieHost ||
-                              siteHost.endsWith(`.${customCookieHost}`) ||
-                              customCookieHost.endsWith(`.${siteHost}`))
-                          ) {
-                            setCustomCookie('');
-                            setCustomCookieHost(null);
-                          }
-                        } catch {
-                          // ignore invalid URL
-                        }
-                        onDeleteSite(site.id);
-                      }}
-                      aria-label={`删除 ${site.name}`}
-                      className="p-2 text-slate-400 hover:text-red-600 rounded-md transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
-                    >
-                      <Trash2 className="w-4 h-4" aria-hidden="true" />
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
+                      {(searchOkTotal > 0 || playbackOkTotal > 0) && (
+                        <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] tabular-nums">
+                          <span className="text-sky-700 font-medium">目录✓ {searchOkTotal}</span>
+                          <span className="text-slate-300" aria-hidden="true">·</span>
+                          <span className="text-emerald-700 font-medium">播放✓ {playbackOkTotal}</span>
+                        </div>
+                      )}
+                    </div>
+                    <div className="relative w-36 sm:w-44 shrink-0">
+                      <Search
+                        className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="text"
+                        value={searchFilter}
+                        onChange={(e) => setSearchFilter(e.target.value)}
+                        aria-label="筛选已提取站点"
+                        placeholder="筛选站点..."
+                        className="w-full pl-8 pr-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <ul className="divide-y divide-slate-100" data-testid="extracted-site-list">
+                    {filteredSites.map((site) => {
+                      const isSelected = selectedSite?.id === site.id;
+                      const checks = siteCheckMap.get(site.id) || {
+                        searchVerified: false,
+                        playbackVerified: false,
+                        playbackTrailerOnly: false,
+                        fromMemory: false,
+                      };
+                      return (
+                        <li
+                          key={site.id}
+                          className={`px-4 py-3 flex items-center gap-3 transition-colors ${
+                            isSelected ? 'bg-blue-50/60' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={site.enabled}
+                            aria-label={`启用 ${site.name}`}
+                            onChange={() =>
+                              onUpdateSite(site.id, (prev) => ({ ...prev, enabled: !prev.enabled }))
+                            }
+                            className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600 shrink-0"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => onSelectSite(site.id)}
+                            className="flex-1 min-w-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-sm font-semibold text-slate-900 truncate">
+                                {site.name}
+                              </span>
+                              <span className="text-xs font-mono text-slate-500 tabular-nums shrink-0">
+                                {site.matchedCardCount} 项
+                              </span>
+                            </div>
+                            <div className="mt-0.5 text-xs text-slate-500 truncate">
+                              <span>{site.cmsType}</span>
+                              <span aria-hidden="true"> · </span>
+                              <span className="font-mono">{site.language}</span>
+                              <span aria-hidden="true"> · </span>
+                              <span>
+                                {site.sourceMode === 'sample'
+                                  ? '示例解析'
+                                  : site.sourceMode === 'html'
+                                    ? '源码解析'
+                                    : '在线抓取'}
+                              </span>
+                            </div>
+                            <div className="mt-1.5">
+                              <SiteCheckBadges
+                                searchVerified={checks.searchVerified}
+                                playbackVerified={checks.playbackVerified}
+                                playbackTrailerOnly={checks.playbackTrailerOnly}
+                                fromMemory={checks.fromMemory}
+                                size="sm"
+                                searchHint={site.searchUrlTemplate || undefined}
+                                playbackHint={
+                                  site.playbackVerification?.bestStreamType
+                                    ? site.playbackVerification.bestStreamType.toUpperCase()
+                                    : undefined
+                                }
+                              />
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              try {
+                                const siteHost = new URL(site.mainUrl).hostname.toLowerCase();
+                                if (
+                                  customCookieHost &&
+                                  (siteHost === customCookieHost ||
+                                    siteHost.endsWith(`.${customCookieHost}`) ||
+                                    customCookieHost.endsWith(`.${siteHost}`))
+                                ) {
+                                  setCustomCookie('');
+                                  setCustomCookieHost(null);
+                                }
+                              } catch {
+                                // ignore invalid URL
+                              }
+                              onDeleteSite(site.id);
+                            }}
+                            aria-label={`删除 ${site.name}`}
+                            className="p-2 text-slate-400 hover:text-red-600 rounded-md transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                          >
+                            <Trash2 className="w-4 h-4" aria-hidden="true" />
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </>
+              );
+            })()}
           </section>
 
           {/* Right Detail Rule Inspector */}
@@ -2259,11 +2376,35 @@ export function ExtractorWorkbench({
               className="lg:col-span-7 min-w-0 w-full bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-6 overflow-x-hidden"
             >
               <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-slate-100">
-                <div className="min-w-0">
+                <div className="min-w-0 space-y-1.5">
                   <h2 className="text-lg font-bold text-slate-900 truncate">{selectedSite.name}</h2>
-                  <p className="mt-0.5 text-xs font-mono text-slate-500 truncate">
+                  <p className="text-xs font-mono text-slate-500 truncate">
                     {selectedSite.mainUrl}
                   </p>
+                  {(() => {
+                    const memHit = findMatchingSiteMemory(memoryRecords, selectedSite);
+                    const exactMem = memHit?.matchType === 'exact' ? memHit.record : null;
+                    const liveSearchOk = isSiteSearchVerified(selectedSite);
+                    const livePlayOk = isSitePlayableVerified(selectedSite);
+                    const searchOk =
+                      liveSearchOk || Boolean(exactMem?.searchVerified || exactMem?.searchConfig?.verified);
+                    const playOk = livePlayOk || Boolean(exactMem && exactMem.playbackVerified !== false);
+                    return (
+                      <SiteCheckBadges
+                        searchVerified={searchOk}
+                        playbackVerified={playOk}
+                        playbackTrailerOnly={!playOk && isSitePlaybackTrailerOnly(selectedSite)}
+                        fromMemory={Boolean(exactMem && (!livePlayOk || !liveSearchOk))}
+                        size="md"
+                        searchHint={selectedSite.searchUrlTemplate || undefined}
+                        playbackHint={
+                          selectedSite.playbackVerification?.bestStreamType
+                            ? selectedSite.playbackVerification.bestStreamType.toUpperCase()
+                            : undefined
+                        }
+                      />
+                    );
+                  })()}
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 tabular-nums">
                   <span>{selectedSite.cmsType}</span>
@@ -3040,23 +3181,30 @@ export function ExtractorWorkbench({
                         <Video className="h-3.5 w-3.5 text-emerald-600" />
                         视频流解密与可播性实测（含密钥 / Cookie 捕获与真机抓流兜底）
                       </span>
-                      {selectedSite.playbackVerification && (
-                        <span
-                          className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium ${
-                            selectedSite.playbackVerification.status === 'playable'
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : selectedSite.playbackVerification.status === 'partial'
-                                ? 'bg-amber-100 text-amber-800'
-                                : 'bg-red-100 text-red-700'
-                          }`}
-                        >
-                          {selectedSite.playbackVerification.status === 'playable'
-                            ? `实测可播 · ${selectedSite.playbackVerification.playableCount}/${selectedSite.playbackVerification.totalRoutesTested} 条`
-                            : selectedSite.playbackVerification.status === 'partial'
-                              ? '候选未通过分片校验'
-                              : '暂未捕获有效流'}
-                        </span>
-                      )}
+                      {selectedSite.playbackVerification && (() => {
+                        const pv = selectedSite.playbackVerification;
+                        const hasFullPlayable = isSitePlayableVerified(selectedSite);
+                        const trailerOnly = !hasFullPlayable && isSitePlaybackTrailerOnly(selectedSite);
+                        return (
+                          <span
+                            className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium ${
+                              hasFullPlayable
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : trailerOnly || pv.status === 'partial'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : 'bg-red-100 text-red-700'
+                            }`}
+                          >
+                            {hasFullPlayable
+                              ? `实测可播 · ${pv.playableCount}/${pv.totalRoutesTested} 条`
+                              : trailerOnly
+                                ? `仅捕获样片/短片 · ${pv.playableCount}/${pv.totalRoutesTested} 条`
+                                : pv.status === 'partial'
+                                  ? '候选未通过分片校验'
+                                  : '暂未捕获有效流'}
+                          </span>
+                        );
+                      })()}
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">

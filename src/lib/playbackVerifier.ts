@@ -92,6 +92,7 @@ export interface BrowserSniffResult {
   userAgent?: string;
   capturedApis: Array<{ url: string; method: string; keys: string[] }>;
   streams: BrowserSniffCandidate[];
+  embeds?: string[];
   logs: string[];
 }
 
@@ -2912,11 +2913,11 @@ export async function verifyPlayableStreamsForDetailPage(
         }
       }
 
-      // DooPlay AJAX player option probing (e.g. .dooplay_player_option -> /wp-admin/admin-ajax.php?action=doo_player_ajax)
+      // DooPlay AJAX & REST v2 player option probing (.dooplay_player_option -> /wp-admin/admin-ajax.php OR /wp-json/dooplayer/v2/{post}/{type}/{nume})
       const hasFullLengthPlayableStatic = () =>
         verifiedRoutes.some((r) => r.playable && !r.isAdSuspect && !r.isShortClip && !isDisguisedStreamRoute(r));
       const dooplayOptions: Array<{ post: string; nume: string; type: string; label: string }> = [];
-      $det('.dooplay_player_option[data-post][data-nume][data-type]').each((_, el) => {
+      $det('.dooplay_player_option[data-post][data-nume], [data-post][data-nume][data-type], li[id^="player-option-"][data-post][data-nume]').each((_, el) => {
         const $el = $det(el);
         const post = ($el.attr('data-post') || '').trim();
         const nume = ($el.attr('data-nume') || '').trim();
@@ -2927,6 +2928,23 @@ export async function verifyPlayableStreamsForDetailPage(
           dooplayOptions.push({ post, nume, type, label });
         }
       });
+      const extractDooPlayEmbedUrl = (rawText: string): string => {
+        const trimmed = (rawText || '').trim();
+        if (!trimmed || trimmed === '0' || trimmed === '-1') return '';
+        if (trimmed.startsWith('{')) {
+          try {
+            const j = JSON.parse(trimmed) as { embed_url?: string; url?: string; iframe?: string };
+            const rawField = (j.embed_url || j.url || j.iframe || '').trim();
+            if (/<iframe/i.test(rawField)) {
+              return rawField.match(/<iframe[^>]+src=["']([^"']+)["']/i)?.[1] || '';
+            }
+            return rawField;
+          } catch {
+            // fall through to regex
+          }
+        }
+        return trimmed.match(/<iframe[^>]+src=["']([^"']+)["']/i)?.[1] || '';
+      };
       if (dooplayOptions.length > 0 && !hasFullLengthPlayableStatic() && !earlyExitTriggered) {
         logs.push(`检测到 ${dooplayOptions.length} 条 WordPress DooPlay 播放线路，正在并发解析...`);
         await awaitOrEarlyExit(
@@ -2934,6 +2952,8 @@ export async function verifyPlayableStreamsForDetailPage(
             dooplayOptions.slice(0, 4).map(async (opt) => {
               if (stopDiscovery) return;
               try {
+                let targetEmbed = '';
+                let methodNote = 'POST /wp-admin/admin-ajax.php (doo_player_ajax)';
                 const dpRes = await session.request(`${detailOrigin}/wp-admin/admin-ajax.php`, {
                   method: 'POST',
                   body: {
@@ -2950,19 +2970,29 @@ export async function verifyPlayableStreamsForDetailPage(
                     'X-Requested-With': 'XMLHttpRequest',
                   },
                 });
-                const dpText = (dpRes.text || '').trim();
-                let targetEmbed = '';
-                if (dpText.startsWith('{')) {
-                  const j = JSON.parse(dpText) as { embed_url?: string; url?: string };
-                  targetEmbed = (j.embed_url || j.url || '').trim();
-                } else {
-                  targetEmbed = dpText.match(/<iframe[^>]+src=["']([^"']+)["']/i)?.[1] || '';
+                targetEmbed = extractDooPlayEmbedUrl(dpRes.text || '');
+
+                // Fallback to DooPlay v2 WordPress REST API when admin-ajax returns empty/blocked
+                if (!targetEmbed && !stopDiscovery) {
+                  const restUrl = `${detailOrigin}/wp-json/dooplayer/v2/${encodeURIComponent(opt.post)}/${encodeURIComponent(opt.type)}/${encodeURIComponent(opt.nume)}`;
+                  const restRes = await session.request(restUrl, {
+                    method: 'GET',
+                    timeoutMs: 3500,
+                    acceptJson: true,
+                    headers: {
+                      Referer: effectiveDetailUrl,
+                      Origin: detailOrigin,
+                    },
+                  });
+                  targetEmbed = extractDooPlayEmbedUrl(restRes.text || '');
+                  if (targetEmbed) {
+                    methodNote = `GET /wp-json/dooplayer/v2/${opt.post}/${opt.type}/${opt.nume}`;
+                  }
                 }
+
                 const absEmbed = normalizeSafeUrl(targetEmbed, detailOrigin);
                 if (absEmbed && !stopDiscovery) {
-                  await inspectEmbedAndCollect(absEmbed, effectiveDetailUrl, opt.label, [
-                    'POST /wp-admin/admin-ajax.php (doo_player_ajax)',
-                  ]);
+                  await inspectEmbedAndCollect(absEmbed, effectiveDetailUrl, opt.label, [methodNote]);
                 }
               } catch {
                 // ignore single DooPlay option failure
@@ -3195,6 +3225,37 @@ export async function verifyPlayableStreamsForDetailPage(
         `[真机抓流实测] ${verifySniff.serverLabel}: ${verifySniff.playable ? 'PASS' : 'FAIL'} (${verifySniff.statusText})`
       );
     }
+
+    // Bridge WebView-discovered player iframes into our static multi-scheme embed decryptor when no full-length stream was caught yet
+    const hasFullAfterSniff = verifiedRoutes.some(
+      (r) => r.playable && !r.isAdSuspect && !r.isShortClip
+    );
+    const sniffEmbeds = Array.isArray(sniff.embeds) ? sniff.embeds.slice(0, 4) : [];
+    if (!hasFullAfterSniff && sniffEmbeds.length > 0) {
+      logs.push(`从 WebView 捕获到 ${sniffEmbeds.length} 个嵌入播放器，正在进行深度多方案解密...`);
+      stopDiscovery = false;
+      const beforeEmbedCandCount = candidates.length;
+      await Promise.all(
+        sniffEmbeds.map((embUrl, idx) =>
+          inspectEmbedAndCollect(embUrl, detailUrl, `WebView嵌入#${idx + 1}`, [
+            'WebView Iframe 捕获',
+          ]).catch(() => {})
+        )
+      );
+      if (inFlightVerifyPromises.length > 0) {
+        await Promise.all(inFlightVerifyPromises);
+      }
+      if (candidates.length > beforeEmbedCandCount) {
+        for (const cand of candidates.slice(beforeEmbedCandCount)) {
+          if (verifiedRouteUrls.has(cand.streamUrl)) continue;
+          const res = await verifyStreamPlayability(cand, session.request).catch(() => null);
+          if (res && !verifiedRouteUrls.has(res.streamUrl)) {
+            verifiedRouteUrls.add(res.streamUrl);
+            verifiedRoutes.push(res);
+          }
+        }
+      }
+    }
     playableCount = verifiedRoutes.filter((r) => r.playable).length;
   }
 
@@ -3242,7 +3303,7 @@ export async function verifyPlayableStreamsForDetailPage(
   ) || undefined;
 
   const status: PlaybackVerificationStatus =
-    playableCount > 0 ? 'playable' : sortedRoutes.length > 0 ? 'partial' : 'failed';
+    fullLengthPlayableCount > 0 ? 'playable' : sortedRoutes.length > 0 ? 'partial' : 'failed';
 
   const bestQualityTag = bestPlayable?.videoSpec?.qualityLabel
     ? ` · ${bestPlayable.videoSpec.qualityLabel}`

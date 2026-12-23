@@ -19,6 +19,7 @@ import {
   mergeSiteMemoryRecords,
   removeSiteMemoryRecord,
   saveSiteMemoryRecords,
+  syncSiteSearchStatusToMemory,
   upsertSiteMemoryRecord,
 } from './lib/siteMemory';
 import {
@@ -257,6 +258,10 @@ export default function App() {
     });
   }
 
+  function handleSyncSiteMemorySearch(site: ExtractedSiteProfile) {
+    setSiteMemoryRecords((prev) => syncSiteSearchStatusToMemory(prev, site));
+  }
+
   function handleApplyMemoryToWorkspace(record: SiteMemoryRecord) {
     const existing = activeWorkspace.sites.find((s) => s.mainUrl === record.mainUrl);
     const hydrated = hydrateSiteProfileFromMemory(record);
@@ -454,6 +459,7 @@ export default function App() {
             pendingAutoRun={pendingAutoRun}
             onConsumePendingAutoRun={() => setPendingAutoRun(null)}
             onMemorizeSite={handleMemorizeSite}
+            onSyncSiteMemorySearch={handleSyncSiteMemorySearch}
             onGoToMemory={() => setActiveTab('memory')}
           />
         )}

@@ -80,10 +80,28 @@ export function normalizeSiteHost(rawUrl: string): NormalizedSiteHost | null {
   }
 }
 
+export function isSiteSearchVerified(site: ExtractedSiteProfile | null | undefined): boolean {
+  if (!site) return false;
+  return Boolean(
+    site.searchConfig?.verified || site.savedSniffResult?.bestAttempt?.status === 'verified'
+  );
+}
+
 export function isSitePlayableVerified(site: ExtractedSiteProfile | null | undefined): boolean {
   const pv = site?.playbackVerification;
   if (!pv) return false;
-  return pv.status === 'playable' || pv.playableCount > 0;
+  if (Array.isArray(pv.routes) && pv.routes.length > 0) {
+    return pv.routes.some((r) => r.playable && !r.isAdSuspect && !r.isShortClip);
+  }
+  return pv.status === 'playable' && pv.playableCount > 0;
+}
+
+export function isSitePlaybackTrailerOnly(site: ExtractedSiteProfile | null | undefined): boolean {
+  const pv = site?.playbackVerification;
+  if (!pv || !Array.isArray(pv.routes) || pv.routes.length === 0) return false;
+  const hasAnyPlayable = pv.routes.some((r) => r.playable);
+  const hasFullLength = pv.routes.some((r) => r.playable && !r.isAdSuspect && !r.isShortClip);
+  return hasAnyPlayable && !hasFullLength;
 }
 
 function sanitizeSearchConfigForMemory(config?: SearchRuleConfig): SearchRuleConfig | undefined {
@@ -229,17 +247,21 @@ export function buildMemoryRecordFromSite(
         : existing?.requiresWebView;
 
   const baseSearchConfig = sanitizeSearchConfigForMemory(site.searchConfig || existing?.searchConfig);
+  const searchVerified = Boolean(
+    isSiteSearchVerified(site) || existing?.searchVerified || existing?.searchConfig?.verified
+  );
   const patchCleanCookie = stripEphemeralAntiBotCookies(patch?.autoCookie);
   const mergedSearchConfig: SearchRuleConfig | undefined = baseSearchConfig
     ? {
         ...baseSearchConfig,
+        verified: Boolean(baseSearchConfig.verified || searchVerified),
         ...(patchCleanCookie ? { autoCookie: patchCleanCookie } : {}),
       }
     : patchCleanCookie
       ? {
           method: 'GET',
           responseType: 'html',
-          verified: false,
+          verified: searchVerified,
           autoCookie: patchCleanCookie,
         }
       : undefined;
@@ -345,6 +367,8 @@ export function buildMemoryRecordFromSite(
     testedDetailUrl: pv.testedDetailUrl || existing?.testedDetailUrl,
     playableCount: pv.playableCount,
     totalRoutesTested: pv.totalRoutesTested,
+    searchVerified,
+    playbackVerified: true,
     summaryText: pv.summaryText || existing?.summaryText || '实测可播',
     firstMemorizedAt: existing?.firstMemorizedAt || now,
     lastVerifiedAt: pv.verifiedAt || now,
@@ -386,6 +410,50 @@ export function upsertSiteMemoryRecord(
   if (!built) return { records, saved: null };
   const next = [built, ...records.filter((r) => r.domain !== host.domain)];
   return { records: next, saved: built };
+}
+
+/**
+ * Syncs a site's newly verified search directory status into an existing Memory Library record
+ * (without creating incomplete memory records for sites whose playback hasn't been decrypted yet).
+ */
+export function syncSiteSearchStatusToMemory(
+  records: SiteMemoryRecord[],
+  site: ExtractedSiteProfile
+): SiteMemoryRecord[] {
+  if (!isSiteSearchVerified(site)) return records;
+  const host = normalizeSiteHost(site.mainUrl);
+  if (!host) return records;
+  const idx = records.findIndex((r) => r.domain === host.domain);
+  if (idx < 0) return records;
+
+  const existing = records[idx];
+  const mergedSearchConfig = sanitizeSearchConfigForMemory(site.searchConfig || existing.searchConfig);
+  const finalSearchConfig: SearchRuleConfig = mergedSearchConfig
+    ? { ...mergedSearchConfig, verified: true }
+    : { method: 'GET', responseType: 'html', verified: true };
+  const searchUrlTemplate = site.searchUrlTemplate?.trim() || existing.searchUrlTemplate;
+  const solutionSummary = buildSolutionSummary({
+    extractionStrategy: existing.extractionStrategy,
+    requiresWebView: existing.requiresWebView,
+    usedBrowserSniff: existing.usedBrowserSniff,
+    searchConfig: finalSearchConfig,
+    searchUrlTemplate,
+    dynamicPlayer: existing.dynamicPlayer,
+    decryptionMethods: existing.decryptionMethods,
+    bestStreamType: existing.bestStreamType,
+    requiresReferer: existing.requiresReferer,
+  });
+
+  const updated: SiteMemoryRecord = {
+    ...existing,
+    searchUrlTemplate,
+    searchConfig: finalSearchConfig,
+    searchVerified: true,
+    solutionSummary,
+  };
+  const next = [...records];
+  next[idx] = updated;
+  return next;
 }
 
 export function removeSiteMemoryRecord(
@@ -502,7 +570,16 @@ export function hydrateSiteProfileFromMemory(memory: SiteMemoryRecord): Extracte
     apiEndpoint: memory.apiEndpoint,
     extractionStrategy: memory.extractionStrategy || '历史记忆库方案复用',
     requiresWebView: memory.requiresWebView,
-    searchConfig: sanitizeSearchConfigForMemory(memory.searchConfig),
+    searchConfig: (() => {
+      const cfg = sanitizeSearchConfigForMemory(memory.searchConfig);
+      if (cfg) {
+        return { ...cfg, verified: Boolean(cfg.verified || memory.searchVerified) };
+      }
+      if (memory.searchVerified && memory.searchUrlTemplate) {
+        return { method: 'GET' as const, responseType: 'html' as const, verified: true };
+      }
+      return undefined;
+    })(),
     dynamicPlayer: sanitizeDynamicPlayerForMemory(memory.dynamicPlayer),
     fallbackTrace: [`从历史网站记忆库一键载入：${memory.solutionSummary}`],
   };
@@ -732,6 +809,12 @@ function sanitizeImportedRecord(raw: unknown): SiteMemoryRecord | null {
       typeof obj.totalRoutesTested === 'number' && Number.isFinite(obj.totalRoutesTested)
         ? Math.max(1, Math.floor(obj.totalRoutesTested))
         : 1,
+    searchVerified:
+      typeof obj.searchVerified === 'boolean'
+        ? obj.searchVerified
+        : Boolean(searchConfig?.verified),
+    playbackVerified:
+      typeof obj.playbackVerified === 'boolean' ? obj.playbackVerified : true,
     summaryText:
       typeof obj.summaryText === 'string' && obj.summaryText.trim()
         ? obj.summaryText.trim().slice(0, 240)
@@ -831,9 +914,15 @@ export function mergeSiteMemoryRecords(
     const incTs = Date.parse(inc.lastVerifiedAt) || 0;
     const newer = incTs >= prevTs ? inc : prev;
     const older = incTs >= prevTs ? prev : inc;
+    const mergedSearchVerified = Boolean(
+      prev.searchVerified || inc.searchVerified || prev.searchConfig?.verified || inc.searchConfig?.verified
+    );
+    const mergedPlaybackVerified = Boolean(prev.playbackVerified || inc.playbackVerified);
     byDomain.set(inc.domain, {
       ...older,
       ...newer,
+      searchVerified: mergedSearchVerified,
+      playbackVerified: mergedPlaybackVerified,
       firstMemorizedAt:
         (Date.parse(older.firstMemorizedAt) || Number.MAX_SAFE_INTEGER) <
         (Date.parse(newer.firstMemorizedAt) || Number.MAX_SAFE_INTEGER)

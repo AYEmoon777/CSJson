@@ -7,11 +7,15 @@ import {
   exportSiteMemoryBundle,
   findMatchingSiteMemory,
   hydrateSiteProfileFromMemory,
+  isSitePlayableVerified,
+  isSitePlaybackTrailerOnly,
+  isSiteSearchVerified,
   mergeSiteMemoryRecords,
   normalizeSiteHost,
   parseAndValidateMemoryImport,
   removeSiteMemoryRecord,
   searchSiteMemoryRecords,
+  syncSiteSearchStatusToMemory,
   upsertSiteMemoryRecord,
 } from './siteMemory';
 
@@ -266,3 +270,65 @@ test('exportSiteMemoryBundle and parseAndValidateMemoryImport roundtrip safely a
   const merged = mergeSiteMemoryRecords([rec], checked.records, 'merge');
   assert.equal(merged.length, 2);
 });
+
+test('dual check helpers reject trailer-only captures and persist searchVerified + playbackVerified in memory', () => {
+  const trailerOnlySite = createMockSite({
+    searchConfig: { method: 'GET', responseType: 'html', verified: false },
+    playbackVerification: {
+      verifiedAt: '2026-12-22T03:00:00.000Z',
+      status: 'partial',
+      playableCount: 2,
+      totalRoutesTested: 3,
+      decryptionMethods: ['browser-network-sniff'],
+      summaryText: '仅捕获到样片/短片或疑似广告',
+      routes: [
+        {
+          serverLabel: 'WebView Fetch 抓流',
+          streamUrl: 'https://n2j9y0x0.bxcdn.net/library/914186/preview.mp4',
+          streamType: 'mp4',
+          decryptionChain: ['Playwright 真机抓流'],
+          requiresReferer: false,
+          capturedHeaders: {},
+          playable: true,
+          isShortClip: true,
+          isAdSuspect: true,
+          statusText: '疑似广告/短片 · 5.9 MB',
+          source: 'browser-sniff',
+        },
+      ],
+    },
+  });
+
+  assert.equal(isSiteSearchVerified(trailerOnlySite), false);
+  assert.equal(isSitePlayableVerified(trailerOnlySite), false);
+  assert.equal(isSitePlaybackTrailerOnly(trailerOnlySite), true);
+  assert.equal(buildMemoryRecordFromSite(trailerOnlySite), null);
+
+  // Memorize site with playback verified first (search not verified yet)
+  const playOnlySite = createMockSite({
+    searchConfig: { method: 'GET', responseType: 'html', verified: false },
+  });
+  const firstUpsert = upsertSiteMemoryRecord([], playOnlySite);
+  assert.equal(firstUpsert.saved?.playbackVerified, true);
+  assert.equal(firstUpsert.saved?.searchVerified, false);
+
+  // Later verify search directory and sync into existing memory record
+  const searchVerifiedSite = createMockSite({
+    searchUrlTemplate: '/?s={query}',
+    searchConfig: { method: 'GET', responseType: 'html', verified: true, verifiedQuery: 'START-695' },
+  });
+  assert.equal(isSiteSearchVerified(searchVerifiedSite), true);
+  const synced = syncSiteSearchStatusToMemory(firstUpsert.records, searchVerifiedSite);
+  assert.equal(synced.length, 1);
+  assert.equal(synced[0].searchVerified, true);
+  assert.equal(synced[0].playbackVerified, true);
+  assert.equal(synced[0].searchConfig?.verified, true);
+
+  // Verify JSON export/import roundtrip preserves both check flags
+  const exported = exportSiteMemoryBundle(synced);
+  const imported = parseAndValidateMemoryImport(exported);
+  assert.equal(imported.ok, true);
+  assert.equal(imported.records[0].searchVerified, true);
+  assert.equal(imported.records[0].playbackVerified, true);
+});
+
