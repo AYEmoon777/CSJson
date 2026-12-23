@@ -13,6 +13,7 @@ import {
   Pause,
   PictureInPicture2,
   Play,
+  Square,
   Volume2,
   VolumeX,
   X,
@@ -24,6 +25,7 @@ import {
 import {
   getNativeOverlayStatus,
   isNativeFloatingPipAvailable,
+  revealNativeFloatingPip,
   setNativeFloatingPipMuted,
   startNativeFloatingPip,
   stopNativeFloatingPip,
@@ -110,6 +112,8 @@ export function PlaybackPreviewPlayer({
 
   const aspectRatioRef = useRef(16 / 9);
   const pipRectRef = useRef<PipRect | null>(null);
+  const flipPrevRectRef = useRef<DOMRect | null>(null);
+  const warmupAttemptIdRef = useRef(0);
   const isPhoneOverlayActiveRef = useRef(false);
   const suppressNativeMuteEchoRef = useRef(false);
   const dragStateRef = useRef<{
@@ -398,18 +402,56 @@ export function PlaybackPreviewPlayer({
     };
   }, [title, streamType, status]);
 
-  // Apply or clear floating PiP geometry whenever mode toggles
+  // Apply or clear floating PiP geometry with smooth FLIP glide animation whenever mode toggles
   useLayoutEffect(() => {
+    const el = cardRef.current;
+    const prevRect = flipPrevRectRef.current;
+    flipPrevRectRef.current = null;
+
     if (!isFloating) {
       clearFloatingStyles();
-      return;
+    } else {
+      const viewport = getViewportSize();
+      const headerH = getHeaderHeight();
+      const nextRect = pipRectRef.current
+        ? clampPipRect(pipRectRef.current, viewport, aspectRatioRef.current, headerH)
+        : getDefaultPipRect(viewport, aspectRatioRef.current, loadPreferredPipWidth(), headerH);
+      applyFloatingRect(nextRect);
     }
-    const viewport = getViewportSize();
-    const headerH = getHeaderHeight();
-    const nextRect = pipRectRef.current
-      ? clampPipRect(pipRectRef.current, viewport, aspectRatioRef.current, headerH)
-      : getDefaultPipRect(viewport, aspectRatioRef.current, loadPreferredPipWidth(), headerH);
-    applyFloatingRect(nextRect);
+
+    if (el && prevRect && typeof el.animate === 'function') {
+      const nextDom = el.getBoundingClientRect();
+      if (nextDom.width > 10 && nextDom.height > 10 && prevRect.width > 10 && prevRect.height > 10) {
+        const dx = prevRect.left - nextDom.left;
+        const dy = prevRect.top - nextDom.top;
+        const sx = prevRect.width / nextDom.width;
+        const sy = prevRect.height / nextDom.height;
+        if (Math.abs(dx) > 4 || Math.abs(dy) > 4 || Math.abs(sx - 1) > 0.04) {
+          try {
+            el.animate(
+              [
+                {
+                  transformOrigin: 'top left',
+                  transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`,
+                  opacity: 0.92,
+                },
+                {
+                  transformOrigin: 'top left',
+                  transform: 'translate(0px, 0px) scale(1, 1)',
+                  opacity: 1,
+                },
+              ],
+              {
+                duration: 240,
+                easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+              }
+            );
+          } catch {
+            // ignore Web Animations API errors on legacy WebViews
+          }
+        }
+      }
+    }
   }, [isFloating, applyFloatingRect, clearFloatingStyles, getHeaderHeight]);
 
   // Keep floating PiP safely inside viewport on window resize / rotation
@@ -512,9 +554,10 @@ export function PlaybackPreviewPlayer({
     applyLocalPositionFromOverlay,
   ]);
 
-  // Ensure system PiP exits cleanly if user closes the preview player
+  // Cancel any in-flight warm-up and exit system PiP cleanly on unmount
   useEffect(() => {
     return () => {
+      warmupAttemptIdRef.current += 1;
       if (
         typeof document !== 'undefined' &&
         document.pictureInPictureElement === videoRef.current
@@ -550,7 +593,37 @@ export function PlaybackPreviewPlayer({
 
   function handleToggleFloatingPip() {
     setResizeIndicator(null);
+    if (cardRef.current) {
+      flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
+    }
     setIsFloating((prev) => !prev);
+  }
+
+  async function handleSelectInlineMode() {
+    setOverlayHint(null);
+    warmupAttemptIdRef.current += 1;
+    setPhoneOverlayStarting(false);
+
+    if (isPhoneOverlayActive) {
+      const lastState = await stopNativeFloatingPip();
+      isPhoneOverlayActiveRef.current = false;
+      setIsPhoneOverlayActive(false);
+      if (typeof lastState.muted === 'boolean') {
+        applyLocalMuteFromOverlay(lastState.muted);
+      }
+      applyLocalPositionFromOverlay(lastState.positionMs);
+      void videoRef.current?.play().catch(() => {});
+    }
+    if (isSystemPip) {
+      await handleToggleSystemPip();
+    }
+    if (isFloating) {
+      if (cardRef.current) {
+        flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
+      }
+      setResizeIndicator(null);
+      setIsFloating(false);
+    }
   }
 
   async function handleToggleSystemPip() {
@@ -575,8 +648,14 @@ export function PlaybackPreviewPlayer({
         return;
       }
       // Fallback to in-app floating PiP when browser lacks desktop/system PiP
+      if (cardRef.current) {
+        flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
+      }
       setIsFloating(true);
     } catch {
+      if (cardRef.current) {
+        flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
+      }
       setIsFloating(true);
     }
   }
@@ -584,6 +663,7 @@ export function PlaybackPreviewPlayer({
   async function handleTogglePhoneOverlay() {
     if (!nativeFloatingPipAvailable) return;
     setOverlayHint(null);
+
     if (isPhoneOverlayActive) {
       const lastState = await stopNativeFloatingPip();
       isPhoneOverlayActiveRef.current = false;
@@ -596,21 +676,27 @@ export function PlaybackPreviewPlayer({
       return;
     }
 
+    // Cancel any previous warm-up attempt if tapped again while warming
+    if (phoneOverlayStarting) {
+      warmupAttemptIdRef.current += 1;
+      setPhoneOverlayStarting(false);
+      void stopNativeFloatingPip();
+      return;
+    }
+
     const video = videoRef.current;
     const startPositionMs =
       video && Number.isFinite(video.currentTime) && video.currentTime > 0
         ? Math.round(video.currentTime * 1000)
         : 0;
     const preferredW = loadPreferredPipWidth();
-    const widthDp = Math.max(180, Math.min(360, Math.round(preferredW ?? 260)));
+    const widthDp = Math.max(180, Math.min(340, Math.round(preferredW ?? 250)));
+    const effectiveMuted = Boolean(video?.muted || video?.volume === 0 || isMuted);
 
-    if (video && !video.paused) {
-      video.pause();
-    }
-
+    // Keep inline <video> playing continuously while FloatingPipService warms up silently in background!
+    const attemptId = ++warmupAttemptIdRef.current;
     setPhoneOverlayStarting(true);
     try {
-      const effectiveMuted = Boolean(video?.muted || video?.volume === 0 || isMuted);
       const res = await startNativeFloatingPip({
         url: displayStreamUrl,
         streamType,
@@ -622,26 +708,74 @@ export function PlaybackPreviewPlayer({
         muted: effectiveMuted,
         startPositionMs,
         widthDp,
+        warmup: true,
       });
-      if (res.started) {
-        isPhoneOverlayActiveRef.current = true;
-        setIsPhoneOverlayActive(true);
-        setIsFloating(false);
-        return;
-      }
+
+      if (attemptId !== warmupAttemptIdRef.current) return;
+
       if (res.needsPermission) {
-        setOverlayHint('已打开系统设置，请允许「显示在其他应用上层」权限后返回再点「手机悬浮」');
+        setOverlayHint('请先开启「显示在其他应用上层」权限后再点击置顶图标');
         return;
       }
-      if (res.error) {
-        setOverlayHint(res.error);
+      if (!res.started) {
+        if (res.error) setOverlayHint(res.error);
+        return;
       }
+
+      // Poll silently until native MediaPlayer decodes & renders its first frame (max 12s)
+      const deadline = Date.now() + 12000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => window.setTimeout(r, 180));
+        if (attemptId !== warmupAttemptIdRef.current) return;
+        const st = await getNativeOverlayStatus();
+        if (attemptId !== warmupAttemptIdRef.current) return;
+
+        if (st.error) {
+          setOverlayHint(`置顶悬浮无法播放：${st.error}`);
+          void stopNativeFloatingPip();
+          return;
+        }
+        if (!st.running) {
+          setOverlayHint('置顶悬浮启动被取消或当前线路暂不支持系统解码');
+          return;
+        }
+        if (st.ready) {
+          const liveVideo = videoRef.current;
+          const livePosMs =
+            liveVideo && Number.isFinite(liveVideo.currentTime) && liveVideo.currentTime > 0
+              ? Math.round(liveVideo.currentTime * 1000)
+              : startPositionMs;
+          const liveMuted = Boolean(liveVideo?.muted || liveVideo?.volume === 0 || isMuted);
+
+          await revealNativeFloatingPip({ muted: liveMuted, positionMs: livePosMs });
+          if (liveVideo && !liveVideo.paused) {
+            liveVideo.pause();
+          }
+          isPhoneOverlayActiveRef.current = true;
+          setIsPhoneOverlayActive(true);
+          if (isFloating) {
+            if (cardRef.current) {
+              flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
+            }
+            setIsFloating(false);
+          }
+          return;
+        }
+      }
+
+      // Timed out waiting for first frame — keep inline playback running uninterrupted
+      void stopNativeFloatingPip();
+      setOverlayHint('当前线路缓冲较慢，已保持页面内流畅播放，可稍后重试');
     } finally {
-      setPhoneOverlayStarting(false);
+      if (attemptId === warmupAttemptIdRef.current) {
+        setPhoneOverlayStarting(false);
+      }
     }
   }
 
   async function handleStopPhoneOverlayOnly() {
+    warmupAttemptIdRef.current += 1;
+    setPhoneOverlayStarting(false);
     const lastState = await stopNativeFloatingPip();
     isPhoneOverlayActiveRef.current = false;
     setIsPhoneOverlayActive(false);
@@ -871,22 +1005,21 @@ export function PlaybackPreviewPlayer({
     <>
       {isFloating && (
         <div
-          className="rounded-lg border border-dashed border-blue-300 bg-blue-50/70 px-3 py-2.5 flex items-center justify-between gap-2 text-xs text-blue-800"
+          className="rounded-xl border border-slate-700/70 bg-slate-900/90 px-3 py-2 flex items-center justify-between gap-2 text-xs text-slate-200 shadow-sm"
           data-testid="pip-inline-placeholder"
         >
           <div className="flex items-center gap-2 min-w-0">
-            <PictureInPicture2 className="h-4 w-4 text-blue-600 shrink-0" />
-            <span className="truncate">
-              正在画中画悬浮试播：{title}（可拖动标题栏、缩放四角或双指捏合）
-            </span>
+            <span className="h-2 w-2 rounded-full bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.85)] shrink-0" />
+            <span className="truncate text-[11px]">{title}</span>
           </div>
           <button
             type="button"
-            onClick={handleToggleFloatingPip}
-            className="shrink-0 inline-flex items-center gap-1 rounded-md bg-blue-600 hover:bg-blue-700 px-2.5 py-1 text-[11px] font-medium text-white transition-colors"
+            onClick={() => void handleSelectInlineMode()}
+            aria-label="还原内嵌窗口"
+            title="还原到页面内"
+            className="shrink-0 inline-flex items-center gap-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/30 px-2 py-1 text-[11px] font-medium text-sky-200 transition-colors"
           >
             <Maximize2 className="h-3 w-3" />
-            还原窗口
           </button>
         </div>
       )}
@@ -899,11 +1032,11 @@ export function PlaybackPreviewPlayer({
         data-pip-floating={isFloating ? 'true' : 'false'}
         className={
           isFloating
-            ? 'fixed z-50 rounded-xl border border-slate-600/80 bg-slate-950/95 text-white overflow-hidden shadow-2xl shadow-slate-950/70 ring-1 ring-white/10 focus:outline-none'
-            : 'rounded-lg border border-slate-200 bg-slate-950 text-white overflow-hidden focus:outline-none focus:ring-2 focus:ring-blue-500/40'
+            ? 'fixed z-50 rounded-2xl border border-white/15 bg-slate-950/95 text-white overflow-hidden shadow-2xl shadow-slate-950/80 ring-1 ring-sky-400/20 focus:outline-none'
+            : 'rounded-xl border border-slate-800 bg-slate-950 text-white overflow-hidden shadow-sm focus:outline-none focus:ring-2 focus:ring-sky-500/40'
         }
       >
-        {/* Header bar (draggable when floating) */}
+        {/* Sleek icon-first header bar (draggable when floating) */}
         <div
           ref={headerRef}
           onPointerDown={handleHeaderPointerDown}
@@ -913,36 +1046,36 @@ export function PlaybackPreviewPlayer({
           onDoubleClick={() => {
             if (isFloating) handleToggleFloatingPip();
           }}
-          className={`flex items-center justify-between gap-1.5 bg-slate-900/95 border-b border-slate-800 select-none ${
+          className={`flex items-center justify-between gap-1.5 bg-slate-900/95 border-b border-white/5 select-none ${
             isFloating
               ? 'px-2 py-1.5 text-[11px] cursor-grab active:cursor-grabbing touch-none'
-              : 'px-2.5 sm:px-3 py-2 text-xs'
+              : 'px-2.5 sm:px-3 py-1.5 text-xs'
           }`}
         >
-          <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
             {isFloating && (
               <GripHorizontal className="h-3.5 w-3.5 text-slate-500 shrink-0" />
             )}
             {status === 'loading' && (
-              <Loader2 className="h-3.5 w-3.5 text-blue-400 animate-spin shrink-0" />
+              <Loader2 className="h-3.5 w-3.5 text-sky-400 animate-spin shrink-0" />
             )}
-            <span className="font-medium truncate">
-              {isFloating ? title : `在线试播：${title}`}
+            <span className="font-medium truncate text-slate-100">
+              {title}
             </span>
             {!isFloating && (
               <>
-                <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px] uppercase shrink-0">
+                <span className="hidden sm:inline-flex px-1.5 py-0.5 rounded bg-white/5 text-slate-300 font-mono text-[10px] uppercase shrink-0">
                   {streamType}
                 </span>
                 {videoDims.w > 0 && videoDims.h > 0 && (
-                  <span className="hidden sm:inline-flex px-1.5 py-0.5 rounded bg-slate-800/80 text-sky-300 font-mono text-[10px] shrink-0">
+                  <span className="hidden sm:inline-flex px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 font-mono text-[10px] shrink-0">
                     {videoDims.w}×{videoDims.h}
                     {ratioLabel ? ` · ${ratioLabel}` : ''}
                   </span>
                 )}
                 {useCapacitorLoader && (
-                  <span className="hidden sm:inline-flex px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800/70 text-[10px] shrink-0">
-                    本机原生请求
+                  <span className="hidden md:inline-flex px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/25 text-[10px] shrink-0">
+                    原生请求
                   </span>
                 )}
               </>
@@ -957,7 +1090,7 @@ export function PlaybackPreviewPlayer({
                 onClick={handleTogglePlayPause}
                 aria-label={isPlaying ? '暂停' : '播放'}
                 title={isPlaying ? '暂停' : '播放'}
-                className="p-1 rounded text-slate-300 hover:text-white hover:bg-slate-800 transition-colors"
+                className="h-6 w-6 inline-flex items-center justify-center rounded-md text-slate-300 hover:text-white hover:bg-white/10 transition-colors"
               >
                 {isPlaying ? (
                   <Pause className="h-3.5 w-3.5" />
@@ -967,115 +1100,113 @@ export function PlaybackPreviewPlayer({
               </button>
             )}
 
-            {/* Mute / Unmute toggle (both inline & floating) */}
+            {/* Icon-only Mute / Unmute toggle */}
             <button
               type="button"
               data-testid="preview-mute-btn"
               onClick={handleToggleMute}
               aria-label={isMuted ? '取消静音' : '静音'}
-              title={isMuted ? '点击取消静音' : '点击静音'}
-              className={`inline-flex items-center gap-1 rounded transition-colors ${
-                isFloating ? 'p-1' : 'px-1.5 py-1 text-[11px]'
-              } ${
+              title={isMuted ? '取消静音 (M)' : '静音 (M)'}
+              className={`h-6 w-6 inline-flex items-center justify-center rounded-md transition-colors ${
                 isMuted
-                  ? 'bg-amber-500/20 text-amber-300 hover:bg-amber-500/30'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-800'
+                  ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/30 hover:bg-amber-500/30'
+                  : 'text-slate-300 hover:text-white hover:bg-white/10'
               }`}
             >
               {isMuted ? (
-                <VolumeX className="h-3.5 w-3.5 shrink-0" />
+                <VolumeX className="h-3.5 w-3.5" />
               ) : (
-                <Volume2 className="h-3.5 w-3.5 shrink-0" />
-              )}
-              {!isFloating && (
-                <span className="hidden sm:inline">{isMuted ? '已静音' : '静音'}</span>
+                <Volume2 className="h-3.5 w-3.5" />
               )}
             </button>
 
-            {/* In-app floating PiP toggle / restore */}
-            <button
-              type="button"
-              data-testid="preview-pip-btn"
-              onClick={handleToggleFloatingPip}
-              aria-label={isFloating ? '还原试播窗口' : '悬浮画中画'}
-              title={
-                isFloating
-                  ? '还原到页面内'
-                  : '开启悬浮画中画（可拖动、按原比例缩放）'
-              }
-              className={`inline-flex items-center gap-1 rounded transition-colors ${
-                isFloating
-                  ? 'p-1 text-blue-300 hover:text-white hover:bg-blue-600/40'
-                  : 'px-1.5 py-1 text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-200'
-              }`}
-            >
-              {isFloating ? (
-                <Maximize2 className="h-3.5 w-3.5 shrink-0" />
-              ) : (
-                <PictureInPicture2 className="h-3.5 w-3.5 shrink-0" />
-              )}
-              {!isFloating && <span className="hidden sm:inline">画中画</span>}
-            </button>
-
-            {/* Native Android phone screen-top floating overlay (independent audio focus) */}
-            {canLaunchPhoneOverlay && !errorMsg && (
-              <button
-                type="button"
-                data-testid="preview-phone-overlay-btn"
-                disabled={phoneOverlayStarting}
-                onClick={() => void handleTogglePhoneOverlay()}
-                aria-label={isPhoneOverlayActive ? '关闭手机桌面悬浮' : '手机桌面最上层悬浮'}
-                title={
-                  isPhoneOverlayActive
-                    ? '关闭手机屏幕最上层悬浮并回到这里播放'
-                    : '在手机屏幕最上层悬浮播放（切到桌面/其他应用仍置顶，独立音频不抢占其他软件焦点）'
-                }
-                className={`inline-flex items-center gap-1 rounded transition-colors disabled:opacity-60 ${
-                  isFloating ? 'p-1' : 'px-1.5 py-1 text-[11px]'
-                } ${
-                  isPhoneOverlayActive
-                    ? 'bg-emerald-600/30 text-emerald-300 hover:bg-emerald-600/40 border border-emerald-500/40'
-                    : 'bg-indigo-600/80 hover:bg-indigo-600 text-white'
-                }`}
+            {/* Unified 3-mode icon-only segmented window switcher (Inline | In-App PiP | Top-Layer/Desktop) */}
+            {!errorMsg && (
+              <div
+                className="inline-flex items-center rounded-lg bg-slate-800/90 border border-white/10 p-0.5 gap-0.5"
+                role="group"
+                aria-label="播放窗口模式"
               >
-                {phoneOverlayStarting ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
-                ) : (
-                  <Layers className="h-3.5 w-3.5 shrink-0" />
-                )}
-                {!isFloating && (
-                  <span>{isPhoneOverlayActive ? '悬浮中' : '手机悬浮'}</span>
-                )}
-              </button>
-            )}
+                <button
+                  type="button"
+                  data-testid="preview-inline-btn"
+                  onClick={() => void handleSelectInlineMode()}
+                  aria-label="内嵌播放"
+                  title="内嵌播放"
+                  className={`h-6 w-6 inline-flex items-center justify-center rounded-md transition-all duration-150 ${
+                    !isFloating && !isPhoneOverlayActive && !isSystemPip
+                      ? 'bg-slate-600/90 text-white shadow-sm'
+                      : 'text-slate-400 hover:text-white hover:bg-white/5'
+                  }`}
+                >
+                  <Square className="h-3 w-3" />
+                </button>
 
-            {/* System / desktop PiP (floats above desktop, other tabs & apps when supported) */}
-            {systemPipSupported && !errorMsg && status === 'ready' && (
-              <button
-                type="button"
-                data-testid="preview-system-pip-btn"
-                onClick={() => void handleToggleSystemPip()}
-                aria-label={isSystemPip ? '收回桌面画中画' : '弹出桌面画中画'}
-                title={
-                  isSystemPip
-                    ? '退出系统桌面画中画'
-                    : '弹出为桌面小窗（切到其他标签页、桌面或其他应用时仍置顶悬浮）'
-                }
-                className={`inline-flex items-center gap-1 rounded transition-colors ${
-                  isFloating ? 'p-1' : 'px-1.5 py-1 text-[11px]'
-                } ${
-                  isSystemPip
-                    ? 'bg-blue-600/30 text-blue-300 hover:bg-blue-600/40'
-                    : 'text-slate-300 hover:text-white hover:bg-slate-800'
-                }`}
-              >
-                <AppWindow className="h-3.5 w-3.5 shrink-0" />
-                {!isFloating && (
-                  <span className="hidden md:inline">
-                    {isSystemPip ? '收回小窗' : '桌面小窗'}
-                  </span>
-                )}
-              </button>
+                <button
+                  type="button"
+                  data-testid="preview-pip-btn"
+                  onClick={handleToggleFloatingPip}
+                  aria-label={isFloating ? '退出页内小窗' : '页内悬浮小窗'}
+                  title={isFloating ? '退出页内悬浮 (P)' : '页内悬浮小窗 (P)'}
+                  className={`h-6 w-6 inline-flex items-center justify-center rounded-md transition-all duration-150 ${
+                    isFloating
+                      ? 'bg-sky-500 text-white shadow-sm shadow-sky-500/40'
+                      : 'text-slate-400 hover:text-sky-300 hover:bg-white/5'
+                  }`}
+                >
+                  <PictureInPicture2 className="h-3.5 w-3.5" />
+                </button>
+
+                {canLaunchPhoneOverlay ? (
+                  <button
+                    type="button"
+                    data-testid="preview-phone-overlay-btn"
+                    onClick={() => void handleTogglePhoneOverlay()}
+                    aria-label={
+                      phoneOverlayStarting
+                        ? '取消置顶预加载'
+                        : isPhoneOverlayActive
+                          ? '退出置顶悬浮'
+                          : '屏幕最上层置顶悬浮'
+                    }
+                    title={
+                      phoneOverlayStarting
+                        ? '正在后台预加载首帧，完成后无缝切换（再点取消）'
+                        : isPhoneOverlayActive
+                          ? '退出置顶悬浮并回到当前窗口'
+                          : '置顶悬浮在桌面与其他应用上方（独立音频不抢焦点）'
+                    }
+                    className={`h-6 w-6 inline-flex items-center justify-center rounded-md transition-all duration-150 ${
+                      isPhoneOverlayActive
+                        ? 'bg-gradient-to-tr from-indigo-500 to-cyan-400 text-white shadow-sm shadow-cyan-500/40'
+                        : phoneOverlayStarting
+                          ? 'bg-indigo-500/30 text-cyan-200 ring-1 ring-cyan-400/50'
+                          : 'text-slate-400 hover:text-cyan-300 hover:bg-white/5'
+                    }`}
+                  >
+                    {phoneOverlayStarting ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Layers className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                ) : systemPipSupported && status === 'ready' ? (
+                  <button
+                    type="button"
+                    data-testid="preview-system-pip-btn"
+                    onClick={() => void handleToggleSystemPip()}
+                    aria-label={isSystemPip ? '退出桌面小窗' : '桌面置顶小窗'}
+                    title={isSystemPip ? '退出桌面小窗' : '桌面置顶小窗'}
+                    className={`h-6 w-6 inline-flex items-center justify-center rounded-md transition-all duration-150 ${
+                      isSystemPip
+                        ? 'bg-gradient-to-tr from-indigo-500 to-cyan-400 text-white shadow-sm shadow-cyan-500/40'
+                        : 'text-slate-400 hover:text-cyan-300 hover:bg-white/5'
+                    }`}
+                  >
+                    <AppWindow className="h-3.5 w-3.5" />
+                  </button>
+                ) : null}
+              </div>
             )}
 
             {/* Quick copy stream URL + headers in inline mode */}
@@ -1085,7 +1216,7 @@ export function PlaybackPreviewPlayer({
                 onClick={() => void handleCopyStreamInfo()}
                 aria-label="复制直链与请求头"
                 title="复制直链 + Referer (MX/VLC)"
-                className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+                className="h-6 w-6 inline-flex items-center justify-center rounded-md text-slate-400 hover:text-white hover:bg-white/10 transition-colors"
               >
                 {copiedInfo ? (
                   <Check className="h-3.5 w-3.5 text-emerald-400" />
@@ -1099,11 +1230,11 @@ export function PlaybackPreviewPlayer({
               <button
                 type="button"
                 onClick={onOpenEmbed}
+                aria-label="直开播放页"
                 title="用内置浏览器直开播放页"
-                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200 transition-colors"
+                className="h-6 w-6 inline-flex items-center justify-center rounded-md text-slate-400 hover:text-white hover:bg-white/10 transition-colors"
               >
-                <ExternalLink className="h-3 w-3 shrink-0" />
-                <span className="hidden sm:inline">直开播放页</span>
+                <ExternalLink className="h-3.5 w-3.5" />
               </button>
             )}
 
@@ -1112,7 +1243,7 @@ export function PlaybackPreviewPlayer({
               onClick={onClose}
               aria-label="关闭视频试播"
               title="关闭试播"
-              className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors shrink-0"
+              className="h-6 w-6 inline-flex items-center justify-center rounded-md text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 transition-colors shrink-0"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -1198,64 +1329,64 @@ export function PlaybackPreviewPlayer({
               className="w-full h-full object-contain"
             />
 
-            {/* Clear status overlay when popped out into Android screen-top floating overlay */}
+            {/* Subtle status badge when warming up screen-top overlay (video stays live & playing underneath!) */}
+            {phoneOverlayStarting && !isPhoneOverlayActive && (
+              <div className="pointer-events-none absolute top-2 right-2 inline-flex items-center gap-1.5 rounded-full bg-slate-950/75 border border-cyan-400/30 px-2.5 py-1 text-[10px] text-cyan-200 shadow-lg backdrop-blur-sm">
+                <Loader2 className="h-3 w-3 animate-spin text-cyan-300" />
+                <span>同步置顶中</span>
+              </div>
+            )}
+
+            {/* Minimal translucent status overlay when popped out into Android screen-top floating overlay */}
             {isPhoneOverlayActive && (
               <div
                 data-testid="phone-overlay-active"
-                className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/92 px-4 text-center"
+                className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-slate-950/90 px-4 text-center backdrop-blur-sm"
               >
-                <Layers className="h-6 w-6 text-emerald-400" />
-                <div className="space-y-0.5">
-                  <div className="text-xs font-medium text-white">
-                    已在手机屏幕最上层悬浮播放
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    独立音频播放，不抢占音乐或其他应用的播放焦点
-                  </div>
+                <div className="h-10 w-10 rounded-2xl bg-gradient-to-tr from-indigo-500/25 to-cyan-400/25 border border-cyan-400/35 flex items-center justify-center shadow-lg shadow-cyan-500/10">
+                  <Layers className="h-5 w-5 text-cyan-300" />
                 </div>
-                <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
+                <div className="text-xs font-medium text-white">置顶悬浮中</div>
+                <div className="flex items-center justify-center gap-2">
                   <button
                     type="button"
                     onClick={() => void handleTogglePhoneOverlay()}
-                    className="inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white transition-colors"
+                    aria-label="回到当前窗口播放"
+                    className="inline-flex items-center gap-1 rounded-lg bg-gradient-to-r from-indigo-500 to-cyan-500 hover:from-indigo-400 hover:to-cyan-400 px-3 py-1.5 text-[11px] font-medium text-white shadow-sm transition-all"
                   >
                     <Maximize2 className="h-3 w-3" />
-                    回到这里播放
+                    <span>收回</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => void handleStopPhoneOverlayOnly()}
-                    className="inline-flex items-center gap-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition-colors"
+                    aria-label="关闭置顶悬浮"
+                    className="inline-flex items-center gap-1 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition-colors"
                   >
                     <X className="h-3 w-3" />
-                    关闭桌面悬浮
+                    <span>关闭</span>
                   </button>
                 </div>
               </div>
             )}
 
-            {/* Clear status overlay when popped out into system/desktop PiP */}
+            {/* Minimal translucent status overlay when popped out into system/desktop PiP */}
             {!isPhoneOverlayActive && isSystemPip && (
               <div
                 data-testid="system-pip-overlay"
-                className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/90 px-4 text-center"
+                className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-slate-950/90 px-4 text-center backdrop-blur-sm"
               >
-                <AppWindow className="h-6 w-6 text-blue-400" />
-                <div className="space-y-0.5">
-                  <div className="text-xs font-medium text-white">
-                    已在系统桌面画中画播放
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    切到桌面、其他标签页或其他应用时也会置顶悬浮
-                  </div>
+                <div className="h-10 w-10 rounded-2xl bg-gradient-to-tr from-indigo-500/25 to-cyan-400/25 border border-cyan-400/35 flex items-center justify-center">
+                  <AppWindow className="h-5 w-5 text-cyan-300" />
                 </div>
+                <div className="text-xs font-medium text-white">桌面小窗中</div>
                 <button
                   type="button"
                   onClick={() => void handleToggleSystemPip()}
-                  className="inline-flex items-center gap-1 rounded-md bg-blue-600 hover:bg-blue-700 px-2.5 py-1 text-[11px] font-medium text-white transition-colors"
+                  className="inline-flex items-center gap-1 rounded-lg bg-gradient-to-r from-indigo-500 to-cyan-500 hover:from-indigo-400 hover:to-cyan-400 px-3 py-1.5 text-[11px] font-medium text-white transition-all"
                 >
                   <Maximize2 className="h-3 w-3" />
-                  收回播放窗口
+                  <span>收回</span>
                 </button>
               </div>
             )}

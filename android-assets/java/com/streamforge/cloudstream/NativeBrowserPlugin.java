@@ -1903,9 +1903,37 @@ public class NativeBrowserPlugin extends Plugin {
                 || (ctx != null && Settings.canDrawOverlays(ctx));
         JSObject ret = new JSObject();
         ret.put("running", FloatingPipService.isRunning());
+        ret.put("ready", FloatingPipService.isReady());
+        ret.put("revealed", FloatingPipService.isRevealed());
         ret.put("canDrawOverlays", canDraw);
         ret.put("muted", FloatingPipService.isMutedState());
         ret.put("positionMs", FloatingPipService.getCurrentPositionMs());
+        String lastErr = FloatingPipService.getLastError();
+        if (!lastErr.isEmpty()) {
+            ret.put("error", lastErr);
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void revealFloatingPip(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx != null && FloatingPipService.isRunning()) {
+            try {
+                Intent svc = new Intent(ctx, FloatingPipService.class);
+                svc.setAction(FloatingPipService.ACTION_REVEAL);
+                if (call.hasOption("muted")) {
+                    svc.putExtra(FloatingPipService.EXTRA_MUTED, call.getBoolean("muted", false));
+                }
+                if (call.hasOption("positionMs")) {
+                    svc.putExtra(FloatingPipService.EXTRA_START_MS, Math.max(0, call.getInt("positionMs", 0)));
+                }
+                ctx.startService(svc);
+            } catch (Exception ignored) {
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
         call.resolve(ret);
     }
 
@@ -2002,7 +2030,8 @@ public class NativeBrowserPlugin extends Plugin {
         svc.putExtra(FloatingPipService.EXTRA_COOKIE, call.getString("cookie", ""));
         svc.putExtra(FloatingPipService.EXTRA_MUTED, call.getBoolean("muted", false));
         svc.putExtra(FloatingPipService.EXTRA_START_MS, Math.max(0, call.getInt("startPositionMs", 0)));
-        svc.putExtra(FloatingPipService.EXTRA_WIDTH_DP, Math.max(160, Math.min(480, call.getInt("widthDp", 260))));
+        svc.putExtra(FloatingPipService.EXTRA_WIDTH_DP, Math.max(164, Math.min(480, call.getInt("widthDp", 250))));
+        svc.putExtra(FloatingPipService.EXTRA_WARMUP, call.getBoolean("warmup", false));
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

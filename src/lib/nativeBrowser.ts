@@ -151,9 +151,18 @@ interface NativeBrowserPluginInterface {
   } | null>;
   isFloatingPipRunning?: () => Promise<{
     running?: boolean;
+    ready?: boolean;
+    revealed?: boolean;
     canDrawOverlays?: boolean;
     muted?: boolean;
     positionMs?: number;
+    error?: string;
+  } | null>;
+  revealFloatingPip?: (options: {
+    muted?: boolean;
+    positionMs?: number;
+  }) => Promise<{
+    ok?: boolean;
   } | null>;
   setFloatingPipMuted?: (options: {
     muted: boolean;
@@ -175,6 +184,7 @@ interface NativeBrowserPluginInterface {
     muted?: boolean;
     startPositionMs?: number;
     widthDp?: number;
+    warmup?: boolean;
   }) => Promise<{
     started?: boolean;
     needsPermission?: boolean;
@@ -1002,9 +1012,12 @@ export async function installDownloadedNativeApk(): Promise<NativeApkInstallResu
 
 export interface NativeOverlayStatus {
   running: boolean;
+  ready?: boolean;
+  revealed?: boolean;
   canDrawOverlays: boolean;
   muted?: boolean;
   positionMs?: number;
+  error?: string;
 }
 
 export interface NativeFloatingPipResult {
@@ -1032,14 +1045,36 @@ export async function getNativeOverlayStatus(): Promise<NativeOverlayStatus> {
     const res = await plugin.isFloatingPipRunning();
     return {
       running: Boolean(res?.running),
+      ...(typeof res?.ready === 'boolean' ? { ready: res.ready } : {}),
+      ...(typeof res?.revealed === 'boolean' ? { revealed: res.revealed } : {}),
       canDrawOverlays: Boolean(res?.canDrawOverlays),
       ...(typeof res?.muted === 'boolean' ? { muted: res.muted } : {}),
       ...(typeof res?.positionMs === 'number' && Number.isFinite(res.positionMs)
         ? { positionMs: Math.max(0, Math.round(res.positionMs)) }
         : {}),
+      ...(typeof res?.error === 'string' && res.error ? { error: res.error } : {}),
     };
   } catch {
     return { running: false, canDrawOverlays: false };
+  }
+}
+
+export async function revealNativeFloatingPip(options?: {
+  muted?: boolean;
+  positionMs?: number;
+}): Promise<boolean> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.revealFloatingPip !== 'function') return false;
+  try {
+    const res = await plugin.revealFloatingPip({
+      ...(typeof options?.muted === 'boolean' ? { muted: options.muted } : {}),
+      ...(typeof options?.positionMs === 'number' && Number.isFinite(options.positionMs)
+        ? { positionMs: Math.max(0, Math.round(options.positionMs)) }
+        : {}),
+    });
+    return Boolean(res?.ok);
+  } catch {
+    return false;
   }
 }
 
@@ -1078,6 +1113,7 @@ export async function startNativeFloatingPip(options: {
   muted?: boolean;
   startPositionMs?: number;
   widthDp?: number;
+  warmup?: boolean;
 }): Promise<NativeFloatingPipResult> {
   const trimmedUrl = (options.url || '').trim();
   try {
@@ -1120,7 +1156,8 @@ export async function startNativeFloatingPip(options: {
       ...(options.cookie ? { cookie: options.cookie } : {}),
       muted: Boolean(options.muted),
       startPositionMs: Math.max(0, Math.round(options.startPositionMs || 0)),
-      widthDp: Math.max(160, Math.min(480, Math.round(options.widthDp || 260))),
+      widthDp: Math.max(164, Math.min(480, Math.round(options.widthDp || 250))),
+      warmup: Boolean(options.warmup),
     });
     return {
       started: Boolean(res?.started),
