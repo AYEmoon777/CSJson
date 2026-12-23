@@ -1,10 +1,11 @@
-import { useState } from 'react';
+import { useRef, useState, type ChangeEvent } from 'react';
 import {
   Check,
   FolderGit2,
   Pencil,
   Plus,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { validateGitHubRepoName } from '../lib/githubSync';
@@ -28,6 +29,8 @@ interface RepoSwitcherBarProps {
     updates: { label: string; category: string; githubRepoName: string }
   ) => void;
   onDeleteWorkspace: (id: string) => void;
+  onImportRepoFile?: (file: File) => void;
+  isImportingRepo?: boolean;
 }
 
 export function RepoSwitcherBar({
@@ -37,8 +40,11 @@ export function RepoSwitcherBar({
   onCreateWorkspace,
   onUpdateWorkspace,
   onDeleteWorkspace,
+  onImportRepoFile,
+  isImportingRepo = false,
 }: RepoSwitcherBarProps) {
   const activeWs = workspaces.find((w) => w.id === activeWorkspaceId) || workspaces[0];
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const [panelMode, setPanelMode] = useState<'none' | 'create' | 'edit'>('none');
   const [labelInput, setLabelInput] = useState('');
@@ -152,16 +158,24 @@ export function RepoSwitcherBar({
     closePanel();
   }
 
+  function handleImportInputChange(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (file && onImportRepoFile) {
+      onImportRepoFile(file);
+    }
+  }
+
   return (
     <section
       aria-label="多仓库分类管理"
-      className="mb-5 bg-white border border-slate-200 rounded-xl px-3.5 py-2.5 sm:px-4 sm:py-3"
+      className="mb-4 bg-white border border-slate-200 rounded-xl px-3 py-2 sm:px-4 sm:py-2.5"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0 flex-1">
           <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 shrink-0">
-            <FolderGit2 className="w-4 h-4 text-blue-600" aria-hidden="true" />
-            <span className="hidden sm:inline">分类仓库</span>
+            <FolderGit2 className="w-3.5 h-3.5 text-blue-600" aria-hidden="true" />
+            <span className="hidden sm:inline">仓库</span>
           </div>
 
           <div
@@ -183,16 +197,16 @@ export function RepoSwitcherBar({
                     setConfirmDeleteId(null);
                     if (panelMode === 'edit') setPanelMode('none');
                   }}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
                     isActive
-                      ? 'bg-blue-50 border-blue-200 text-blue-700'
+                      ? 'bg-slate-900 border-slate-900 text-white'
                       : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                   }`}
                 >
-                  <span className="max-w-[140px] truncate">{ws.label}</span>
+                  <span className="max-w-[132px] truncate">{ws.label}</span>
                   <span
                     className={`text-[11px] font-mono tabular-nums ${
-                      isActive ? 'text-blue-600' : 'text-slate-400'
+                      isActive ? 'text-blue-300' : 'text-slate-400'
                     }`}
                   >
                     {enabledCount}/{ws.sites.length}
@@ -204,13 +218,36 @@ export function RepoSwitcherBar({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {onImportRepoFile && (
+            <>
+              <input
+                ref={importInputRef}
+                type="file"
+                accept=".zip,application/zip"
+                onChange={handleImportInputChange}
+                className="hidden"
+                aria-label="选择导出的仓库 ZIP 包"
+              />
+              <button
+                type="button"
+                onClick={() => importInputRef.current?.click()}
+                disabled={isImportingRepo}
+                title="导入之前导出的仓库 .zip 包"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap"
+              >
+                <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{isImportingRepo ? '解析中...' : '导入'}</span>
+              </button>
+            </>
+          )}
+
           <button
             type="button"
             onClick={panelMode === 'create' ? closePanel : openCreatePanel}
             className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 transition-colors whitespace-nowrap"
           >
             <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>新建仓库</span>
+            <span>新建</span>
           </button>
 
           {activeWs && (
@@ -264,21 +301,14 @@ export function RepoSwitcherBar({
       </div>
 
       {activeWs && panelMode === 'none' && (
-        <div className="mt-2 pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
-            <span>
-              分类：<strong className="font-medium text-slate-700">{activeWs.category}</strong>
-            </span>
-            <span className="truncate">
-              目标 GitHub 库：
-              <code className="font-mono text-slate-700">{activeWs.githubRepoName}</code>
-            </span>
-          </div>
-          {workspaces.length > 1 && (
-            <span className="text-[11px] text-slate-400">
-              各分类库拥有独立站点列表与 GitHub 仓库，互不干扰
-            </span>
-          )}
+        <div className="mt-1.5 pt-1.5 border-t border-slate-100 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-500">
+          <span>
+            <strong className="font-medium text-slate-700">{activeWs.category}</strong>
+          </span>
+          <span aria-hidden="true" className="text-slate-300">·</span>
+          <span className="truncate font-mono text-slate-600">{activeWs.githubRepoName}</span>
+          <span aria-hidden="true" className="text-slate-300">·</span>
+          <span className="tabular-nums">{workspaces.length} 个独立库</span>
         </div>
       )}
 

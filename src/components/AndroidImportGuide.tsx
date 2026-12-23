@@ -221,6 +221,8 @@ export function AndroidImportGuide({
   // Optional runtime backend URL override (eliminates rebuilding APK just to change API_BASE_URL)
   const [showBackendConfig, setShowBackendConfig] = useState(false);
   const [showOAuthUrls, setShowOAuthUrls] = useState(false);
+  const [showHostedCard, setShowHostedCard] = useState<boolean>(() => Boolean(hostedResult));
+  const [showImportSteps, setShowImportSteps] = useState(false);
   const [backendUrlInput, setBackendUrlInput] = useState<string>(() => getApiBaseUrl());
   const [backendUrlError, setBackendUrlError] = useState<string | null>(null);
 
@@ -986,33 +988,31 @@ export function AndroidImportGuide({
   }
 
   return (
-    <div className="space-y-6">
-      <div className="max-w-2xl">
-        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 [text-wrap:balance]">
-          GitHub 自动同步与安卓导入
+    <div className="space-y-4">
+      <div>
+        <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
+          GitHub 同步与安卓导入
         </h1>
-        <p className="mt-1.5 text-sm sm:text-base text-slate-600 leading-relaxed">
-          连接你的 GitHub 账号后，一键自动创建公开仓库并推送{' '}
-          <span className="font-mono">repo.json</span>、<span className="font-mono">plugins.json</span>{' '}
-          与规则文件，立即获得永久公开直链与安卓扫码二维码。
+        <p className="mt-0.5 text-xs text-slate-500">
+          自动创建公开仓库并推送配置与扩展源码，扫码即可导入 CloudStream。
         </p>
       </div>
 
       {/* Primary Card: 1-Click GitHub Auto-Sync + QR Code */}
       <section
         aria-label="一键同步到 GitHub 公开库"
-        className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6"
+        className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5"
       >
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          <div className="lg:col-span-8 space-y-5">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          <div className="lg:col-span-8 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
-                <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+                <h2 className="text-sm sm:text-base font-semibold text-slate-900 flex items-center gap-2">
                   <GitBranch className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
-                  <span>自动创建 GitHub 公开库并同步 JSON</span>
+                  <span>同步到 GitHub 公开库</span>
                 </h2>
-                <p className="mt-1 text-sm text-slate-600">
-                  无需手动下载再上传。点击同步会自动检查/新建公开仓库、自动修正 JSON 内的 Raw 直链地址并提交最新提取的{' '}
+                <p className="mt-0.5 text-xs text-slate-500">
+                  自动修正 Raw 直链并提交当前已启用的{' '}
                   <span className="font-semibold text-slate-900 tabular-nums">{pluginsJson.length}</span>{' '}
                   个站点。
                 </p>
@@ -2204,200 +2204,223 @@ export function AndroidImportGuide({
         </div>
       </section>
 
-      {/* Secondary Card: Temporary Hosted Preview Link */}
+      {/* Secondary Card: Temporary Hosted Preview Link (collapsible) */}
       <section
         aria-label="临时在线托管预览"
-        className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4"
+        className="bg-white border border-slate-200 rounded-xl overflow-hidden"
       >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900">
-              临时测试直链（免登录 GitHub）
-            </h2>
-            <p className="mt-0.5 text-sm text-slate-600">
-              适合快速在手机上验证 JSON 结构；服务重启后失效，长期使用请优先使用上方 GitHub 公开库同步。
-            </p>
+        <button
+          type="button"
+          onClick={() => setShowHostedCard((v) => !v)}
+          aria-expanded={showHostedCard}
+          className="w-full px-4 sm:px-5 py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-50 transition-colors"
+        >
+          <div className="min-w-0">
+            <div className="text-sm font-semibold text-slate-900">
+              临时测试直链
+              <span className="ml-2 text-[11px] font-normal text-slate-500">
+                免登录 GitHub
+              </span>
+            </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              type="button"
-              onClick={handlePublishHosted}
-              disabled={isPublishing || pluginsJson.length === 0}
-              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg border border-slate-300 text-slate-800 hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-            >
-              {isPublishing ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                  <span>正在生成...</span>
-                </>
-              ) : (
-                <>
-                  <Link2 className="w-4 h-4" aria-hidden="true" />
-                  <span>{hostedResult ? '更新临时直链' : '生成临时托管链接'}</span>
-                </>
-              )}
-            </button>
-            {hostedResult && (
-              <a
-                href={hostedResult.deepLink}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
-              >
-                <Smartphone className="w-4 h-4" aria-hidden="true" />
-                <span>唤起测试</span>
-              </a>
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 whitespace-nowrap shrink-0">
+            <span>{showHostedCard ? '收起' : hostedResult ? '查看直链' : '展开'}</span>
+            {showHostedCard ? (
+              <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
             )}
-          </div>
-        </div>
+          </span>
+        </button>
 
-        {publishError && (
-          <div
-            role="alert"
-            className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-800"
-          >
-            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
-            <span>{publishError}</span>
-          </div>
-        )}
-
-        {hostedResult && (
-          <div className="pt-2 space-y-3" data-testid="hosted-urls-panel">
-            {(
-              [
-                ['repo', '临时 repo.json 地址', hostedResult.repoJsonUrl],
-                ['deeplink', '临时 cloudstreamrepo:// 深链', hostedResult.deepLink],
-                ['plugins', '临时 plugins.json 地址', hostedResult.pluginsJsonUrl],
-              ] as const
-            ).map(([key, label, value]) => (
-              <div key={key}>
-                <div className="text-xs font-medium text-slate-600 mb-1">{label}</div>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    readOnly
-                    value={value}
-                    aria-label={label}
-                    className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-mono text-slate-800"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => copyText(key, value)}
-                    aria-label={`复制 ${label}`}
-                    className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
-                  >
-                    {copiedField === key ? (
-                      <>
-                        <Check className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
-                        <span>已复制</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>复制</span>
-                      </>
-                    )}
-                  </button>
-                  {key !== 'deeplink' && (
-                    <a
-                      href={value}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      aria-label={`在新标签查看 ${label}`}
-                      className="p-2 rounded-lg border border-slate-200 text-slate-600 hover:text-blue-600 hover:bg-slate-50 shrink-0"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                    </a>
+        {showHostedCard && (
+          <div className="px-4 sm:px-5 pb-4 pt-3 border-t border-slate-100 space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <p className="text-xs text-slate-500">
+                仅用于临时验证 JSON 结构；长期使用请优先同步到上方 GitHub 仓库。
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handlePublishHosted}
+                  disabled={isPublishing || pluginsJson.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 text-slate-800 hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                >
+                  {isPublishing ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                      <span>生成中...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{hostedResult ? '更新临时直链' : '生成临时链接'}</span>
+                    </>
                   )}
-                </div>
+                </button>
+                {hostedResult && (
+                  <a
+                    href={hostedResult.deepLink}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Smartphone className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>唤起测试</span>
+                  </a>
+                )}
               </div>
-            ))}
+            </div>
+
+            {publishError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{publishError}</span>
+              </div>
+            )}
+
+            {hostedResult && (
+              <div className="space-y-2.5" data-testid="hosted-urls-panel">
+                {(
+                  [
+                    ['repo', '临时 repo.json 地址', hostedResult.repoJsonUrl],
+                    ['deeplink', '临时 cloudstreamrepo:// 深链', hostedResult.deepLink],
+                    ['plugins', '临时 plugins.json 地址', hostedResult.pluginsJsonUrl],
+                  ] as const
+                ).map(([key, label, value]) => (
+                  <div key={key}>
+                    <div className="text-[11px] font-medium text-slate-500 mb-1">{label}</div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        readOnly
+                        value={value}
+                        aria-label={label}
+                        className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono text-slate-800"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => copyText(key, value)}
+                        aria-label={`复制 ${label}`}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                      >
+                        {copiedField === key ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                            <span>已复制</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>复制</span>
+                          </>
+                        )}
+                      </button>
+                      {key !== 'deeplink' && (
+                        <a
+                          href={value}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          aria-label={`在新标签查看 ${label}`}
+                          className="p-1.5 rounded-lg border border-slate-200 text-slate-600 hover:text-blue-600 hover:bg-slate-50 shrink-0"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </section>
 
-      {/* Step-by-step Editorial Android Import & .cs3 Guide */}
+      {/* Step-by-step Android Import Guide (collapsible) */}
       <section
         aria-label="安卓 CloudStream 完整使用步骤"
-        className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5"
+        className="bg-white border border-slate-200 rounded-xl overflow-hidden"
       >
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-100">
-          <h2 className="text-base font-semibold text-slate-900">
-            在 CloudStream 安卓版中正常使用的 4 个步骤
-          </h2>
-          <a
-            href="https://cloudstreamrepo.com/download.html"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 text-sm font-medium text-blue-600 hover:text-blue-700 whitespace-nowrap shrink-0"
-          >
-            <span>前往 CloudStream 官方下载页</span>
-            <ExternalLink className="w-4 h-4" aria-hidden="true" />
-          </a>
-        </div>
+        <button
+          type="button"
+          onClick={() => setShowImportSteps((v) => !v)}
+          aria-expanded={showImportSteps}
+          className="w-full px-4 sm:px-5 py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-50 transition-colors"
+        >
+          <span className="text-sm font-semibold text-slate-900">
+            客户端导入步骤与离线构建包
+          </span>
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 whitespace-nowrap shrink-0">
+            <span>{showImportSteps ? '收起' : '展开'}</span>
+            {showImportSteps ? (
+              <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+            )}
+          </span>
+        </button>
 
-        <ol className="grid grid-cols-1 md:grid-cols-2 gap-6">
-          <li className="space-y-1.5">
-            <h3 className="text-sm font-semibold text-slate-900">
-              01. 安装安卓版 CloudStream 客户端
-            </h3>
-            <p className="text-sm text-slate-600 leading-relaxed">
-              在安卓手机访问{' '}
+        {showImportSteps && (
+          <div className="px-4 sm:px-5 pb-4 pt-3 border-t border-slate-100 space-y-4">
+            <ol className="grid grid-cols-1 md:grid-cols-2 gap-3.5 text-xs">
+              <li className="space-y-1">
+                <div className="font-semibold text-slate-900">01. 安装 CloudStream 客户端</div>
+                <p className="text-slate-600 leading-relaxed">
+                  访问{' '}
+                  <a
+                    href="https://cloudstreamrepo.com/download.html"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-mono text-blue-600 underline underline-offset-2"
+                  >
+                    cloudstreamrepo.com/download.html
+                  </a>{' '}
+                  下载最新 APK。
+                </p>
+              </li>
+              <li className="space-y-1">
+                <div className="font-semibold text-slate-900">02. 同步 GitHub 获取直链</div>
+                <p className="text-slate-600 leading-relaxed">
+                  在上方完成同步后复制 <span className="font-mono">repo.json</span> Raw 直链或直接扫码。
+                </p>
+              </li>
+              <li className="space-y-1">
+                <div className="font-semibold text-slate-900">03. 客户端添加仓库</div>
+                <p className="text-slate-600 leading-relaxed">
+                  打开 设置 → 扩展 → 添加仓库，粘贴 <span className="font-mono">repo.json</span> 地址并确认。
+                </p>
+              </li>
+              <li className="space-y-1">
+                <div className="font-semibold text-slate-900">04. 安装扩展开始播放</div>
+                <p className="text-slate-600 leading-relaxed">
+                  GitHub Actions 自动产出 <span className="font-mono">.cs3</span> 后即可在客户端安装使用。
+                </p>
+              </li>
+            </ol>
+
+            <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2.5">
               <a
                 href="https://cloudstreamrepo.com/download.html"
                 target="_blank"
                 rel="noopener noreferrer"
-                className="font-mono text-blue-600 underline underline-offset-2"
+                className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700"
               >
-                cloudstreamrepo.com/download.html
-              </a>{' '}
-              下载并安装最新版 APK（建议选择 Stable 或 Pre-Release 版本）。
-            </p>
-          </li>
-
-          <li className="space-y-1.5">
-            <h3 className="text-sm font-semibold text-slate-900">
-              02. 一键同步到 GitHub 并复制 repo.json 地址
-            </h3>
-            <p className="text-sm text-slate-600 leading-relaxed">
-              在上方连接 GitHub 并点击同步，系统会自动创建公开库并给出永久可访问的{' '}
-              <span className="font-mono">repo.json</span> Raw 直链，手机扫码或粘贴即可导入。
-            </p>
-          </li>
-
-          <li className="space-y-1.5">
-            <h3 className="text-sm font-semibold text-slate-900">
-              03. 在 CloudStream 添加仓库
-            </h3>
-            <p className="text-sm text-slate-600 leading-relaxed">
-              打开 CloudStream → 底部 <strong>设置 (Settings)</strong> →{' '}
-              <strong>扩展 (Extensions)</strong> → 点击 <strong>添加仓库 (Add Repository)</strong>
-              ，粘贴 GitHub 生成的 <span className="font-mono">repo.json</span> 地址并确认。
-            </p>
-          </li>
-
-          <li className="space-y-1.5">
-            <h3 className="text-sm font-semibold text-slate-900">
-              04. 启用扩展并开始搜片播放
-            </h3>
-            <p className="text-sm text-slate-600 leading-relaxed">
-              如需自编译 <span className="font-mono">.cs3</span> 插件包，可下载下方完整构建 ZIP，启用内置 GitHub Actions 即可自动产出 <span className="font-mono">.cs3</span> 并在客户端内直接安装播放。
-            </p>
-          </li>
-        </ol>
-
-        <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
-          <p className="text-xs text-slate-500">
-            提示：如需离线备份或完整的 GitHub Actions (.cs3) 构建脚本，仍可随时导出 ZIP 压缩包。
-          </p>
-          <button
-            type="button"
-            onClick={onExportZip}
-            disabled={isExporting || pluginsJson.length === 0}
-            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap shrink-0"
-          >
-            <Package className="w-4 h-4" aria-hidden="true" />
-            <span>{isExporting ? '正在打包...' : '下载完整 GitHub 仓库构建包 (.zip)'}</span>
-          </button>
-        </div>
+                <span>CloudStream 官方下载页</span>
+                <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+              </a>
+              <button
+                type="button"
+                onClick={onExportZip}
+                disabled={isExporting || pluginsJson.length === 0}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Package className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{isExporting ? '打包中...' : '导出构建包 (.zip)'}</span>
+              </button>
+            </div>
+          </div>
+        )}
       </section>
 
       {appUpdate && <AppUpdateCard {...appUpdate} />}

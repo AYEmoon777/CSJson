@@ -19,6 +19,7 @@ import {
   sanitizeInternalName,
 } from './cloudstream';
 import { computeContentHash } from './githubSync';
+import { buildWorkspaceBackupPayload } from './repoImporter';
 
 export interface ExportResult {
   ok: boolean;
@@ -230,17 +231,31 @@ export async function downloadRepositoryZip(params: {
   repoJson: CloudStreamRepoJson;
   pluginsJson: CloudStreamPluginEntry[];
   sourcesJson: CloudStreamSourcesJson;
+  workspaceMeta?: {
+    label: string;
+    category: string;
+    githubRepoName: string;
+  };
 }): Promise<ExportResult> {
-  const { config, sites, repoJson, pluginsJson, sourcesJson } = params;
+  const { config, sites, repoJson, pluginsJson, sourcesJson, workspaceMeta } = params;
   const zip = new JSZip();
 
   const rootBuildGradle = generateRootBuildGradle();
   const gradleProperties = generateGradleProperties();
   const rootHash = computeContentHash(`${rootBuildGradle}\n---\n${gradleProperties}`);
 
+  const backupPayload = buildWorkspaceBackupPayload({
+    label: workspaceMeta?.label || config.name,
+    category: workspaceMeta?.category || '综合影视',
+    githubRepoName: workspaceMeta?.githubRepoName || '',
+    config,
+    sites,
+  });
+
   zip.file('repo.json', JSON.stringify(repoJson, null, 2));
   zip.file('plugins.json', JSON.stringify(pluginsJson, null, 2));
   zip.file('sources.json', JSON.stringify(sourcesJson, null, 2));
+  zip.file('workspace-backup.json', JSON.stringify(backupPayload, null, 2));
   zip.file('README_CLOUDSTREAM.md', buildReadme(config, sites));
   zip.file('build.gradle.kts', rootBuildGradle);
   zip.file('gradle.properties', gradleProperties);

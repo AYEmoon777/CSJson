@@ -6,6 +6,7 @@ import { SiteMemoryView } from './components/SiteMemoryView';
 import { RepoStudio } from './components/RepoStudio';
 import { AndroidImportGuide } from './components/AndroidImportGuide';
 import { UpdatePromptModal } from './components/UpdatePromptModal';
+import { RepoImportModal } from './components/RepoImportModal';
 import {
   BUILD_APP_VERSION,
   BUILD_APP_VERSION_CODE,
@@ -27,6 +28,12 @@ import {
   validateCloudStreamRepo,
 } from './lib/cloudstream';
 import { downloadRepositoryZip } from './lib/exporter';
+import {
+  applyImportedRepoToWorkspaces,
+  parseRepositoryZipFile,
+  type ParsedRepoImport,
+  type RepoImportMode,
+} from './lib/repoImporter';
 import { clearEphemeralHostSession } from './lib/nativeBrowser';
 import {
   hydrateSiteProfileFromMemory,
@@ -89,6 +96,13 @@ export default function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+
+  // Repository ZIP import modal state
+  const [importModalState, setImportModalState] = useState<{
+    parsed: ParsedRepoImport;
+    fileName: string;
+  } | null>(null);
+  const [isImportingRepo, setIsImportingRepo] = useState(false);
 
   const activeWorkspace = useMemo(
     () => workspaces.find((w) => w.id === activeWorkspaceId) || workspaces[0],
@@ -472,6 +486,60 @@ export default function App() {
     showNotice('临时在线托管 JSON 链接已生成，可直接扫码或复制导入 CloudStream');
   }
 
+  async function handlePickRepoZip(file: File) {
+    setIsImportingRepo(true);
+    try {
+      const res = await parseRepositoryZipFile(file);
+      if (!res.ok) {
+        showNotice(`导入失败：${res.error}`, true);
+        return;
+      }
+      setImportModalState({ parsed: res.data, fileName: file.name });
+    } catch (err) {
+      showNotice(
+        err instanceof Error ? `读取压缩包失败：${err.message}` : '读取压缩包失败，请重试',
+        true
+      );
+    } finally {
+      setIsImportingRepo(false);
+    }
+  }
+
+  function handleConfirmRepoImport(opts: {
+    mode: RepoImportMode;
+    overrideLabel: string;
+    overrideRepoName: string;
+  }) {
+    if (!importModalState) return;
+    const applied = applyImportedRepoToWorkspaces({
+      workspaces,
+      activeWorkspaceId: activeWorkspace.id,
+      imported: importModalState.parsed,
+      mode: opts.mode,
+      overrideLabel: opts.overrideLabel,
+      overrideRepoName: opts.overrideRepoName,
+    });
+    setWorkspaces(applied.workspaces);
+    setActiveWorkspaceId(applied.activeWorkspaceId);
+    const targetWs = applied.workspaces.find((w) => w.id === applied.activeWorkspaceId);
+    setSelectedSiteId(targetWs?.sites[0]?.id || null);
+    setImportModalState(null);
+
+    if (opts.mode === 'new') {
+      showNotice(
+        `已导入新仓库「${applied.createdWorkspaceLabel || opts.overrideLabel}」（${applied.importedSiteCount} 个站点）`
+      );
+    } else if (opts.mode === 'merge') {
+      showNotice(
+        `已合并 ${applied.importedSiteCount} 个站点到「${activeWorkspace.label}」（更新 ${applied.mergedCount} 个重复站）`
+      );
+    } else {
+      showNotice(
+        `已用仓库包覆盖「${activeWorkspace.label}」（${applied.importedSiteCount} 个站点）`
+      );
+    }
+  }
+
   async function handleExportZip() {
     if (sites.filter((s) => s.enabled).length === 0) {
       showNotice('请先在“提取工坊”中提取并启用至少一个视频站点');
@@ -485,6 +553,11 @@ export default function App() {
         repoJson,
         pluginsJson,
         sourcesJson,
+        workspaceMeta: {
+          label: activeWorkspace.label,
+          category: activeWorkspace.category,
+          githubRepoName: activeWorkspace.githubRepoName,
+        },
       });
       showNotice(result.message, true);
     } catch (err) {
@@ -573,6 +646,8 @@ export default function App() {
           onCreateWorkspace={handleCreateWorkspace}
           onUpdateWorkspace={handleUpdateWorkspace}
           onDeleteWorkspace={handleDeleteWorkspace}
+          onImportRepoFile={(file) => void handlePickRepoZip(file)}
+          isImportingRepo={isImportingRepo}
         />
 
         {activeTab === 'extractor' && (
@@ -617,6 +692,8 @@ export default function App() {
             sourcesJson={sourcesJson}
             issues={validationIssues}
             onExportZip={handleExportZip}
+            onImportRepoFile={(file) => void handlePickRepoZip(file)}
+            isImportingRepo={isImportingRepo}
             isExporting={isExporting}
             onGoToAndroid={() => setActiveTab('android')}
             onNotify={(msg) => showNotice(msg, true)}
@@ -666,6 +743,16 @@ export default function App() {
           onSkipVersion={handleSkipUpdateVersion}
         />
       )}
+
+      <RepoImportModal
+        open={Boolean(importModalState)}
+        parsed={importModalState?.parsed || null}
+        fileName={importModalState?.fileName || ''}
+        workspaces={workspaces}
+        activeWorkspaceLabel={activeWorkspace.label}
+        onClose={() => setImportModalState(null)}
+        onConfirm={handleConfirmRepoImport}
+      />
 
       <footer className="border-t border-slate-200 bg-white">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">

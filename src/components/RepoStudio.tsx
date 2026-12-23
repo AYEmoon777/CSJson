@@ -1,13 +1,16 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
   FileCode2,
   FileJson,
   Package,
+  Upload,
 } from 'lucide-react';
 import type {
   CloudStreamPluginEntry,
@@ -34,6 +37,8 @@ interface RepoStudioProps {
   sourcesJson: CloudStreamSourcesJson;
   issues: ValidationIssue[];
   onExportZip: () => void;
+  onImportRepoFile?: (file: File) => void;
+  isImportingRepo?: boolean;
   isExporting: boolean;
   onGoToAndroid: () => void;
   onNotify?: (message: string) => void;
@@ -50,12 +55,16 @@ export function RepoStudio({
   sourcesJson,
   issues,
   onExportZip,
+  onImportRepoFile,
+  isImportingRepo = false,
   isExporting,
   onGoToAndroid,
   onNotify,
 }: RepoStudioProps) {
   const [activeOutput, setActiveOutput] = useState<OutputTab>('repo');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [showFileGuide, setShowFileGuide] = useState(false);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
   const enabledSites = useMemo(() => sites.filter((s) => s.enabled), [sites]);
   const [kotlinSiteId, setKotlinSiteId] = useState<string>(enabledSites[0]?.id || '');
 
@@ -125,61 +134,109 @@ export function RepoStudio({
     }
   }
 
+  function handleImportChange(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (file && onImportRepoFile) onImportRepoFile(file);
+  }
+
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
-        <div className="max-w-2xl">
-          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 [text-wrap:balance]">
-            CloudStream 仓库 JSON 与代码生成
+    <div className="space-y-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
+            仓库 JSON 与源码
           </h1>
-          <p className="mt-1.5 text-sm sm:text-base text-slate-600">
-            实时生成符合 CloudStream v3 规范的 <span className="font-mono">repo.json</span>、
-            <span className="font-mono">plugins.json</span>、规则清单与可直接编译{' '}
-            <span className="font-mono">.cs3</span> 的 Kotlin 扩展代码。
+          <p className="mt-0.5 text-xs text-slate-500">
+            实时生成 <span className="font-mono">repo.json</span>、<span className="font-mono">plugins.json</span> 与 Kotlin 扩展工程。
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onGoToAndroid}
-          className="self-start md:self-auto px-4 py-2 text-sm font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
-        >
-          一键同步到 GitHub / 安卓导入
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onImportRepoFile && (
+            <>
+              <input
+                ref={importInputRef}
+                type="file"
+                accept=".zip,application/zip"
+                onChange={handleImportChange}
+                className="hidden"
+                aria-label="选择仓库 ZIP 包"
+              />
+              <button
+                type="button"
+                onClick={() => importInputRef.current?.click()}
+                disabled={isImportingRepo}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{isImportingRepo ? '解析中...' : '导入仓库包'}</span>
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={onGoToAndroid}
+            className="px-3.5 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+          >
+            前往 GitHub 同步
+          </button>
+        </div>
       </div>
 
-      {/* Clear explanation of which JSON file CloudStream imports */}
+      {/* Compact collapsible reference bar for repo.json / plugins.json / .cs3 */}
       <section
         aria-label="CloudStream 导入文件说明"
-        className="bg-white border border-slate-200 rounded-xl p-4 sm:px-6"
+        className="bg-white border border-slate-200 rounded-xl overflow-hidden"
       >
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs leading-relaxed">
-          <div className="space-y-1">
-            <div className="font-semibold text-slate-900 font-mono">1. repo.json（唯一导入地址）</div>
-            <p className="text-slate-600">
-              在 CloudStream → 设置 → 扩展 → 添加仓库 中<strong>只填 repo.json 的 HTTPS 直链</strong>。它内部的 <span className="font-mono">pluginLists</span> 必须指向真实可访问的 <span className="font-mono">plugins.json</span>。
-            </p>
+        <button
+          type="button"
+          onClick={() => setShowFileGuide((v) => !v)}
+          aria-expanded={showFileGuide}
+          className="w-full px-4 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-slate-50 transition-colors"
+        >
+          <span className="text-xs text-slate-700 truncate">
+            <span className="font-semibold text-slate-900">导入说明：</span>
+            客户端仅填 <span className="font-mono">repo.json</span> 直链 · 扩展需编译为 <span className="font-mono">.cs3</span>
+          </span>
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 whitespace-nowrap shrink-0">
+            <span>{showFileGuide ? '收起' : '详情'}</span>
+            {showFileGuide ? (
+              <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+            )}
+          </span>
+        </button>
+        {showFileGuide && (
+          <div className="px-4 pb-3.5 pt-2.5 border-t border-slate-100 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs leading-relaxed">
+            <div>
+              <div className="font-semibold text-slate-900 font-mono">1. repo.json</div>
+              <p className="mt-0.5 text-slate-600">
+                唯一导入地址；内部 <span className="font-mono">pluginLists</span> 指向可访问的 <span className="font-mono">plugins.json</span>。
+              </p>
+            </div>
+            <div>
+              <div className="font-semibold text-slate-900 font-mono">2. plugins.json</div>
+              <p className="mt-0.5 text-slate-600">
+                扩展索引，不要单独导入；每项 <span className="font-mono">url</span> 指向编译后的 <span className="font-mono">.cs3</span>。
+              </p>
+            </div>
+            <div>
+              <div className="font-semibold text-slate-900 font-mono">3. .cs3 扩展包</div>
+              <p className="mt-0.5 text-slate-600">
+                由 GitHub Actions 自动将 Kotlin 源码编译产出并发布到 <span className="font-mono">builds</span> 分支。
+              </p>
+            </div>
           </div>
-          <div className="space-y-1">
-            <div className="font-semibold text-slate-900 font-mono">2. plugins.json（插件索引）</div>
-            <p className="text-slate-600">
-              不要单独导入 CloudStream。它列出所有扩展的名称、分类与下载地址，其中每项的 <span className="font-mono">url</span> 必须指向真实存在的 <span className="font-mono">.cs3</span> 插件文件。
-            </p>
-          </div>
-          <div className="space-y-1">
-            <div className="font-semibold text-slate-900 font-mono">3. .cs3（可执行扩展包）</div>
-            <p className="text-slate-600">
-              CloudStream 不能直接读取 <span className="font-mono">sources.json</span> 或 <span className="font-mono">.kt</span> 源码；需用官方 Gradle 模板把 Kotlin 代码编译成 <span className="font-mono">.cs3</span> 上传到仓库后才能安装播放。
-            </p>
-          </div>
-        </div>
+        )}
       </section>
 
       {/* Repository Metadata Config */}
       <section
         aria-label="仓库基础信息设置"
-        className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4"
+        className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-3"
       >
-        <h2 className="text-base font-semibold text-slate-900">仓库清单配置 (repo.json)</h2>
+        <h2 className="text-sm font-semibold text-slate-900">基础配置 (repo.json)</h2>
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
           <div>
             <label htmlFor="repo-name" className="block text-xs font-medium text-slate-700 mb-1">
@@ -278,10 +335,10 @@ export function RepoStudio({
             type="button"
             onClick={onExportZip}
             disabled={isExporting || enabledSites.length === 0}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <Package className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>导出完整 ZIP（含 JSON + Kotlin + Actions）</span>
+            <span>导出 ZIP</span>
           </button>
         </div>
 

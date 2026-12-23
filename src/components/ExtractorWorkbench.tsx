@@ -1509,32 +1509,31 @@ export function ExtractorWorkbench({
   }
 
   return (
-    <div className="space-y-6">
-      {/* Opening Studio Hero (full editorial welcome when empty, cohesive compact header once sites exist) */}
+    <div className="space-y-4 sm:space-y-5">
+      {/* Opening Studio Hero (compact welcome when empty, sleek header strip once sites exist) */}
       {sites.length === 0 ? (
         <section
           aria-label="云流源工坊开屏引导"
           className="bg-white border border-slate-200 rounded-2xl overflow-hidden"
         >
           <div className="grid grid-cols-1 lg:grid-cols-12 items-stretch">
-            {/* Left Editorial Column */}
-            <div className="lg:col-span-7 p-6 sm:p-9 lg:p-10 flex flex-col justify-between gap-7">
-              <div className="space-y-4 max-w-xl">
-                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                  <span className="font-medium text-slate-800">云流源工坊</span>
-                  <span aria-hidden="true">·</span>
-                  <span>CloudStream v3 规则提取与扩展构建</span>
+            <div className="lg:col-span-7 p-5 sm:p-7 flex flex-col justify-between gap-5">
+              <div className="space-y-3 max-w-xl">
+                <div className="text-xs font-medium text-slate-500">
+                  <span className="text-slate-900 font-semibold">云流源工坊</span>
+                  <span className="mx-1.5 text-slate-300">/</span>
+                  <span>CloudStream v3 规则提取</span>
                 </div>
 
-                <h1 className="text-[clamp(1.75rem,3.1vw,2.5rem)] font-bold tracking-tight text-slate-950 [text-wrap:balance] leading-[1.18]">
-                  从任意影视站点，直达可搜可播的 CloudStream 插件
+                <h1 className="text-[clamp(1.5rem,2.8vw,2.15rem)] font-bold tracking-tight text-slate-950 [text-wrap:balance] leading-[1.2]">
+                  输入网址，直达可搜可播的 .cs3 扩展
                 </h1>
 
-                <p className="text-sm sm:text-[15px] text-slate-600 leading-relaxed">
-                  输入首页网址或粘贴页面源码一次，自动识别多级纯净分类、实测中英文片名搜索接口并过滤干扰导航，直接同步到 GitHub 自动编译 <span className="font-mono text-slate-800">.cs3</span> 扩展。
+                <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                  自动提取分类与选择器，实测搜索目录并解密播放直链，一键同步 GitHub 编译插件。
                 </p>
 
-                <div className="pt-2 flex flex-wrap items-center gap-2.5">
+                <div className="pt-1 flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() => {
@@ -1543,86 +1542,46 @@ export function ExtractorWorkbench({
                       el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
                       el?.focus();
                     }}
-                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 min-h-[44px] text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
+                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 min-h-[40px] text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
                   >
-                    <span>立即输入网址</span>
+                    <span>开始提取</span>
                     <ArrowRight className="w-4 h-4" aria-hidden="true" />
                   </button>
                   <button
                     type="button"
                     onClick={() => handleOpenInAppBrowser()}
-                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] text-sm font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
+                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[40px] text-sm font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
                   >
                     <Compass className="w-4 h-4 text-blue-600" aria-hidden="true" />
-                    <span>内置浏览器抓源码</span>
+                    <span>内置浏览器</span>
                   </button>
                   <button
                     type="button"
                     onClick={handleLoadSampleUrls}
-                    className="px-3.5 py-2.5 min-h-[44px] text-sm font-medium text-slate-600 hover:text-slate-950 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded-lg"
+                    className="px-3 py-2 min-h-[40px] text-xs sm:text-sm font-medium text-slate-600 hover:text-slate-950 transition-colors whitespace-nowrap shrink-0 rounded-lg"
                   >
-                    载入示例站点
+                    载入示例
                   </button>
                 </div>
               </div>
 
-              {/* Clean Hairline 3-Step Workflow Strip */}
-              <div className="border-t border-slate-200 pt-5 grid grid-cols-1 sm:grid-cols-3 gap-4 sm:gap-6 text-xs">
-                <div className="space-y-1">
-                  <div className="font-mono text-slate-400 tabular-nums">01</div>
-                  <div className="font-semibold text-slate-900">提交站点首页</div>
-                  <div className="text-slate-500">支持网址、HTML、JSON 与 cURL</div>
+              <div className="border-t border-slate-100 pt-3.5 grid grid-cols-3 gap-3 text-xs">
+                <div>
+                  <span className="font-mono text-slate-400 tabular-nums mr-1">01</span>
+                  <span className="font-medium text-slate-900">抓取结构</span>
                 </div>
-                <div className="space-y-1">
-                  <div className="font-mono text-slate-400 tabular-nums">02</div>
-                  <div className="font-semibold text-slate-900">分类与搜片实测</div>
-                  <div className="text-slate-500">自动去噪校对并验证中英文搜索</div>
+                <div>
+                  <span className="font-mono text-slate-400 tabular-nums mr-1">02</span>
+                  <span className="font-medium text-slate-900">目录与播测</span>
                 </div>
-                <div className="space-y-1">
-                  <div className="font-mono text-slate-400 tabular-nums">03</div>
-                  <div className="font-semibold text-slate-900">同步生成仓库</div>
-                  <div className="text-slate-500">GitHub 自动构建 .cs3 与直链</div>
+                <div>
+                  <span className="font-mono text-slate-400 tabular-nums mr-1">03</span>
+                  <span className="font-medium text-slate-900">同步编译</span>
                 </div>
               </div>
             </div>
 
-            {/* Right Bespoke Optical Prism Visual Anchor */}
-            <div className="lg:col-span-5 relative min-h-[240px] sm:min-h-[280px] lg:min-h-full bg-slate-100 border-t lg:border-t-0 lg:border-l border-slate-200 overflow-hidden">
-              {!heroImageError ? (
-                <img
-                  src={heroPrismArtwork}
-                  alt="精密金属电影镜头与光学棱镜折射深蓝光束的极简工业摄影"
-                  referrerPolicy="no-referrer"
-                  onError={() => setHeroImageError(true)}
-                  className="w-full h-full object-cover object-center"
-                />
-              ) : (
-                <div className="w-full h-full min-h-[240px] bg-gradient-to-br from-slate-100 via-slate-200 to-blue-100 flex items-center justify-center p-8">
-                  <div className="text-center space-y-1.5">
-                    <Film className="w-8 h-8 text-blue-700 mx-auto" aria-hidden="true" />
-                    <div className="text-sm font-semibold text-slate-800">云流源工坊</div>
-                    <div className="text-xs text-slate-500">CloudStream v3 规则提取工作台</div>
-                  </div>
-                </div>
-              )}
-              <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-slate-950/80 via-slate-950/35 to-transparent p-5 sm:p-6 text-white">
-                <div className="text-xs sm:text-sm font-medium tracking-wide text-white">
-                  兼容 MacCMS · SPA 聚合接口 · 验证码绕过
-                </div>
-                <div className="mt-0.5 text-xs text-slate-200/90">
-                  自动嗅探可用搜索目录并优先匹配直连高清播放线路
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-      ) : (
-        <section
-          aria-label="提取工作台概览"
-          className="bg-white border border-slate-200 rounded-2xl overflow-hidden"
-        >
-          <div className="grid grid-cols-1 md:grid-cols-12 items-stretch">
-            <div className="md:order-2 md:col-span-4 relative h-36 sm:h-40 md:h-auto bg-slate-100 border-b md:border-b-0 md:border-l border-slate-200 overflow-hidden">
+            <div className="lg:col-span-5 relative min-h-[160px] sm:min-h-[200px] lg:min-h-full bg-slate-100 border-t lg:border-t-0 lg:border-l border-slate-200 overflow-hidden">
               {!heroImageError ? (
                 <img
                   src={heroPrismArtwork}
@@ -1632,45 +1591,68 @@ export function ExtractorWorkbench({
                   className="w-full h-full object-cover object-center"
                 />
               ) : (
+                <div className="w-full h-full min-h-[160px] bg-gradient-to-br from-slate-100 via-slate-200 to-blue-100 flex items-center justify-center p-6">
+                  <Film className="w-8 h-8 text-blue-700" aria-hidden="true" />
+                </div>
+              )}
+              <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-slate-950/75 via-slate-950/25 to-transparent px-4 py-3 text-white">
+                <div className="text-xs font-medium tracking-wide">
+                  MacCMS · DooPlay · SPA 接口 · 过盾抓流
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      ) : (
+        <section
+          aria-label="提取工作台概览"
+          className="bg-white border border-slate-200 rounded-xl px-3.5 py-3 sm:px-5 sm:py-3.5 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-lg border border-slate-200 overflow-hidden bg-slate-100 shrink-0 hidden sm:block">
+              {!heroImageError ? (
+                <img
+                  src={heroPrismArtwork}
+                  alt=""
+                  referrerPolicy="no-referrer"
+                  onError={() => setHeroImageError(true)}
+                  className="w-full h-full object-cover object-center"
+                />
+              ) : (
                 <div className="w-full h-full bg-gradient-to-br from-slate-100 to-blue-100" />
               )}
-              <div className="absolute inset-0 bg-gradient-to-t md:bg-gradient-to-r from-slate-950/35 via-transparent to-transparent md:from-white/25 md:via-transparent md:to-transparent pointer-events-none" />
             </div>
-            <div className="md:order-1 md:col-span-8 p-5 sm:p-6 flex flex-col justify-between gap-4">
-              <div className="space-y-1.5 max-w-2xl">
-                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 tabular-nums">
-                  <span className="font-medium text-slate-800">提取工坊</span>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    已启用 {sites.filter((s) => s.enabled).length} / 共 {sites.length} 个视频站点
-                  </span>
-                </div>
-                <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-950 [text-wrap:balance]">
-                  视频网站自动提取与规则解析
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <h1 className="text-base sm:text-lg font-bold tracking-tight text-slate-950 truncate">
+                  规则提取工坊
                 </h1>
-                <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
-                  继续添加新站点或点击下方站点微调分类、实测中英文搜片目录，所有更改实时同步到仓库 JSON。
-                </p>
+                <span className="px-2 py-0.5 text-[11px] font-mono tabular-nums rounded-md bg-slate-100 text-slate-700 border border-slate-200 shrink-0">
+                  {sites.filter((s) => s.enabled).length}/{sites.length} 启用
+                </span>
               </div>
-              <div className="flex flex-wrap items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={onGoToRepo}
-                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 min-h-[40px] text-xs sm:text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
-                >
-                  <span>查看已生成的 JSON ({sites.filter((s) => s.enabled).length})</span>
-                  <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleOpenInAppBrowser()}
-                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[40px] text-xs sm:text-sm font-medium text-slate-700 border border-slate-300 bg-white hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                >
-                  <Compass className="w-3.5 h-3.5 text-blue-600" aria-hidden="true" />
-                  <span>内置浏览器抓源码</span>
-                </button>
-              </div>
+              <p className="text-[11px] sm:text-xs text-slate-500 truncate">
+                所有规则修改实时同步至仓库 JSON
+              </p>
             </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => handleOpenInAppBrowser()}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 min-h-[36px] text-xs font-medium text-slate-700 border border-slate-300 bg-white hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <Compass className="w-3.5 h-3.5 text-blue-600" aria-hidden="true" />
+              <span>内置浏览器</span>
+            </button>
+            <button
+              type="button"
+              onClick={onGoToRepo}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 min-h-[36px] text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <span>仓库 JSON</span>
+              <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
           </div>
         </section>
       )}
@@ -1682,14 +1664,14 @@ export function ExtractorWorkbench({
           onClick={() => setShowExtractGuide((v) => !v)}
           aria-expanded={showExtractGuide}
           data-testid="toggle-extract-guide-btn"
-          className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-50 transition-colors"
+          className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-slate-50 transition-colors"
         >
-          <span className="inline-flex items-center gap-2 text-sm font-medium text-slate-800 min-w-0">
-            <Info className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
-            <span>提取原理：只需提取网站首页 1 次（无需逐个点分类）</span>
+          <span className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 min-w-0 truncate">
+            <Info className="w-3.5 h-3.5 text-blue-600 shrink-0" aria-hidden="true" />
+            <span className="truncate">仅需提取首页 1 次（自动识别分类、搜索与播放器）</span>
           </span>
           <span className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 whitespace-nowrap shrink-0">
-            <span>{showExtractGuide ? '收起说明' : '查看常见失败原因'}</span>
+            <span>{showExtractGuide ? '收起' : '说明'}</span>
             {showExtractGuide ? (
               <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
             ) : (

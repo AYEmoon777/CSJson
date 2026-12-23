@@ -121,27 +121,32 @@ export function SiteMemoryView({
   }
 
   return (
-    <section aria-label="历史网站记忆库" className="space-y-4">
-      <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6">
-        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+    <section aria-label="历史网站记忆库" className="space-y-3.5">
+      <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="min-w-0">
-            <h1 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight">
-              历史网站记忆库
-            </h1>
-            <p className="mt-1 text-xs sm:text-sm text-slate-600 leading-relaxed">
-              凡是成功解密出可用播放链接的网站，均会自动记录其抓取策略、搜索目录、动态播放器与解密方案组合，永久保留除非手动删除。
+            <div className="flex items-center gap-2">
+              <h1 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight">
+                历史记忆库
+              </h1>
+              <span className="px-2 py-0.5 text-[11px] font-mono tabular-nums rounded-md bg-slate-100 text-slate-700 border border-slate-200">
+                {records.length} 站 · 双✓ {dualVerifiedCount}
+              </span>
+            </div>
+            <p className="mt-0.5 text-xs text-slate-500">
+              自动保存成功解密的抓取策略与播放方案，供后续秒级复用。
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
             <select
               aria-label="导入方式"
               value={importMode}
               onChange={(e) => setImportMode(e.target.value === 'replace' ? 'replace' : 'merge')}
-              className="h-9 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 focus:border-blue-600 focus:outline-none"
+              className="h-9 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-medium text-slate-700 focus:border-blue-600 focus:outline-none"
             >
-              <option value="merge">导入模式：合并去重</option>
-              <option value="replace">导入模式：覆盖现有</option>
+              <option value="merge">合并去重</option>
+              <option value="replace">覆盖现有</option>
             </select>
 
             <input
@@ -155,93 +160,89 @@ export function SiteMemoryView({
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 h-9 px-3 text-xs sm:text-sm font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
             >
-              <Upload className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>导入 JSON</span>
+              <Upload className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>导入</span>
             </button>
 
             <button
               type="button"
               onClick={() => void handleExportJson()}
               disabled={isExporting || records.length === 0}
-              className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs sm:text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap shrink-0"
             >
-              <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>{isExporting ? '导出中...' : '导出记忆库'}</span>
+              <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>{isExporting ? '导出中...' : '导出 JSON'}</span>
             </button>
           </div>
         </div>
 
-        {/* Search input, verification filter & concise metadata line */}
-        <div className="mt-4 flex flex-col gap-3">
-          <div className="flex flex-col sm:flex-row sm:items-center gap-3">
-            <div className="relative flex-1">
-              <Search
-                className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                aria-hidden="true"
-              />
-              <input
-                type="text"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="输入站名、域名、CMS、搜索目录或解密方式查询..."
-                className="w-full h-10 rounded-lg border border-slate-300 bg-white pl-9 pr-9 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
-              />
-              {query && (
-                <button
-                  type="button"
-                  onClick={() => setQuery('')}
-                  aria-label="清空查询"
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 rounded"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-            <div className="text-xs text-slate-500 tabular-nums whitespace-nowrap shrink-0">
-              已记忆 <span className="font-semibold text-slate-800">{records.length}</span> 个站点 ·
-              双✓全通 <span className="font-semibold text-emerald-700">{dualVerifiedCount}</span> ·
-              当前匹配 <span className="font-semibold text-slate-800">{filteredRecords.length}</span> 条
-            </div>
+        <div className="mt-3.5 flex flex-col gap-2.5">
+          <div className="relative">
+            <Search
+              className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜站名、域名、CMS 或解密方式..."
+              className="w-full h-9 rounded-lg border border-slate-300 bg-white pl-9 pr-9 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => setQuery('')}
+                aria-label="清空查询"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 rounded"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
 
           {records.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 text-xs">
-              <span className="text-slate-400 mr-1">状态筛选：</span>
-              <button
-                type="button"
-                onClick={() => setStatusFilter('all')}
-                className={`px-2.5 py-1 rounded-md border font-medium transition-colors tabular-nums ${
-                  statusFilter === 'all'
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-                }`}
-              >
-                全部 ({records.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setStatusFilter('both')}
-                className={`px-2.5 py-1 rounded-md border font-medium transition-colors tabular-nums ${
-                  statusFilter === 'both'
-                    ? 'bg-emerald-700 text-white border-emerald-700'
-                    : 'bg-white text-slate-600 border-slate-200 hover:bg-emerald-50/60 hover:text-emerald-800'
-                }`}
-              >
-                目录✓ + 播放✓ ({dualVerifiedCount})
-              </button>
-              <button
-                type="button"
-                onClick={() => setStatusFilter('playback_only')}
-                className={`px-2.5 py-1 rounded-md border font-medium transition-colors tabular-nums ${
-                  statusFilter === 'playback_only'
-                    ? 'bg-sky-700 text-white border-sky-700'
-                    : 'bg-white text-slate-600 border-slate-200 hover:bg-sky-50/60 hover:text-sky-800'
-                }`}
-              >
-                仅播放✓ / 待补目录 ({Math.max(0, records.length - dualVerifiedCount)})
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter('all')}
+                  className={`px-2.5 py-1 rounded-md border font-medium transition-colors tabular-nums ${
+                    statusFilter === 'all'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  全部 {records.length}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter('both')}
+                  className={`px-2.5 py-1 rounded-md border font-medium transition-colors tabular-nums ${
+                    statusFilter === 'both'
+                      ? 'bg-emerald-700 text-white border-emerald-700'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-emerald-50/60 hover:text-emerald-800'
+                  }`}
+                >
+                  双✓ {dualVerifiedCount}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter('playback_only')}
+                  className={`px-2.5 py-1 rounded-md border font-medium transition-colors tabular-nums ${
+                    statusFilter === 'playback_only'
+                      ? 'bg-sky-700 text-white border-sky-700'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-sky-50/60 hover:text-sky-800'
+                  }`}
+                >
+                  待补目录 {Math.max(0, records.length - dualVerifiedCount)}
+                </button>
+              </div>
+              <span className="text-[11px] text-slate-500 tabular-nums">
+                显示 {filteredRecords.length} 条
+              </span>
             </div>
           )}
         </div>
