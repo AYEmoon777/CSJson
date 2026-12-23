@@ -1896,6 +1896,31 @@ public class NativeBrowserPlugin extends Plugin {
         }).start();
     }
 
+    private int[] computeScreenDockRect(double cssX, double cssY, double cssW, double cssH, double cssFullH, double cssOffsetY) {
+        Context ctx = getContext();
+        float density = (ctx != null) ? ctx.getResources().getDisplayMetrics().density : 1f;
+        int originX = 0;
+        int originY = 0;
+        try {
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                WebView wv = getBridge().getWebView();
+                int[] loc = new int[2];
+                wv.getLocationOnScreen(loc);
+                originX = loc[0];
+                originY = loc[1];
+                density = wv.getResources().getDisplayMetrics().density;
+            }
+        } catch (Exception ignored) {
+        }
+        int sx = originX + (int) Math.round(cssX * density);
+        int sy = originY + (int) Math.round(cssY * density);
+        int sw = Math.max(0, (int) Math.round(cssW * density));
+        int sh = Math.max(0, (int) Math.round(cssH * density));
+        int sFullH = Math.max(sh, (int) Math.round(cssFullH * density));
+        int sOffY = (int) Math.round(cssOffsetY * density);
+        return new int[]{sx, sy, sw, sh, sFullH, sOffY};
+    }
+
     @PluginMethod
     public void isFloatingPipRunning(PluginCall call) {
         Context ctx = getContext();
@@ -1905,9 +1930,18 @@ public class NativeBrowserPlugin extends Plugin {
         ret.put("running", FloatingPipService.isRunning());
         ret.put("ready", FloatingPipService.isReady());
         ret.put("revealed", FloatingPipService.isRevealed());
+        ret.put("mode", FloatingPipService.getMode());
+        ret.put("playing", FloatingPipService.isPlayingState());
         ret.put("canDrawOverlays", canDraw);
         ret.put("muted", FloatingPipService.isMutedState());
         ret.put("positionMs", FloatingPipService.getCurrentPositionMs());
+        ret.put("durationMs", FloatingPipService.getDurationMs());
+        ret.put("videoWidth", FloatingPipService.getVideoWidth());
+        ret.put("videoHeight", FloatingPipService.getVideoHeight());
+        String curUrl = FloatingPipService.getCurrentUrl();
+        if (!curUrl.isEmpty()) {
+            ret.put("url", curUrl);
+        }
         String lastErr = FloatingPipService.getLastError();
         if (!lastErr.isEmpty()) {
             ret.put("error", lastErr);
@@ -1919,17 +1953,25 @@ public class NativeBrowserPlugin extends Plugin {
     public void revealFloatingPip(PluginCall call) {
         Context ctx = getContext();
         if (ctx != null && FloatingPipService.isRunning()) {
-            try {
-                Intent svc = new Intent(ctx, FloatingPipService.class);
-                svc.setAction(FloatingPipService.ACTION_REVEAL);
-                if (call.hasOption("muted")) {
-                    svc.putExtra(FloatingPipService.EXTRA_MUTED, call.getBoolean("muted", false));
+            if (call.hasOption("muted")) {
+                FloatingPipService.setMutedStatic(call.getBoolean("muted", false));
+            }
+            if (!FloatingPipService.setModeStatic(
+                    FloatingPipService.MODE_OVERLAY,
+                    false, 0, 0, 0, 0, 0, 0, 0, true, 0
+            )) {
+                try {
+                    Intent svc = new Intent(ctx, FloatingPipService.class);
+                    svc.setAction(FloatingPipService.ACTION_REVEAL);
+                    if (call.hasOption("muted")) {
+                        svc.putExtra(FloatingPipService.EXTRA_MUTED, call.getBoolean("muted", false));
+                    }
+                    if (call.hasOption("positionMs")) {
+                        svc.putExtra(FloatingPipService.EXTRA_START_MS, Math.max(0, call.getInt("positionMs", 0)));
+                    }
+                    ctx.startService(svc);
+                } catch (Exception ignored) {
                 }
-                if (call.hasOption("positionMs")) {
-                    svc.putExtra(FloatingPipService.EXTRA_START_MS, Math.max(0, call.getInt("positionMs", 0)));
-                }
-                ctx.startService(svc);
-            } catch (Exception ignored) {
             }
         }
         JSObject ret = new JSObject();
@@ -1938,10 +1980,77 @@ public class NativeBrowserPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void setFloatingPipMode(PluginCall call) {
+        final String mode = FloatingPipService.MODE_DOCKED.equals(call.getString("mode", ""))
+                ? FloatingPipService.MODE_DOCKED
+                : FloatingPipService.MODE_OVERLAY;
+        final int overlayWidthDp = Math.max(0, Math.min(480, call.getInt("overlayWidthDp", 0)));
+        final boolean hasRect = call.hasOption("width") && call.hasOption("height");
+        final int radiusDp = Math.max(0, call.getInt("radiusDp", 0));
+        final boolean visible = call.getBoolean("visible", true);
+
+        final double cssX = hasRect ? call.getDouble("x", 0.0) : 0.0;
+        final double cssY = hasRect ? call.getDouble("y", 0.0) : 0.0;
+        final double cssW = hasRect ? call.getDouble("width", 0.0) : 0.0;
+        final double cssH = hasRect ? call.getDouble("height", 0.0) : 0.0;
+        final double cssFullH = hasRect ? call.getDouble("fullHeight", cssH) : 0.0;
+        final double cssOffY = hasRect ? call.getDouble("offsetY", 0.0) : 0.0;
+
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (hasRect) {
+                    int[] r = computeScreenDockRect(cssX, cssY, cssW, cssH, cssFullH, cssOffY);
+                    FloatingPipService.setModeStatic(mode, true, r[0], r[1], r[2], r[3], r[4], r[5], radiusDp, visible, overlayWidthDp);
+                } else {
+                    FloatingPipService.setModeStatic(mode, false, 0, 0, 0, 0, 0, 0, radiusDp, visible, overlayWidthDp);
+                }
+            }
+        });
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        ret.put("mode", mode);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void updateFloatingPipBounds(PluginCall call) {
+        final double cssX = call.getDouble("x", 0.0);
+        final double cssY = call.getDouble("y", 0.0);
+        final double cssW = call.getDouble("width", 0.0);
+        final double cssH = call.getDouble("height", 0.0);
+        final double cssFullH = call.getDouble("fullHeight", cssH);
+        final double cssOffY = call.getDouble("offsetY", 0.0);
+        final int radiusDp = Math.max(0, call.getInt("radiusDp", 0));
+        final boolean visible = call.getBoolean("visible", true);
+
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                int[] r = computeScreenDockRect(cssX, cssY, cssW, cssH, cssFullH, cssOffY);
+                FloatingPipService.updateDockedBoundsStatic(r[0], r[1], r[2], r[3], r[4], r[5], radiusDp, visible);
+            }
+        });
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void controlFloatingPip(PluginCall call) {
+        String action = call.getString("action", "toggle");
+        long posMs = call.hasOption("positionMs") ? Math.max(0L, (long) call.getInt("positionMs", 0)) : -1L;
+        boolean ok = FloatingPipService.controlPlaybackStatic(action, posMs);
+        JSObject ret = new JSObject();
+        ret.put("ok", ok);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
     public void setFloatingPipMuted(PluginCall call) {
         final boolean muted = call.getBoolean("muted", false);
         Context ctx = getContext();
-        if (ctx != null && FloatingPipService.isRunning()) {
+        if (!FloatingPipService.setMutedStatic(muted) && ctx != null && FloatingPipService.isRunning()) {
             try {
                 Intent svc = new Intent(ctx, FloatingPipService.class);
                 svc.setAction(FloatingPipService.ACTION_SET_MUTED);
@@ -1982,7 +2091,7 @@ public class NativeBrowserPlugin extends Plugin {
     }
 
     @PluginMethod
-    public void startFloatingPip(PluginCall call) {
+    public void startFloatingPip(final PluginCall call) {
         final Context ctx = getContext();
         if (ctx == null) {
             call.reject("Context unavailable");
@@ -2019,34 +2128,58 @@ public class NativeBrowserPlugin extends Plugin {
             return;
         }
 
-        Intent svc = new Intent(ctx, FloatingPipService.class);
-        svc.setAction(FloatingPipService.ACTION_START);
-        svc.putExtra(FloatingPipService.EXTRA_STREAM_URL, streamUrl);
-        svc.putExtra(FloatingPipService.EXTRA_STREAM_TYPE, call.getString("streamType", ""));
-        svc.putExtra(FloatingPipService.EXTRA_TITLE, call.getString("title", "悬浮试播"));
-        svc.putExtra(FloatingPipService.EXTRA_REFERER, call.getString("referer", ""));
-        svc.putExtra(FloatingPipService.EXTRA_ORIGIN, call.getString("origin", ""));
-        svc.putExtra(FloatingPipService.EXTRA_USER_AGENT, call.getString("userAgent", MOBILE_UA));
-        svc.putExtra(FloatingPipService.EXTRA_COOKIE, call.getString("cookie", ""));
-        svc.putExtra(FloatingPipService.EXTRA_MUTED, call.getBoolean("muted", false));
-        svc.putExtra(FloatingPipService.EXTRA_START_MS, Math.max(0, call.getInt("startPositionMs", 0)));
-        svc.putExtra(FloatingPipService.EXTRA_WIDTH_DP, Math.max(164, Math.min(480, call.getInt("widthDp", 250))));
-        svc.putExtra(FloatingPipService.EXTRA_WARMUP, call.getBoolean("warmup", false));
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                Intent svc = new Intent(ctx, FloatingPipService.class);
+                svc.setAction(FloatingPipService.ACTION_START);
+                svc.putExtra(FloatingPipService.EXTRA_STREAM_URL, streamUrl);
+                svc.putExtra(FloatingPipService.EXTRA_STREAM_TYPE, call.getString("streamType", ""));
+                svc.putExtra(FloatingPipService.EXTRA_TITLE, call.getString("title", "悬浮试播"));
+                svc.putExtra(FloatingPipService.EXTRA_REFERER, call.getString("referer", ""));
+                svc.putExtra(FloatingPipService.EXTRA_ORIGIN, call.getString("origin", ""));
+                svc.putExtra(FloatingPipService.EXTRA_USER_AGENT, call.getString("userAgent", MOBILE_UA));
+                svc.putExtra(FloatingPipService.EXTRA_COOKIE, call.getString("cookie", ""));
+                svc.putExtra(FloatingPipService.EXTRA_MUTED, call.getBoolean("muted", false));
+                svc.putExtra(FloatingPipService.EXTRA_START_MS, Math.max(0, call.getInt("startPositionMs", 0)));
+                svc.putExtra(FloatingPipService.EXTRA_WIDTH_DP, Math.max(164, Math.min(480, call.getInt("widthDp", 250))));
+                String reqMode = call.getString("mode", FloatingPipService.MODE_OVERLAY);
+                svc.putExtra(FloatingPipService.EXTRA_MODE, reqMode);
 
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                ctx.startForegroundService(svc);
-            } else {
-                ctx.startService(svc);
+                if (call.hasOption("width") && call.hasOption("height")) {
+                    double cssX = call.getDouble("x", 0.0);
+                    double cssY = call.getDouble("y", 0.0);
+                    double cssW = call.getDouble("width", 0.0);
+                    double cssH = call.getDouble("height", 0.0);
+                    double cssFullH = call.getDouble("fullHeight", cssH);
+                    double cssOffY = call.getDouble("offsetY", 0.0);
+                    int[] r = computeScreenDockRect(cssX, cssY, cssW, cssH, cssFullH, cssOffY);
+                    svc.putExtra(FloatingPipService.EXTRA_DOCK_X, r[0]);
+                    svc.putExtra(FloatingPipService.EXTRA_DOCK_Y, r[1]);
+                    svc.putExtra(FloatingPipService.EXTRA_DOCK_W, r[2]);
+                    svc.putExtra(FloatingPipService.EXTRA_DOCK_H, r[3]);
+                    svc.putExtra(FloatingPipService.EXTRA_DOCK_FULL_H, r[4]);
+                    svc.putExtra(FloatingPipService.EXTRA_DOCK_OFFSET_Y, r[5]);
+                    svc.putExtra(FloatingPipService.EXTRA_DOCK_RADIUS_DP, Math.max(0, call.getInt("radiusDp", 0)));
+                    svc.putExtra(FloatingPipService.EXTRA_DOCK_VISIBLE, call.getBoolean("visible", true));
+                }
+
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        ctx.startForegroundService(svc);
+                    } else {
+                        ctx.startService(svc);
+                    }
+                    JSObject ret = new JSObject();
+                    ret.put("started", true);
+                    ret.put("needsPermission", false);
+                    ret.put("canDrawOverlays", true);
+                    call.resolve(ret);
+                } catch (Exception e) {
+                    call.reject("启动屏幕悬浮窗失败: " + e.getMessage());
+                }
             }
-            JSObject ret = new JSObject();
-            ret.put("started", true);
-            ret.put("needsPermission", false);
-            ret.put("canDrawOverlays", true);
-            call.resolve(ret);
-        } catch (Exception e) {
-            call.reject("启动屏幕悬浮窗失败: " + e.getMessage());
-        }
+        });
     }
 
     @PluginMethod
@@ -2071,6 +2204,18 @@ public class NativeBrowserPlugin extends Plugin {
         ret.put("muted", lastMuted);
         ret.put("positionMs", lastPositionMs);
         call.resolve(ret);
+    }
+
+    @Override
+    protected void handleOnPause() {
+        FloatingPipService.setAppVisibleStatic(false);
+        super.handleOnPause();
+    }
+
+    @Override
+    protected void handleOnResume() {
+        super.handleOnResume();
+        FloatingPipService.setAppVisibleStatic(true);
     }
 
     @Override

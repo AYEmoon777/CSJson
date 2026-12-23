@@ -23,12 +23,17 @@ import {
   getNativeHttpClient,
 } from '../lib/hlsNativeBridge';
 import {
+  controlNativeFloatingPip,
   getNativeOverlayStatus,
   isNativeFloatingPipAvailable,
+  isNativeSeamlessDockAvailable,
   revealNativeFloatingPip,
+  setNativeFloatingPipMode,
   setNativeFloatingPipMuted,
   startNativeFloatingPip,
   stopNativeFloatingPip,
+  updateNativeFloatingPipBounds,
+  type NativeDockRect,
 } from '../lib/nativeBrowser';
 import {
   clampPipRect,
@@ -80,6 +85,15 @@ function getViewportSize() {
   };
 }
 
+function formatDurationMs(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
 export function PlaybackPreviewPlayer({
   src,
   rawUrl,
@@ -109,6 +123,10 @@ export function PlaybackPreviewPlayer({
   const [overlayHint, setOverlayHint] = useState<string | null>(null);
   const [videoDims, setVideoDims] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [resizeIndicator, setResizeIndicator] = useState<string | null>(null);
+  const [nativeOverlayPerm, setNativeOverlayPerm] = useState<boolean | null>(null);
+  const [nativePosMs, setNativePosMs] = useState(0);
+  const [nativeDurMs, setNativeDurMs] = useState(0);
+  const [nativeSeeking, setNativeSeeking] = useState(false);
 
   const aspectRatioRef = useRef(16 / 9);
   const pipRectRef = useRef<PipRect | null>(null);
@@ -116,6 +134,9 @@ export function PlaybackPreviewPlayer({
   const warmupAttemptIdRef = useRef(0);
   const isPhoneOverlayActiveRef = useRef(false);
   const suppressNativeMuteEchoRef = useRef(false);
+  const nativeDockedStartedRef = useRef(false);
+  const boundsRafRef = useRef<number | null>(null);
+  const nativeSeekingRef = useRef(false);
   const dragStateRef = useRef<{
     pointerId: number;
     startX: number;
@@ -157,10 +178,66 @@ export function PlaybackPreviewPlayer({
     standardPipSupported || Boolean(getWebkitPipVideo(videoRef.current));
 
   const nativeFloatingPipAvailable = isNativeFloatingPipAvailable();
+  const nativeSeamlessDockAvailable =
+    isNativeSeamlessDockAvailable() && /^https?:\/\//i.test(displayStreamUrl);
+  const useSingleNativeEngine =
+    nativeSeamlessDockAvailable && nativeOverlayPerm === true;
   const canLaunchPhoneOverlay =
     nativeFloatingPipAvailable && /^https?:\/\//i.test(displayStreamUrl);
 
   const ratioLabel = formatAspectRatioLabel(videoDims.w, videoDims.h);
+
+  const computeDockRect = useCallback((): NativeDockRect => {
+    const el = videoWrapRef.current;
+    if (!el || typeof window === 'undefined') {
+      return { x: 0, y: 0, width: 0, height: 0, fullHeight: 0, offsetY: 0, radiusDp: 0, visible: false };
+    }
+    const r = el.getBoundingClientRect();
+    const fullH = Math.max(0, r.height);
+    if (r.width <= 4 || fullH <= 4) {
+      return { x: 0, y: 0, width: 0, height: 0, fullHeight: 0, offsetY: 0, radiusDp: 0, visible: false };
+    }
+    const stickyTop = isFloating ? 0 : 0;
+    const visTop = Math.max(stickyTop, r.top);
+    const visBottom = Math.min(window.innerHeight, r.bottom);
+    const visH = visBottom - visTop;
+    const visLeft = Math.max(0, r.left);
+    const visRight = Math.min(window.innerWidth, r.right);
+    const visW = visRight - visLeft;
+    if (visW <= 4 || visH <= 12) {
+      return {
+        x: Math.round(r.left),
+        y: Math.round(r.top),
+        width: Math.round(r.width),
+        height: 0,
+        fullHeight: Math.round(fullH),
+        offsetY: 0,
+        radiusDp: 0,
+        visible: false,
+      };
+    }
+    return {
+      x: Math.round(visLeft),
+      y: Math.round(visTop),
+      width: Math.round(visW),
+      height: Math.round(visH),
+      fullHeight: Math.round(fullH),
+      offsetY: Math.round(r.top - visTop),
+      radiusDp: 0,
+      visible: true,
+    };
+  }, [isFloating]);
+
+  const scheduleDockedBoundsSync = useCallback(() => {
+    if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current) return;
+    if (boundsRafRef.current !== null) return;
+    boundsRafRef.current = window.requestAnimationFrame(() => {
+      boundsRafRef.current = null;
+      if (!isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
+        updateNativeFloatingPipBounds(computeDockRect());
+      }
+    });
+  }, [useSingleNativeEngine, computeDockRect]);
 
   const getHeaderHeight = useCallback(() => {
     const h = headerRef.current?.offsetHeight || PIP_DEFAULT_HEADER_HEIGHT;
@@ -182,8 +259,11 @@ export function PlaybackPreviewPlayer({
       cardRef.current.style.top = `${rect.y}px`;
       cardRef.current.style.width = `${rect.width}px`;
       applyAspectRatio();
+      if (useSingleNativeEngine && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
+        updateNativeFloatingPipBounds(computeDockRect());
+      }
     },
-    [applyAspectRatio]
+    [applyAspectRatio, useSingleNativeEngine, computeDockRect]
   );
 
   const clearFloatingStyles = useCallback(() => {
@@ -192,10 +272,173 @@ export function PlaybackPreviewPlayer({
     cardRef.current.style.top = '';
     cardRef.current.style.width = '';
     applyAspectRatio();
-  }, [applyAspectRatio]);
+    if (useSingleNativeEngine && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
+      scheduleDockedBoundsSync();
+    }
+  }, [applyAspectRatio, useSingleNativeEngine, scheduleDockedBoundsSync]);
 
-  // Keep video element HLS / native source lifecycle stable across inline <-> floating transitions
+  // Check Android overlay permission once (and re-check when returning from Settings)
   useEffect(() => {
+    if (!nativeSeamlessDockAvailable) {
+      setNativeOverlayPerm(false);
+      return;
+    }
+    let cancelled = false;
+    const checkPerm = async () => {
+      const st = await getNativeOverlayStatus();
+      if (!cancelled) {
+        setNativeOverlayPerm(Boolean(st.canDrawOverlays));
+      }
+    };
+    void checkPerm();
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        void checkPerm();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [nativeSeamlessDockAvailable]);
+
+  // Single-engine native ExoPlayer lifecycle (docked inside videoWrapRef for 0ms zero-reload switching)
+  useEffect(() => {
+    if (!useSingleNativeEngine) return;
+    let cancelled = false;
+    setStatus('loading');
+    setErrorMsg(null);
+    setNativePosMs(0);
+    setNativeDurMs(0);
+    nativeDockedStartedRef.current = false;
+
+    const boot = async () => {
+      const rect = computeDockRect();
+      const preferredW = loadPreferredPipWidth();
+      const widthDp = Math.max(180, Math.min(340, Math.round(preferredW ?? 250)));
+      const res = await startNativeFloatingPip({
+        url: displayStreamUrl,
+        streamType,
+        title: title || '悬浮试播',
+        referer: requestHeaders?.referer,
+        origin: requestHeaders?.origin,
+        userAgent: requestHeaders?.userAgent,
+        cookie: requestHeaders?.cookie,
+        muted: isMuted,
+        startPositionMs: 0,
+        widthDp,
+        mode: 'docked',
+        dockRect: rect,
+      });
+      if (cancelled) return;
+      if (res.needsPermission) {
+        setNativeOverlayPerm(false);
+        return;
+      }
+      if (!res.started) {
+        setStatus('error');
+        setErrorMsg(res.error || '原生播放器启动失败，请重试或直开播放页');
+        return;
+      }
+      nativeDockedStartedRef.current = true;
+      isPhoneOverlayActiveRef.current = false;
+      setIsPhoneOverlayActive(false);
+      // Push crisp post-layout rect right after service attaches
+      window.setTimeout(() => {
+        if (!cancelled && !isPhoneOverlayActiveRef.current) {
+          updateNativeFloatingPipBounds(computeDockRect());
+        }
+      }, 120);
+    };
+    void boot();
+
+    const timer = window.setInterval(async () => {
+      if (cancelled) return;
+      const st = await getNativeOverlayStatus();
+      if (cancelled) return;
+      if (st.error) {
+        setStatus('error');
+        setErrorMsg(`无法播放：${st.error}`);
+      } else if (st.ready) {
+        setStatus('ready');
+      }
+      if (typeof st.muted === 'boolean') {
+        setIsMuted(st.muted);
+      }
+      if (typeof st.playing === 'boolean') {
+        setIsPlaying(st.playing);
+      }
+      if (!nativeSeekingRef.current && typeof st.positionMs === 'number') {
+        setNativePosMs(st.positionMs);
+      }
+      if (typeof st.durationMs === 'number' && st.durationMs > 0) {
+        setNativeDurMs(st.durationMs);
+      }
+      if (
+        typeof st.videoWidth === 'number' &&
+        st.videoWidth > 0 &&
+        typeof st.videoHeight === 'number' &&
+        st.videoHeight > 0
+      ) {
+        const nextRatio = sanitizeAspectRatio(st.videoWidth, st.videoHeight);
+        if (Math.abs(nextRatio - aspectRatioRef.current) > 0.01) {
+          aspectRatioRef.current = nextRatio;
+          setVideoDims({ w: st.videoWidth, h: st.videoHeight });
+          applyAspectRatio();
+          scheduleDockedBoundsSync();
+        }
+      }
+      if (st.running && (st.mode === 'overlay' || st.mode === 'docked')) {
+        const overlayOn = st.mode === 'overlay';
+        if (isPhoneOverlayActiveRef.current !== overlayOn) {
+          isPhoneOverlayActiveRef.current = overlayOn;
+          setIsPhoneOverlayActive(overlayOn);
+          if (!overlayOn) {
+            scheduleDockedBoundsSync();
+          }
+        }
+      }
+    }, 300);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      nativeDockedStartedRef.current = false;
+      isPhoneOverlayActiveRef.current = false;
+      void stopNativeFloatingPip();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [useSingleNativeEngine, displayStreamUrl, streamType]);
+
+  // Keep docked native ExoPlayer glued pixel-perfectly on scroll / resize / layout changes
+  useEffect(() => {
+    if (!useSingleNativeEngine || isPhoneOverlayActive) return;
+    scheduleDockedBoundsSync();
+    const onScrollOrResize = () => scheduleDockedBoundsSync();
+    window.addEventListener('scroll', onScrollOrResize, { passive: true, capture: true });
+    window.addEventListener('resize', onScrollOrResize, { passive: true });
+    const ro =
+      typeof ResizeObserver !== 'undefined' && videoWrapRef.current
+        ? new ResizeObserver(() => scheduleDockedBoundsSync())
+        : null;
+    if (ro && videoWrapRef.current) {
+      ro.observe(videoWrapRef.current);
+    }
+    return () => {
+      window.removeEventListener('scroll', onScrollOrResize, { capture: true } as EventListenerOptions);
+      window.removeEventListener('resize', onScrollOrResize);
+      ro?.disconnect();
+      if (boundsRafRef.current !== null) {
+        window.cancelAnimationFrame(boundsRafRef.current);
+        boundsRafRef.current = null;
+      }
+    };
+  }, [useSingleNativeEngine, isPhoneOverlayActive, isFloating, scheduleDockedBoundsSync]);
+
+  // WebView HLS / native <video> lifecycle (used on Web/iOS or when overlay permission isn't granted yet)
+  useEffect(() => {
+    if (nativeSeamlessDockAvailable && nativeOverlayPerm !== false) return;
     const video = videoRef.current;
     if (!video || !src) return;
 
@@ -294,7 +537,7 @@ export function PlaybackPreviewPlayer({
         video.load();
       }
     };
-  }, [src, streamType, useCapacitorLoader, requestHeaders]);
+  }, [src, streamType, useCapacitorLoader, requestHeaders, nativeSeamlessDockAvailable, nativeOverlayPerm]);
 
   // Sync mute, play/pause, intrinsic aspect ratio, and system PiP state from <video>
   useEffect(() => {
@@ -511,9 +754,9 @@ export function PlaybackPreviewPlayer({
     isPhoneOverlayActiveRef.current = isPhoneOverlayActive;
   }, [isPhoneOverlayActive]);
 
-  // Sync native Android overlay running state, mute state & playback position when active or returning
+  // Sync legacy dual-player overlay state (only when single-engine dock is unavailable)
   useEffect(() => {
-    if (!nativeFloatingPipAvailable) return;
+    if (!nativeFloatingPipAvailable || useSingleNativeEngine) return;
     let cancelled = false;
     const syncOverlay = async () => {
       const statusInfo = await getNativeOverlayStatus();
@@ -549,6 +792,7 @@ export function PlaybackPreviewPlayer({
     };
   }, [
     nativeFloatingPipAvailable,
+    useSingleNativeEngine,
     isPhoneOverlayActive,
     applyLocalMuteFromOverlay,
     applyLocalPositionFromOverlay,
@@ -568,6 +812,12 @@ export function PlaybackPreviewPlayer({
   }, []);
 
   function handleToggleMute() {
+    if (useSingleNativeEngine) {
+      const nextMuted = !isMuted;
+      setIsMuted(nextMuted);
+      void setNativeFloatingPipMuted(nextMuted);
+      return;
+    }
     const video = videoRef.current;
     if (!video) return;
     const nextMuted = !(video.muted || video.volume === 0);
@@ -582,6 +832,11 @@ export function PlaybackPreviewPlayer({
   }
 
   function handleTogglePlayPause() {
+    if (useSingleNativeEngine) {
+      void controlNativeFloatingPip('toggle');
+      setIsPlaying((p) => !p);
+      return;
+    }
     const video = videoRef.current;
     if (!video) return;
     if (video.paused || video.ended) {
@@ -596,13 +851,39 @@ export function PlaybackPreviewPlayer({
     if (cardRef.current) {
       flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
     }
-    setIsFloating((prev) => !prev);
+    const enteringFloat = !isFloating;
+    setIsFloating(enteringFloat);
+    if (useSingleNativeEngine && isPhoneOverlayActiveRef.current) {
+      isPhoneOverlayActiveRef.current = false;
+      setIsPhoneOverlayActive(false);
+      window.requestAnimationFrame(() => {
+        void setNativeFloatingPipMode({ mode: 'docked', dockRect: computeDockRect() });
+      });
+    } else if (useSingleNativeEngine) {
+      window.setTimeout(() => scheduleDockedBoundsSync(), 260);
+    }
   }
 
   async function handleSelectInlineMode() {
     setOverlayHint(null);
     warmupAttemptIdRef.current += 1;
     setPhoneOverlayStarting(false);
+
+    if (useSingleNativeEngine && isPhoneOverlayActive) {
+      isPhoneOverlayActiveRef.current = false;
+      setIsPhoneOverlayActive(false);
+      if (isFloating) {
+        if (cardRef.current) {
+          flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
+        }
+        setResizeIndicator(null);
+        setIsFloating(false);
+      }
+      window.requestAnimationFrame(() => {
+        void setNativeFloatingPipMode({ mode: 'docked', dockRect: computeDockRect() });
+      });
+      return;
+    }
 
     if (isPhoneOverlayActive) {
       const lastState = await stopNativeFloatingPip();
@@ -663,6 +944,28 @@ export function PlaybackPreviewPlayer({
   async function handleTogglePhoneOverlay() {
     if (!nativeFloatingPipAvailable) return;
     setOverlayHint(null);
+
+    // FAST PATH: Single shared Media3 ExoPlayer — 0ms reload, 0 frame drop, 0 audio gap!
+    if (useSingleNativeEngine && nativeDockedStartedRef.current) {
+      if (isPhoneOverlayActive) {
+        isPhoneOverlayActiveRef.current = false;
+        setIsPhoneOverlayActive(false);
+        void setNativeFloatingPipMode({ mode: 'docked', dockRect: computeDockRect() });
+      } else {
+        const preferredW = loadPreferredPipWidth();
+        const overlayWidthDp = Math.max(180, Math.min(340, Math.round(preferredW ?? 250)));
+        isPhoneOverlayActiveRef.current = true;
+        setIsPhoneOverlayActive(true);
+        void setNativeFloatingPipMode({ mode: 'overlay', overlayWidthDp });
+        if (isFloating) {
+          if (cardRef.current) {
+            flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
+          }
+          setIsFloating(false);
+        }
+      }
+      return;
+    }
 
     if (isPhoneOverlayActive) {
       const lastState = await stopNativeFloatingPip();
@@ -1321,15 +1624,31 @@ export function PlaybackPreviewPlayer({
             onTouchEnd={handleVideoTouchEnd}
             onTouchCancel={handleVideoTouchEnd}
             className="relative aspect-video bg-black"
+            onClick={() => {
+              if (useSingleNativeEngine && !isPhoneOverlayActive) {
+                handleTogglePlayPause();
+              }
+            }}
           >
-            <video
-              ref={videoRef}
-              controls
-              playsInline
-              className="w-full h-full object-contain"
-            />
+            {!useSingleNativeEngine ? (
+              <video
+                ref={videoRef}
+                controls
+                playsInline
+                className="w-full h-full object-contain"
+              />
+            ) : (
+              <div
+                data-testid="native-dock-slot"
+                className="w-full h-full bg-black flex items-center justify-center"
+              >
+                {status === 'loading' && !isPhoneOverlayActive && (
+                  <Loader2 className="h-6 w-6 text-sky-400/80 animate-spin" />
+                )}
+              </div>
+            )}
 
-            {/* Subtle status badge when warming up screen-top overlay (video stays live & playing underneath!) */}
+            {/* Subtle status badge when warming up screen-top overlay on legacy fallback */}
             {phoneOverlayStarting && !isPhoneOverlayActive && (
               <div className="pointer-events-none absolute top-2 right-2 inline-flex items-center gap-1.5 rounded-full bg-slate-950/75 border border-cyan-400/30 px-2.5 py-1 text-[10px] text-cyan-200 shadow-lg backdrop-blur-sm">
                 <Loader2 className="h-3 w-3 animate-spin text-cyan-300" />
@@ -1399,6 +1718,59 @@ export function PlaybackPreviewPlayer({
                 </span>
               </div>
             )}
+          </div>
+        )}
+
+        {/* Slim playback bar for docked single-engine ExoPlayer (keeps video frame unobstructed & zero layout bloat) */}
+        {useSingleNativeEngine && !isPhoneOverlayActive && !errorMsg && (
+          <div className="flex items-center gap-2 px-2.5 py-1.5 bg-slate-900/95 border-t border-white/5 select-none">
+            <button
+              type="button"
+              onClick={handleTogglePlayPause}
+              aria-label={isPlaying ? '暂停' : '播放'}
+              className="h-6 w-6 inline-flex items-center justify-center rounded-md text-slate-200 hover:bg-white/10 transition-colors shrink-0"
+            >
+              {isPlaying ? (
+                <Pause className="h-3.5 w-3.5" />
+              ) : (
+                <Play className="h-3.5 w-3.5" />
+              )}
+            </button>
+            <span className="text-[10px] font-mono text-slate-300 tabular-nums shrink-0">
+              {formatDurationMs(nativePosMs)}
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={Math.max(1000, nativeDurMs)}
+              value={Math.min(nativePosMs, Math.max(1000, nativeDurMs))}
+              aria-label="播放进度"
+              onPointerDown={() => {
+                nativeSeekingRef.current = true;
+                setNativeSeeking(true);
+              }}
+              onChange={(e) => {
+                const nextMs = Number(e.target.value);
+                setNativePosMs(nextMs);
+                if (!nativeSeeking) {
+                  void controlNativeFloatingPip('seek', nextMs);
+                }
+              }}
+              onPointerUp={(e) => {
+                const nextMs = Number((e.target as HTMLInputElement).value);
+                nativeSeekingRef.current = false;
+                setNativeSeeking(false);
+                void controlNativeFloatingPip('seek', nextMs);
+              }}
+              onPointerCancel={() => {
+                nativeSeekingRef.current = false;
+                setNativeSeeking(false);
+              }}
+              className="flex-1 h-1 accent-sky-400 cursor-pointer"
+            />
+            <span className="text-[10px] font-mono text-slate-400 tabular-nums shrink-0">
+              {nativeDurMs > 0 ? formatDurationMs(nativeDurMs) : '--:--'}
+            </span>
           </div>
         )}
 

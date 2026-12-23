@@ -4538,6 +4538,15 @@ jobs:
               const versionName = /^v\\d/.test(refName) ? refName.slice(1) : \`1.0.\${runNumber}\`;
               gradle = gradle.replace(/versionCode\\s+\\d+/, \`versionCode \${versionCode}\`);
               gradle = gradle.replace(/versionName\\s+"[^"]*"/, \`versionName "\${versionName}"\`);
+              if (!gradle.includes("media3-exoplayer")) {
+                const media3Deps = [
+                  '    implementation "com.google.guava:guava:32.1.3-android"',
+                  '    implementation "androidx.media3:media3-exoplayer:1.3.1"',
+                  '    implementation "androidx.media3:media3-exoplayer-hls:1.3.1"'
+                ].join("\\n");
+                gradle = gradle.replace(/dependencies\\s*\\{/, \`dependencies {\\n\${media3Deps}\`);
+                console.log("Injected Media3 ExoPlayer 1.3.1 + HLS dependencies into android/app/build.gradle");
+              }
               fs.writeFileSync(gradlePath, gradle, "utf8");
               console.log(\`Updated Android versionCode=\${versionCode}, versionName=\${versionName}\`);
             }

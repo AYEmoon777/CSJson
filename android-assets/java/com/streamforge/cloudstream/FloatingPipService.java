@@ -20,11 +20,8 @@ import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Drawable;
-import android.media.AudioAttributes;
-import android.media.MediaPlayer;
-import android.net.Uri;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -35,7 +32,6 @@ import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
-import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
@@ -48,6 +44,19 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.MimeTypes;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.common.VideoSize;
+import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.hls.HlsMediaSource;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.exoplayer.source.MediaSource;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -75,26 +84,34 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Borderless system-level floating overlay video player (SYSTEM_ALERT_WINDOW)
- * with auto-hiding frosted controls, smooth spring enter/exit transitions,
- * magnetic edge-snap, aspect-ratio-locked resize/pinch, and background warm-up
- * handoff to minimize perceived reload delay.
+ * Single-instance Media3 ExoPlayer video overlay service (SYSTEM_ALERT_WINDOW).
  *
- * Audio independence: uses android.media.MediaPlayer directly WITHOUT calling
- * AudioManager.requestAudioFocus(), so playback never interrupts, ducks, or
- * competes with music, podcasts, calls, or other apps' audio focus.
+ * TRUE ZERO-RELOAD SEAMLESS SWITCHING:
+ * Inline, In-App PiP ("docked"), and Screen-Top Floating Overlay ("overlay") ALL
+ * share the EXACT same live ExoPlayer + TextureView instance. Switching modes
+ * simply morphs WindowManager bounds and toggles touch/HUD chrome in 1 frame —
+ * zero reload, zero re-buffering, zero frame drop, zero audio gap.
  *
- * Stream compatibility: runs an ephemeral loopback HTTP proxy (127.0.0.1) with
- * short extension-bearing paths (.m3u8/.ts/.mp4/.bin) so Referer/Origin/Cookie/UA
- * persist across every HLS sub-playlist, key, and segment, cross-host 400/403
- * retries without Referer/Origin, BMP headers are stripped, and disguised MIME
- * types (font/woff, image/png, etc.) are served cleanly to MediaPlayer.
+ * AUDIO INDEPENDENCE:
+ * Configured with handleAudioFocus = false so playback never interrupts, ducks,
+ * or competes with music, calls, or other apps' audio focus.
+ *
+ * UNIVERSAL STREAM PROXY:
+ * Ephemeral 127.0.0.1 loopback proxy with short extension-bearing paths
+ * (.m3u8/.ts/.mp4/.bin), Referer/Origin/Cookie/UA persistence, 400/403
+ * no-referer retry, tiny 1-byte Range probe stripping for .ts segments,
+ * BMP/PNG/GIF/JPEG/WebP/WOFF disguised header stripping, and strict MIME
+ * normalization so disguised HLS (e.g. font/woff, image/png) plays reliably.
  */
 public class FloatingPipService extends Service {
     public static final String ACTION_START = "com.streamforge.cloudstream.action.START_PIP";
     public static final String ACTION_REVEAL = "com.streamforge.cloudstream.action.REVEAL_PIP";
+    public static final String ACTION_SET_MODE = "com.streamforge.cloudstream.action.SET_MODE";
     public static final String ACTION_STOP = "com.streamforge.cloudstream.action.STOP_PIP";
     public static final String ACTION_SET_MUTED = "com.streamforge.cloudstream.action.SET_MUTED";
+
+    public static final String MODE_DOCKED = "docked";
+    public static final String MODE_OVERLAY = "overlay";
 
     public static final String EXTRA_STREAM_URL = "extra_stream_url";
     public static final String EXTRA_STREAM_TYPE = "extra_stream_type";
@@ -107,6 +124,15 @@ public class FloatingPipService extends Service {
     public static final String EXTRA_START_MS = "extra_start_ms";
     public static final String EXTRA_WIDTH_DP = "extra_width_dp";
     public static final String EXTRA_WARMUP = "extra_warmup";
+    public static final String EXTRA_MODE = "extra_mode";
+    public static final String EXTRA_DOCK_X = "extra_dock_x";
+    public static final String EXTRA_DOCK_Y = "extra_dock_y";
+    public static final String EXTRA_DOCK_W = "extra_dock_w";
+    public static final String EXTRA_DOCK_H = "extra_dock_h";
+    public static final String EXTRA_DOCK_FULL_H = "extra_dock_full_h";
+    public static final String EXTRA_DOCK_OFFSET_Y = "extra_dock_offset_y";
+    public static final String EXTRA_DOCK_RADIUS_DP = "extra_dock_radius_dp";
+    public static final String EXTRA_DOCK_VISIBLE = "extra_dock_visible";
 
     private static final String CHANNEL_ID = "floating_pip_channel";
     private static final int NOTIFICATION_ID = 43021;
@@ -115,12 +141,20 @@ public class FloatingPipService extends Service {
     private static final long HUD_AUTO_HIDE_MS = 2800L;
     private static final int MAX_PLAYLIST_BYTES = 4 * 1024 * 1024;
     private static final Pattern URI_ATTR_PATTERN = Pattern.compile("(URI\\s*=\\s*\")([^\"]+)(\")", Pattern.CASE_INSENSITIVE);
+    private static final Pattern RANGE_BYTES_PATTERN = Pattern.compile("bytes\\s*=\\s*(\\d+)-(\\d*)", Pattern.CASE_INSENSITIVE);
 
+    private static volatile FloatingPipService sInstance = null;
     private static volatile boolean sRunning = false;
     private static volatile boolean sReady = false;
-    private static volatile boolean sRevealed = false;
+    private static volatile boolean sRevealed = true;
     private static volatile boolean sMuted = false;
-    private static volatile int sLastPositionMs = 0;
+    private static volatile boolean sPlaying = false;
+    private static volatile String sMode = MODE_OVERLAY;
+    private static volatile String sCurrentUrl = "";
+    private static volatile long sLastPositionMs = 0L;
+    private static volatile long sDurationMs = 0L;
+    private static volatile int sVideoWidth = 0;
+    private static volatile int sVideoHeight = 0;
     private static volatile String sLastError = "";
 
     public static boolean isRunning() {
@@ -139,36 +173,150 @@ public class FloatingPipService extends Service {
         return sMuted;
     }
 
+    public static boolean isPlayingState() {
+        return sPlaying;
+    }
+
+    public static String getMode() {
+        return sMode;
+    }
+
+    public static String getCurrentUrl() {
+        return sCurrentUrl != null ? sCurrentUrl : "";
+    }
+
     public static int getCurrentPositionMs() {
-        return sLastPositionMs;
+        return (int) Math.max(0L, Math.min(Integer.MAX_VALUE, sLastPositionMs));
+    }
+
+    public static int getDurationMs() {
+        return (int) Math.max(0L, Math.min(Integer.MAX_VALUE, sDurationMs));
+    }
+
+    public static int getVideoWidth() {
+        return sVideoWidth;
+    }
+
+    public static int getVideoHeight() {
+        return sVideoHeight;
     }
 
     public static String getLastError() {
         return sLastError != null ? sLastError : "";
     }
 
+    // --- High-frequency zero-IPC direct static hooks (called from NativeBrowserPlugin) ---
+
+    public static boolean updateDockedBoundsStatic(
+            final int x,
+            final int y,
+            final int width,
+            final int height,
+            final int fullHeight,
+            final int offsetY,
+            final int radiusDp,
+            final boolean visible
+    ) {
+        final FloatingPipService inst = sInstance;
+        if (inst == null || !sRunning) return false;
+        inst.mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                inst.applyDockedBounds(x, y, width, height, fullHeight, offsetY, radiusDp, visible);
+            }
+        });
+        return true;
+    }
+
+    public static boolean setModeStatic(
+            final String mode,
+            final boolean hasDockRect,
+            final int x,
+            final int y,
+            final int width,
+            final int height,
+            final int fullHeight,
+            final int offsetY,
+            final int radiusDp,
+            final boolean visible,
+            final int overlayWidthDp
+    ) {
+        final FloatingPipService inst = sInstance;
+        if (inst == null || !sRunning) return false;
+        inst.mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (MODE_DOCKED.equals(mode)) {
+                    if (hasDockRect) {
+                        inst.dockX = x;
+                        inst.dockY = y;
+                        inst.dockW = width;
+                        inst.dockH = height;
+                        inst.dockFullH = fullHeight > 0 ? fullHeight : height;
+                        inst.dockOffsetY = offsetY;
+                        inst.dockRadiusDp = Math.max(0, radiusDp);
+                        inst.dockVisible = visible;
+                    }
+                    inst.switchToMode(MODE_DOCKED, overlayWidthDp, true);
+                } else {
+                    inst.switchToMode(MODE_OVERLAY, overlayWidthDp, true);
+                }
+            }
+        });
+        return true;
+    }
+
+    public static boolean setMutedStatic(final boolean muted) {
+        final FloatingPipService inst = sInstance;
+        if (inst == null || !sRunning) return false;
+        inst.mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                inst.setMutedInternal(muted);
+            }
+        });
+        return true;
+    }
+
+    public static boolean controlPlaybackStatic(final String action, final long positionMs) {
+        final FloatingPipService inst = sInstance;
+        if (inst == null || !sRunning) return false;
+        inst.mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                inst.handlePlaybackControl(action, positionMs);
+            }
+        });
+        return true;
+    }
+
+    public static void setAppVisibleStatic(final boolean visible) {
+        final FloatingPipService inst = sInstance;
+        if (inst == null || !sRunning) return;
+        inst.mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                inst.handleAppVisibilityChanged(visible);
+            }
+        });
+    }
+
+    // --- Instance state ---
+
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Runnable positionSyncRunnable = new Runnable() {
         @Override
         public void run() {
             if (!sRunning) return;
-            syncLastPosition();
+            syncPlayerTelemetry();
             updateProgressBar();
-            mainHandler.postDelayed(this, 600L);
+            mainHandler.postDelayed(this, 350L);
         }
     };
     private final Runnable hideHudRunnable = new Runnable() {
         @Override
         public void run() {
             setHudVisible(false, true);
-        }
-    };
-    private final Runnable readyFallbackRunnable = new Runnable() {
-        @Override
-        public void run() {
-            if (sRunning && isPrepared && !sReady) {
-                markReady();
-            }
         }
     };
 
@@ -186,9 +334,9 @@ public class FloatingPipService extends Service {
     private TextView ratioLabelView;
     private TextView errorView;
     private ValueAnimator sizeAnimator;
+    private ValueAnimator morphAnimator;
 
-    private MediaPlayer mediaPlayer;
-    private Surface videoSurface;
+    private ExoPlayer exoPlayer;
     private ScaleGestureDetector scaleDetector;
 
     private String currentUrl = "";
@@ -196,14 +344,29 @@ public class FloatingPipService extends Service {
     private String currentTitle = "悬浮试播";
     private volatile Map<String, String> currentHeaders = new HashMap<>();
     private volatile boolean isMuted = false;
-    private boolean isPrepared = false;
-    private boolean isWarmupHidden = false;
-    private boolean isPausedByUser = false;
+    private boolean isDockedMode = false;
+    private boolean isAppVisible = true;
     private boolean isHudVisible = true;
     private boolean isDismissing = false;
-    private int pendingSeekMs = 0;
+    private long pendingSeekMs = 0L;
     private float aspectRatio = 16f / 9f;
     private int currentWidthPx = 0;
+
+    // Last docked (inline / in-app PiP) rect in physical screen pixels
+    private int dockX = 0;
+    private int dockY = 0;
+    private int dockW = 0;
+    private int dockH = 0;
+    private int dockFullH = 0;
+    private int dockOffsetY = 0;
+    private int dockRadiusDp = 0;
+    private boolean dockVisible = true;
+
+    // Saved screen-top overlay position/size so re-detaching returns seamlessly
+    private boolean hasSavedOverlayRect = false;
+    private int savedOverlayX = 0;
+    private int savedOverlayY = 0;
+    private int savedOverlayWidthPx = 0;
 
     // Ephemeral loopback proxy state
     private ServerSocket proxyServer;
@@ -245,6 +408,7 @@ public class FloatingPipService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        sInstance = this;
         windowManager = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
         createNotificationChannel();
     }
@@ -252,7 +416,7 @@ public class FloatingPipService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null || ACTION_STOP.equals(intent.getAction())) {
-            syncLastPosition();
+            syncPlayerTelemetry();
             dismissAndStop();
             return START_NOT_STICKY;
         }
@@ -265,11 +429,33 @@ public class FloatingPipService extends Service {
 
         if (ACTION_REVEAL.equals(intent.getAction())) {
             if (intent.hasExtra(EXTRA_MUTED)) {
-                isMuted = intent.getBooleanExtra(EXTRA_MUTED, isMuted);
-                sMuted = isMuted;
+                setMutedInternal(intent.getBooleanExtra(EXTRA_MUTED, isMuted));
             }
             int syncMs = intent.getIntExtra(EXTRA_START_MS, -1);
-            revealOverlay(syncMs);
+            if (syncMs >= 0 && exoPlayer != null) {
+                long cur = exoPlayer.getCurrentPosition();
+                if (Math.abs(cur - syncMs) > 2500L) {
+                    exoPlayer.seekTo(syncMs);
+                }
+            }
+            switchToMode(MODE_OVERLAY, 0, true);
+            return START_NOT_STICKY;
+        }
+
+        if (ACTION_SET_MODE.equals(intent.getAction())) {
+            String targetMode = intent.getStringExtra(EXTRA_MODE);
+            if (intent.hasExtra(EXTRA_DOCK_W) && intent.getIntExtra(EXTRA_DOCK_W, 0) > 0) {
+                dockX = intent.getIntExtra(EXTRA_DOCK_X, dockX);
+                dockY = intent.getIntExtra(EXTRA_DOCK_Y, dockY);
+                dockW = intent.getIntExtra(EXTRA_DOCK_W, dockW);
+                dockH = intent.getIntExtra(EXTRA_DOCK_H, dockH);
+                dockFullH = intent.getIntExtra(EXTRA_DOCK_FULL_H, dockH);
+                dockOffsetY = intent.getIntExtra(EXTRA_DOCK_OFFSET_Y, 0);
+                dockRadiusDp = intent.getIntExtra(EXTRA_DOCK_RADIUS_DP, 0);
+                dockVisible = intent.getBooleanExtra(EXTRA_DOCK_VISIBLE, true);
+            }
+            int widthDp = intent.getIntExtra(EXTRA_WIDTH_DP, 0);
+            switchToMode(MODE_DOCKED.equals(targetMode) ? MODE_DOCKED : MODE_OVERLAY, widthDp, true);
             return START_NOT_STICKY;
         }
 
@@ -285,26 +471,39 @@ public class FloatingPipService extends Service {
             return START_NOT_STICKY;
         }
 
-        currentUrl = url.trim();
+        String nextUrl = url.trim();
         String st = intent.getStringExtra(EXTRA_STREAM_TYPE);
-        currentStreamType = (st != null) ? st.trim().toLowerCase(Locale.US) : "";
+        String nextStreamType = (st != null) ? st.trim().toLowerCase(Locale.US) : "";
         String title = intent.getStringExtra(EXTRA_TITLE);
-        currentTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : "悬浮试播";
-        isMuted = intent.getBooleanExtra(EXTRA_MUTED, false);
-        sMuted = isMuted;
-        pendingSeekMs = Math.max(0, intent.getIntExtra(EXTRA_START_MS, 0));
-        sLastPositionMs = pendingSeekMs;
-        isWarmupHidden = intent.getBooleanExtra(EXTRA_WARMUP, false);
-        isPausedByUser = false;
+        String nextTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : "悬浮试播";
+        boolean nextMuted = intent.getBooleanExtra(EXTRA_MUTED, false);
+        long startMs = Math.max(0L, intent.getIntExtra(EXTRA_START_MS, 0));
+        int requestedWidthDp = intent.getIntExtra(EXTRA_WIDTH_DP, 250);
+        String requestedMode = intent.getStringExtra(EXTRA_MODE);
+        boolean startDocked = MODE_DOCKED.equals(requestedMode);
+
+        if (intent.hasExtra(EXTRA_DOCK_W) && intent.getIntExtra(EXTRA_DOCK_W, 0) > 0) {
+            dockX = intent.getIntExtra(EXTRA_DOCK_X, 0);
+            dockY = intent.getIntExtra(EXTRA_DOCK_Y, 0);
+            dockW = intent.getIntExtra(EXTRA_DOCK_W, 0);
+            dockH = intent.getIntExtra(EXTRA_DOCK_H, 0);
+            dockFullH = intent.getIntExtra(EXTRA_DOCK_FULL_H, dockH);
+            dockOffsetY = intent.getIntExtra(EXTRA_DOCK_OFFSET_Y, 0);
+            dockRadiusDp = intent.getIntExtra(EXTRA_DOCK_RADIUS_DP, 0);
+            dockVisible = intent.getBooleanExtra(EXTRA_DOCK_VISIBLE, true);
+        }
+
+        // If the exact same stream is already alive, DO NOT reload — just update mode/state!
+        boolean sameStreamAlive = sRunning && exoPlayer != null && nextUrl.equals(currentUrl) && sLastError.isEmpty();
+
+        currentUrl = nextUrl;
+        sCurrentUrl = nextUrl;
+        currentStreamType = nextStreamType;
+        currentTitle = nextTitle;
+        isMuted = nextMuted;
+        sMuted = nextMuted;
         isDismissing = false;
-        sReady = false;
-        sRevealed = !isWarmupHidden;
-        sLastError = "";
-        lastProxyError = "";
-        lastProxyTrace = "";
-        proxyHitCount.set(0);
-        proxyIdToUrl.clear();
-        proxyUrlToId.clear();
+        isAppVisible = true;
 
         Map<String, String> headers = new HashMap<>();
         String referer = intent.getStringExtra(EXTRA_REFERER);
@@ -325,17 +524,19 @@ public class FloatingPipService extends Service {
         if (cookie != null && !cookie.trim().isEmpty()) headers.put("Cookie", cookie.trim());
         currentHeaders = headers;
 
-        int requestedWidthDp = intent.getIntExtra(EXTRA_WIDTH_DP, 250);
         promoteToForeground();
         ensureProxyStarted();
 
         if (rootView == null) {
+            isDockedMode = startDocked;
+            sMode = isDockedMode ? MODE_DOCKED : MODE_OVERLAY;
             buildOverlayView(requestedWidthDp);
         } else {
             if (titleView != null) titleView.setText(currentTitle);
             if (errorView != null) errorView.setVisibility(View.GONE);
-            if (loadingSpinner != null) loadingSpinner.setVisibility(View.VISIBLE);
-            updateWarmupWindowState();
+            if (!sameStreamAlive && loadingSpinner != null && !isDockedMode) {
+                loadingSpinner.setVisibility(View.VISIBLE);
+            }
             updateMuteButton();
             updatePlayPauseButton();
             updateRatioLabel();
@@ -343,76 +544,326 @@ public class FloatingPipService extends Service {
         }
 
         sRunning = true;
+        sRevealed = true;
         mainHandler.removeCallbacks(positionSyncRunnable);
-        mainHandler.postDelayed(positionSyncRunnable, 600L);
-        startPlaybackIfSurfaceReady();
+        mainHandler.postDelayed(positionSyncRunnable, 300L);
+
+        if (sameStreamAlive) {
+            applyVolume();
+            switchToMode(startDocked ? MODE_DOCKED : MODE_OVERLAY, requestedWidthDp, true);
+        } else {
+            pendingSeekMs = startMs;
+            sLastPositionMs = startMs;
+            sDurationMs = 0L;
+            sReady = false;
+            sPlaying = false;
+            sLastError = "";
+            lastProxyError = "";
+            lastProxyTrace = "";
+            proxyHitCount.set(0);
+            proxyIdToUrl.clear();
+            proxyUrlToId.clear();
+
+            isDockedMode = startDocked;
+            sMode = isDockedMode ? MODE_DOCKED : MODE_OVERLAY;
+            applyVisualChromeForCurrentMode(false);
+            if (isDockedMode) {
+                applyDockedBounds(dockX, dockY, dockW, dockH, dockFullH, dockOffsetY, dockRadiusDp, dockVisible);
+            }
+            startExoPlayback();
+        }
         return START_NOT_STICKY;
     }
 
-    private void updateWarmupWindowState() {
+    // --- Single-engine seamless Docked <-> Overlay switching (0ms reload!) ---
+
+    private void switchToMode(String targetMode, int requestedOverlayWidthDp, boolean animate) {
         if (rootView == null || wmParams == null || windowManager == null) return;
-        if (isWarmupHidden) {
-            // Keep alpha slightly > 0 so Android SurfaceTexture stays active & decodes first frame cleanly
-            rootView.setAlpha(0.01f);
-            rootView.setScaleX(0.92f);
-            rootView.setScaleY(0.92f);
-            wmParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-        } else {
-            wmParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-            rootView.setAlpha(1f);
-            rootView.setScaleX(1f);
-            rootView.setScaleY(1f);
+        cancelMorphAnimator();
+        cancelSizeAnimator();
+
+        boolean toDocked = MODE_DOCKED.equals(targetMode);
+        if (toDocked && (dockW <= 0 || dockH <= 0)) {
+            return;
         }
-        try {
-            windowManager.updateViewLayout(rootView, wmParams);
-        } catch (Exception ignored) {
+
+        boolean wasDocked = isDockedMode;
+        if (!wasDocked && toDocked) {
+            // Remember where user placed the floating overlay window
+            savedOverlayX = wmParams.x;
+            savedOverlayY = wmParams.y;
+            savedOverlayWidthPx = currentWidthPx;
+            hasSavedOverlayRect = true;
+        }
+
+        isDockedMode = toDocked;
+        sMode = toDocked ? MODE_DOCKED : MODE_OVERLAY;
+        sRevealed = true;
+
+        final int startX = wmParams.x;
+        final int startY = wmParams.y;
+        final int startW = wmParams.width;
+        final int startH = wmParams.height;
+
+        if (toDocked) {
+            applyVisualChromeForCurrentMode(true);
+            final int endX = dockX;
+            final int endY = dockY;
+            final int endW = Math.max(1, dockW);
+            final int endH = Math.max(1, dockH);
+
+            if (!animate || !wasDocked && !isAppVisible || (Math.abs(startX - endX) < 3 && Math.abs(startY - endY) < 3 && Math.abs(startW - endW) < 3)) {
+                applyDockedBounds(dockX, dockY, dockW, dockH, dockFullH, dockOffsetY, dockRadiusDp, dockVisible);
+                return;
+            }
+            if (rootView.getAlpha() < 0.99f) {
+                rootView.setAlpha(1f);
+            }
+            resetTextureFill();
+            morphWindow(startX, startY, startW, startH, endX, endY, endW, endH, 200L, new Runnable() {
+                @Override
+                public void run() {
+                    if (isDockedMode) {
+                        applyDockedBounds(dockX, dockY, dockW, dockH, dockFullH, dockOffsetY, dockRadiusDp, dockVisible);
+                    }
+                }
+            });
+        } else {
+            // Popping out to Screen-Top Floating Overlay — ZERO reload, ZERO seek, ZERO audio gap!
+            DisplayMetrics dm = getResources().getDisplayMetrics();
+            int screenW = dm.widthPixels;
+            int screenH = dm.heightPixels;
+            int desiredW = hasSavedOverlayRect && savedOverlayWidthPx >= dp(MIN_WIDTH_DP)
+                    ? savedOverlayWidthPx
+                    : (requestedOverlayWidthDp > 0 ? dp(requestedOverlayWidthDp) : dp(250));
+            final int endW = Math.max(dp(MIN_WIDTH_DP), Math.min(getMaxAllowedWidthPx(), desiredW));
+            final int endH = Math.max(dp(92), Math.round(endW / aspectRatio));
+            int margin = dp(SAFE_MARGIN_DP);
+            final int endX = hasSavedOverlayRect
+                    ? Math.max(margin, Math.min(screenW - endW - margin, savedOverlayX))
+                    : Math.max(margin, screenW - endW - dp(12));
+            final int endY = hasSavedOverlayRect
+                    ? Math.max(dp(36), Math.min(screenH - endH - margin, savedOverlayY))
+                    : Math.max(dp(56), screenH - endH - dp(104));
+
+            currentWidthPx = endW;
+            applyVisualChromeForCurrentMode(false);
+            resetTextureFill();
+            rootView.setAlpha(1f);
+            rootView.setVisibility(View.VISIBLE);
+
+            if (!animate || (Math.abs(startX - endX) < 3 && Math.abs(startY - endY) < 3 && Math.abs(startW - endW) < 3)) {
+                wmParams.x = endX;
+                wmParams.y = endY;
+                wmParams.width = endW;
+                wmParams.height = endH;
+                safeUpdateLayout();
+                updateRatioLabel();
+                setHudVisible(true, true);
+                return;
+            }
+            morphWindow(startX, startY, startW, startH, endX, endY, endW, endH, 220L, new Runnable() {
+                @Override
+                public void run() {
+                    if (!isDockedMode) {
+                        currentWidthPx = endW;
+                        updateRatioLabel();
+                        setHudVisible(true, true);
+                    }
+                }
+            });
         }
     }
 
-    private void revealOverlay(int syncPositionMs) {
-        if (rootView == null || wmParams == null || windowManager == null) return;
-        isWarmupHidden = false;
-        sRevealed = true;
+    private void morphWindow(
+            final int startX, final int startY, final int startW, final int startH,
+            final int endX, final int endY, final int endW, final int endH,
+            long durationMs,
+            final Runnable onDone
+    ) {
+        cancelMorphAnimator();
+        morphAnimator = ValueAnimator.ofFloat(0f, 1f);
+        morphAnimator.setDuration(durationMs);
+        morphAnimator.setInterpolator(new DecelerateInterpolator());
+        morphAnimator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+            @Override
+            public void onAnimationUpdate(ValueAnimator animation) {
+                if (wmParams == null || rootView == null) return;
+                float t = (Float) animation.getAnimatedValue();
+                wmParams.x = Math.round(startX + (endX - startX) * t);
+                wmParams.y = Math.round(startY + (endY - startY) * t);
+                wmParams.width = Math.max(1, Math.round(startW + (endW - startW) * t));
+                wmParams.height = Math.max(1, Math.round(startH + (endH - startH) * t));
+                currentWidthPx = wmParams.width;
+                safeUpdateLayout();
+            }
+        });
+        morphAnimator.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (onDone != null) onDone.run();
+            }
+        });
+        morphAnimator.start();
+    }
 
-        // Avoid re-seeking if already close to target position (prevents extra HLS buffer stall)
-        if (mediaPlayer != null && isPrepared && syncPositionMs >= 0) {
-            try {
-                int cur = mediaPlayer.getCurrentPosition();
-                if (Math.abs(cur - syncPositionMs) > 2500) {
-                    mediaPlayer.seekTo(syncPositionMs);
-                    sLastPositionMs = syncPositionMs;
-                }
-            } catch (Exception ignored) {
+    private void cancelMorphAnimator() {
+        if (morphAnimator != null) {
+            morphAnimator.cancel();
+            morphAnimator = null;
+        }
+    }
+
+    private void cancelSizeAnimator() {
+        if (sizeAnimator != null) {
+            sizeAnimator.cancel();
+            sizeAnimator = null;
+        }
+    }
+
+    private void applyVisualChromeForCurrentMode(boolean docked) {
+        if (rootView == null || wmParams == null) return;
+        if (docked) {
+            wmParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            rootView.setBackground(roundedBg(Color.BLACK, Color.TRANSPARENT, Math.max(0, dockRadiusDp)));
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                rootView.setElevation(0f);
+                rootView.setClipToOutline(true);
+            }
+            if (hudLayer != null) {
+                hudLayer.animate().cancel();
+                hudLayer.setAlpha(0f);
+                hudLayer.setVisibility(View.GONE);
+            }
+            if (progressBar != null) {
+                progressBar.setVisibility(View.GONE);
+            }
+            if (loadingSpinner != null) {
+                loadingSpinner.setVisibility(View.GONE);
+            }
+            if (errorView != null) {
+                errorView.setVisibility(View.GONE);
+            }
+            mainHandler.removeCallbacks(hideHudRunnable);
+        } else {
+            wmParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            rootView.setBackground(roundedBg(Color.BLACK, Color.parseColor("#40FFFFFF"), 14));
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                rootView.setElevation(dp(14));
+                rootView.setClipToOutline(true);
+            }
+            if (progressBar != null) {
+                progressBar.setVisibility(View.VISIBLE);
+            }
+            if (loadingSpinner != null) {
+                loadingSpinner.setVisibility((!sReady && sLastError.isEmpty()) ? View.VISIBLE : View.GONE);
+            }
+            if (errorView != null && !sLastError.isEmpty()) {
+                errorView.setText("无法播放：" + sLastError + "\n点右上角返回应用观看");
+                errorView.setVisibility(View.VISIBLE);
             }
         }
+        safeUpdateLayout();
+    }
 
-        applyVolume();
-        updateMuteButton();
-        updatePlayPauseButton();
-        updateRatioLabel();
+    private void resetTextureFill() {
+        if (textureView == null) return;
+        ViewGroup.LayoutParams lp = textureView.getLayoutParams();
+        if (lp != null && lp.height != ViewGroup.LayoutParams.MATCH_PARENT) {
+            lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+            textureView.setLayoutParams(lp);
+        }
+        if (textureView.getTranslationY() != 0f) {
+            textureView.setTranslationY(0f);
+        }
+    }
 
-        wmParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-        try {
-            windowManager.updateViewLayout(rootView, wmParams);
-        } catch (Exception ignored) {
+    private void applyDockedBounds(
+            int x, int y, int width, int height,
+            int fullHeight, int offsetY, int radiusDp, boolean visible
+    ) {
+        dockX = x;
+        dockY = y;
+        dockW = width;
+        dockH = height;
+        dockFullH = fullHeight > 0 ? fullHeight : height;
+        dockOffsetY = offsetY;
+        dockRadiusDp = Math.max(0, radiusDp);
+        dockVisible = visible;
+
+        if (!isDockedMode || rootView == null || wmParams == null) return;
+        if (morphAnimator != null && morphAnimator.isRunning()) return;
+
+        boolean showNow = visible && isAppVisible && width > 4 && height > 4;
+        if (!showNow) {
+            rootView.setAlpha(0f);
+            wmParams.x = 0;
+            wmParams.y = 0;
+            wmParams.width = 1;
+            wmParams.height = 1;
+            safeUpdateLayout();
+            return;
         }
 
-        rootView.animate().cancel();
-        rootView.animate()
-                .alpha(1f)
-                .scaleX(1f)
-                .scaleY(1f)
-                .setDuration(220L)
-                .setInterpolator(new DecelerateInterpolator())
-                .start();
+        rootView.setAlpha(1f);
+        rootView.setVisibility(View.VISIBLE);
+        rootView.setBackground(roundedBg(Color.BLACK, Color.TRANSPARENT, Math.max(0, radiusDp)));
+        if (textureView != null) {
+            ViewGroup.LayoutParams lp = textureView.getLayoutParams();
+            int targetTexH = Math.max(height, dockFullH);
+            if (lp != null && lp.height != targetTexH) {
+                lp.height = targetTexH;
+                textureView.setLayoutParams(lp);
+            }
+            if (Math.abs(textureView.getTranslationY() - offsetY) > 0.5f) {
+                textureView.setTranslationY(offsetY);
+            }
+        }
+        wmParams.x = x;
+        wmParams.y = y;
+        wmParams.width = width;
+        wmParams.height = height;
+        currentWidthPx = width;
+        safeUpdateLayout();
+    }
 
-        setHudVisible(true, true);
+    private void handleAppVisibilityChanged(boolean visible) {
+        isAppVisible = visible;
+        if (!isDockedMode || rootView == null || wmParams == null) return;
+        if (!visible) {
+            // Hide docked window when app is backgrounded; overlay mode keeps floating above all apps!
+            rootView.setAlpha(0f);
+            wmParams.width = 1;
+            wmParams.height = 1;
+            safeUpdateLayout();
+        } else {
+            applyDockedBounds(dockX, dockY, dockW, dockH, dockFullH, dockOffsetY, dockRadiusDp, dockVisible);
+        }
+    }
+
+    private void handlePlaybackControl(String action, long positionMs) {
+        if (exoPlayer == null) return;
+        if ("play".equals(action)) {
+            exoPlayer.play();
+        } else if ("pause".equals(action)) {
+            exoPlayer.pause();
+        } else if ("toggle".equals(action)) {
+            togglePlayPause();
+        } else if ("seek".equals(action) && positionMs >= 0L) {
+            exoPlayer.seekTo(positionMs);
+            sLastPositionMs = positionMs;
+            updateProgressBar();
+        }
+        syncPlayerTelemetry();
+        updatePlayPauseButton();
     }
 
     private void dismissAndStop() {
         if (isDismissing) return;
         isDismissing = true;
-        if (rootView == null || isWarmupHidden) {
+        cancelMorphAnimator();
+        cancelSizeAnimator();
+        if (rootView == null || isDockedMode || !isAppVisible && rootView.getAlpha() < 0.1f) {
             stopSelfClean();
             return;
         }
@@ -439,16 +890,6 @@ public class FloatingPipService extends Service {
         }, 260L);
     }
 
-    private void markReady() {
-        if (sReady) return;
-        sReady = true;
-        mainHandler.removeCallbacks(readyFallbackRunnable);
-        if (loadingSpinner != null) loadingSpinner.setVisibility(View.GONE);
-        syncLastPosition();
-        updatePlayPauseButton();
-        updateProgressBar();
-    }
-
     private void setMutedInternal(boolean muted) {
         isMuted = muted;
         sMuted = muted;
@@ -457,32 +898,32 @@ public class FloatingPipService extends Service {
         updateRatioLabel();
     }
 
-    private void syncLastPosition() {
-        if (mediaPlayer != null && isPrepared) {
-            try {
-                int pos = mediaPlayer.getCurrentPosition();
-                if (pos >= 0) {
-                    sLastPositionMs = pos;
-                }
-            } catch (Exception ignored) {
-            }
+    private void syncPlayerTelemetry() {
+        if (exoPlayer == null) return;
+        try {
+            long pos = exoPlayer.getCurrentPosition();
+            if (pos >= 0L) sLastPositionMs = pos;
+            long dur = exoPlayer.getDuration();
+            if (dur > 0L && dur != C.TIME_UNSET) sDurationMs = dur;
+            sPlaying = exoPlayer.isPlaying();
+        } catch (Exception ignored) {
         }
     }
 
     private void updateProgressBar() {
-        if (progressBar == null || mediaPlayer == null || !isPrepared) return;
+        if (progressBar == null || exoPlayer == null || isDockedMode) return;
         try {
-            int dur = mediaPlayer.getDuration();
-            int pos = mediaPlayer.getCurrentPosition();
-            if (dur > 0 && pos >= 0) {
-                int pct = Math.max(0, Math.min(1000, Math.round(pos * 1000f / dur)));
+            long dur = exoPlayer.getDuration();
+            long pos = exoPlayer.getCurrentPosition();
+            if (dur > 0L && dur != C.TIME_UNSET && pos >= 0L) {
+                int pct = (int) Math.max(0L, Math.min(1000L, Math.round(pos * 1000.0 / dur)));
                 progressBar.setProgress(pct);
             }
         } catch (Exception ignored) {
         }
     }
 
-    // --- Ephemeral local loopback proxy (extension-bearing short ID paths) ---
+    // --- Hardened Ephemeral Local Loopback Proxy ---
 
     private synchronized void ensureProxyStarted() {
         if (proxyActive && proxyServer != null && !proxyServer.isClosed()) {
@@ -491,7 +932,7 @@ public class FloatingPipService extends Service {
         stopProxy();
         try {
             proxyToken = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
-            proxyServer = new ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"));
+            proxyServer = new ServerSocket(0, 48, InetAddress.getByName("127.0.0.1"));
             proxyPort = proxyServer.getLocalPort();
             proxyExecutor = Executors.newCachedThreadPool();
             proxyActive = true;
@@ -616,12 +1057,33 @@ public class FloatingPipService extends Service {
             proxyHitCount.incrementAndGet();
             boolean isPlaylistReq = lowerName.endsWith(".m3u8");
             boolean isKeyReq = lowerName.endsWith(".bin");
-            String effectiveRange = (isPlaylistReq || isKeyReq) ? null : rangeHeader;
+            boolean isTsReq = lowerName.endsWith(".ts");
+            // Never forward Range probes for playlists/keys, and strip tiny 1-byte Range probes on .ts
+            // so disguised segments (font/woff, image/png, BMP-TS, etc.) always get cleanly sniffed/unwrapped.
+            String effectiveRange = (isPlaylistReq || isKeyReq || (isTsReq && isTinyProbeRange(rangeHeader)))
+                    ? null
+                    : rangeHeader;
             forwardUpstream(targetUrl, fileName, effectiveRange, "HEAD".equals(method), out);
         } catch (Exception ignored) {
         } finally {
             safeClose(socket);
         }
+    }
+
+    private static boolean isTinyProbeRange(String rangeHeader) {
+        if (rangeHeader == null || rangeHeader.isEmpty()) return false;
+        Matcher m = RANGE_BYTES_PATTERN.matcher(rangeHeader);
+        if (!m.find()) return false;
+        try {
+            long start = Long.parseLong(m.group(1));
+            String endStr = m.group(2);
+            if (endStr != null && !endStr.isEmpty()) {
+                long end = Long.parseLong(endStr);
+                return end >= start && (end - start) <= 4L;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
     }
 
     private void forwardUpstream(String initialUrl, String fileName, String rangeHeader, boolean headOnly, OutputStream out) throws IOException {
@@ -671,7 +1133,7 @@ public class FloatingPipService extends Service {
                         ? "application/vnd.apple.mpegurl"
                         : lowerName.endsWith(".ts")
                                 ? "video/mp2t"
-                                : lowerName.endsWith(".mp4")
+                                : (lowerName.endsWith(".mp4") || lowerName.endsWith(".m4s"))
                                         ? "video/mp4"
                                         : (contentType.isEmpty() ? "application/octet-stream" : contentType);
                 StringBuilder hdr = new StringBuilder();
@@ -733,10 +1195,10 @@ public class FloatingPipService extends Service {
                 return;
             }
 
-            int stripOffset = findBmpWrappedTsOffset(peek, peekLen);
+            int stripOffset = lowerName.endsWith(".bin") ? 0 : findWrappedTsOffset(peek, peekLen);
             String resolvedCt = lowerName.endsWith(".bin")
                     ? "application/octet-stream"
-                    : resolveMediaContentType(peek, stripOffset, peekLen, lowerCt, finalUrl);
+                    : resolveMediaContentType(peek, stripOffset, peekLen, lowerCt, finalUrl, lowerName);
             long upstreamLen = getContentLengthCompat(conn);
             long outLen = (upstreamLen >= 0) ? Math.max(0L, upstreamLen - stripOffset) : -1L;
             lastProxyTrace = status + "," + resolvedCt + "," + (outLen >= 0 ? outLen + "B" : "stream");
@@ -849,6 +1311,7 @@ public class FloatingPipService extends Service {
                 }
                 if (trimmed.contains("URI=\"") || trimmed.contains("URI =\"")) {
                     boolean isKeyLine = upper.startsWith("#EXT-X-KEY");
+                    boolean isMapLine = upper.startsWith("#EXT-X-MAP");
                     boolean isMediaLine = upper.startsWith("#EXT-X-MEDIA") || upper.startsWith("#EXT-X-I-FRAME-STREAM-INF");
                     Matcher m = URI_ATTR_PATTERN.matcher(line);
                     StringBuffer sb = new StringBuffer();
@@ -856,9 +1319,16 @@ public class FloatingPipService extends Service {
                         String rawUri = m.group(2);
                         String abs = resolveRelativeUrl(baseUrl, rawUri);
                         if (isAllowedHttpUrl(abs)) {
-                            String fname = (isMediaLine || abs.toLowerCase(Locale.US).contains(".m3u8"))
-                                    ? "playlist.m3u8"
-                                    : (isKeyLine ? "key.bin" : "seg.ts");
+                            String fname;
+                            if (isMediaLine || abs.toLowerCase(Locale.US).contains(".m3u8")) {
+                                fname = "playlist.m3u8";
+                            } else if (isKeyLine) {
+                                fname = "key.bin";
+                            } else if (isMapLine) {
+                                fname = "init.mp4";
+                            } else {
+                                fname = "seg.ts";
+                            }
                             String proxied = registerProxyUrl(abs, fname);
                             m.appendReplacement(sb, Matcher.quoteReplacement(m.group(1) + proxied + m.group(3)));
                         } else {
@@ -875,7 +1345,7 @@ public class FloatingPipService extends Service {
                 if (isAllowedHttpUrl(abs)) {
                     String lowAbs = abs.toLowerCase(Locale.US);
                     boolean isPl = nextLineIsVariantPlaylist || lowAbs.contains(".m3u8") || lowAbs.contains("/playlist");
-                    String fname = isPl ? "playlist.m3u8" : "seg.ts";
+                    String fname = isPl ? "playlist.m3u8" : (lowAbs.contains(".m4s") ? "seg.m4s" : "seg.ts");
                     out.append(registerProxyUrl(abs, fname)).append('\n');
                 } else {
                     out.append(line).append('\n');
@@ -946,15 +1416,31 @@ public class FloatingPipService extends Service {
     private static boolean isBinaryMediaMagic(byte[] bytes, int len) {
         if (len >= 1 && (bytes[0] & 0xFF) == 0x47) return true;
         if (len >= 8 && bytes[4] == 'f' && bytes[5] == 't' && bytes[6] == 'y' && bytes[7] == 'p') return true;
+        if (len >= 8 && bytes[4] == 'm' && bytes[5] == 'o' && bytes[6] == 'o' && bytes[7] == 'f') return true;
         return false;
     }
 
-    private static int findBmpWrappedTsOffset(byte[] bytes, int len) {
-        if (len > 32 && bytes[0] == 0x42 && bytes[1] == 0x4D) {
+    /**
+     * Strips disguised fake-image / fake-font headers (BMP, PNG, GIF, JPEG, WebP, WOFF/WOFF2)
+     * when followed by verified MPEG-TS 0x47 sync bytes at 188-byte stride.
+     */
+    private static int findWrappedTsOffset(byte[] bytes, int len) {
+        if (len <= 32) return 0;
+        if ((bytes[0] & 0xFF) == 0x47) return 0;
+        boolean isBmp = bytes[0] == 0x42 && bytes[1] == 0x4D;
+        boolean isPng = (bytes[0] & 0xFF) == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47;
+        boolean isGif = bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8';
+        boolean isJpg = (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xD8 && (bytes[2] & 0xFF) == 0xFF;
+        boolean isWebp = bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+                && len >= 12 && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P';
+        boolean isWoff = bytes[0] == 'w' && bytes[1] == 'O' && bytes[2] == 'F' && (bytes[3] == 'F' || bytes[3] == '2');
+
+        if (isBmp || isPng || isGif || isJpg || isWebp || isWoff) {
             int limit = Math.min(len - 1, 4096);
-            for (int i = 14; i < limit; i++) {
+            for (int i = 8; i < limit; i++) {
                 if ((bytes[i] & 0xFF) == 0x47
-                        && (i + 188 >= len || (bytes[i + 188] & 0xFF) == 0x47)) {
+                        && (i + 188 < len && (bytes[i + 188] & 0xFF) == 0x47)
+                        && (i + 376 >= len || (bytes[i + 376] & 0xFF) == 0x47)) {
                     return i;
                 }
             }
@@ -962,7 +1448,9 @@ public class FloatingPipService extends Service {
         return 0;
     }
 
-    private static String resolveMediaContentType(byte[] bytes, int offset, int len, String lowerCt, String url) {
+    private static String resolveMediaContentType(
+            byte[] bytes, int offset, int len, String lowerCt, String url, String lowerFileName
+    ) {
         int avail = len - offset;
         if (avail >= 1 && (bytes[offset] & 0xFF) == 0x47) return "video/mp2t";
         if (avail >= 8 && bytes[offset + 4] == 'f' && bytes[offset + 5] == 't'
@@ -974,6 +1462,9 @@ public class FloatingPipService extends Service {
         if (lowerCt.startsWith("video/") || lowerCt.startsWith("audio/")) {
             return lowerCt.split(";")[0].trim();
         }
+        // Always serve .ts segments as video/mp2t rather than generic application/octet-stream
+        if (lowerFileName != null && lowerFileName.endsWith(".ts")) return "video/mp2t";
+        if (lowerFileName != null && (lowerFileName.endsWith(".mp4") || lowerFileName.endsWith(".m4s"))) return "video/mp4";
         if (url != null && url.toLowerCase(Locale.US).contains(".mp4")) return "video/mp4";
         return "application/octet-stream";
     }
@@ -1036,8 +1527,8 @@ public class FloatingPipService extends Service {
                     : new Notification.Builder(this);
 
             builder.setSmallIcon(android.R.drawable.ic_media_play)
-                    .setContentTitle("置顶悬浮：" + currentTitle)
-                    .setContentText("独立音频播放中 · 不抢占其他应用焦点")
+                    .setContentTitle("悬浮播放：" + currentTitle)
+                    .setContentText("独立音频播放中 · 无缝切换不重载")
                     .setContentIntent(openPending)
                     .setOngoing(true)
                     .addAction(new Notification.Action.Builder(
@@ -1048,11 +1539,7 @@ public class FloatingPipService extends Service {
 
             Notification notification = builder.build();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                );
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
             } else {
                 startForeground(NOTIFICATION_ID, notification);
             }
@@ -1060,7 +1547,7 @@ public class FloatingPipService extends Service {
         }
     }
 
-    // --- Crisp custom Canvas Drawables (consistent across all Android ROMs) ---
+    // --- Crisp Vector Icon Drawable (zero font/emoji glitches) ---
 
     private static class OverlayIconDrawable extends Drawable {
         static final int PLAY = 1;
@@ -1074,79 +1561,67 @@ public class FloatingPipService extends Service {
 
         private final int type;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final int color;
+        private final Path path = new Path();
 
         OverlayIconDrawable(int type, int color) {
             this.type = type;
-            this.color = color;
             paint.setColor(color);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
         }
 
         @Override
         public void draw(Canvas canvas) {
             int w = getBounds().width();
             int h = getBounds().height();
-            float cx = w * 0.5f;
-            float cy = h * 0.5f;
-            float s = Math.min(w, h) * 0.30f;
+            float cx = w / 2f;
+            float cy = h / 2f;
+            float s = Math.min(w, h) * 0.28f;
 
-            paint.setColor(color);
             if (type == PLAY) {
                 paint.setStyle(Paint.Style.FILL);
-                Path p = new Path();
-                p.moveTo(cx - s * 0.52f, cy - s * 0.88f);
-                p.lineTo(cx + s * 0.96f, cy);
-                p.lineTo(cx - s * 0.52f, cy + s * 0.88f);
-                p.close();
-                canvas.drawPath(p, paint);
+                path.reset();
+                path.moveTo(cx - s * 0.55f, cy - s * 0.85f);
+                path.lineTo(cx + s * 0.9f, cy);
+                path.lineTo(cx - s * 0.55f, cy + s * 0.85f);
+                path.close();
+                canvas.drawPath(path, paint);
             } else if (type == PAUSE) {
                 paint.setStyle(Paint.Style.FILL);
-                float barW = s * 0.40f;
-                float gap = s * 0.34f;
-                float r = Math.max(2f, barW * 0.45f);
-                canvas.drawRoundRect(cx - gap * 0.5f - barW, cy - s * 0.84f, cx - gap * 0.5f, cy + s * 0.84f, r, r, paint);
-                canvas.drawRoundRect(cx + gap * 0.5f, cy - s * 0.84f, cx + gap * 0.5f + barW, cy + s * 0.84f, r, r, paint);
+                float bw = s * 0.42f;
+                float gap = s * 0.26f;
+                float bh = s * 0.85f;
+                canvas.drawRoundRect(cx - gap - bw, cy - bh, cx - gap, cy + bh, bw * 0.35f, bw * 0.35f, paint);
+                canvas.drawRoundRect(cx + gap, cy - bh, cx + gap + bw, cy + bh, bw * 0.35f, bw * 0.35f, paint);
             } else if (type == VOLUME_ON || type == VOLUME_OFF) {
                 paint.setStyle(Paint.Style.FILL);
-                Path speaker = new Path();
-                speaker.moveTo(cx - s * 0.92f, cy - s * 0.34f);
-                speaker.lineTo(cx - s * 0.40f, cy - s * 0.34f);
-                speaker.lineTo(cx + s * 0.08f, cy - s * 0.80f);
-                speaker.lineTo(cx + s * 0.08f, cy + s * 0.80f);
-                speaker.lineTo(cx - s * 0.40f, cy + s * 0.34f);
-                speaker.lineTo(cx - s * 0.92f, cy + s * 0.34f);
-                speaker.close();
-                canvas.drawPath(speaker, paint);
-
+                path.reset();
+                path.moveTo(cx - s * 0.9f, cy - s * 0.38f);
+                path.lineTo(cx - s * 0.45f, cy - s * 0.38f);
+                path.lineTo(cx + s * 0.08f, cy - s * 0.86f);
+                path.lineTo(cx + s * 0.08f, cy + s * 0.86f);
+                path.lineTo(cx - s * 0.45f, cy + s * 0.38f);
+                path.lineTo(cx - s * 0.9f, cy + s * 0.38f);
+                path.close();
+                canvas.drawPath(path, paint);
                 paint.setStyle(Paint.Style.STROKE);
-                paint.setStrokeWidth(Math.max(2f, s * 0.22f));
-                paint.setStrokeCap(Paint.Cap.ROUND);
+                paint.setStrokeWidth(Math.max(2f, s * 0.24f));
                 if (type == VOLUME_ON) {
-                    canvas.drawArc(cx - s * 0.14f, cy - s * 0.46f, cx + s * 0.52f, cy + s * 0.46f, -50f, 100f, false, paint);
-                    canvas.drawArc(cx - s * 0.20f, cy - s * 0.80f, cx + s * 0.88f, cy + s * 0.80f, -50f, 100f, false, paint);
+                    canvas.drawArc(cx - s * 0.1f, cy - s * 0.45f, cx + s * 0.52f, cy + s * 0.45f, -55f, 110f, false, paint);
+                    canvas.drawArc(cx + s * 0.08f, cy - s * 0.82f, cx + s * 0.95f, cy + s * 0.82f, -50f, 100f, false, paint);
                 } else {
-                    float x1 = cx + s * 0.34f;
-                    float x2 = cx + s * 0.92f;
-                    float y1 = cy - s * 0.34f;
-                    float y2 = cy + s * 0.34f;
-                    canvas.drawLine(x1, y1, x2, y2, paint);
-                    canvas.drawLine(x2, y1, x1, y2, paint);
+                    canvas.drawLine(cx + s * 0.32f, cy - s * 0.42f, cx + s * 0.95f, cy + s * 0.42f, paint);
+                    canvas.drawLine(cx + s * 0.95f, cy - s * 0.42f, cx + s * 0.32f, cy + s * 0.42f, paint);
                 }
             } else if (type == RETURN_APP) {
                 paint.setStyle(Paint.Style.STROKE);
-                paint.setStrokeWidth(Math.max(2f, s * 0.22f));
-                paint.setStrokeCap(Paint.Cap.ROUND);
-                paint.setStrokeJoin(Paint.Join.ROUND);
-                // Minimal expand/dock-back corners
-                canvas.drawLine(cx - s * 0.78f, cy + s * 0.78f, cx + s * 0.72f, cy - s * 0.72f, paint);
-                canvas.drawLine(cx + s * 0.08f, cy - s * 0.72f, cx + s * 0.72f, cy - s * 0.72f, paint);
-                canvas.drawLine(cx + s * 0.72f, cy - s * 0.72f, cx + s * 0.72f, cy - s * 0.08f, paint);
-                canvas.drawLine(cx - s * 0.78f, cy + s * 0.78f, cx - s * 0.14f, cy + s * 0.78f, paint);
-                canvas.drawLine(cx - s * 0.78f, cy + s * 0.78f, cx - s * 0.78f, cy + s * 0.14f, paint);
+                paint.setStrokeWidth(Math.max(2f, s * 0.26f));
+                canvas.drawLine(cx - s * 0.65f, cy + s * 0.65f, cx + s * 0.65f, cy - s * 0.65f, paint);
+                canvas.drawLine(cx - s * 0.05f, cy - s * 0.65f, cx + s * 0.65f, cy - s * 0.65f, paint);
+                canvas.drawLine(cx + s * 0.65f, cy - s * 0.65f, cx + s * 0.65f, cy + s * 0.05f, paint);
             } else if (type == CLOSE) {
                 paint.setStyle(Paint.Style.STROKE);
-                paint.setStrokeWidth(Math.max(2f, s * 0.24f));
-                paint.setStrokeCap(Paint.Cap.ROUND);
+                paint.setStrokeWidth(Math.max(2f, s * 0.26f));
                 canvas.drawLine(cx - s * 0.65f, cy - s * 0.65f, cx + s * 0.65f, cy + s * 0.65f, paint);
                 canvas.drawLine(cx + s * 0.65f, cy - s * 0.65f, cx - s * 0.65f, cy + s * 0.65f, paint);
             } else if (type == CORNER_BL || type == CORNER_BR) {
@@ -1195,65 +1670,46 @@ public class FloatingPipService extends Service {
                 : WindowManager.LayoutParams.TYPE_PHONE;
 
         int winFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                 | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
-        if (isWarmupHidden) {
+        if (isDockedMode) {
             winFlags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
         }
 
+        int initW = (isDockedMode && dockW > 0) ? dockW : currentWidthPx;
+        int initH = (isDockedMode && dockH > 0) ? dockH : videoH;
+        int initX = (isDockedMode && dockW > 0) ? dockX : Math.max(dp(SAFE_MARGIN_DP), screenW - currentWidthPx - dp(12));
+        int initY = (isDockedMode && dockH > 0) ? dockY : Math.max(dp(56), screenH - videoH - dp(104));
+
         wmParams = new WindowManager.LayoutParams(
-                currentWidthPx,
-                videoH,
+                initW,
+                initH,
                 overlayType,
                 winFlags,
                 PixelFormat.TRANSLUCENT
         );
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            wmParams.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
         wmParams.gravity = Gravity.TOP | Gravity.START;
-        wmParams.x = Math.max(dp(SAFE_MARGIN_DP), screenW - currentWidthPx - dp(12));
-        wmParams.y = Math.max(dp(56), screenH - videoH - dp(104));
+        wmParams.x = initX;
+        wmParams.y = initY;
 
         rootView = new FrameLayout(this);
-        rootView.setBackground(roundedBg(Color.BLACK, Color.parseColor("#40FFFFFF"), 14));
-        rootView.setClipToOutline(true);
+        rootView.setClipChildren(true);
+        rootView.setClipToPadding(true);
+        rootView.setBackground(roundedBg(
+                Color.BLACK,
+                isDockedMode ? Color.TRANSPARENT : Color.parseColor("#40FFFFFF"),
+                isDockedMode ? Math.max(0, dockRadiusDp) : 14
+        ));
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            rootView.setElevation(dp(14));
+            rootView.setClipToOutline(true);
+            rootView.setElevation(isDockedMode ? 0f : dp(14));
         }
 
-        // 1. Full-bleed TextureView video surface
+        // 1. Full-bleed TextureView (shared seamlessly between docked and overlay modes!)
         textureView = new TextureView(this);
-        textureView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
-            @Override
-            public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
-                if (videoSurface != null) videoSurface.release();
-                videoSurface = new Surface(surface);
-                startPlaybackIfSurfaceReady();
-            }
-
-            @Override
-            public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {
-            }
-
-            @Override
-            public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
-                if (mediaPlayer != null) {
-                    try {
-                        mediaPlayer.setSurface(null);
-                    } catch (Exception ignored) {
-                    }
-                }
-                if (videoSurface != null) {
-                    videoSurface.release();
-                    videoSurface = null;
-                }
-                return true;
-            }
-
-            @Override
-            public void onSurfaceTextureUpdated(SurfaceTexture surface) {
-                if (isPrepared && !sReady) {
-                    markReady();
-                }
-            }
-        });
         rootView.addView(textureView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -1261,7 +1717,7 @@ public class FloatingPipService extends Service {
         scaleDetector = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override
             public boolean onScale(ScaleGestureDetector detector) {
-                if (detector == null) return false;
+                if (detector == null || isDockedMode) return false;
                 float scale = detector.getScaleFactor();
                 int nextW = Math.round(currentWidthPx * scale);
                 int centerX = wmParams.x + currentWidthPx / 2;
@@ -1275,9 +1731,10 @@ public class FloatingPipService extends Service {
         loadingSpinner = new ProgressBar(this);
         FrameLayout.LayoutParams spinParams = new FrameLayout.LayoutParams(dp(28), dp(28));
         spinParams.gravity = Gravity.CENTER;
+        loadingSpinner.setVisibility(isDockedMode ? View.GONE : View.VISIBLE);
         rootView.addView(loadingSpinner, spinParams);
 
-        // 4. Auto-hiding Frosted Glass HUD Overlay
+        // 4. Auto-hiding Frosted Glass HUD Overlay (overlay mode only)
         FrameLayout hud = new FrameLayout(this);
         hudLayer = hud;
 
@@ -1304,82 +1761,82 @@ public class FloatingPipService extends Service {
         titleView.setShadowLayer(4f, 0f, 1f, Color.parseColor("#CC000000"));
         topBar.addView(titleView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        muteBtn = createCircleIconBtn();
-        updateMuteButton();
-        muteBtn.setOnClickListener(new View.OnClickListener() {
+        muteBtn = makeCircleIconBtn(OverlayIconDrawable.VOLUME_ON, Color.WHITE, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 setMutedInternal(!isMuted);
                 scheduleHudAutoHide();
             }
         });
-        topBar.addView(muteBtn, createTopBtnParams());
+        topBar.addView(muteBtn, makeIconBtnParams(4));
 
-        ImageView returnBtn = createCircleIconBtn();
-        returnBtn.setImageDrawable(new OverlayIconDrawable(OverlayIconDrawable.RETURN_APP, Color.WHITE));
-        returnBtn.setOnClickListener(new View.OnClickListener() {
+        ImageView returnBtn = makeCircleIconBtn(OverlayIconDrawable.RETURN_APP, Color.WHITE, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                syncLastPosition();
-                Intent open = new Intent(FloatingPipService.this, MainActivity.class);
-                open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                syncPlayerTelemetry();
                 try {
-                    startActivity(open);
+                    Intent launch = new Intent(FloatingPipService.this, MainActivity.class);
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                    startActivity(launch);
                 } catch (Exception ignored) {
                 }
-                dismissAndStop();
+                // Dock seamlessly back without stopping playback!
+                if (dockW > 0 && dockH > 0) {
+                    switchToMode(MODE_DOCKED, 0, true);
+                } else {
+                    dismissAndStop();
+                }
             }
         });
-        topBar.addView(returnBtn, createTopBtnParams());
+        topBar.addView(returnBtn, makeIconBtnParams(4));
 
-        ImageView closeBtn = createCircleIconBtn();
-        closeBtn.setImageDrawable(new OverlayIconDrawable(OverlayIconDrawable.CLOSE, Color.parseColor("#F1F5F9")));
-        closeBtn.setOnClickListener(new View.OnClickListener() {
+        ImageView closeBtn = makeCircleIconBtn(OverlayIconDrawable.CLOSE, Color.parseColor("#FCA5A5"), new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                syncLastPosition();
+                syncPlayerTelemetry();
                 dismissAndStop();
             }
         });
-        topBar.addView(closeBtn, createTopBtnParams());
+        topBar.addView(closeBtn, makeIconBtnParams(0));
 
-        hud.addView(topBar, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
+        FrameLayout.LayoutParams topParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        topParams.gravity = Gravity.TOP;
+        hud.addView(topBar, topParams);
 
-        // Center circular Play/Pause button
+        // Center frosted Play / Pause button
         centerPlayBtn = new ImageView(this);
-        centerPlayBtn.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        centerPlayBtn.setBackground(roundedBg(Color.parseColor("#73020617"), Color.parseColor("#59FFFFFF"), 24));
+        centerPlayBtn.setBackground(roundedBg(Color.parseColor("#88020617"), Color.parseColor("#55FFFFFF"), 24));
         centerPlayBtn.setPadding(dp(10), dp(10), dp(10), dp(10));
-        updatePlayPauseButton();
+        centerPlayBtn.setScaleType(ImageView.ScaleType.FIT_CENTER);
         centerPlayBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 togglePlayPause();
-                scheduleHudAutoHide();
             }
         });
-        FrameLayout.LayoutParams centerParams = new FrameLayout.LayoutParams(dp(42), dp(42), Gravity.CENTER);
+        FrameLayout.LayoutParams centerParams = new FrameLayout.LayoutParams(dp(42), dp(42));
+        centerParams.gravity = Gravity.CENTER;
         hud.addView(centerPlayBtn, centerParams);
 
-        // Bottom gradient scrim + subtle size pill + curved arc corner handles
+        // Bottom gradient scrim + aspect/preset pill + curved corner resize arcs
         FrameLayout bottomBar = new FrameLayout(this);
-        bottomBar.setBackground(verticalGradient(Color.TRANSPARENT, Color.parseColor("#B0020617")));
+        bottomBar.setBackground(verticalGradient(Color.TRANSPARENT, Color.parseColor("#B8020617")));
+        bottomBar.setPadding(dp(2), dp(12), dp(2), dp(2));
 
-        ImageView leftArc = new ImageView(this);
-        leftArc.setImageDrawable(new OverlayIconDrawable(OverlayIconDrawable.CORNER_BL, Color.parseColor("#D9FFFFFF")));
-        attachResizeListener(leftArc, true);
-        FrameLayout.LayoutParams leftArcParams = new FrameLayout.LayoutParams(dp(26), dp(26), Gravity.START | Gravity.BOTTOM);
-        bottomBar.addView(leftArc, leftArcParams);
+        ImageView resizeBl = new ImageView(this);
+        resizeBl.setImageDrawable(new OverlayIconDrawable(OverlayIconDrawable.CORNER_BL, Color.parseColor("#E2E8F0")));
+        attachCornerResizeListener(resizeBl, true);
+        FrameLayout.LayoutParams blParams = new FrameLayout.LayoutParams(dp(28), dp(26));
+        blParams.gravity = Gravity.BOTTOM | Gravity.START;
+        bottomBar.addView(resizeBl, blParams);
 
         ratioLabelView = new TextView(this);
         ratioLabelView.setTextColor(Color.parseColor("#E2E8F0"));
-        ratioLabelView.setTextSize(9f);
+        ratioLabelView.setTextSize(9.5f);
         ratioLabelView.setTypeface(Typeface.MONOSPACE);
-        ratioLabelView.setGravity(Gravity.CENTER);
-        ratioLabelView.setBackground(roundedBg(Color.parseColor("#59020617"), Color.parseColor("#33FFFFFF"), 8));
+        ratioLabelView.setBackground(roundedBg(Color.parseColor("#66020617"), Color.parseColor("#33FFFFFF"), 8));
         ratioLabelView.setPadding(dp(7), dp(2), dp(7), dp(2));
-        updateRatioLabel();
         ratioLabelView.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -1388,23 +1845,29 @@ public class FloatingPipService extends Service {
             }
         });
         FrameLayout.LayoutParams ratioParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
-        ratioParams.bottomMargin = dp(7);
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ratioParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        ratioParams.bottomMargin = dp(4);
         bottomBar.addView(ratioLabelView, ratioParams);
 
-        ImageView rightArc = new ImageView(this);
-        rightArc.setImageDrawable(new OverlayIconDrawable(OverlayIconDrawable.CORNER_BR, Color.parseColor("#D9FFFFFF")));
-        attachResizeListener(rightArc, false);
-        FrameLayout.LayoutParams rightArcParams = new FrameLayout.LayoutParams(dp(26), dp(26), Gravity.END | Gravity.BOTTOM);
-        bottomBar.addView(rightArc, rightArcParams);
+        ImageView resizeBr = new ImageView(this);
+        resizeBr.setImageDrawable(new OverlayIconDrawable(OverlayIconDrawable.CORNER_BR, Color.parseColor("#E2E8F0")));
+        attachCornerResizeListener(resizeBr, false);
+        FrameLayout.LayoutParams brParams = new FrameLayout.LayoutParams(dp(28), dp(26));
+        brParams.gravity = Gravity.BOTTOM | Gravity.END;
+        bottomBar.addView(resizeBr, brParams);
 
-        hud.addView(bottomBar, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(38), Gravity.BOTTOM));
+        FrameLayout.LayoutParams bottomParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bottomParams.gravity = Gravity.BOTTOM;
+        hud.addView(bottomBar, bottomParams);
 
+        hud.setVisibility(isDockedMode ? View.GONE : View.VISIBLE);
+        hud.setAlpha(isDockedMode ? 0f : 1f);
         rootView.addView(hud, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // 5. Ultra-slim persistent playback progress hairline at bottom edge
+        // 5. Ultra-slim persistent playback progress hairline along bottom edge (overlay mode)
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(1000);
         progressBar.setProgress(0);
@@ -1412,114 +1875,142 @@ public class FloatingPipService extends Service {
             progressBar.setProgressTintList(android.content.res.ColorStateList.valueOf(Color.parseColor("#38BDF8")));
             progressBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(Color.parseColor("#33FFFFFF")));
         }
+        progressBar.setVisibility(isDockedMode ? View.GONE : View.VISIBLE);
         FrameLayout.LayoutParams progParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(2, dp(2)), Gravity.BOTTOM);
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(2, dp(2)));
+        progParams.gravity = Gravity.BOTTOM;
         rootView.addView(progressBar, progParams);
 
-        // 6. Error overlay
+        // 6. Error message overlay (overlay mode only)
         errorView = new TextView(this);
         errorView.setTextColor(Color.parseColor("#FDE68A"));
-        errorView.setBackgroundColor(Color.parseColor("#F50F172A"));
-        errorView.setTextSize(10f);
+        errorView.setTextSize(10.5f);
         errorView.setGravity(Gravity.CENTER);
         errorView.setPadding(dp(12), dp(12), dp(12), dp(12));
+        errorView.setBackgroundColor(Color.parseColor("#D90F172A"));
         errorView.setVisibility(View.GONE);
         rootView.addView(errorView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        updateWarmupWindowState();
-        if (windowManager != null) {
-            windowManager.addView(rootView, wmParams);
-        }
-        if (!isWarmupHidden) {
-            setHudVisible(true, false);
+        updateMuteButton();
+        updatePlayPauseButton();
+        updateRatioLabel();
+
+        windowManager.addView(rootView, wmParams);
+        if (!isDockedMode) {
             scheduleHudAutoHide();
         }
     }
 
-    private ImageView createCircleIconBtn() {
+    private ImageView makeCircleIconBtn(int iconType, int color, View.OnClickListener listener) {
         ImageView iv = new ImageView(this);
-        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        iv.setBackground(roundedBg(Color.parseColor("#59020617"), Color.parseColor("#2EFFFFFF"), 14));
+        iv.setImageDrawable(new OverlayIconDrawable(iconType, color));
+        iv.setBackground(roundedBg(Color.parseColor("#66020617"), Color.parseColor("#2EFFFFFF"), 12));
         iv.setPadding(dp(5), dp(5), dp(5), dp(5));
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setOnClickListener(listener);
         return iv;
     }
 
-    private LinearLayout.LayoutParams createTopBtnParams() {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(24), dp(24));
-        lp.setMarginStart(dp(4));
-        return lp;
+    private LinearLayout.LayoutParams makeIconBtnParams(int marginEndDp) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(24), dp(24));
+        p.setMarginEnd(dp(marginEndDp));
+        return p;
     }
 
-    private void setHudVisible(boolean visible, boolean animated) {
-        if (hudLayer == null) return;
+    private void setHudVisible(boolean visible, boolean animate) {
+        if (hudLayer == null || isDockedMode) return;
         isHudVisible = visible;
         mainHandler.removeCallbacks(hideHudRunnable);
-        if (animated) {
-            hudLayer.animate().cancel();
-            hudLayer.animate()
-                    .alpha(visible ? 1f : 0f)
-                    .setDuration(visible ? 160L : 260L)
-                    .start();
+        hudLayer.animate().cancel();
+        if (visible) {
+            hudLayer.setVisibility(View.VISIBLE);
+            if (animate) {
+                hudLayer.animate().alpha(1f).setDuration(160L).start();
+            } else {
+                hudLayer.setAlpha(1f);
+            }
+            if (exoPlayer != null && exoPlayer.isPlaying()) {
+                scheduleHudAutoHide();
+            }
         } else {
-            hudLayer.setAlpha(visible ? 1f : 0f);
-        }
-        if (visible && !isPausedByUser) {
-            scheduleHudAutoHide();
+            if (animate) {
+                hudLayer.animate().alpha(0f).setDuration(220L)
+                        .setListener(new AnimatorListenerAdapter() {
+                            @Override
+                            public void onAnimationEnd(Animator animation) {
+                                if (!isHudVisible && hudLayer != null) {
+                                    hudLayer.setVisibility(View.GONE);
+                                }
+                            }
+                        }).start();
+            } else {
+                hudLayer.setAlpha(0f);
+                hudLayer.setVisibility(View.GONE);
+            }
         }
     }
 
     private void scheduleHudAutoHide() {
+        if (isDockedMode) return;
         mainHandler.removeCallbacks(hideHudRunnable);
-        if (!isPausedByUser) {
+        if (exoPlayer != null && exoPlayer.isPlaying()) {
             mainHandler.postDelayed(hideHudRunnable, HUD_AUTO_HIDE_MS);
+        }
+    }
+
+    private void safeUpdateLayout() {
+        if (windowManager == null || rootView == null || wmParams == null) return;
+        try {
+            windowManager.updateViewLayout(rootView, wmParams);
+        } catch (Exception ignored) {
         }
     }
 
     @SuppressLint("ClickableViewAccessibility")
     private void attachVideoTouchListener(View target) {
         target.setOnTouchListener(new View.OnTouchListener() {
-            private int startX;
-            private int startY;
-            private float touchStartX;
-            private float touchStartY;
-            private boolean moved = false;
+            private int startX, startY;
+            private float touchX, touchY;
+            private boolean dragged = false;
             private long lastTapMs = 0L;
 
             @Override
             public boolean onTouch(View v, MotionEvent event) {
+                if (isDockedMode) return false;
                 if (scaleDetector != null) {
                     scaleDetector.onTouchEvent(event);
-                }
-                if (event.getPointerCount() > 1) {
-                    moved = true;
-                    return true;
+                    if (scaleDetector.isInProgress()) {
+                        dragged = true;
+                        scheduleHudAutoHide();
+                        return true;
+                    }
                 }
                 switch (event.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
-                        if (sizeAnimator != null && sizeAnimator.isRunning()) {
-                            sizeAnimator.cancel();
-                        }
+                        cancelSizeAnimator();
+                        cancelMorphAnimator();
                         startX = wmParams.x;
                         startY = wmParams.y;
-                        touchStartX = event.getRawX();
-                        touchStartY = event.getRawY();
-                        moved = false;
+                        touchX = event.getRawX();
+                        touchY = event.getRawY();
+                        dragged = false;
                         return true;
                     case MotionEvent.ACTION_MOVE:
-                        int dx = Math.round(event.getRawX() - touchStartX);
-                        int dy = Math.round(event.getRawY() - touchStartY);
-                        if (Math.abs(dx) > dp(6) || Math.abs(dy) > dp(6)) {
-                            moved = true;
-                            clampAndUpdatePosition(startX + dx, startY + dy);
+                        float dx = event.getRawX() - touchX;
+                        float dy = event.getRawY() - touchY;
+                        if (!dragged && (Math.abs(dx) > dp(6) || Math.abs(dy) > dp(6))) {
+                            dragged = true;
+                        }
+                        if (dragged) {
+                            clampAndUpdatePosition(Math.round(startX + dx), Math.round(startY + dy));
                         }
                         return true;
                     case MotionEvent.ACTION_UP:
-                        if (moved) {
-                            snapHorizontallyIfClose();
-                        } else {
+                    case MotionEvent.ACTION_CANCEL:
+                        if (!dragged) {
                             long now = System.currentTimeMillis();
-                            if (now - lastTapMs < 260L) {
+                            if (now - lastTapMs < 270L) {
                                 lastTapMs = 0L;
                                 togglePlayPause();
                                 setHudVisible(true, true);
@@ -1527,6 +2018,8 @@ public class FloatingPipService extends Service {
                                 lastTapMs = now;
                                 setHudVisible(!isHudVisible, true);
                             }
+                        } else {
+                            snapHorizontallyIfClose();
                         }
                         return true;
                     default:
@@ -1537,66 +2030,63 @@ public class FloatingPipService extends Service {
     }
 
     private void snapHorizontallyIfClose() {
-        if (wmParams == null || windowManager == null || rootView == null) return;
+        if (wmParams == null || isDockedMode) return;
         DisplayMetrics dm = getResources().getDisplayMetrics();
         int margin = dp(SAFE_MARGIN_DP);
-        int maxX = Math.max(margin, dm.widthPixels - currentWidthPx - margin);
-        int distLeft = wmParams.x - margin;
-        int distRight = maxX - wmParams.x;
-        int snapDist = dp(40);
+        int snapZone = dp(40);
+        int leftDist = wmParams.x - margin;
+        int rightDist = (dm.widthPixels - margin) - (wmParams.x + currentWidthPx);
         int targetX = wmParams.x;
-        if (distLeft < snapDist && distLeft <= distRight) {
+        if (leftDist < snapZone && leftDist <= rightDist) {
             targetX = margin;
-        } else if (distRight < snapDist) {
-            targetX = maxX;
+        } else if (rightDist < snapZone) {
+            targetX = dm.widthPixels - margin - currentWidthPx;
         }
         if (targetX == wmParams.x) return;
 
         final int startX = wmParams.x;
         final int endX = targetX;
-        ValueAnimator anim = ValueAnimator.ofInt(startX, endX);
-        anim.setDuration(180L);
-        anim.setInterpolator(new DecelerateInterpolator());
-        anim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+        final int fixedY = wmParams.y;
+        cancelSizeAnimator();
+        sizeAnimator = ValueAnimator.ofInt(startX, endX);
+        sizeAnimator.setDuration(180L);
+        sizeAnimator.setInterpolator(new DecelerateInterpolator());
+        sizeAnimator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
             @Override
             public void onAnimationUpdate(ValueAnimator animation) {
-                clampAndUpdatePosition((Integer) animation.getAnimatedValue(), wmParams.y);
+                clampAndUpdatePosition((Integer) animation.getAnimatedValue(), fixedY);
             }
         });
-        anim.start();
+        sizeAnimator.start();
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private void attachResizeListener(View grip, final boolean anchorRightEdge) {
-        grip.setOnTouchListener(new View.OnTouchListener() {
-            private int startWidth;
-            private int startX;
-            private int startY;
-            private float touchStartX;
-            private float touchStartY;
+    private void attachCornerResizeListener(View handle, final boolean anchorRightEdge) {
+        handle.setOnTouchListener(new View.OnTouchListener() {
+            private float startRawX, startRawY;
+            private int startWidth, startX, startY;
 
             @Override
             public boolean onTouch(View v, MotionEvent event) {
-                if (wmParams == null || windowManager == null) return false;
+                if (isDockedMode) return false;
                 switch (event.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
-                        if (sizeAnimator != null && sizeAnimator.isRunning()) {
-                            sizeAnimator.cancel();
-                        }
-                        mainHandler.removeCallbacks(hideHudRunnable);
+                        cancelSizeAnimator();
+                        cancelMorphAnimator();
+                        startRawX = event.getRawX();
+                        startRawY = event.getRawY();
                         startWidth = currentWidthPx;
                         startX = wmParams.x;
                         startY = wmParams.y;
-                        touchStartX = event.getRawX();
-                        touchStartY = event.getRawY();
+                        mainHandler.removeCallbacks(hideHudRunnable);
                         return true;
                     case MotionEvent.ACTION_MOVE:
-                        float dx = event.getRawX() - touchStartX;
-                        float dy = event.getRawY() - touchStartY;
-                        float horiz = anchorRightEdge ? -dx : dx;
-                        float projected = dy * aspectRatio;
-                        float effective = Math.abs(horiz) >= Math.abs(projected) ? horiz : projected;
-                        int nextW = Math.round(startWidth + effective);
+                        float dx = event.getRawX() - startRawX;
+                        float dy = event.getRawY() - startRawY;
+                        float deltaX = anchorRightEdge ? -dx : dx;
+                        float widthFromY = dy * aspectRatio;
+                        float delta = Math.abs(deltaX) >= Math.abs(widthFromY) ? deltaX : widthFromY;
+                        int nextW = Math.round(startWidth + delta);
                         int nextX = anchorRightEdge ? (startX + startWidth - nextW) : startX;
                         applyOverlayWidth(nextW, nextX, startY);
                         return true;
@@ -1626,9 +2116,7 @@ public class FloatingPipService extends Service {
         final int rightEdge = wmParams.x + currentWidthPx;
         final int fixedY = wmParams.y;
 
-        if (sizeAnimator != null && sizeAnimator.isRunning()) {
-            sizeAnimator.cancel();
-        }
+        cancelSizeAnimator();
         sizeAnimator = ValueAnimator.ofInt(startW, endW);
         sizeAnimator.setDuration(200L);
         sizeAnimator.setInterpolator(new DecelerateInterpolator());
@@ -1651,7 +2139,7 @@ public class FloatingPipService extends Service {
     }
 
     private void applyOverlayWidth(int requestedWidthPx, int requestedX, int requestedY) {
-        if (wmParams == null || windowManager == null || rootView == null) return;
+        if (wmParams == null || windowManager == null || rootView == null || isDockedMode) return;
         int minW = dp(MIN_WIDTH_DP);
         int maxW = getMaxAllowedWidthPx();
         int clampedW = Math.max(minW, Math.min(maxW, requestedWidthPx));
@@ -1674,20 +2162,17 @@ public class FloatingPipService extends Service {
 
         wmParams.x = Math.max(margin, Math.min(maxX, x));
         wmParams.y = Math.max(margin, Math.min(maxY, y));
-        try {
-            windowManager.updateViewLayout(rootView, wmParams);
-        } catch (Exception ignored) {
-        }
+        safeUpdateLayout();
     }
 
-    private void startPlaybackIfSurfaceReady() {
-        if (videoSurface == null || currentUrl.isEmpty()) return;
-        releaseMediaPlayer();
-        isPrepared = false;
+    // --- Media3 ExoPlayer (handles HLS, disguised MIME, AES-128, MP4, WebM, zero AudioFocus!) ---
+
+    private void startExoPlayback() {
+        if (textureView == null || currentUrl.isEmpty()) return;
+        releaseExoPlayer();
         sReady = false;
         sLastError = "";
-        lastProxyError = "";
-        if (loadingSpinner != null) loadingSpinner.setVisibility(View.VISIBLE);
+        if (!isDockedMode && loadingSpinner != null) loadingSpinner.setVisibility(View.VISIBLE);
         if (errorView != null) errorView.setVisibility(View.GONE);
 
         try {
@@ -1702,156 +2187,154 @@ public class FloatingPipService extends Service {
                     ? registerProxyUrl(currentUrl, initFile)
                     : currentUrl;
 
-            MediaPlayer mp = new MediaPlayer();
-            // Intentionally NO AudioManager.requestAudioFocus() — audio stays independent of other apps!
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                mp.setAudioAttributes(new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                        .build());
-            }
-            mp.setSurface(videoSurface);
-            if (playUrl.startsWith("http://127.0.0.1:")) {
-                mp.setDataSource(this, Uri.parse(playUrl));
-            } else {
-                mp.setDataSource(this, Uri.parse(playUrl), currentHeaders);
-            }
-            mp.setOnInfoListener(new MediaPlayer.OnInfoListener() {
+            AudioAttributes audioAttrs = new AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                    .build();
+
+            // handleAudioFocus = false -> 100% independent audio focus!
+            final ExoPlayer player = new ExoPlayer.Builder(this)
+                    .setAudioAttributes(audioAttrs, false)
+                    .build();
+
+            player.setVideoTextureView(textureView);
+            player.setVolume(isMuted ? 0f : 1f);
+            player.addListener(new Player.Listener() {
                 @Override
-                public boolean onInfo(MediaPlayer player, int what, int extra) {
-                    if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
-                        mainHandler.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                markReady();
-                            }
-                        });
-                    }
-                    return false;
-                }
-            });
-            mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
-                @Override
-                public void onPrepared(MediaPlayer player) {
-                    isPrepared = true;
-                    updateAspectRatioFromPlayer(player);
-                    // Stay silently muted during hidden background warm-up to prevent double audio!
-                    if (isWarmupHidden) {
-                        try {
-                            player.setVolume(0f, 0f);
-                        } catch (Exception ignored) {
-                        }
-                    } else {
-                        applyVolume();
-                    }
-                    if (pendingSeekMs > 0) {
-                        try {
-                            player.seekTo(pendingSeekMs);
-                        } catch (Exception ignored) {
-                        }
-                        pendingSeekMs = 0;
-                    }
-                    if (!isPausedByUser) {
-                        player.start();
-                    }
+                public void onRenderedFirstFrame() {
+                    sReady = true;
+                    if (loadingSpinner != null) loadingSpinner.setVisibility(View.GONE);
+                    syncPlayerTelemetry();
                     updatePlayPauseButton();
-                    // Fallback in case ROM skips MEDIA_INFO_VIDEO_RENDERING_START
-                    mainHandler.removeCallbacks(readyFallbackRunnable);
-                    mainHandler.postDelayed(readyFallbackRunnable, 220L);
+                    updateProgressBar();
                 }
-            });
-            mp.setOnVideoSizeChangedListener(new MediaPlayer.OnVideoSizeChangedListener() {
+
                 @Override
-                public void onVideoSizeChanged(MediaPlayer player, int width, int height) {
-                    updateAspectRatioFromPlayer(player);
+                public void onVideoSizeChanged(VideoSize videoSize) {
+                    if (videoSize.width > 0 && videoSize.height > 0) {
+                        sVideoWidth = videoSize.width;
+                        sVideoHeight = videoSize.height;
+                        float raw = (float) videoSize.width / (float) videoSize.height;
+                        aspectRatio = Math.max(0.45f, Math.min(2.8f, raw));
+                        if (!isDockedMode) {
+                            applyOverlayWidth(currentWidthPx, wmParams.x, wmParams.y);
+                        }
+                    }
                 }
-            });
-            mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+
                 @Override
-                public boolean onError(MediaPlayer player, int what, int extra) {
+                public void onPlaybackStateChanged(int playbackState) {
+                    if (playbackState == Player.STATE_READY) {
+                        sReady = true;
+                        if (loadingSpinner != null) loadingSpinner.setVisibility(View.GONE);
+                        syncPlayerTelemetry();
+                        updatePlayPauseButton();
+                    } else if (playbackState == Player.STATE_BUFFERING) {
+                        if (!isDockedMode && loadingSpinner != null) {
+                            loadingSpinner.setVisibility(View.VISIBLE);
+                        }
+                    } else if (playbackState == Player.STATE_ENDED) {
+                        sPlaying = false;
+                        updatePlayPauseButton();
+                        if (!isDockedMode) setHudVisible(true, true);
+                    }
+                }
+
+                @Override
+                public void onIsPlayingChanged(boolean isPlaying) {
+                    sPlaying = isPlaying;
+                    updatePlayPauseButton();
+                    if (!isDockedMode) {
+                        if (isPlaying) {
+                            scheduleHudAutoHide();
+                        } else {
+                            mainHandler.removeCallbacks(hideHudRunnable);
+                        }
+                    }
+                }
+
+                @Override
+                public void onPlayerError(PlaybackException error) {
                     String trace = "hits=" + proxyHitCount.get()
                             + (lastProxyTrace != null && !lastProxyTrace.isEmpty() ? "," + lastProxyTrace : "");
+                    String codeName = error != null ? error.getErrorCodeName() : "UNKNOWN";
                     final String detail = (lastProxyError != null && !lastProxyError.isEmpty())
                             ? lastProxyError + " (" + trace + ")"
-                            : "解码异常 " + what + "/" + extra + " (" + trace + ")";
+                            : codeName + " (" + trace + ")";
                     sLastError = detail;
                     sReady = false;
+                    sPlaying = false;
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
                             if (loadingSpinner != null) loadingSpinner.setVisibility(View.GONE);
-                            if (isWarmupHidden) {
-                                // Keep inline player running seamlessly without flashing an error window!
-                                stopSelfClean();
-                                return;
-                            }
-                            if (errorView != null) {
+                            if (!isDockedMode && errorView != null) {
                                 errorView.setText("无法播放：" + detail + "\n点右上角返回应用观看");
                                 errorView.setVisibility(View.VISIBLE);
                             }
                         }
                     });
-                    return true;
                 }
             });
-            mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
-                @Override
-                public void onCompletion(MediaPlayer player) {
-                    isPausedByUser = true;
-                    updatePlayPauseButton();
-                    setHudVisible(true, true);
-                }
-            });
-            mediaPlayer = mp;
-            mp.prepareAsync();
+
+            DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
+                    .setAllowCrossProtocolRedirects(true)
+                    .setConnectTimeoutMs(10000)
+                    .setReadTimeoutMs(15000);
+
+            MediaSource mediaSource;
+            if (isHls) {
+                MediaItem item = new MediaItem.Builder()
+                        .setUri(playUrl)
+                        .setMimeType(MimeTypes.APPLICATION_M3U8)
+                        .build();
+                mediaSource = new HlsMediaSource.Factory(httpFactory)
+                        .setAllowChunklessPreparation(true)
+                        .createMediaSource(item);
+            } else {
+                MediaItem item = MediaItem.fromUri(playUrl);
+                mediaSource = new DefaultMediaSourceFactory(httpFactory)
+                        .createMediaSource(item);
+            }
+
+            exoPlayer = player;
+            player.setMediaSource(mediaSource);
+            if (pendingSeekMs > 0L) {
+                player.seekTo(pendingSeekMs);
+                pendingSeekMs = 0L;
+            }
+            player.setPlayWhenReady(true);
+            player.prepare();
         } catch (Exception e) {
             String reason = e.getMessage() != null && !e.getMessage().isEmpty() ? e.getMessage() : "启动异常";
             sLastError = reason;
-            if (isWarmupHidden) {
-                stopSelfClean();
-                return;
-            }
             if (loadingSpinner != null) loadingSpinner.setVisibility(View.GONE);
-            if (errorView != null) {
+            if (!isDockedMode && errorView != null) {
                 errorView.setText("悬浮播放启动失败：" + reason + "\n点右上角返回应用观看");
                 errorView.setVisibility(View.VISIBLE);
             }
         }
     }
 
-    private void updateAspectRatioFromPlayer(MediaPlayer player) {
-        if (player == null) return;
-        int vw = player.getVideoWidth();
-        int vh = player.getVideoHeight();
-        if (vw > 0 && vh > 0) {
-            float raw = (float) vw / (float) vh;
-            aspectRatio = Math.max(0.45f, Math.min(2.8f, raw));
-            applyOverlayWidth(currentWidthPx, wmParams.x, wmParams.y);
-        }
-    }
-
     private void applyVolume() {
-        if (mediaPlayer == null || !isPrepared || isWarmupHidden) return;
+        if (exoPlayer == null) return;
         try {
-            float vol = isMuted ? 0f : 1f;
-            mediaPlayer.setVolume(vol, vol);
+            exoPlayer.setVolume(isMuted ? 0f : 1f);
         } catch (Exception ignored) {
         }
     }
 
     private void togglePlayPause() {
-        if (mediaPlayer == null || !isPrepared) return;
+        if (exoPlayer == null) return;
         try {
-            if (mediaPlayer.isPlaying()) {
-                mediaPlayer.pause();
-                isPausedByUser = true;
+            if (exoPlayer.isPlaying()) {
+                exoPlayer.pause();
                 mainHandler.removeCallbacks(hideHudRunnable);
             } else {
-                mediaPlayer.start();
-                isPausedByUser = false;
+                exoPlayer.play();
                 scheduleHudAutoHide();
             }
-            syncLastPosition();
+            syncPlayerTelemetry();
             updatePlayPauseButton();
         } catch (Exception ignored) {
         }
@@ -1859,11 +2342,7 @@ public class FloatingPipService extends Service {
 
     private void updatePlayPauseButton() {
         if (centerPlayBtn == null) return;
-        boolean playing = false;
-        try {
-            playing = mediaPlayer != null && isPrepared && mediaPlayer.isPlaying();
-        } catch (Exception ignored) {
-        }
+        boolean playing = exoPlayer != null && exoPlayer.isPlaying();
         centerPlayBtn.setImageDrawable(new OverlayIconDrawable(
                 playing ? OverlayIconDrawable.PAUSE : OverlayIconDrawable.PLAY,
                 Color.WHITE
@@ -1897,19 +2376,21 @@ public class FloatingPipService extends Service {
         ratioLabelView.setText(ratioText);
     }
 
-    private void releaseMediaPlayer() {
-        if (mediaPlayer != null) {
+    private void releaseExoPlayer() {
+        if (exoPlayer != null) {
             try {
-                mediaPlayer.reset();
+                if (textureView != null) {
+                    exoPlayer.clearVideoTextureView(textureView);
+                }
             } catch (Exception ignored) {
             }
             try {
-                mediaPlayer.release();
+                exoPlayer.release();
             } catch (Exception ignored) {
             }
-            mediaPlayer = null;
+            exoPlayer = null;
         }
-        isPrepared = false;
+        sPlaying = false;
     }
 
     private void removeOverlayView() {
@@ -1926,20 +2407,15 @@ public class FloatingPipService extends Service {
         sRunning = false;
         sReady = false;
         sRevealed = false;
+        sPlaying = false;
+        sCurrentUrl = "";
         mainHandler.removeCallbacks(positionSyncRunnable);
         mainHandler.removeCallbacks(hideHudRunnable);
-        mainHandler.removeCallbacks(readyFallbackRunnable);
-        if (sizeAnimator != null) {
-            sizeAnimator.cancel();
-            sizeAnimator = null;
-        }
-        releaseMediaPlayer();
+        cancelSizeAnimator();
+        cancelMorphAnimator();
+        releaseExoPlayer();
         stopProxy();
         removeOverlayView();
-        if (videoSurface != null) {
-            videoSurface.release();
-            videoSurface = null;
-        }
         try {
             stopForeground(true);
         } catch (Exception ignored) {
@@ -1949,23 +2425,19 @@ public class FloatingPipService extends Service {
 
     @Override
     public void onDestroy() {
+        sInstance = null;
         sRunning = false;
         sReady = false;
         sRevealed = false;
+        sPlaying = false;
+        sCurrentUrl = "";
         mainHandler.removeCallbacks(positionSyncRunnable);
         mainHandler.removeCallbacks(hideHudRunnable);
-        mainHandler.removeCallbacks(readyFallbackRunnable);
-        if (sizeAnimator != null) {
-            sizeAnimator.cancel();
-            sizeAnimator = null;
-        }
-        releaseMediaPlayer();
+        cancelSizeAnimator();
+        cancelMorphAnimator();
+        releaseExoPlayer();
         stopProxy();
         removeOverlayView();
-        if (videoSurface != null) {
-            videoSurface.release();
-            videoSurface = null;
-        }
         super.onDestroy();
     }
 }

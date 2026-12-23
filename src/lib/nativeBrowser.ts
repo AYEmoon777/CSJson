@@ -153,13 +153,52 @@ interface NativeBrowserPluginInterface {
     running?: boolean;
     ready?: boolean;
     revealed?: boolean;
+    mode?: 'docked' | 'overlay';
+    playing?: boolean;
     canDrawOverlays?: boolean;
     muted?: boolean;
     positionMs?: number;
+    durationMs?: number;
+    videoWidth?: number;
+    videoHeight?: number;
+    url?: string;
     error?: string;
   } | null>;
   revealFloatingPip?: (options: {
     muted?: boolean;
+    positionMs?: number;
+  }) => Promise<{
+    ok?: boolean;
+  } | null>;
+  setFloatingPipMode?: (options: {
+    mode: 'docked' | 'overlay';
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    fullHeight?: number;
+    offsetY?: number;
+    radiusDp?: number;
+    visible?: boolean;
+    overlayWidthDp?: number;
+  }) => Promise<{
+    ok?: boolean;
+    mode?: 'docked' | 'overlay';
+  } | null>;
+  updateFloatingPipBounds?: (options: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    fullHeight?: number;
+    offsetY?: number;
+    radiusDp?: number;
+    visible: boolean;
+  }) => Promise<{
+    ok?: boolean;
+  } | null>;
+  controlFloatingPip?: (options: {
+    action: 'play' | 'pause' | 'toggle' | 'seek';
     positionMs?: number;
   }) => Promise<{
     ok?: boolean;
@@ -185,6 +224,15 @@ interface NativeBrowserPluginInterface {
     startPositionMs?: number;
     widthDp?: number;
     warmup?: boolean;
+    mode?: 'docked' | 'overlay';
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    fullHeight?: number;
+    offsetY?: number;
+    radiusDp?: number;
+    visible?: boolean;
   }) => Promise<{
     started?: boolean;
     needsPermission?: boolean;
@@ -1014,10 +1062,27 @@ export interface NativeOverlayStatus {
   running: boolean;
   ready?: boolean;
   revealed?: boolean;
+  mode?: 'docked' | 'overlay';
+  playing?: boolean;
   canDrawOverlays: boolean;
   muted?: boolean;
   positionMs?: number;
+  durationMs?: number;
+  videoWidth?: number;
+  videoHeight?: number;
+  url?: string;
   error?: string;
+}
+
+export interface NativeDockRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  fullHeight?: number;
+  offsetY?: number;
+  radiusDp?: number;
+  visible: boolean;
 }
 
 export interface NativeFloatingPipResult {
@@ -1036,6 +1101,16 @@ export function isNativeFloatingPipAvailable(): boolean {
   return Boolean(plugin && typeof plugin.startFloatingPip === 'function');
 }
 
+export function isNativeSeamlessDockAvailable(): boolean {
+  const plugin = getNativeBrowserPlugin();
+  return Boolean(
+    plugin &&
+      typeof plugin.startFloatingPip === 'function' &&
+      typeof plugin.setFloatingPipMode === 'function' &&
+      typeof plugin.updateFloatingPipBounds === 'function'
+  );
+}
+
 export async function getNativeOverlayStatus(): Promise<NativeOverlayStatus> {
   const plugin = getNativeBrowserPlugin();
   if (!plugin || typeof plugin.isFloatingPipRunning !== 'function') {
@@ -1047,15 +1122,77 @@ export async function getNativeOverlayStatus(): Promise<NativeOverlayStatus> {
       running: Boolean(res?.running),
       ...(typeof res?.ready === 'boolean' ? { ready: res.ready } : {}),
       ...(typeof res?.revealed === 'boolean' ? { revealed: res.revealed } : {}),
+      ...(res?.mode === 'docked' || res?.mode === 'overlay' ? { mode: res.mode } : {}),
+      ...(typeof res?.playing === 'boolean' ? { playing: res.playing } : {}),
       canDrawOverlays: Boolean(res?.canDrawOverlays),
       ...(typeof res?.muted === 'boolean' ? { muted: res.muted } : {}),
       ...(typeof res?.positionMs === 'number' && Number.isFinite(res.positionMs)
         ? { positionMs: Math.max(0, Math.round(res.positionMs)) }
         : {}),
+      ...(typeof res?.durationMs === 'number' && Number.isFinite(res.durationMs)
+        ? { durationMs: Math.max(0, Math.round(res.durationMs)) }
+        : {}),
+      ...(typeof res?.videoWidth === 'number' && Number.isFinite(res.videoWidth)
+        ? { videoWidth: Math.max(0, Math.round(res.videoWidth)) }
+        : {}),
+      ...(typeof res?.videoHeight === 'number' && Number.isFinite(res.videoHeight)
+        ? { videoHeight: Math.max(0, Math.round(res.videoHeight)) }
+        : {}),
+      ...(typeof res?.url === 'string' && res.url ? { url: res.url } : {}),
       ...(typeof res?.error === 'string' && res.error ? { error: res.error } : {}),
     };
   } catch {
     return { running: false, canDrawOverlays: false };
+  }
+}
+
+export async function setNativeFloatingPipMode(options: {
+  mode: 'docked' | 'overlay';
+  dockRect?: NativeDockRect;
+  overlayWidthDp?: number;
+}): Promise<boolean> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.setFloatingPipMode !== 'function') return false;
+  try {
+    const res = await plugin.setFloatingPipMode({
+      mode: options.mode,
+      ...(options.dockRect ? options.dockRect : {}),
+      ...(typeof options.overlayWidthDp === 'number'
+        ? { overlayWidthDp: Math.max(164, Math.min(480, Math.round(options.overlayWidthDp))) }
+        : {}),
+    });
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
+export function updateNativeFloatingPipBounds(rect: NativeDockRect): void {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.updateFloatingPipBounds !== 'function') return;
+  try {
+    void plugin.updateFloatingPipBounds(rect);
+  } catch {
+    // ignore transient bounds updates
+  }
+}
+
+export async function controlNativeFloatingPip(
+  action: 'play' | 'pause' | 'toggle' | 'seek',
+  positionMs?: number
+): Promise<boolean> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.controlFloatingPip !== 'function') return false;
+  try {
+    const res = await plugin.controlFloatingPip({
+      action,
+      ...(typeof positionMs === 'number' && Number.isFinite(positionMs)
+        ? { positionMs: Math.max(0, Math.round(positionMs)) }
+        : {}),
+    });
+    return Boolean(res?.ok);
+  } catch {
+    return false;
   }
 }
 
@@ -1114,6 +1251,8 @@ export async function startNativeFloatingPip(options: {
   startPositionMs?: number;
   widthDp?: number;
   warmup?: boolean;
+  mode?: 'docked' | 'overlay';
+  dockRect?: NativeDockRect;
 }): Promise<NativeFloatingPipResult> {
   const trimmedUrl = (options.url || '').trim();
   try {
@@ -1158,6 +1297,8 @@ export async function startNativeFloatingPip(options: {
       startPositionMs: Math.max(0, Math.round(options.startPositionMs || 0)),
       widthDp: Math.max(164, Math.min(480, Math.round(options.widthDp || 250))),
       warmup: Boolean(options.warmup),
+      ...(options.mode ? { mode: options.mode } : {}),
+      ...(options.dockRect ? options.dockRect : {}),
     });
     return {
       started: Boolean(res?.started),
