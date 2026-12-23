@@ -4,10 +4,12 @@ import {
   buildEncodedSearchUrl,
   buildQuerySlugCandidates,
   extractJsCookieGate,
+  extractSuggestedKeywordPool,
   liveSearchSite,
   matchesSearchQuery,
   parseRssSearchItems,
   parseSearchResponse,
+  pickSuggestedKeywords,
   probeWorkingSearchRule,
   sniffAndVerifySearchDirectories,
   sniffSearchCandidatesFromHtml,
@@ -1127,6 +1129,51 @@ test('liveSearchSite allows primaryTimeoutMs headroom for slow challenge-solving
   );
   assert.equal(res.items.length, 2);
   assert.equal(res.directMatchCount, 2);
+});
+
+test('extractSuggestedKeywordPool and pickSuggestedKeywords extract clean diverse keywords and rotate batches', () => {
+  const javSite = {
+    id: 'javgg',
+    extractedAt: '2026-12-23T05:00:00.000Z',
+    sampleItems: [
+      { title: 'DLDSS-588 Reduce Mosaic LTX', url: 'https://javgg.net/jav/dldss-588-reduce-mosaic-ltx/', posterUrl: '', badge: '' },
+      { title: 'Reduce Mosaic HD', url: 'https://javgg.net/jav/hmn-935-reduce-mosaic-ltx/', posterUrl: '', badge: '' },
+      { title: 'START 695 Uncensored', url: 'https://javgg.net/jav/start-695/', posterUrl: '', badge: '' },
+      { title: 'dldss-588 duplicate', url: 'https://javgg.net/jav/dldss-588-alt/', posterUrl: '', badge: '' },
+      { title: 'IPX-910 Sub HD', url: 'https://javgg.net/jav/ipx-910/', posterUrl: '', badge: '' },
+      { title: 'SSIS-301', url: 'https://javgg.net/jav/ssis-301/', posterUrl: '', badge: '' },
+    ],
+  };
+
+  const javPool = extractSuggestedKeywordPool(javSite);
+  assert.deepEqual(javPool, ['DLDSS-588', 'HMN-935', 'START-695', 'IPX-910', 'SSIS-301']);
+
+  const batch0 = pickSuggestedKeywords(javSite, { count: 3, batchIndex: 0 });
+  const batch0Repeat = pickSuggestedKeywords(javSite, { count: 3, batchIndex: 0 });
+  const batch1 = pickSuggestedKeywords(javSite, { count: 3, batchIndex: 1 });
+  assert.equal(batch0.keywords.length, 3);
+  assert.equal(batch0.hasMore, true);
+  assert.deepEqual(batch0.keywords, batch0Repeat.keywords, 'Same seed and batchIndex must be stable');
+  assert.notDeepEqual(batch0.keywords, batch1.keywords, 'Next batch should rotate keywords');
+
+  const cnEnSite = {
+    id: 'maccms',
+    extractedAt: '2026-12-23T05:00:00.000Z',
+    sampleItems: [
+      { title: '[HD] 流浪地球2 (2023) 完整版', url: 'https://demo.cn/v/1', posterUrl: '', badge: '' },
+      { title: '庆余年【更新至46集】中字', url: 'https://demo.cn/v/2', posterUrl: '', badge: '' },
+      { title: 'The Dark Knight 1080p BluRay', url: 'https://demo.cn/v/3', posterUrl: '', badge: '' },
+      { title: '电影 在线 观看', url: 'https://demo.cn/v/4', posterUrl: '', badge: '' },
+    ],
+  };
+  const cnEnPool = extractSuggestedKeywordPool(cnEnSite);
+  assert.ok(cnEnPool.includes('流浪地球'));
+  assert.ok(cnEnPool.includes('庆余年'));
+  assert.ok(cnEnPool.includes('Dark Knight'));
+  assert.ok(!cnEnPool.some((k) => k === '电影' || k === '在线' || k === '1080p'));
+
+  const emptyPick = pickSuggestedKeywords({ sampleItems: [] });
+  assert.deepEqual(emptyPick, { keywords: [], totalPool: 0, hasMore: false });
 });
 
 

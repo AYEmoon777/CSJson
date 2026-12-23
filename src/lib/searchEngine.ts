@@ -2250,6 +2250,309 @@ export function pickProbeKeywords(profile: Pick<ExtractedSiteProfile, 'sampleIte
   return keywords.slice(0, 2);
 }
 
+const KEYWORD_EN_STOPWORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'with',
+  'from',
+  'that',
+  'this',
+  'into',
+  'over',
+  'under',
+  'your',
+  'our',
+  'are',
+  'was',
+  'were',
+  'season',
+  'episode',
+  'part',
+  'vol',
+  'volume',
+  'ltx',
+  'hd',
+  'fhd',
+  'uhd',
+  'bluray',
+  'bdrip',
+  'webrip',
+  'webdl',
+  'hdtv',
+  'hdrip',
+  'x264',
+  'x265',
+  'hevc',
+  'aac',
+  'uncensored',
+  'censored',
+  'decensored',
+  'reduce',
+  'mosaic',
+  'leak',
+  'leaked',
+  'sub',
+  'subbed',
+  'dub',
+  'dubbed',
+  'raw',
+  'eng',
+  'chs',
+  'cht',
+  'zh',
+  'cn',
+  'jp',
+  'jav',
+  'watch',
+  'online',
+  'free',
+  'full',
+  'movie',
+  'movies',
+  'video',
+  'videos',
+  'film',
+  'series',
+  'drama',
+  'anime',
+  'english',
+  'chinese',
+  'japanese',
+  'korean',
+  'new',
+  'hot',
+  'top',
+  'best',
+  'official',
+  'trailer',
+  'preview',
+  'clip',
+  'rm',
+  'vr',
+]);
+
+const KEYWORD_CJK_STOPWORDS_RE =
+  /(?:最新|高清|超清|蓝光|抢先版?|完整版?|未删减|正片|预告片?|中文字幕|双语字幕|中字|无码|有码|破解|流出|国语|粤语|日语|韩语|英语|免费|在线|观看|全集|完结|更新至\d+[集话期]?|第[0-9一二三四五六七八九十百]+[集话期部季卷])/g;
+
+const KEYWORD_GENERIC_CJK = new Set([
+  '电影',
+  '视频',
+  '在线',
+  '观看',
+  '最新',
+  '高清',
+  '免费',
+  '完整',
+  '完整版',
+  '更新',
+  '完结',
+  '全集',
+  '中字',
+  '国语',
+  '粤语',
+  '无码',
+  '有码',
+  '破解',
+  '正片',
+  '预告',
+  '资源',
+  '播放',
+  '合集',
+  '动漫',
+  '电视剧',
+  '连续剧',
+  '综艺',
+  '纪录片',
+]);
+
+function normalizeKeywordDedupKey(keyword: string): string {
+  return keyword
+    .toLowerCase()
+    .replace(/[\s\-_·•:：./]+/g, '')
+    .trim();
+}
+
+function hashKeywordSeed(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function seededShuffle<T>(items: T[], seed: number): T[] {
+  const arr = items.slice();
+  let state = (seed >>> 0) || 1;
+  const nextRand = () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  for (let i = arr.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(nextRand() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function extractSingleKeywordFromSample(item: SampleVideoItem): string | null {
+  const rawTitle = (item.title || '')
+    .replace(/\s*(?:\[[^\]]{1,24}\]|【[^】]{1,24}】|\([^)]{1,18}\)|（[^）]{1,18}）)\s*/g, ' ')
+    .replace(/\b(?:19|20)\d{2}\b/g, ' ')
+    .replace(/\b(?:2160p|1080p|720p|480p|4k|8k)\b/gi, ' ')
+    .replace(KEYWORD_CJK_STOPWORDS_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // 1) Prefer crisp catalog codes from title (e.g. "DLDSS-588", "START 695")
+  const titleCode = rawTitle.match(/\b([a-z]{2,6})[-_\s](\d{2,6})\b/i);
+  if (titleCode) {
+    const prefix = titleCode[1].toUpperCase();
+    if (!/^(EP|CH|HD|NO|VOL|PT|PART|SEASON|SS|SE)$/.test(prefix)) {
+      return `${prefix}-${titleCode[2]}`;
+    }
+  }
+
+  // 2) Or catalog codes embedded inside detail URL slug (e.g. /jav/hmn-935-reduce-mosaic-ltx/)
+  const urlCode = (item.url || '').match(
+    /\/(?:v|video|watch|movie|jav|film|play)\/([a-z]{2,6}-\d{2,6})(?:-[a-z0-9-]+)?\/?$/i
+  );
+  if (urlCode?.[1]) {
+    return urlCode[1].toUpperCase();
+  }
+
+  const cleaned = rawTitle
+    .replace(/[《》「」『』【】()（）\[\]:：·•,，。!！?？"'“”‘’|\\/]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+
+  // 3) Chinese title phrase (2-5 chars, skipping generic tags)
+  const cjkSegments = cleaned.match(/[\u4e00-\u9fff]{2,8}/g) || [];
+  for (const seg of cjkSegments) {
+    const trimmed = seg.slice(0, 5);
+    if (trimmed.length >= 2 && !KEYWORD_GENERIC_CJK.has(trimmed)) {
+      return trimmed.length > 4 ? trimmed.slice(0, 4) : trimmed;
+    }
+  }
+
+  // 4) English/alphanumeric meaningful words (1-2 words, concise for chip UI)
+  const enWords = cleaned
+    .split(/[\s\-_]+/)
+    .map((w) => w.trim())
+    .filter(
+      (w) =>
+        w.length >= 3 &&
+        w.length <= 14 &&
+        /^[a-z0-9]+$/i.test(w) &&
+        !/^\d+$/.test(w) &&
+        !KEYWORD_EN_STOPWORDS.has(w.toLowerCase())
+    );
+
+  if (enWords.length >= 2 && enWords[0].length + 1 + enWords[1].length <= 16) {
+    return `${enWords[0]} ${enWords[1]}`;
+  }
+  if (enWords.length >= 1) {
+    return enWords[0];
+  }
+
+  // 5) Only fall back to non-ASCII non-generic titles (e.g. Japanese kana / Korean)
+  if (/[^\x00-\x7f]/.test(cleaned)) {
+    const fallback = cleaned.slice(0, 10).trim();
+    if (fallback.length >= 2 && !KEYWORD_GENERIC_CJK.has(fallback)) {
+      return fallback;
+    }
+  }
+  return null;
+}
+
+/**
+ * Extracts a deduplicated pool of search-worthy keywords from homepage sample cards
+ * (one clean keyword per distinct video item, filtering out generic quality/release noise).
+ */
+export function extractSuggestedKeywordPool(
+  profile: Pick<ExtractedSiteProfile, 'sampleItems'>
+): string[] {
+  const pool: string[] = [];
+  const seen = new Set<string>();
+  const addUnique = (raw: string | null | undefined) => {
+    const clean = (raw || '').trim();
+    if (clean.length < 2) return;
+    const key = normalizeKeywordDedupKey(clean);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    pool.push(clean);
+  };
+
+  for (const item of profile.sampleItems || []) {
+    addUnique(extractSingleKeywordFromSample(item));
+  }
+
+  // Secondary pass: if pool has fewer than 3 distinct items, extract an extra clean token
+  if (pool.length < 3) {
+    for (const item of profile.sampleItems || []) {
+      const cleaned = (item.title || '')
+        .replace(/\[[^\]]{1,24}\]|【[^】]{1,24}】|\([^)]{1,18}\)/g, ' ')
+        .replace(KEYWORD_CJK_STOPWORDS_RE, ' ')
+        .replace(/[《》「」【】()（）\[\]:：·•\-_,，。!！?？]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const extraTokens = cleaned
+        .split(' ')
+        .filter(
+          (w) =>
+            w.length >= 3 &&
+            w.length <= 12 &&
+            /^[a-z0-9]+$/i.test(w) &&
+            !/^\d+$/.test(w) &&
+            !KEYWORD_EN_STOPWORDS.has(w.toLowerCase())
+        );
+      for (const tok of extraTokens) {
+        addUnique(tok);
+        if (pool.length >= 6) break;
+      }
+      if (pool.length >= 6) break;
+    }
+  }
+
+  return pool;
+}
+
+/**
+ * Picks 2-3 clickable homepage keywords using a deterministic seeded shuffle so each
+ * freshly extracted site gets a smart random set that stays stable across renders
+ * and rotates cleanly when the user taps "换一批".
+ */
+export function pickSuggestedKeywords(
+  profile: Pick<ExtractedSiteProfile, 'sampleItems'> & { id?: string; extractedAt?: string },
+  opts?: { count?: number; seedKey?: string; batchIndex?: number }
+): { keywords: string[]; totalPool: number; hasMore: boolean } {
+  const pool = extractSuggestedKeywordPool(profile);
+  const count = Math.max(1, Math.min(opts?.count ?? 3, 5));
+  if (pool.length === 0) {
+    return { keywords: [], totalPool: 0, hasMore: false };
+  }
+  const seedKey = opts?.seedKey || `${profile.id || 'site'}::${profile.extractedAt || ''}`;
+  const shuffled = seededShuffle(pool, hashKeywordSeed(seedKey));
+  if (shuffled.length <= count) {
+    return { keywords: shuffled, totalPool: pool.length, hasMore: false };
+  }
+  const batchIndex = Math.max(0, opts?.batchIndex ?? 0);
+  const start = (batchIndex * count) % shuffled.length;
+  const selected: string[] = [];
+  for (let i = 0; i < count; i += 1) {
+    selected.push(shuffled[(start + i) % shuffled.length]);
+  }
+  return {
+    keywords: selected,
+    totalPool: pool.length,
+    hasMore: pool.length > count,
+  };
+}
+
 /**
  * Solves simple arithmetic CAPTCHA prompts returned by SPA proxy aggregators
  * (e.g. `{"question": "13 + 7 = ?", "token": "..."}`).
