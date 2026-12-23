@@ -210,9 +210,9 @@ jobs:
               gradle = gradle.replace(/versionName\s+"[^"]*"/, `versionName "${versionName}"`);
               if (!gradle.includes("media3-exoplayer")) {
                 const media3Deps = [
-                  '    implementation "com.google.guava:guava:32.1.3-android"',
-                  '    implementation "androidx.media3:media3-exoplayer:1.3.1"',
-                  '    implementation "androidx.media3:media3-exoplayer-hls:1.3.1"'
+                  "    implementation \"com.google.guava:guava:32.1.3-android\"",
+                  "    implementation \"androidx.media3:media3-exoplayer:1.3.1\"",
+                  "    implementation \"androidx.media3:media3-exoplayer-hls:1.3.1\""
                 ].join("\n");
                 gradle = gradle.replace(/dependencies\s*\{/, `dependencies {\n${media3Deps}`);
                 console.log("Injected Media3 ExoPlayer 1.3.1 + HLS dependencies into android/app/build.gradle");
