@@ -5,6 +5,21 @@ import { ExtractorWorkbench } from './components/ExtractorWorkbench';
 import { SiteMemoryView } from './components/SiteMemoryView';
 import { RepoStudio } from './components/RepoStudio';
 import { AndroidImportGuide } from './components/AndroidImportGuide';
+import { UpdatePromptModal } from './components/UpdatePromptModal';
+import {
+  BUILD_APP_VERSION,
+  BUILD_APP_VERSION_CODE,
+  checkGitHubAppUpdate,
+  getCurrentAppVersion,
+  loadAutoUpdateCheckEnabled,
+  loadSavedUpdateRepo,
+  loadSkippedUpdateTag,
+  saveAutoUpdateCheckEnabled,
+  saveSkippedUpdateTag,
+  saveUpdateRepo,
+  type AppUpdateCheckResult,
+  type AppVersionInfo,
+} from './lib/appUpdater';
 import {
   buildPluginsJson,
   buildRepoJson,
@@ -59,6 +74,22 @@ export default function App() {
     triggerId: number;
   } | null>(null);
 
+  // Auto-update check state (GitHub Releases)
+  const [currentVersion, setCurrentVersion] = useState<AppVersionInfo>({
+    versionName: BUILD_APP_VERSION,
+    versionCode: BUILD_APP_VERSION_CODE,
+    isNative: false,
+    packageName: 'com.streamforge.cloudstream',
+  });
+  const [updateRepo, setUpdateRepo] = useState<string>(() => loadSavedUpdateRepo());
+  const [autoCheckEnabled, setAutoCheckEnabled] = useState<boolean>(() =>
+    loadAutoUpdateCheckEnabled()
+  );
+  const [updateCheckResult, setUpdateCheckResult] = useState<AppUpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+
   const activeWorkspace = useMemo(
     () => workspaces.find((w) => w.id === activeWorkspaceId) || workspaces[0],
     [workspaces, activeWorkspaceId]
@@ -82,6 +113,73 @@ export default function App() {
       setSelectedSiteId(sites[0]?.id || null);
     }
   }, [activeWorkspace.id, sites, selectedSiteId]);
+
+  useEffect(() => {
+    let active = true;
+    void getCurrentAppVersion().then((info) => {
+      if (active) setCurrentVersion(info);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  async function runAppUpdateCheck(opts?: { repoOverride?: string; silent?: boolean }) {
+    const targetRepo = (opts?.repoOverride !== undefined ? opts.repoOverride : updateRepo).trim();
+    if (!targetRepo) {
+      if (!opts?.silent) {
+        showNotice('请先在「GitHub 同步 → 应用版本与自动更新」中填写软件仓库地址');
+      }
+      return;
+    }
+    setCheckingUpdate(true);
+    try {
+      const info = await getCurrentAppVersion();
+      setCurrentVersion(info);
+      const res = await checkGitHubAppUpdate({ repo: targetRepo, current: info });
+      setUpdateCheckResult(res);
+      if (res.status === 'update_available' && res.latest) {
+        const skipped = loadSkippedUpdateTag();
+        if (!opts?.silent || skipped !== res.latest.tagName) {
+          setUpdateBannerDismissed(false);
+          setUpdateModalOpen(true);
+        }
+      } else if (!opts?.silent && res.status === 'up_to_date') {
+        showNotice(`当前已是最新版本（v${info.versionName}）`);
+      } else if (!opts?.silent && res.status === 'error' && res.error) {
+        showNotice(res.error);
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!autoCheckEnabled || !updateRepo) return;
+    const timer = window.setTimeout(() => {
+      void runAppUpdateCheck({ silent: true });
+    }, 1200);
+    return () => window.clearTimeout(timer);
+    // Run once on initial startup when auto-check is enabled
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function handleChangeUpdateRepo(nextRepo: string) {
+    setUpdateRepo(nextRepo);
+    saveUpdateRepo(nextRepo);
+  }
+
+  function handleToggleAutoCheck(enabled: boolean) {
+    setAutoCheckEnabled(enabled);
+    saveAutoUpdateCheckEnabled(enabled);
+  }
+
+  function handleSkipUpdateVersion(tagName: string) {
+    saveSkippedUpdateTag(tagName);
+    setUpdateModalOpen(false);
+    setUpdateBannerDismissed(true);
+    showNotice(`已跳过版本 ${tagName}，后续有更高版本时会自动提醒`);
+  }
 
   const repoJson = useMemo(() => buildRepoJson(config), [config]);
   const pluginsJson = useMemo(() => buildPluginsJson(config, sites), [config, sites]);
@@ -412,6 +510,7 @@ export default function App() {
         onSelectTab={setActiveTab}
         enabledSiteCount={enabledSiteCount}
         memoryCount={siteMemoryRecords.length}
+        hasAppUpdate={updateCheckResult?.status === 'update_available'}
         onExportZip={handleExportZip}
         isExporting={isExporting}
       />
@@ -434,7 +533,39 @@ export default function App() {
         </div>
       )}
 
-      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-5 sm:py-7">
+      <main className="flex-1 w-full max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-7">
+        {updateCheckResult?.status === 'update_available' &&
+          updateCheckResult.latest &&
+          !updateModalOpen &&
+          !updateBannerDismissed &&
+          loadSkippedUpdateTag() !== updateCheckResult.latest.tagName && (
+            <div className="mb-4 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-blue-900">
+              <span className="font-medium">
+                发现新版本 {updateCheckResult.latest.tagName}
+                {updateCheckResult.latest.buildCode > 0
+                  ? ` (build ${updateCheckResult.latest.buildCode})`
+                  : ''}
+                ，可点击立即下载并安装更新
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setUpdateModalOpen(true)}
+                  className="px-2.5 py-1 rounded-md bg-blue-600 text-white font-medium hover:bg-blue-700"
+                >
+                  去更新
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUpdateBannerDismissed(true)}
+                  className="px-2 py-1 rounded-md text-blue-700 hover:bg-blue-100"
+                >
+                  忽略
+                </button>
+              </div>
+            </div>
+          )}
+
         <RepoSwitcherBar
           workspaces={workspaces}
           activeWorkspaceId={activeWorkspace.id}
@@ -511,9 +642,30 @@ export default function App() {
             onHostedCreated={handleHostedCreated}
             onExportZip={handleExportZip}
             isExporting={isExporting}
+            appUpdate={{
+              currentVersion,
+              updateRepo,
+              onChangeUpdateRepo: handleChangeUpdateRepo,
+              autoCheckEnabled,
+              onToggleAutoCheck: handleToggleAutoCheck,
+              checkResult: updateCheckResult,
+              checking: checkingUpdate,
+              onCheckNow: (repoOverride) => void runAppUpdateCheck({ repoOverride, silent: false }),
+              onOpenUpdateModal: () => setUpdateModalOpen(true),
+            }}
           />
         </div>
       </main>
+
+      {updateCheckResult?.status === 'update_available' && updateCheckResult.latest && (
+        <UpdatePromptModal
+          open={updateModalOpen}
+          current={currentVersion}
+          latest={updateCheckResult.latest}
+          onClose={() => setUpdateModalOpen(false)}
+          onSkipVersion={handleSkipUpdateVersion}
+        />
+      )}
 
       <footer className="border-t border-slate-200 bg-white">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">

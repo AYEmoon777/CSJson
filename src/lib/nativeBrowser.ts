@@ -122,6 +122,35 @@ interface NativeBrowserPluginInterface {
     origin?: string;
     userAgent?: string;
   }) => Promise<{ launched?: boolean; packageName?: string; usedChooser?: boolean } | null>;
+  getAppInfo?: () => Promise<{
+    packageName: string;
+    versionName: string;
+    versionCode: number;
+    isNative: boolean;
+  } | null>;
+  downloadAndInstallApk?: (options: {
+    url: string;
+    sha256?: string;
+  }) => Promise<{
+    downloaded?: boolean;
+    needsPermission?: boolean;
+    installedPromptOpened?: boolean;
+    sha256?: string;
+    sizeBytes?: number;
+    fileName?: string;
+    error?: string;
+  } | null>;
+  installDownloadedApk?: () => Promise<{
+    downloaded?: boolean;
+    needsPermission?: boolean;
+    installedPromptOpened?: boolean;
+    fileName?: string;
+    error?: string;
+  } | null>;
+  addListener?: (
+    eventName: string,
+    listenerFunc: (data: { downloaded?: number; total?: number; percent?: number }) => void
+  ) => Promise<{ remove: () => Promise<void> }>;
 }
 
 interface CapacitorWindow extends Window {
@@ -824,3 +853,108 @@ export async function launchExternalPlayer(options: {
   }
   return { launched: false, reason: 'web_preview' };
 }
+
+export interface NativeAppInfo {
+  packageName: string;
+  versionName: string;
+  versionCode: number;
+  isNative: boolean;
+}
+
+export interface NativeApkDownloadProgress {
+  downloaded: number;
+  total: number;
+  percent: number;
+}
+
+export interface NativeApkInstallResult {
+  downloaded: boolean;
+  needsPermission: boolean;
+  installedPromptOpened: boolean;
+  sha256?: string;
+  sizeBytes?: number;
+  fileName?: string;
+  error?: string;
+}
+
+export async function getNativeAppInfo(): Promise<NativeAppInfo | null> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.getAppInfo !== 'function') return null;
+  try {
+    const res = await plugin.getAppInfo();
+    if (!res || typeof res.versionName !== 'string') return null;
+    return {
+      packageName: res.packageName || 'com.streamforge.cloudstream',
+      versionName: res.versionName,
+      versionCode: Number(res.versionCode) || 0,
+      isNative: Boolean(res.isNative ?? true),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function canNativeDownloadInstallApk(): boolean {
+  const plugin = getNativeBrowserPlugin();
+  return Boolean(plugin && typeof plugin.downloadAndInstallApk === 'function');
+}
+
+export async function addAppUpdateProgressListener(
+  listener: (progress: NativeApkDownloadProgress) => void
+): Promise<(() => void) | null> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.addListener !== 'function') return null;
+  try {
+    const handle = await plugin.addListener('appUpdateProgress', (data) => {
+      listener({
+        downloaded: Number(data?.downloaded) || 0,
+        total: Number(data?.total) || -1,
+        percent: typeof data?.percent === 'number' ? data.percent : -1,
+      });
+    });
+    return () => {
+      void handle.remove().catch(() => {});
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function downloadAndInstallNativeApk(options: {
+  url: string;
+  sha256?: string;
+}): Promise<NativeApkInstallResult> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.downloadAndInstallApk !== 'function') {
+    throw new Error('当前环境不支持应用内自动下载安装，请打开浏览器下载 APK');
+  }
+  const res = await plugin.downloadAndInstallApk({
+    url: options.url,
+    sha256: options.sha256,
+  });
+  return {
+    downloaded: Boolean(res?.downloaded),
+    needsPermission: Boolean(res?.needsPermission),
+    installedPromptOpened: Boolean(res?.installedPromptOpened),
+    sha256: res?.sha256,
+    sizeBytes: res?.sizeBytes,
+    fileName: res?.fileName,
+    error: res?.error,
+  };
+}
+
+export async function installDownloadedNativeApk(): Promise<NativeApkInstallResult> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.installDownloadedApk !== 'function') {
+    throw new Error('当前环境不支持应用内安装');
+  }
+  const res = await plugin.installDownloadedApk();
+  return {
+    downloaded: Boolean(res?.downloaded),
+    needsPermission: Boolean(res?.needsPermission),
+    installedPromptOpened: Boolean(res?.installedPromptOpened),
+    fileName: res?.fileName,
+    error: res?.error,
+  };
+}
+

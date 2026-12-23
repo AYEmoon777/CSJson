@@ -5,12 +5,15 @@ import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.net.Uri;
 import android.net.http.SslError;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
@@ -24,6 +27,7 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 
 import androidx.activity.result.ActivityResult;
+import androidx.core.content.FileProvider;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -37,10 +41,16 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import org.json.JSONTokener;
 
+import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -1609,6 +1619,275 @@ public class NativeBrowserPlugin extends Plugin {
                 mainHandler.postDelayed(timeoutHolder[0], timeoutMs);
             }
         });
+    }
+
+    private static boolean isTrustedGitHubDownloadUrl(String rawUrl) {
+        if (rawUrl == null) return false;
+        try {
+            URL u = new URL(rawUrl.trim());
+            if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
+            String host = u.getHost();
+            if (host == null) return false;
+            String h = host.toLowerCase(Locale.ROOT);
+            return "github.com".equals(h)
+                    || h.endsWith(".github.com")
+                    || h.endsWith(".githubusercontent.com");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private File getUpdateApkFile() throws Exception {
+        File cacheDir = getContext().getCacheDir();
+        File updatesDir = new File(cacheDir, "updates");
+        if (!updatesDir.exists() && !updatesDir.mkdirs()) {
+            throw new Exception("无法创建更新缓存目录");
+        }
+        File outFile = new File(updatesDir, "cloudstream-forge-update.apk");
+        String baseCanonical = updatesDir.getCanonicalPath() + File.separator;
+        String fileCanonical = outFile.getCanonicalPath();
+        if (!fileCanonical.startsWith(baseCanonical)) {
+            throw new Exception("无效的更新文件路径");
+        }
+        return outFile;
+    }
+
+    private static String bytesToHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            sb.append(String.format(Locale.ROOT, "%02x", b));
+        }
+        return sb.toString();
+    }
+
+    private JSObject launchApkInstallerInternal(Activity activity, File apkFile) {
+        JSObject ret = new JSObject();
+        ret.put("downloaded", true);
+        ret.put("fileName", apkFile.getName());
+        if (activity == null || activity.isFinishing()) {
+            ret.put("installedPromptOpened", false);
+            ret.put("error", "activity_unavailable");
+            return ret;
+        }
+        PackageManager pm = activity.getPackageManager();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !pm.canRequestPackageInstalls()) {
+            Intent permIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+            permIntent.setData(Uri.parse("package:" + activity.getPackageName()));
+            permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            try {
+                activity.startActivity(permIntent);
+            } catch (Exception ignored) {
+                // ignore if settings screen unavailable
+            }
+            ret.put("needsPermission", true);
+            ret.put("installedPromptOpened", false);
+            return ret;
+        }
+        try {
+            Uri contentUri = FileProvider.getUriForFile(
+                    activity,
+                    activity.getPackageName() + ".fileprovider",
+                    apkFile
+            );
+            Intent installIntent = new Intent(Intent.ACTION_VIEW);
+            installIntent.setDataAndType(contentUri, "application/vnd.android.package-archive");
+            installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            activity.startActivity(installIntent);
+            ret.put("needsPermission", false);
+            ret.put("installedPromptOpened", true);
+            return ret;
+        } catch (Exception e) {
+            ret.put("installedPromptOpened", false);
+            ret.put("error", e.getMessage() != null ? e.getMessage() : "拉起安装器失败");
+            return ret;
+        }
+    }
+
+    @PluginMethod
+    public void getAppInfo(PluginCall call) {
+        try {
+            Activity activity = getActivity();
+            String pkg = activity != null ? activity.getPackageName() : getContext().getPackageName();
+            PackageManager pm = getContext().getPackageManager();
+            PackageInfo info = pm.getPackageInfo(pkg, 0);
+            long versionCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    ? info.getLongVersionCode()
+                    : info.versionCode;
+            JSObject ret = new JSObject();
+            ret.put("packageName", pkg);
+            ret.put("versionName", info.versionName != null ? info.versionName : "0.0.0");
+            ret.put("versionCode", versionCode);
+            ret.put("isNative", true);
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "读取应用版本失败");
+        }
+    }
+
+    @PluginMethod
+    public void installDownloadedApk(PluginCall call) {
+        final Activity activity = getActivity();
+        try {
+            File apkFile = getUpdateApkFile();
+            if (!apkFile.exists() || apkFile.length() < 1024) {
+                call.reject("未找到已下载的更新安装包，请重新下载");
+                return;
+            }
+            call.resolve(launchApkInstallerInternal(activity, apkFile));
+        } catch (Exception e) {
+            call.reject(e.getMessage() != null ? e.getMessage() : "安装失败");
+        }
+    }
+
+    @PluginMethod
+    public void downloadAndInstallApk(final PluginCall call) {
+        final String startUrl = call.getString("url", "");
+        final String expectedShaRaw = call.getString("sha256", "");
+        final String expectedSha = expectedShaRaw != null ? expectedShaRaw.trim().toLowerCase(Locale.ROOT) : "";
+        if (!isTrustedGitHubDownloadUrl(startUrl)) {
+            call.reject("仅允许从受信任的 GitHub HTTPS 地址下载更新包");
+            return;
+        }
+        final Activity activity = getActivity();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                HttpURLConnection conn = null;
+                InputStream in = null;
+                FileOutputStream out = null;
+                File tempFile = null;
+                try {
+                    File finalFile = getUpdateApkFile();
+                    tempFile = new File(finalFile.getParentFile(), "cloudstream-forge-update.tmp");
+                    String currentUrl = startUrl;
+                    int redirects = 0;
+                    while (true) {
+                        if (!isTrustedGitHubDownloadUrl(currentUrl)) {
+                            throw new Exception("重定向地址不在受信任的 GitHub 域名范围内");
+                        }
+                        conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+                        conn.setInstanceFollowRedirects(false);
+                        conn.setConnectTimeout(15000);
+                        conn.setReadTimeout(30000);
+                        conn.setRequestProperty("User-Agent", "CloudStreamForge-Updater");
+                        conn.setRequestProperty("Accept", "application/octet-stream, */*");
+                        int code = conn.getResponseCode();
+                        if (code == HttpURLConnection.HTTP_MOVED_PERM
+                                || code == HttpURLConnection.HTTP_MOVED_TEMP
+                                || code == HttpURLConnection.HTTP_SEE_OTHER
+                                || code == 307 || code == 308) {
+                            String loc = conn.getHeaderField("Location");
+                            conn.disconnect();
+                            conn = null;
+                            if (loc == null || loc.trim().isEmpty() || redirects >= 6) {
+                                throw new Exception("更新包下载重定向异常");
+                            }
+                            currentUrl = new URL(new URL(currentUrl), loc.trim()).toString();
+                            redirects++;
+                            continue;
+                        }
+                        if (code < 200 || code >= 300) {
+                            throw new Exception("下载失败 (HTTP " + code + ")");
+                        }
+                        break;
+                    }
+
+                    long parsedTotal = -1L;
+                    try {
+                        String clHeader = conn.getHeaderField("Content-Length");
+                        if (clHeader != null && !clHeader.trim().isEmpty()) {
+                            parsedTotal = Long.parseLong(clHeader.trim());
+                        }
+                    } catch (Exception ignored) {
+                        parsedTotal = conn.getContentLength();
+                    }
+                    final long totalBytes = parsedTotal;
+                    in = new BufferedInputStream(conn.getInputStream());
+                    out = new FileOutputStream(tempFile);
+                    MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                    byte[] buffer = new byte[16384];
+                    long downloaded = 0L;
+                    long lastEmitMs = 0L;
+                    int read;
+                    while ((read = in.read(buffer)) != -1) {
+                        out.write(buffer, 0, read);
+                        digest.update(buffer, 0, read);
+                        downloaded += read;
+                        long now = System.currentTimeMillis();
+                        if (now - lastEmitMs >= 160L || (totalBytes > 0 && downloaded >= totalBytes)) {
+                            lastEmitMs = now;
+                            final JSObject prog = new JSObject();
+                            prog.put("downloaded", downloaded);
+                            prog.put("total", totalBytes);
+                            prog.put("percent", totalBytes > 0 ? Math.min(100, Math.round((downloaded * 100f) / totalBytes)) : -1);
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    notifyListeners("appUpdateProgress", prog);
+                                }
+                            });
+                        }
+                    }
+                    out.flush();
+                    out.close();
+                    out = null;
+                    in.close();
+                    in = null;
+                    conn.disconnect();
+                    conn = null;
+
+                    if (downloaded < 4096) {
+                        throw new Exception("下载的安装包体积异常，请重试");
+                    }
+                    String actualSha = bytesToHex(digest.digest());
+                    if (!expectedSha.isEmpty() && expectedSha.matches("^[a-f0-9]{64}$") && !expectedSha.equals(actualSha)) {
+                        throw new Exception("安装包校验失败（SHA-256 不一致），已取消安装");
+                    }
+                    if (finalFile.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        finalFile.delete();
+                    }
+                    if (!tempFile.renameTo(finalFile)) {
+                        throw new Exception("保存更新安装包失败");
+                    }
+                    tempFile = null;
+
+                    final File readyApk = finalFile;
+                    final String verifiedSha = actualSha;
+                    final long finalSize = downloaded;
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            JSObject res = launchApkInstallerInternal(activity, readyApk);
+                            res.put("sha256", verifiedSha);
+                            res.put("sizeBytes", finalSize);
+                            call.resolve(res);
+                        }
+                    });
+                } catch (final Exception e) {
+                    if (tempFile != null && tempFile.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        tempFile.delete();
+                    }
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            call.reject(e.getMessage() != null ? e.getMessage() : "下载更新失败");
+                        }
+                    });
+                } finally {
+                    try {
+                        if (out != null) out.close();
+                    } catch (Exception ignored) {
+                    }
+                    try {
+                        if (in != null) in.close();
+                    } catch (Exception ignored) {
+                    }
+                    if (conn != null) conn.disconnect();
+                }
+            }
+        }).start();
     }
 
     @Override

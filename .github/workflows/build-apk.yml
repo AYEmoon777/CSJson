@@ -71,7 +71,21 @@ jobs:
         env:
           VITE_API_BASE_URL: ${{ vars.API_BASE_URL }}
           VITE_GITHUB_CLIENT_ID: ${{ vars.GITHUB_CLIENT_ID }}
-        run: npm run build
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          VITE_APP_GITHUB_REPO: ${{ github.repository }}
+        run: |
+          RUN_NUM="${GITHUB_RUN_NUMBER:-1}"
+          APP_VERSION_CODE=$((1000 + RUN_NUM))
+          if echo "${GITHUB_REF_NAME}" | grep -Eq '^v[0-9]'; then
+            APP_VERSION_NAME="${GITHUB_REF_NAME#v}"
+          else
+            APP_VERSION_NAME="1.0.${RUN_NUM}"
+          fi
+          export VITE_APP_VERSION="$APP_VERSION_NAME"
+          export VITE_APP_VERSION_CODE="$APP_VERSION_CODE"
+          echo "Injecting app update metadata: version=${VITE_APP_VERSION}, versionCode=${VITE_APP_VERSION_CODE}, repo=${VITE_APP_GITHUB_REPO}"
+          npm run build
 
       - name: Install Capacitor Android toolchain & plugins
         run: npm install --legacy-peer-deps --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/filesystem@6 @capacitor/share@6
@@ -128,12 +142,22 @@ jobs:
             }
             const perms = [
               "    <uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" />",
-              "    <uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" />"
+              "    <uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" />",
+              "    <uses-permission android:name=\"android.permission.REQUEST_INSTALL_PACKAGES\" />"
             ];
             for (const p of perms) {
               const permName = p.match(/android:name="([^"]+)"/)[1];
               if (!xml.includes(permName)) {
                 xml = xml.replace("</manifest>", `${p}\n</manifest>`);
+              }
+            }
+            const filePathsPath = "android/app/src/main/res/xml/file_paths.xml";
+            if (fs.existsSync(filePathsPath)) {
+              let fp = fs.readFileSync(filePathsPath, "utf8");
+              if (!fp.includes("path=\"updates/\"")) {
+                fp = fp.replace("</paths>", "    <cache-path name=\"apk_updates\" path=\"updates/\" />\n</paths>");
+                fs.writeFileSync(filePathsPath, fp, "utf8");
+                console.log("Added apk_updates cache-path to file_paths.xml");
               }
             }
             if (!xml.includes("<queries>")) {

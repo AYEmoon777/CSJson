@@ -53,6 +53,8 @@ import type { GitHubDeviceStartResult } from '../lib/githubDirectSync';
 import { DEFAULT_GITHUB_REPO_NAME, validateGitHubRepoName } from '../lib/githubSync';
 import { isTrustedOAuthOrigin } from '../lib/oauthOrigin';
 import { KeystoreGeneratorCard } from './KeystoreGeneratorCard';
+import { AppUpdateCard } from './AppUpdateCard';
+import type { AppUpdateCheckResult, AppVersionInfo } from '../lib/appUpdater';
 
 const STORAGE_REPO_NAME_KEY = 'cloudstream_forge_github_repo_name_v1';
 const STORAGE_DIRECT_TOKEN_KEY = 'cloudstream_forge_gh_token_v1';
@@ -137,6 +139,17 @@ interface AndroidImportGuideProps {
   onHostedCreated: (result: HostedRepoResult) => void;
   onExportZip: () => void;
   isExporting: boolean;
+  appUpdate?: {
+    currentVersion: AppVersionInfo;
+    updateRepo: string;
+    onChangeUpdateRepo: (repo: string) => void;
+    autoCheckEnabled: boolean;
+    onToggleAutoCheck: (enabled: boolean) => void;
+    checkResult: AppUpdateCheckResult | null;
+    checking: boolean;
+    onCheckNow: (repoOverride?: string) => void;
+    onOpenUpdateModal: () => void;
+  };
 }
 
 function loadSavedRepoName(): string {
@@ -162,6 +175,7 @@ export function AndroidImportGuide({
   onHostedCreated,
   onExportZip,
   isExporting,
+  appUpdate,
 }: AndroidImportGuideProps) {
   // GitHub OAuth + Sync state
   const [authStatus, setAuthStatus] = useState<GitHubAuthStatus | null>(null);
@@ -2385,6 +2399,8 @@ export function AndroidImportGuide({
           </button>
         </div>
       </section>
+
+      {appUpdate && <AppUpdateCard {...appUpdate} />}
 
       <KeystoreGeneratorCard />
     </div>
