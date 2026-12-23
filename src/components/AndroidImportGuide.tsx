@@ -59,6 +59,7 @@ const STORAGE_DIRECT_TOKEN_KEY = 'cloudstream_forge_gh_token_v1';
 const STORAGE_DIRECT_USER_KEY = 'cloudstream_forge_gh_user_v1';
 const STORAGE_REMEMBER_TOKEN_KEY = 'cloudstream_forge_remember_gh_token_v1';
 const STORAGE_CLIENT_ID_KEY = 'cloudstream_forge_gh_client_id_v1';
+const GITHUB_OAUTH_APPS_URL = 'https://github.com/settings/developers';
 
 const ENV_GITHUB_CLIENT_ID = (
   (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_GITHUB_CLIENT_ID || ''
@@ -1045,6 +1046,61 @@ export function AndroidImportGuide({
               </div>
             ) : backendOffline && !directUser ? (
               <div className="space-y-4">
+                {!githubSyncResult && (() => {
+                  const hasClientId = Boolean(deviceClientIdInput.trim());
+                  const deviceQuickParts =
+                    deviceFlow && deviceFlow.mode === 'direct'
+                      ? normalizeDeviceUserCode(deviceFlow.userCode)
+                      : null;
+                  const deviceQuickHref =
+                    deviceFlow && deviceFlow.mode === 'direct'
+                      ? buildDeviceVerificationUrl(deviceFlow.verificationUri, deviceFlow.userCode)
+                      : hasClientId
+                        ? GITHUB_DEVICE_VERIFY_URL
+                        : GITHUB_OAUTH_APPS_URL;
+                  const deviceQuickLabel = deviceQuickParts
+                    ? '一键打开 GitHub 填码授权'
+                    : hasClientId
+                      ? '一键打开 GitHub 授权页'
+                      : '一键去 GitHub 获取 Client ID';
+                  return (
+                    <div
+                      data-testid="github-sync-quick-links"
+                      className="rounded-lg border border-blue-200 bg-slate-50 p-3 space-y-2"
+                    >
+                      <p className="text-xs font-medium text-slate-700">
+                        一键跳转（同步完成后自动隐藏）
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <a
+                          href={deviceQuickHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => {
+                            if (deviceQuickParts) {
+                              void writeToClipboard(deviceQuickParts.clean);
+                            }
+                          }}
+                          className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 transition-colors min-h-[38px] text-center"
+                        >
+                          <span className="truncate">方式 1：{deviceQuickLabel}</span>
+                          <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        </a>
+                        <a
+                          href={GITHUB_CREATE_TOKEN_URL}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => setShowApkPatBox(true)}
+                          className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-100 transition-colors min-h-[38px] text-center"
+                        >
+                          <span className="truncate">方式 2：一键去 GitHub 生成 PAT 令牌</span>
+                          <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        </a>
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {/* Recommended: 8-char Device Flow (no Client Secret / no Callback URL / no PAT expiry) */}
                 <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-4 space-y-3">
                   <div className="flex items-start gap-2.5">
@@ -1329,6 +1385,61 @@ export function AndroidImportGuide({
               </div>
             ) : !backendOffline && !authStatus?.connected ? (
               <div className="space-y-4">
+                {!githubSyncResult && (() => {
+                  const hasClientId = Boolean(deviceClientIdInput.trim() || authStatus?.clientId);
+                  const deviceQuickParts =
+                    deviceFlow && deviceFlow.mode === 'web'
+                      ? normalizeDeviceUserCode(deviceFlow.userCode)
+                      : null;
+                  const deviceQuickHref =
+                    deviceFlow && deviceFlow.mode === 'web'
+                      ? buildDeviceVerificationUrl(deviceFlow.verificationUri, deviceFlow.userCode)
+                      : hasClientId
+                        ? GITHUB_DEVICE_VERIFY_URL
+                        : GITHUB_OAUTH_APPS_URL;
+                  const deviceQuickLabel = deviceQuickParts
+                    ? '一键打开 GitHub 填码授权'
+                    : hasClientId
+                      ? '一键打开 GitHub 授权页'
+                      : '一键去 GitHub 获取 Client ID';
+                  return (
+                    <div
+                      data-testid="github-sync-quick-links"
+                      className="rounded-lg border border-blue-200 bg-slate-50 p-3 space-y-2"
+                    >
+                      <p className="text-xs font-medium text-slate-700">
+                        一键跳转（同步完成后自动隐藏）
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <a
+                          href={deviceQuickHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => {
+                            if (deviceQuickParts) {
+                              void writeToClipboard(deviceQuickParts.clean);
+                            }
+                          }}
+                          className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 transition-colors min-h-[38px] text-center"
+                        >
+                          <span className="truncate">方式 1：{deviceQuickLabel}</span>
+                          <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        </a>
+                        <a
+                          href={GITHUB_CREATE_TOKEN_URL}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => setShowWebPatBox(true)}
+                          className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-100 transition-colors min-h-[38px] text-center"
+                        >
+                          <span className="truncate">方式 2：一键去 GitHub 生成 PAT 令牌</span>
+                          <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        </a>
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 <div className="flex flex-wrap items-center gap-2.5">
                   <button
                     type="button"
