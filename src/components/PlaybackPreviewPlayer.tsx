@@ -1,10 +1,34 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Hls from 'hls.js';
-import { AlertTriangle, Check, Copy, ExternalLink, Loader2, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  AppWindow,
+  Check,
+  Copy,
+  ExternalLink,
+  GripHorizontal,
+  Loader2,
+  Maximize2,
+  Pause,
+  PictureInPicture2,
+  Play,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
 import {
   createCapacitorHlsLoaderClass,
   getNativeHttpClient,
 } from '../lib/hlsNativeBridge';
+import {
+  clampPipRect,
+  formatAspectRatioLabel,
+  getDefaultPipRect,
+  PIP_DEFAULT_HEADER_HEIGHT,
+  resizePipFromCorner,
+  sanitizeAspectRatio,
+  type PipRect,
+} from '../lib/pipGeometry';
 import type { CapturedStreamHeaders } from '../types/cloudstream';
 
 interface PlaybackPreviewPlayerProps {
@@ -18,6 +42,34 @@ interface PlaybackPreviewPlayerProps {
   onClose: () => void;
 }
 
+const PIP_WIDTH_STORAGE_KEY = 'sf_pip_preferred_width';
+
+function loadPreferredPipWidth(): number | null {
+  try {
+    const raw = window.localStorage.getItem(PIP_WIDTH_STORAGE_KEY);
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 160 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePreferredPipWidth(width: number): void {
+  try {
+    window.localStorage.setItem(PIP_WIDTH_STORAGE_KEY, String(Math.round(width)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function getViewportSize() {
+  return {
+    width: typeof window !== 'undefined' ? window.innerWidth : 390,
+    height: typeof window !== 'undefined' ? window.innerHeight : 844,
+  };
+}
+
 export function PlaybackPreviewPlayer({
   src,
   rawUrl,
@@ -28,10 +80,42 @@ export function PlaybackPreviewPlayer({
   onOpenEmbed,
   onClose,
 }: PlaybackPreviewPlayerProps) {
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const headerRef = useRef<HTMLDivElement | null>(null);
+  const footerRef = useRef<HTMLDivElement | null>(null);
+  const videoWrapRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedInfo, setCopiedInfo] = useState(false);
+
+  const [isMuted, setIsMuted] = useState(false);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isFloating, setIsFloating] = useState(false);
+  const [isSystemPip, setIsSystemPip] = useState(false);
+  const [videoDims, setVideoDims] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [resizeIndicator, setResizeIndicator] = useState<string | null>(null);
+
+  const aspectRatioRef = useRef(16 / 9);
+  const pipRectRef = useRef<PipRect | null>(null);
+  const dragStateRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startRect: PipRect;
+  } | null>(null);
+  const resizeStateRef = useRef<{
+    pointerId: number;
+    corner: 'bottom-right' | 'bottom-left';
+    startX: number;
+    startY: number;
+    startRect: PipRect;
+  } | null>(null);
+  const pinchStateRef = useRef<{
+    startDist: number;
+    startRect: PipRect;
+  } | null>(null);
 
   const displayStreamUrl = rawUrl || src;
   const nativeHttpAvailable = Boolean(getNativeHttpClient());
@@ -40,6 +124,44 @@ export function PlaybackPreviewPlayer({
     /^https?:\/\//i.test(src) &&
     !src.includes('/api/media-proxy');
 
+  const systemPipSupported =
+    typeof document !== 'undefined' && Boolean(document.pictureInPictureEnabled);
+
+  const ratioLabel = formatAspectRatioLabel(videoDims.w, videoDims.h);
+
+  const getHeaderHeight = useCallback(() => {
+    const h = headerRef.current?.offsetHeight || PIP_DEFAULT_HEADER_HEIGHT;
+    const f = footerRef.current?.offsetHeight || (isFloating ? 20 : 0);
+    return h + f;
+  }, [isFloating]);
+
+  const applyAspectRatio = useCallback(() => {
+    if (videoWrapRef.current) {
+      videoWrapRef.current.style.aspectRatio = String(aspectRatioRef.current);
+    }
+  }, []);
+
+  const applyFloatingRect = useCallback(
+    (rect: PipRect) => {
+      pipRectRef.current = rect;
+      if (!cardRef.current) return;
+      cardRef.current.style.left = `${rect.x}px`;
+      cardRef.current.style.top = `${rect.y}px`;
+      cardRef.current.style.width = `${rect.width}px`;
+      applyAspectRatio();
+    },
+    [applyAspectRatio]
+  );
+
+  const clearFloatingStyles = useCallback(() => {
+    if (!cardRef.current) return;
+    cardRef.current.style.left = '';
+    cardRef.current.style.top = '';
+    cardRef.current.style.width = '';
+    applyAspectRatio();
+  }, [applyAspectRatio]);
+
+  // Keep video element HLS / native source lifecycle stable across inline <-> floating transitions
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !src) return;
@@ -141,6 +263,146 @@ export function PlaybackPreviewPlayer({
     };
   }, [src, streamType, useCapacitorLoader, requestHeaders]);
 
+  // Sync mute, play/pause, intrinsic aspect ratio, and system PiP state from <video>
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    const syncDims = () => {
+      const w = video.videoWidth || 0;
+      const h = video.videoHeight || 0;
+      if (w > 0 && h > 0) {
+        aspectRatioRef.current = sanitizeAspectRatio(w, h);
+        setVideoDims({ w, h });
+        applyAspectRatio();
+        if (isFloating && pipRectRef.current) {
+          applyFloatingRect(
+            clampPipRect(
+              pipRectRef.current,
+              getViewportSize(),
+              aspectRatioRef.current,
+              getHeaderHeight()
+            )
+          );
+        }
+      }
+    };
+    const syncMute = () => setIsMuted(video.muted || video.volume === 0);
+    const syncPlay = () => setIsPlaying(!video.paused && !video.ended);
+    const onEnterPip = () => setIsSystemPip(true);
+    const onLeavePip = () => setIsSystemPip(false);
+
+    syncDims();
+    syncMute();
+    syncPlay();
+
+    video.addEventListener('loadedmetadata', syncDims);
+    video.addEventListener('resize', syncDims);
+    video.addEventListener('volumechange', syncMute);
+    video.addEventListener('play', syncPlay);
+    video.addEventListener('pause', syncPlay);
+    video.addEventListener('ended', syncPlay);
+    video.addEventListener('enterpictureinpicture', onEnterPip);
+    video.addEventListener('leavepictureinpicture', onLeavePip);
+
+    return () => {
+      video.removeEventListener('loadedmetadata', syncDims);
+      video.removeEventListener('resize', syncDims);
+      video.removeEventListener('volumechange', syncMute);
+      video.removeEventListener('play', syncPlay);
+      video.removeEventListener('pause', syncPlay);
+      video.removeEventListener('ended', syncPlay);
+      video.removeEventListener('enterpictureinpicture', onEnterPip);
+      video.removeEventListener('leavepictureinpicture', onLeavePip);
+    };
+  }, [isFloating, applyAspectRatio, applyFloatingRect, getHeaderHeight]);
+
+  // Apply or clear floating PiP geometry whenever mode toggles
+  useLayoutEffect(() => {
+    if (!isFloating) {
+      clearFloatingStyles();
+      return;
+    }
+    const viewport = getViewportSize();
+    const headerH = getHeaderHeight();
+    const nextRect = pipRectRef.current
+      ? clampPipRect(pipRectRef.current, viewport, aspectRatioRef.current, headerH)
+      : getDefaultPipRect(viewport, aspectRatioRef.current, loadPreferredPipWidth(), headerH);
+    applyFloatingRect(nextRect);
+  }, [isFloating, applyFloatingRect, clearFloatingStyles, getHeaderHeight]);
+
+  // Keep floating PiP safely inside viewport on window resize / rotation
+  useEffect(() => {
+    if (!isFloating) return;
+    const handleViewportResize = () => {
+      if (!pipRectRef.current) return;
+      const clamped = clampPipRect(
+        pipRectRef.current,
+        getViewportSize(),
+        aspectRatioRef.current,
+        getHeaderHeight()
+      );
+      applyFloatingRect(clamped);
+    };
+    window.addEventListener('resize', handleViewportResize);
+    return () => window.removeEventListener('resize', handleViewportResize);
+  }, [isFloating, applyFloatingRect, getHeaderHeight]);
+
+  // Ensure system PiP exits cleanly if user closes the preview player
+  useEffect(() => {
+    return () => {
+      if (
+        typeof document !== 'undefined' &&
+        document.pictureInPictureElement === videoRef.current
+      ) {
+        void document.exitPictureInPicture().catch(() => {});
+      }
+    };
+  }, []);
+
+  function handleToggleMute() {
+    const video = videoRef.current;
+    if (!video) return;
+    if (video.muted || video.volume === 0) {
+      video.muted = false;
+      if (video.volume === 0) video.volume = 1;
+      setIsMuted(false);
+    } else {
+      video.muted = true;
+      setIsMuted(true);
+    }
+  }
+
+  function handleTogglePlayPause() {
+    const video = videoRef.current;
+    if (!video) return;
+    if (video.paused || video.ended) {
+      void video.play().catch(() => {});
+    } else {
+      video.pause();
+    }
+  }
+
+  function handleToggleFloatingPip() {
+    setResizeIndicator(null);
+    setIsFloating((prev) => !prev);
+  }
+
+  async function handleToggleSystemPip() {
+    const video = videoRef.current;
+    if (!video || !systemPipSupported) return;
+    try {
+      if (document.pictureInPictureElement === video) {
+        await document.exitPictureInPicture();
+      } else {
+        await video.requestPictureInPicture();
+      }
+    } catch {
+      // Fall back gracefully to in-app floating PiP if browser blocks system PiP
+      setIsFloating(true);
+    }
+  }
+
   async function handleCopyStreamInfo() {
     const lines = [displayStreamUrl];
     if (requestHeaders?.referer) lines.push(`Referer: ${requestHeaders.referer}`);
@@ -155,95 +417,473 @@ export function PlaybackPreviewPlayer({
     }
   }
 
+  // Header pointer drag (moves floating PiP)
+  function handleHeaderPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    if (!isFloating || e.button !== 0) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('button')) return;
+    const current =
+      pipRectRef.current ||
+      getDefaultPipRect(
+        getViewportSize(),
+        aspectRatioRef.current,
+        loadPreferredPipWidth(),
+        getHeaderHeight()
+      );
+    dragStateRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startRect: current,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  }
+
+  function handleHeaderPointerMove(e: React.PointerEvent<HTMLDivElement>) {
+    const drag = dragStateRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const next = clampPipRect(
+      {
+        x: drag.startRect.x + (e.clientX - drag.startX),
+        y: drag.startRect.y + (e.clientY - drag.startY),
+        width: drag.startRect.width,
+      },
+      getViewportSize(),
+      aspectRatioRef.current,
+      getHeaderHeight()
+    );
+    applyFloatingRect(next);
+  }
+
+  function handleHeaderPointerUp(e: React.PointerEvent<HTMLDivElement>) {
+    if (dragStateRef.current?.pointerId === e.pointerId) {
+      dragStateRef.current = null;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    }
+  }
+
+  // Corner pointer drag (resizes floating PiP while locking natural aspect ratio)
+  function startCornerResize(
+    corner: 'bottom-right' | 'bottom-left',
+    e: React.PointerEvent<HTMLDivElement>
+  ) {
+    if (!isFloating || e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    const current =
+      pipRectRef.current ||
+      getDefaultPipRect(
+        getViewportSize(),
+        aspectRatioRef.current,
+        loadPreferredPipWidth(),
+        getHeaderHeight()
+      );
+    resizeStateRef.current = {
+      pointerId: e.pointerId,
+      corner,
+      startX: e.clientX,
+      startY: e.clientY,
+      startRect: current,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setResizeIndicator(
+      `${current.width}px${ratioLabel ? ` · ${ratioLabel}` : ''}`
+    );
+  }
+
+  function handleCornerResizeMove(e: React.PointerEvent<HTMLDivElement>) {
+    const rs = resizeStateRef.current;
+    if (!rs || rs.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    const next = resizePipFromCorner(
+      rs.startRect,
+      rs.corner,
+      e.clientX - rs.startX,
+      e.clientY - rs.startY,
+      getViewportSize(),
+      aspectRatioRef.current,
+      getHeaderHeight()
+    );
+    applyFloatingRect(next);
+    setResizeIndicator(`${next.width}px${ratioLabel ? ` · ${ratioLabel}` : ''}`);
+  }
+
+  function handleCornerResizeEnd(e: React.PointerEvent<HTMLDivElement>) {
+    const rs = resizeStateRef.current;
+    if (!rs || rs.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    resizeStateRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (pipRectRef.current) {
+      savePreferredPipWidth(pipRectRef.current.width);
+    }
+    setResizeIndicator(null);
+  }
+
+  // Two-finger pinch zoom inside floating video area (aspect-ratio locked)
+  function handleVideoTouchStart(e: React.TouchEvent<HTMLDivElement>) {
+    if (!isFloating || e.touches.length !== 2 || !pipRectRef.current) return;
+    const dx = e.touches[0].clientX - e.touches[1].clientX;
+    const dy = e.touches[0].clientY - e.touches[1].clientY;
+    const dist = Math.hypot(dx, dy);
+    if (dist > 12) {
+      pinchStateRef.current = { startDist: dist, startRect: pipRectRef.current };
+    }
+  }
+
+  function handleVideoTouchMove(e: React.TouchEvent<HTMLDivElement>) {
+    const pinch = pinchStateRef.current;
+    if (!isFloating || !pinch || e.touches.length !== 2) return;
+    const dx = e.touches[0].clientX - e.touches[1].clientX;
+    const dy = e.touches[0].clientY - e.touches[1].clientY;
+    const dist = Math.hypot(dx, dy);
+    if (dist <= 12) return;
+    const scale = dist / pinch.startDist;
+    const targetWidth = pinch.startRect.width * scale;
+    const centerX = pinch.startRect.x + pinch.startRect.width / 2;
+    const next = clampPipRect(
+      {
+        x: centerX - targetWidth / 2,
+        y: pinch.startRect.y,
+        width: targetWidth,
+      },
+      getViewportSize(),
+      aspectRatioRef.current,
+      getHeaderHeight()
+    );
+    applyFloatingRect(next);
+    setResizeIndicator(`${next.width}px${ratioLabel ? ` · ${ratioLabel}` : ''}`);
+  }
+
+  function handleVideoTouchEnd() {
+    if (!pinchStateRef.current) return;
+    pinchStateRef.current = null;
+    if (pipRectRef.current) {
+      savePreferredPipWidth(pipRectRef.current.width);
+    }
+    setResizeIndicator(null);
+  }
+
   return (
-    <div
-      className="rounded-lg border border-slate-200 bg-slate-950 text-white overflow-hidden"
-      data-testid="playback-preview-player"
-    >
-      <div className="flex items-center justify-between gap-2 px-3 py-2 bg-slate-900 border-b border-slate-800 text-xs">
-        <div className="flex items-center gap-2 min-w-0">
-          {status === 'loading' && (
-            <Loader2 className="h-3.5 w-3.5 text-blue-400 animate-spin shrink-0" />
-          )}
-          <span className="font-medium truncate">在线试播：{title}</span>
-          <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px] uppercase shrink-0">
-            {streamType}
-          </span>
-          {useCapacitorLoader && (
-            <span className="px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800/70 text-[10px] shrink-0">
-              本机原生请求
+    <>
+      {isFloating && (
+        <div
+          className="rounded-lg border border-dashed border-blue-300 bg-blue-50/70 px-3 py-2.5 flex items-center justify-between gap-2 text-xs text-blue-800"
+          data-testid="pip-inline-placeholder"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <PictureInPicture2 className="h-4 w-4 text-blue-600 shrink-0" />
+            <span className="truncate">
+              正在画中画悬浮试播：{title}（可拖动标题栏、缩放四角或双指捏合）
             </span>
-          )}
-        </div>
-        <div className="flex items-center gap-1.5 shrink-0">
-          {onOpenEmbed && (embedUrl || displayStreamUrl) && (
-            <button
-              type="button"
-              onClick={onOpenEmbed}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200 transition-colors"
-            >
-              <ExternalLink className="h-3 w-3" />
-              直开播放页
-            </button>
-          )}
+          </div>
           <button
             type="button"
-            onClick={onClose}
-            aria-label="关闭视频试播"
-            className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors shrink-0"
+            onClick={handleToggleFloatingPip}
+            className="shrink-0 inline-flex items-center gap-1 rounded-md bg-blue-600 hover:bg-blue-700 px-2.5 py-1 text-[11px] font-medium text-white transition-colors"
           >
-            <X className="h-3.5 w-3.5" />
+            <Maximize2 className="h-3 w-3" />
+            还原窗口
           </button>
         </div>
-      </div>
+      )}
 
-      {errorMsg ? (
-        <div className="p-4 flex items-start gap-2.5 text-xs text-amber-200 bg-slate-900/95">
-          <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
-          <div className="space-y-2 min-w-0 flex-1">
-            <div className="font-medium">{errorMsg}</div>
-            <div className="text-[11px] text-slate-400 break-all">{displayStreamUrl}</div>
-            {requestHeaders?.referer && (
-              <div className="text-[11px] text-slate-400 break-all">
-                Referer: {requestHeaders.referer}
-              </div>
+      <div
+        ref={cardRef}
+        data-testid="playback-preview-player"
+        data-pip-floating={isFloating ? 'true' : 'false'}
+        className={
+          isFloating
+            ? 'fixed z-50 rounded-xl border border-slate-600/80 bg-slate-950/95 text-white overflow-hidden shadow-2xl shadow-slate-950/70 ring-1 ring-white/10'
+            : 'rounded-lg border border-slate-200 bg-slate-950 text-white overflow-hidden'
+        }
+      >
+        {/* Header bar (draggable when floating) */}
+        <div
+          ref={headerRef}
+          onPointerDown={handleHeaderPointerDown}
+          onPointerMove={handleHeaderPointerMove}
+          onPointerUp={handleHeaderPointerUp}
+          onPointerCancel={handleHeaderPointerUp}
+          onDoubleClick={() => {
+            if (isFloating) handleToggleFloatingPip();
+          }}
+          className={`flex items-center justify-between gap-1.5 bg-slate-900/95 border-b border-slate-800 select-none ${
+            isFloating
+              ? 'px-2 py-1.5 text-[11px] cursor-grab active:cursor-grabbing touch-none'
+              : 'px-2.5 sm:px-3 py-2 text-xs'
+          }`}
+        >
+          <div className="flex items-center gap-1.5 min-w-0">
+            {isFloating && (
+              <GripHorizontal className="h-3.5 w-3.5 text-slate-500 shrink-0" />
             )}
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              {onOpenEmbed && (embedUrl || displayStreamUrl) && (
-                <button
-                  type="button"
-                  onClick={onOpenEmbed}
-                  className="inline-flex items-center gap-1 rounded bg-blue-600 hover:bg-blue-700 px-2.5 py-1 text-[11px] font-medium text-white"
-                >
-                  <ExternalLink className="h-3 w-3" />
-                  用内置浏览器直开播放页
-                </button>
-              )}
+            {status === 'loading' && (
+              <Loader2 className="h-3.5 w-3.5 text-blue-400 animate-spin shrink-0" />
+            )}
+            <span className="font-medium truncate">
+              {isFloating ? title : `在线试播：${title}`}
+            </span>
+            {!isFloating && (
+              <>
+                <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px] uppercase shrink-0">
+                  {streamType}
+                </span>
+                {videoDims.w > 0 && videoDims.h > 0 && (
+                  <span className="hidden sm:inline-flex px-1.5 py-0.5 rounded bg-slate-800/80 text-sky-300 font-mono text-[10px] shrink-0">
+                    {videoDims.w}×{videoDims.h}
+                    {ratioLabel ? ` · ${ratioLabel}` : ''}
+                  </span>
+                )}
+                {useCapacitorLoader && (
+                  <span className="hidden sm:inline-flex px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800/70 text-[10px] shrink-0">
+                    本机原生请求
+                  </span>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            {/* Play / Pause shortcut in floating mode */}
+            {isFloating && !errorMsg && (
               <button
                 type="button"
-                onClick={handleCopyStreamInfo}
-                className="inline-flex items-center gap-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-200"
+                onClick={handleTogglePlayPause}
+                aria-label={isPlaying ? '暂停' : '播放'}
+                title={isPlaying ? '暂停' : '播放'}
+                className="p-1 rounded text-slate-300 hover:text-white hover:bg-slate-800 transition-colors"
+              >
+                {isPlaying ? (
+                  <Pause className="h-3.5 w-3.5" />
+                ) : (
+                  <Play className="h-3.5 w-3.5" />
+                )}
+              </button>
+            )}
+
+            {/* Mute / Unmute toggle (both inline & floating) */}
+            <button
+              type="button"
+              data-testid="preview-mute-btn"
+              onClick={handleToggleMute}
+              aria-label={isMuted ? '取消静音' : '静音'}
+              title={isMuted ? '点击取消静音' : '点击静音'}
+              className={`inline-flex items-center gap-1 rounded transition-colors ${
+                isFloating ? 'p-1' : 'px-1.5 py-1 text-[11px]'
+              } ${
+                isMuted
+                  ? 'bg-amber-500/20 text-amber-300 hover:bg-amber-500/30'
+                  : 'text-slate-300 hover:text-white hover:bg-slate-800'
+              }`}
+            >
+              {isMuted ? (
+                <VolumeX className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5 shrink-0" />
+              )}
+              {!isFloating && (
+                <span className="hidden sm:inline">{isMuted ? '已静音' : '静音'}</span>
+              )}
+            </button>
+
+            {/* In-app floating PiP toggle / restore */}
+            <button
+              type="button"
+              data-testid="preview-pip-btn"
+              onClick={handleToggleFloatingPip}
+              aria-label={isFloating ? '还原试播窗口' : '悬浮画中画'}
+              title={
+                isFloating
+                  ? '还原到页面内'
+                  : '开启悬浮画中画（可拖动、按原比例缩放）'
+              }
+              className={`inline-flex items-center gap-1 rounded transition-colors ${
+                isFloating
+                  ? 'p-1 text-blue-300 hover:text-white hover:bg-blue-600/40'
+                  : 'px-1.5 py-1 text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-200'
+              }`}
+            >
+              {isFloating ? (
+                <Maximize2 className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <PictureInPicture2 className="h-3.5 w-3.5 shrink-0" />
+              )}
+              {!isFloating && <span className="hidden sm:inline">画中画</span>}
+            </button>
+
+            {/* Optional system/browser native PiP (when supported) */}
+            {!isFloating && systemPipSupported && !errorMsg && (
+              <button
+                type="button"
+                onClick={() => void handleToggleSystemPip()}
+                aria-label={isSystemPip ? '退出系统画中画' : '系统画中画'}
+                title={isSystemPip ? '退出浏览器系统画中画' : '弹出为浏览器系统画中画'}
+                className={`p-1 rounded transition-colors ${
+                  isSystemPip
+                    ? 'bg-blue-600/30 text-blue-300 hover:bg-blue-600/40'
+                    : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                }`}
+              >
+                <AppWindow className="h-3.5 w-3.5" />
+              </button>
+            )}
+
+            {/* Quick copy stream URL + headers in inline mode */}
+            {!isFloating && (
+              <button
+                type="button"
+                onClick={() => void handleCopyStreamInfo()}
+                aria-label="复制直链与请求头"
+                title="复制直链 + Referer (MX/VLC)"
+                className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
               >
                 {copiedInfo ? (
-                  <Check className="h-3 w-3 text-emerald-400" />
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
                 ) : (
-                  <Copy className="h-3 w-3" />
+                  <Copy className="h-3.5 w-3.5" />
                 )}
-                {copiedInfo ? '已复制直链与请求头' : '复制直链 + Referer (MX/VLC)'}
               </button>
-            </div>
+            )}
+
+            {!isFloating && onOpenEmbed && (embedUrl || displayStreamUrl) && (
+              <button
+                type="button"
+                onClick={onOpenEmbed}
+                title="用内置浏览器直开播放页"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200 transition-colors"
+              >
+                <ExternalLink className="h-3 w-3 shrink-0" />
+                <span className="hidden sm:inline">直开播放页</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="关闭视频试播"
+              title="关闭试播"
+              className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors shrink-0"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
         </div>
-      ) : (
-        <div className="relative aspect-video bg-black">
-          <video
-            ref={videoRef}
-            controls
-            playsInline
-            className="w-full h-full object-contain"
-          />
-        </div>
-      )}
-    </div>
+
+        {/* Body: error panel or aspect-ratio-locked video */}
+        {errorMsg ? (
+          <div className="p-3 sm:p-4 flex items-start gap-2.5 text-xs text-amber-200 bg-slate-900/95">
+            <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="space-y-2 min-w-0 flex-1">
+              <div className="font-medium leading-snug">{errorMsg}</div>
+              {!isFloating && (
+                <>
+                  <div className="text-[11px] text-slate-400 break-all">{displayStreamUrl}</div>
+                  {requestHeaders?.referer && (
+                    <div className="text-[11px] text-slate-400 break-all">
+                      Referer: {requestHeaders.referer}
+                    </div>
+                  )}
+                </>
+              )}
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                {onOpenEmbed && (embedUrl || displayStreamUrl) && (
+                  <button
+                    type="button"
+                    onClick={onOpenEmbed}
+                    className="inline-flex items-center gap-1 rounded bg-blue-600 hover:bg-blue-700 px-2.5 py-1 text-[11px] font-medium text-white"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    用内置浏览器直开播放页
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleCopyStreamInfo()}
+                  className="inline-flex items-center gap-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-200"
+                >
+                  {copiedInfo ? (
+                    <Check className="h-3 w-3 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  {copiedInfo ? '已复制直链与请求头' : '复制直链 + Referer (MX/VLC)'}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div
+            ref={videoWrapRef}
+            onTouchStart={handleVideoTouchStart}
+            onTouchMove={handleVideoTouchMove}
+            onTouchEnd={handleVideoTouchEnd}
+            onTouchCancel={handleVideoTouchEnd}
+            className="relative aspect-video bg-black"
+          >
+            <video
+              ref={videoRef}
+              controls
+              playsInline
+              className="w-full h-full object-contain"
+            />
+
+            {/* Live width & locked ratio readout during drag-resize or pinch */}
+            {resizeIndicator && (
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                <span className="rounded-md bg-slate-950/80 border border-white/15 px-2 py-1 text-[11px] font-mono text-white shadow-lg">
+                  {resizeIndicator}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Dedicated bottom resize strip in floating mode (keeps native video controls unobstructed) */}
+        {isFloating && !errorMsg && (
+          <div
+            ref={footerRef}
+            className="flex items-center justify-between h-5 bg-slate-900/95 border-t border-slate-800/80 select-none"
+          >
+            <div
+              role="separator"
+              aria-label="左下角按比例缩放"
+              data-testid="pip-resize-bl"
+              onPointerDown={(e) => startCornerResize('bottom-left', e)}
+              onPointerMove={handleCornerResizeMove}
+              onPointerUp={handleCornerResizeEnd}
+              onPointerCancel={handleCornerResizeEnd}
+              className="h-full w-10 cursor-nesw-resize touch-none flex items-center justify-start pl-2 group"
+            >
+              <span className="h-2.5 w-2.5 border-b-2 border-l-2 border-slate-400 group-hover:border-blue-400 rounded-bl-[2px] transition-colors" />
+            </div>
+
+            <span className="text-[10px] font-mono text-slate-400 truncate px-1">
+              {resizeIndicator ||
+                [ratioLabel || '原比例', isMuted ? '已静音' : '拖动角落缩放']
+                  .filter(Boolean)
+                  .join(' · ')}
+            </span>
+
+            <div
+              role="separator"
+              aria-label="右下角按比例缩放"
+              data-testid="pip-resize-br"
+              onPointerDown={(e) => startCornerResize('bottom-right', e)}
+              onPointerMove={handleCornerResizeMove}
+              onPointerUp={handleCornerResizeEnd}
+              onPointerCancel={handleCornerResizeEnd}
+              className="h-full w-10 cursor-nwse-resize touch-none flex items-center justify-end pr-2 group"
+            >
+              <span className="h-2.5 w-2.5 border-b-2 border-r-2 border-slate-400 group-hover:border-blue-400 rounded-br-[2px] transition-colors" />
+            </div>
+          </div>
+        )}
+      </div>
+    </>
   );
 }
