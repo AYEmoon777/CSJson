@@ -176,7 +176,7 @@ export function isSearchCaptchaPage(rawText: string): boolean {
     );
   const strippedTurnstile = trimmed.replace(/cf-turnstile-lazy/gi, '');
   const hasThirdPartyCaptcha =
-    /(?:(?<![a-z0-9_-])(?:cf-turnstile|g-recaptcha|h-captcha)(?![a-z0-9_-])|challenges\.cloudflare\.com\/turnstile|js\.hcaptcha\.com|geetest|captcha-box|id=["']captcha["']|__?cf_chl_opt|cf-browser-verification|<title>[^<]*(?:checking (?:your )?browser|just a moment)|performing security verification|verify you are human|enable javascript and cookies to continue)/i.test(
+    /(?:(?<![a-z0-9_-])(?:cf-turnstile|g-recaptcha|h-captcha)(?![a-z0-9_-])|challenges\.cloudflare\.com\/turnstile|js\.hcaptcha\.com|geetest|captcha-box|id=["']captcha["']|__?cf_chl_opt|cf-browser-verification|<title>[^<]*(?:checking (?:your )?browser|just a moment)|please wait while we validate your connection|performing security verification|verify you are human|enable javascript and cookies to continue)/i.test(
       strippedTurnstile
     );
   return hasMacVerify || hasCaptchaPrompt || hasThirdPartyCaptcha;
@@ -2974,9 +2974,13 @@ export async function sniffAndVerifySearchDirectories(
   const extraScriptCandidates: SearchCandidate[] = [];
 
   // Step 1: Fetch homepage HTML (if not provided) so we can sniff real <form>, <a>, and <script> search directories
+  const hasKnownTemplate =
+    Boolean(profile.searchUrlTemplate?.includes('{query}')) &&
+    !profile.searchUrlTemplate.includes('{slug}');
   if (!liveHtml && Date.now() < deadline) {
     try {
-      const homeTimeout = Math.min(options?.timeoutMs ?? 5500, 5500, Math.max(1500, deadline - Date.now()));
+      const homeCap = hasKnownTemplate ? 3500 : 5500;
+      const homeTimeout = Math.min(options?.timeoutMs ?? homeCap, homeCap, Math.max(1500, deadline - Date.now()));
       const homeRes = await Promise.race([
         fetcher(profile.mainUrl, {
           method: 'GET',
@@ -3140,7 +3144,7 @@ export async function sniffAndVerifySearchDirectories(
       const captchaBlocked = parsed.items.length === 0 && isSearchCaptchaPage(res.body);
       if (captchaBlocked) {
         const isCfChallenge =
-          /checking (?:your )?browser|just a moment|performing security verification|verify you are human|__?cf_chl_opt|cf-turnstile|cf-browser-verification/i.test(
+          /checking (?:your )?browser|just a moment|please wait while we validate your connection|performing security verification|verify you are human|__?cf_chl_opt|cf-turnstile|cf-browser-verification/i.test(
             res.body
           );
         return {

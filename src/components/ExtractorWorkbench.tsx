@@ -536,24 +536,83 @@ export function ExtractorWorkbench({
       );
       setSearchTestResult(result);
       setSearchPage(1);
-      if (result.items.length > 0 && !selectedSite.searchConfig?.verified) {
+      const effectiveMatched = result.directMatchCount > 0 || result.items.length > 0;
+      if (effectiveMatched) {
+        const usedTpl = result.usedTemplate || selectedSite.searchUrlTemplate;
+        const usedMethod = result.usedMethod || selectedSite.searchConfig?.method || 'GET';
+        const respType = result.responseType || selectedSite.searchConfig?.responseType || 'html';
+        const hitCount = Math.max(result.directMatchCount, result.items.length);
+        const verifiedAttempt: SearchDirectoryProbeAttempt = {
+          template: usedTpl,
+          method: usedMethod,
+          paramName: result.discoveredConfig?.paramName || selectedSite.searchConfig?.paramName,
+          kind: respType,
+          source: 'current',
+          label: '当前目录实测通过',
+          status: result.directMatchCount > 0 ? 'verified' : 'partial',
+          directMatchCount: result.directMatchCount,
+          totalCount: result.items.length,
+          matchedSelector:
+            result.discoveredConfig?.listItemSelector || selectedSite.searchConfig?.listItemSelector,
+          detailUrlPattern:
+            result.detailUrlPattern || selectedSite.searchConfig?.detailUrlPattern,
+          responseType: respType,
+          sampleItems: result.items.slice(0, 5),
+          discoveredConfig: result.discoveredConfig,
+          durationMs: 0,
+        };
+        const syncedSniff: SniffSearchDirectoriesResult | undefined =
+          result.directMatchCount > 0
+            ? {
+                query,
+                queryAutoPicked: false,
+                sniffedCount: 1,
+                testedCount: 1,
+                verifiedCount: 1,
+                bestAttempt: verifiedAttempt,
+                attempts: [verifiedAttempt],
+                trace: result.trace || [`实测通过：${usedMethod} ${usedTpl}`],
+              }
+            : undefined;
+        const nextSearchConfig = {
+          ...(selectedSite.searchConfig || {}),
+          ...(result.discoveredConfig || {}),
+          method: usedMethod,
+          responseType: respType,
+          verified: true,
+          verifiedQuery: query,
+          verifiedCount: hitCount,
+          ...(result.detailUrlPattern ? { detailUrlPattern: result.detailUrlPattern } : {}),
+        };
         const verifiedSite: ExtractedSiteProfile = {
           ...selectedSite,
-          searchConfig: {
-            ...(selectedSite.searchConfig || { method: 'GET', responseType: 'html' }),
-            verified: true,
-            verifiedQuery: query,
-            verifiedCount: result.items.length,
-          },
+          searchUrlTemplate: usedTpl,
+          searchConfig: nextSearchConfig,
+          ...(syncedSniff ? { savedSniffResult: syncedSniff } : {}),
         };
+        if (syncedSniff) {
+          setSniffResult(syncedSniff);
+          setSniffAutoSwitched(usedTpl);
+        }
         onUpdateSite(selectedSite.id, (prev) => ({
           ...prev,
+          searchUrlTemplate: usedTpl,
           searchConfig: {
-            ...(prev.searchConfig || { method: 'GET', responseType: 'html' }),
+            ...(prev.searchConfig || {}),
+            ...(result.discoveredConfig || {}),
+            method: usedMethod,
+            responseType: respType,
             verified: true,
             verifiedQuery: query,
-            verifiedCount: result.items.length,
+            verifiedCount: hitCount,
+            ...(result.detailUrlPattern ? { detailUrlPattern: result.detailUrlPattern } : {}),
           },
+          ...(syncedSniff ? { savedSniffResult: syncedSniff } : {}),
+          toolSteps: upsertSearchToolStep(
+            prev.toolSteps,
+            'success',
+            `${usedMethod} ${usedTpl} 实测通过 · 关键词「${query}」命中 ${result.directMatchCount}/${result.items.length} 条`
+          ),
         }));
         onSyncSiteMemorySearch?.(verifiedSite);
       }
@@ -1664,11 +1723,11 @@ export function ExtractorWorkbench({
         aria-label="站点输入与提取"
         className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6"
       >
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-100">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 pb-4 border-b border-slate-100">
           <div
             role="tablist"
             aria-label="提取方式"
-            className="inline-flex items-center p-1 bg-slate-100 rounded-lg"
+            className="w-full sm:w-auto max-w-full flex flex-wrap sm:inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg"
           >
             <button
               type="button"
@@ -1678,13 +1737,13 @@ export function ExtractorWorkbench({
                 setInputMode('url');
                 setFormError(null);
               }}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-2 sm:px-3 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
                 inputMode === 'url'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <Globe className="w-4 h-4" aria-hidden="true" />
+              <Globe className="hidden sm:block w-4 h-4 shrink-0" aria-hidden="true" />
               <span>网址批量提取</span>
             </button>
             <button
@@ -1695,13 +1754,13 @@ export function ExtractorWorkbench({
                 setInputMode('auto');
                 setFormError(null);
               }}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-2 sm:px-3 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
                 inputMode === 'auto'
                   ? 'bg-white text-blue-700 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <Zap className="w-4 h-4" aria-hidden="true" />
+              <Zap className="hidden sm:block w-4 h-4 shrink-0" aria-hidden="true" />
               <span>全自动一键解析</span>
             </button>
             <button
@@ -1712,13 +1771,13 @@ export function ExtractorWorkbench({
                 setInputMode('html');
                 setFormError(null);
               }}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-2 sm:px-3 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
                 inputMode === 'html'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <Code2 className="w-4 h-4" aria-hidden="true" />
+              <Code2 className="hidden sm:block w-4 h-4 shrink-0" aria-hidden="true" />
               <span>源码粘贴提取</span>
             </button>
           </div>
@@ -2750,6 +2809,28 @@ export function ExtractorWorkbench({
                         </span>
                       </span>
                       {(() => {
+                        const memHit = findMatchingSiteMemory(memoryRecords, selectedSite);
+                        const exactMem = memHit?.matchType === 'exact' ? memHit.record : null;
+                        const searchOk =
+                          isSiteSearchVerified(selectedSite) ||
+                          Boolean(exactMem?.searchVerified || exactMem?.searchConfig?.verified);
+                        const playOk =
+                          isSitePlayableVerified(selectedSite) ||
+                          Boolean(exactMem && exactMem.playbackVerified !== false);
+                        return (
+                          <SiteCheckBadges
+                            searchVerified={searchOk}
+                            playbackVerified={playOk}
+                            playbackTrailerOnly={!playOk && isSitePlaybackTrailerOnly(selectedSite)}
+                            fromMemory={Boolean(exactMem && (!isSitePlayableVerified(selectedSite) || !isSiteSearchVerified(selectedSite)))}
+                            size="sm"
+                            searchHint={selectedSite.searchUrlTemplate || undefined}
+                          />
+                        );
+                      })()}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      {(() => {
                         const suggestedKeyword =
                           pickProbeKeywords(selectedSite)[0] || selectedSite.sampleItems[0]?.title || '';
                         if (!suggestedKeyword) return null;
@@ -2841,14 +2922,16 @@ export function ExtractorWorkbench({
                           <div className="flex flex-wrap items-center gap-2">
                             <span
                               className={
-                                activeSniffResult.verifiedCount > 0
+                                activeSniffResult.verifiedCount > 0 || selectedSite.searchConfig?.verified
                                   ? 'font-semibold text-emerald-700'
                                   : 'font-semibold text-amber-700'
                               }
                             >
                               {activeSniffResult.verifiedCount > 0
                                 ? `嗅探结果已保存：逐个验证 ${activeSniffResult.testedCount} 个目录，找到 ${activeSniffResult.verifiedCount} 个可用（验证片名：${activeSniffResult.query}）`
-                                : `已逐个验证 ${activeSniffResult.testedCount} 个目录，暂未直接命中「${activeSniffResult.query}」，可换一部本站片名重试`}
+                                : selectedSite.searchConfig?.verified
+                                  ? `当前目录 ${selectedSite.searchUrlTemplate} 已实测可用（可直接使用）`
+                                  : `已逐个验证 ${activeSniffResult.testedCount} 个目录，暂未直接命中「${activeSniffResult.query}」，可换一部本站片名重试`}
                             </span>
                           </div>
                           {activeSniffResult.attempts.some((a) => a.status === 'empty' || a.status === 'failed') && (
@@ -3181,30 +3264,50 @@ export function ExtractorWorkbench({
                         <Video className="h-3.5 w-3.5 text-emerald-600" />
                         视频流解密与可播性实测（含密钥 / Cookie 捕获与真机抓流兜底）
                       </span>
-                      {selectedSite.playbackVerification && (() => {
-                        const pv = selectedSite.playbackVerification;
-                        const hasFullPlayable = isSitePlayableVerified(selectedSite);
-                        const trailerOnly = !hasFullPlayable && isSitePlaybackTrailerOnly(selectedSite);
-                        return (
-                          <span
-                            className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium ${
-                              hasFullPlayable
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : trailerOnly || pv.status === 'partial'
-                                  ? 'bg-amber-100 text-amber-800'
-                                  : 'bg-red-100 text-red-700'
-                            }`}
-                          >
-                            {hasFullPlayable
-                              ? `实测可播 · ${pv.playableCount}/${pv.totalRoutesTested} 条`
-                              : trailerOnly
-                                ? `仅捕获样片/短片 · ${pv.playableCount}/${pv.totalRoutesTested} 条`
-                                : pv.status === 'partial'
-                                  ? '候选未通过分片校验'
-                                  : '暂未捕获有效流'}
-                          </span>
-                        );
-                      })()}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {selectedSite.playbackVerification && (() => {
+                          const pv = selectedSite.playbackVerification;
+                          const hasFullPlayable = isSitePlayableVerified(selectedSite);
+                          const trailerOnly = !hasFullPlayable && isSitePlaybackTrailerOnly(selectedSite);
+                          return (
+                            <span
+                              className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium ${
+                                hasFullPlayable
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : trailerOnly || pv.status === 'partial'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-red-100 text-red-700'
+                              }`}
+                            >
+                              {hasFullPlayable
+                                ? `实测可播 · ${pv.playableCount}/${pv.totalRoutesTested} 条`
+                                : trailerOnly
+                                  ? `仅捕获样片/短片 · ${pv.playableCount}/${pv.totalRoutesTested} 条`
+                                  : pv.status === 'partial'
+                                    ? '候选未通过分片校验'
+                                    : '暂未捕获有效流'}
+                            </span>
+                          );
+                        })()}
+                        {(() => {
+                          const memHit = findMatchingSiteMemory(memoryRecords, selectedSite);
+                          const exactMem = memHit?.matchType === 'exact' ? memHit.record : null;
+                          const searchOk =
+                            isSiteSearchVerified(selectedSite) ||
+                            Boolean(exactMem?.searchVerified || exactMem?.searchConfig?.verified);
+                          const playOk =
+                            isSitePlayableVerified(selectedSite) ||
+                            Boolean(exactMem && exactMem.playbackVerified !== false);
+                          return (
+                            <SiteCheckBadges
+                              searchVerified={searchOk}
+                              playbackVerified={playOk}
+                              playbackTrailerOnly={!playOk && isSitePlaybackTrailerOnly(selectedSite)}
+                              size="sm"
+                            />
+                          );
+                        })()}
+                      </div>
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">

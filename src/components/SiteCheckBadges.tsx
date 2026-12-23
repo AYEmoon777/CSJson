@@ -1,4 +1,4 @@
-import { Check, CircleCheck, FolderSearch, Play } from 'lucide-react';
+import { Check, FolderSearch, Play } from 'lucide-react';
 
 export interface SiteCheckBadgesProps {
   /** Check 1: Search directory sniffed & verified */
@@ -17,7 +17,7 @@ export interface SiteCheckBadgesProps {
 }
 
 /**
- * Two visually distinct, high-recognition Check indicators:
+ * Two visually distinct, high-contrast Check indicators:
  * 1) Sky-blue Search Directory Check (目录✓)
  * 2) Emerald-green Playable Stream Check (播放✓)
  */
@@ -35,7 +35,7 @@ export function SiteCheckBadges({
 
   const searchTitle = searchVerified
     ? `目录已嗅探并实测可用${searchHint ? `：${searchHint}` : ''}${fromMemory ? '（历史记忆）' : ''}`
-    : '尚未嗅探到实测可用的搜索目录';
+    : '尚未嗅探或实测到可用的搜索目录';
 
   const playbackTitle = playbackVerified
     ? `正片播放链接已解密并校验可播${playbackHint ? `：${playbackHint}` : ''}${fromMemory ? '（历史记忆）' : ''}`
@@ -44,59 +44,66 @@ export function SiteCheckBadges({
       : '尚未解密出实测可播的正片链接';
 
   const badgeBase = isCompact
-    ? 'inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium leading-none border transition-colors whitespace-nowrap shrink-0'
-    : 'inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium leading-none border transition-colors whitespace-nowrap shrink-0';
+    ? 'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold leading-none border transition-colors whitespace-nowrap shrink-0'
+    : 'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold leading-none border transition-colors whitespace-nowrap shrink-0';
+
+  const circleBase = isCompact ? 'w-3.5 h-3.5' : 'w-4 h-4';
+  const checkIcon = isCompact ? 'w-2.5 h-2.5 stroke-[3.2]' : 'w-2.5 h-2.5 stroke-[3.2]';
 
   return (
     <div
       className="inline-flex flex-wrap items-center gap-1.5 max-w-full"
-      aria-label={`验证状态：${searchVerified ? '目录已嗅探' : '目录未嗅探'}，${
-        playbackVerified ? '播放已解密' : playbackTrailerOnly ? '仅捕获样片' : '播放未解密'
+      data-testid="site-check-badges"
+      aria-label={`验证状态：${searchVerified ? '目录已通过' : '目录待验证'}，${
+        playbackVerified ? '播放已解密' : playbackTrailerOnly ? '仅捕获样片' : '播放待解密'
       }`}
     >
-      {/* Check 1: Search Directory Verified (Distinct Sky-Blue + FolderSearch + Check) */}
+      {/* Check 1: Search Directory Verified (Distinct Sky-Blue Solid Check) */}
       <span
         title={searchTitle}
         data-check="search"
         data-verified={searchVerified ? 'true' : 'false'}
         className={`${badgeBase} ${
           searchVerified
-            ? 'bg-sky-50 text-sky-800 border-sky-200/90'
-            : 'bg-slate-50/80 text-slate-400 border-slate-200/80 border-dashed'
+            ? 'bg-sky-100 text-sky-900 border-sky-300'
+            : 'bg-slate-100 text-slate-600 border-slate-300'
         }`}
       >
         {searchVerified ? (
-          <span className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-sky-600 text-white shrink-0">
-            <Check className="w-2.5 h-2.5 stroke-[3]" aria-hidden="true" />
+          <span
+            className={`inline-flex items-center justify-center ${circleBase} rounded-full bg-sky-600 text-white shrink-0`}
+          >
+            <Check className={checkIcon} aria-hidden="true" />
           </span>
         ) : (
-          <FolderSearch className="w-3 h-3 text-slate-400 shrink-0" aria-hidden="true" />
+          <FolderSearch className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
         )}
-        <span>{isCompact ? '目录' : searchVerified ? '目录已嗅探' : '待嗅探目录'}</span>
+        <span>{isCompact ? '目录' : searchVerified ? '目录已通过' : '待验证目录'}</span>
       </span>
 
-      {/* Check 2: Playable Video Decrypted (Distinct Emerald-Green + Play/CircleCheck) */}
+      {/* Check 2: Playable Video Decrypted (Distinct Emerald-Green Solid Check) */}
       <span
         title={playbackTitle}
         data-check="playback"
         data-verified={playbackVerified ? 'true' : 'false'}
         className={`${badgeBase} ${
           playbackVerified
-            ? 'bg-emerald-50 text-emerald-800 border-emerald-200/90'
+            ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
             : playbackTrailerOnly
-              ? 'bg-amber-50 text-amber-800 border-amber-200/90'
-              : 'bg-slate-50/80 text-slate-400 border-slate-200/80 border-dashed'
+              ? 'bg-amber-100 text-amber-900 border-amber-300'
+              : 'bg-slate-100 text-slate-600 border-slate-300'
         }`}
       >
         {playbackVerified ? (
-          <CircleCheck
-            className={`${isCompact ? 'w-3.5 h-3.5' : 'w-4 h-4'} text-emerald-600 fill-emerald-600/15 shrink-0`}
-            aria-hidden="true"
-          />
+          <span
+            className={`inline-flex items-center justify-center ${circleBase} rounded-full bg-emerald-600 text-white shrink-0`}
+          >
+            <Check className={checkIcon} aria-hidden="true" />
+          </span>
         ) : (
           <Play
             className={`w-3 h-3 shrink-0 ${
-              playbackTrailerOnly ? 'text-amber-600' : 'text-slate-400'
+              playbackTrailerOnly ? 'text-amber-700' : 'text-slate-500'
             }`}
             aria-hidden="true"
           />
@@ -114,11 +121,13 @@ export function SiteCheckBadges({
         </span>
       </span>
 
-      {/* Subtle completion accent when both checks are green-lit */}
-      {bothVerified && !isCompact && (
+      {/* Distinct completion pill when both checks pass */}
+      {bothVerified && (
         <span
-          title="目录嗅探与正片播放解密均已实测通过"
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold leading-none bg-slate-900 text-white whitespace-nowrap shrink-0"
+          title="目录验证与正片播放解密均已实测通过"
+          className={`inline-flex items-center gap-0.5 rounded-md font-bold leading-none bg-slate-900 text-white whitespace-nowrap shrink-0 ${
+            isCompact ? 'px-1.5 py-0.5 text-[10px]' : 'px-2 py-1 text-[11px]'
+          }`}
         >
           <span>双✓全通</span>
         </span>
