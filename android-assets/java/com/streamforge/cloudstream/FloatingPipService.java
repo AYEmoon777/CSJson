@@ -27,7 +27,6 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.provider.Settings;
-import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -57,14 +56,15 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URL;
-import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -88,6 +88,7 @@ public class FloatingPipService extends Service {
     public static final String ACTION_SET_MUTED = "com.streamforge.cloudstream.action.SET_MUTED";
 
     public static final String EXTRA_STREAM_URL = "extra_stream_url";
+    public static final String EXTRA_STREAM_TYPE = "extra_stream_type";
     public static final String EXTRA_TITLE = "extra_title";
     public static final String EXTRA_REFERER = "extra_referer";
     public static final String EXTRA_ORIGIN = "extra_origin";
@@ -149,6 +150,7 @@ public class FloatingPipService extends Service {
     private ScaleGestureDetector scaleDetector;
 
     private String currentUrl = "";
+    private String currentStreamType = "";
     private String currentTitle = "悬浮试播";
     private volatile Map<String, String> currentHeaders = new HashMap<>();
     private volatile boolean isMuted = false;
@@ -165,7 +167,12 @@ public class FloatingPipService extends Service {
     private volatile boolean proxyActive = false;
     private int proxyPort = 0;
     private String proxyToken = "";
+    private final AtomicInteger proxyIdGen = new AtomicInteger(1);
+    private final ConcurrentHashMap<String, String> proxyIdToUrl = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, String> proxyUrlToId = new ConcurrentHashMap<>();
+    private final AtomicInteger proxyHitCount = new AtomicInteger(0);
     private volatile String lastProxyError = "";
+    private volatile String lastProxyTrace = "";
 
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
@@ -220,6 +227,8 @@ public class FloatingPipService extends Service {
         }
 
         currentUrl = url.trim();
+        String st = intent.getStringExtra(EXTRA_STREAM_TYPE);
+        currentStreamType = (st != null) ? st.trim().toLowerCase(Locale.US) : "";
         String title = intent.getStringExtra(EXTRA_TITLE);
         currentTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : "悬浮试播";
         isMuted = intent.getBooleanExtra(EXTRA_MUTED, false);
@@ -228,6 +237,10 @@ public class FloatingPipService extends Service {
         sLastPositionMs = pendingSeekMs;
         isPausedByUser = false;
         lastProxyError = "";
+        lastProxyTrace = "";
+        proxyHitCount.set(0);
+        proxyIdToUrl.clear();
+        proxyUrlToId.clear();
 
         Map<String, String> headers = new HashMap<>();
         String referer = intent.getStringExtra(EXTRA_REFERER);
@@ -299,9 +312,9 @@ public class FloatingPipService extends Service {
         stopProxy();
         try {
             proxyToken = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
-            proxyServer = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+            proxyServer = new ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"));
             proxyPort = proxyServer.getLocalPort();
-            proxyExecutor = Executors.newFixedThreadPool(4);
+            proxyExecutor = Executors.newCachedThreadPool();
             proxyActive = true;
 
             proxyAcceptThread = new Thread(new Runnable() {
@@ -350,15 +363,19 @@ public class FloatingPipService extends Service {
         }
         proxyAcceptThread = null;
         proxyPort = 0;
+        proxyIdToUrl.clear();
+        proxyUrlToId.clear();
     }
 
-    private String buildProxyUrl(String targetUrl, boolean isPlaylistHint) {
-        String encoded = Base64.encodeToString(
-                targetUrl.getBytes(StandardCharsets.UTF_8),
-                Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING
-        );
-        String route = isPlaylistHint ? "p" : "s";
-        return "http://127.0.0.1:" + proxyPort + "/" + proxyToken + "/" + route + "?u=" + encoded;
+    private String registerProxyUrl(String targetUrl, String fileName) {
+        String id = proxyUrlToId.get(targetUrl);
+        if (id == null) {
+            id = String.valueOf(proxyIdGen.getAndIncrement());
+            proxyUrlToId.put(targetUrl, id);
+            proxyIdToUrl.put(id, targetUrl);
+        }
+        // Always end path with real extension (.m3u8 / .ts / .mp4 / .bin) so Android NuPlayer picks HTTPLiveSource properly
+        return "http://127.0.0.1:" + proxyPort + "/" + proxyToken + "/" + id + "/" + fileName;
     }
 
     private void handleProxyClient(Socket socket) {
@@ -405,31 +422,24 @@ public class FloatingPipService extends Service {
             }
 
             int qIdx = rawPath.indexOf('?');
-            String query = qIdx >= 0 ? rawPath.substring(qIdx + 1) : "";
-            String encodedTarget = extractQueryParam(query, "u");
-            if (encodedTarget == null || encodedTarget.isEmpty()) {
-                writeSimpleError(out, 400, "Missing target URL");
+            String pathOnly = qIdx >= 0 ? rawPath.substring(0, qIdx) : rawPath;
+            String rest = pathOnly.substring(expectedPrefix.length());
+            int slashIdx = rest.indexOf('/');
+            String id = slashIdx >= 0 ? rest.substring(0, slashIdx) : "";
+            String fileName = slashIdx >= 0 ? rest.substring(slashIdx + 1) : "";
+            String lowerName = fileName.toLowerCase(Locale.US);
+
+            String targetUrl = proxyIdToUrl.get(id);
+            if (targetUrl == null || !isAllowedHttpUrl(targetUrl)) {
+                writeSimpleError(out, 404, "Unknown stream id");
                 return;
             }
 
-            String targetUrl;
-            try {
-                byte[] decoded = Base64.decode(
-                        encodedTarget,
-                        Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING
-                );
-                targetUrl = new String(decoded, StandardCharsets.UTF_8);
-            } catch (Exception e) {
-                writeSimpleError(out, 400, "Invalid target URL");
-                return;
-            }
-
-            if (!isAllowedHttpUrl(targetUrl)) {
-                writeSimpleError(out, 400, "Unsupported scheme");
-                return;
-            }
-
-            forwardUpstream(targetUrl, rangeHeader, "HEAD".equals(method), out);
+            proxyHitCount.incrementAndGet();
+            boolean isPlaylistReq = lowerName.endsWith(".m3u8");
+            boolean isKeyReq = lowerName.endsWith(".bin");
+            String effectiveRange = (isPlaylistReq || isKeyReq) ? null : rangeHeader;
+            forwardUpstream(targetUrl, fileName, effectiveRange, "HEAD".equals(method), out);
         } catch (Exception ignored) {
             // Client closed early (e.g., seek or stop)
         } finally {
@@ -437,10 +447,11 @@ public class FloatingPipService extends Service {
         }
     }
 
-    private void forwardUpstream(String initialUrl, String rangeHeader, boolean headOnly, OutputStream out) throws IOException {
+    private void forwardUpstream(String initialUrl, String fileName, String rangeHeader, boolean headOnly, OutputStream out) throws IOException {
         HttpResult res = openUpstreamWithFallback(initialUrl, rangeHeader, true);
         if (res == null || res.conn == null) {
-            lastProxyError = "网络请求超时";
+            lastProxyError = "上游连接超时";
+            lastProxyTrace = "err@" + fileName;
             writeSimpleError(out, 502, "Upstream failed");
             return;
         }
@@ -462,24 +473,34 @@ public class FloatingPipService extends Service {
             String contentType = conn.getContentType();
             if (contentType == null) contentType = "";
             String lowerCt = contentType.toLowerCase(Locale.US);
+            String lowerName = fileName != null ? fileName.toLowerCase(Locale.US) : "";
 
             if (status < 200 || status >= 400) {
-                lastProxyError = "CDN 返回 HTTP " + status;
+                lastProxyError = "CDN HTTP " + status;
+                lastProxyTrace = status + "@" + fileName;
                 writeSimpleError(out, status >= 400 ? status : 502, "Upstream HTTP " + status);
                 return;
             }
 
             if (lowerCt.contains("text/html") || lowerCt.contains("application/xhtml")) {
                 lastProxyError = "上游返回 HTML 拦截页";
+                lastProxyTrace = "html@" + fileName;
                 writeSimpleError(out, 502, "HTML error response");
                 return;
             }
 
             if (headOnly) {
                 long len = getContentLengthCompat(conn);
+                String headCt = lowerName.endsWith(".m3u8")
+                        ? "application/vnd.apple.mpegurl"
+                        : lowerName.endsWith(".ts")
+                                ? "video/mp2t"
+                                : lowerName.endsWith(".mp4")
+                                        ? "video/mp4"
+                                        : (contentType.isEmpty() ? "application/octet-stream" : contentType);
                 StringBuilder hdr = new StringBuilder();
                 hdr.append("HTTP/1.1 ").append(status).append(status == 206 ? " Partial Content\r\n" : " OK\r\n");
-                hdr.append("Content-Type: ").append(contentType.isEmpty() ? "application/octet-stream" : contentType).append("\r\n");
+                hdr.append("Content-Type: ").append(headCt).append("\r\n");
                 if (len >= 0) hdr.append("Content-Length: ").append(len).append("\r\n");
                 String acceptRanges = conn.getHeaderField("Accept-Ranges");
                 if (acceptRanges != null && !acceptRanges.isEmpty()) {
@@ -497,17 +518,20 @@ public class FloatingPipService extends Service {
             int peekLen = readUpTo(in, peek);
 
             if (peekLen <= 0) {
+                lastProxyError = "上游返回空内容";
+                lastProxyTrace = "empty@" + fileName;
                 writeSimpleError(out, 502, "Empty upstream body");
                 return;
             }
 
             if (looksLikeHtmlBytes(peek, peekLen)) {
                 lastProxyError = "分片返回 HTML 报错页";
+                lastProxyTrace = "htmlbody@" + fileName;
                 writeSimpleError(out, 502, "HTML snippet response");
                 return;
             }
 
-            boolean urlLooksM3u8 = finalUrl.toLowerCase(Locale.US).contains(".m3u8");
+            boolean urlLooksM3u8 = finalUrl.toLowerCase(Locale.US).contains(".m3u8") || lowerName.endsWith(".m3u8");
             boolean ctLooksM3u8 = lowerCt.contains("mpegurl") || lowerCt.contains("x-mpegurl");
             boolean bodyLooksM3u8 = startsWithExtM3u(peek, peekLen);
 
@@ -522,6 +546,7 @@ public class FloatingPipService extends Service {
                 String rawPlaylist = new String(bos.toByteArray(), StandardCharsets.UTF_8);
                 String rewritten = rewriteM3u8Playlist(rawPlaylist, finalUrl);
                 byte[] outBytes = rewritten.getBytes(StandardCharsets.UTF_8);
+                lastProxyTrace = status + ",m3u8," + outBytes.length + "B";
                 String hdr = "HTTP/1.1 200 OK\r\n"
                         + "Content-Type: application/vnd.apple.mpegurl\r\n"
                         + "Content-Length: " + outBytes.length + "\r\n"
@@ -535,9 +560,12 @@ public class FloatingPipService extends Service {
 
             // Unwrap BMP-disguised MPEG-TS header if present
             int stripOffset = findBmpWrappedTsOffset(peek, peekLen);
-            String resolvedCt = resolveMediaContentType(peek, stripOffset, peekLen, lowerCt, finalUrl);
+            String resolvedCt = lowerName.endsWith(".bin")
+                    ? "application/octet-stream"
+                    : resolveMediaContentType(peek, stripOffset, peekLen, lowerCt, finalUrl);
             long upstreamLen = getContentLengthCompat(conn);
             long outLen = (upstreamLen >= 0) ? Math.max(0L, upstreamLen - stripOffset) : -1L;
+            lastProxyTrace = status + "," + resolvedCt + "," + (outLen >= 0 ? outLen + "B" : "stream");
 
             StringBuilder hdr = new StringBuilder();
             hdr.append("HTTP/1.1 ").append(status).append(status == 206 ? " Partial Content\r\n" : " OK\r\n");
@@ -588,6 +616,7 @@ public class FloatingPipService extends Service {
                 conn.setReadTimeout(15000);
                 conn.setRequestMethod("GET");
                 conn.setRequestProperty("Accept", "*/*");
+                conn.setRequestProperty("Accept-Encoding", "identity");
                 String ua = currentHeaders.get("User-Agent");
                 conn.setRequestProperty("User-Agent", (ua != null && !ua.isEmpty())
                         ? ua
@@ -631,6 +660,7 @@ public class FloatingPipService extends Service {
     private String rewriteM3u8Playlist(String content, String baseUrl) {
         StringBuilder out = new StringBuilder(content.length() + 1024);
         String[] lines = content.split("\\r?\\n");
+        boolean nextLineIsVariantPlaylist = false;
         for (int i = 0; i < lines.length; i++) {
             String line = lines[i];
             String trimmed = line.trim();
@@ -639,15 +669,23 @@ public class FloatingPipService extends Service {
                 continue;
             }
             if (trimmed.startsWith("#")) {
+                String upper = trimmed.toUpperCase(Locale.US);
+                if (upper.startsWith("#EXT-X-STREAM-INF")) {
+                    nextLineIsVariantPlaylist = true;
+                }
                 if (trimmed.contains("URI=\"") || trimmed.contains("URI =\"")) {
+                    boolean isKeyLine = upper.startsWith("#EXT-X-KEY");
+                    boolean isMediaLine = upper.startsWith("#EXT-X-MEDIA") || upper.startsWith("#EXT-X-I-FRAME-STREAM-INF");
                     Matcher m = URI_ATTR_PATTERN.matcher(line);
                     StringBuffer sb = new StringBuffer();
                     while (m.find()) {
                         String rawUri = m.group(2);
                         String abs = resolveRelativeUrl(baseUrl, rawUri);
                         if (isAllowedHttpUrl(abs)) {
-                            boolean isPl = abs.toLowerCase(Locale.US).contains(".m3u8");
-                            String proxied = buildProxyUrl(abs, isPl);
+                            String fname = (isMediaLine || abs.toLowerCase(Locale.US).contains(".m3u8"))
+                                    ? "playlist.m3u8"
+                                    : (isKeyLine ? "key.bin" : "seg.ts");
+                            String proxied = registerProxyUrl(abs, fname);
                             m.appendReplacement(sb, Matcher.quoteReplacement(m.group(1) + proxied + m.group(3)));
                         } else {
                             m.appendReplacement(sb, Matcher.quoteReplacement(m.group(0)));
@@ -661,11 +699,14 @@ public class FloatingPipService extends Service {
             } else {
                 String abs = resolveRelativeUrl(baseUrl, trimmed);
                 if (isAllowedHttpUrl(abs)) {
-                    boolean isPl = abs.toLowerCase(Locale.US).contains(".m3u8");
-                    out.append(buildProxyUrl(abs, isPl)).append('\n');
+                    String lowAbs = abs.toLowerCase(Locale.US);
+                    boolean isPl = nextLineIsVariantPlaylist || lowAbs.contains(".m3u8") || lowAbs.contains("/playlist");
+                    String fname = isPl ? "playlist.m3u8" : "seg.ts";
+                    out.append(registerProxyUrl(abs, fname)).append('\n');
                 } else {
                     out.append(line).append('\n');
                 }
+                nextLineIsVariantPlaylist = false;
             }
         }
         return out.toString();
@@ -697,22 +738,6 @@ public class FloatingPipService extends Service {
         if (url == null) return false;
         String low = url.trim().toLowerCase(Locale.US);
         return low.startsWith("http://") || low.startsWith("https://");
-    }
-
-    private static String extractQueryParam(String query, String key) {
-        if (query == null || query.isEmpty()) return null;
-        String[] pairs = query.split("&");
-        for (String pair : pairs) {
-            int eq = pair.indexOf('=');
-            if (eq > 0 && key.equals(pair.substring(0, eq))) {
-                try {
-                    return URLDecoder.decode(pair.substring(eq + 1), "UTF-8");
-                } catch (Exception e) {
-                    return pair.substring(eq + 1);
-                }
-            }
-        }
-        return null;
     }
 
     private static int readUpTo(InputStream in, byte[] target) throws IOException {
@@ -1375,10 +1400,14 @@ public class FloatingPipService extends Service {
 
         try {
             ensureProxyStarted();
-            boolean isPlaylistHint = currentUrl.toLowerCase(Locale.US).contains(".m3u8")
-                    || currentUrl.toLowerCase(Locale.US).contains("/api/stream");
+            String lowUrl = currentUrl.toLowerCase(Locale.US);
+            boolean isHls = "hls".equals(currentStreamType)
+                    || lowUrl.contains(".m3u8")
+                    || lowUrl.contains("/hls/")
+                    || lowUrl.contains("/api/stream");
+            String initFile = isHls ? "playlist.m3u8" : "video.mp4";
             String playUrl = (proxyActive && proxyPort > 0)
-                    ? buildProxyUrl(currentUrl, isPlaylistHint)
+                    ? registerProxyUrl(currentUrl, initFile)
                     : currentUrl;
 
             MediaPlayer mp = new MediaPlayer();
@@ -1424,9 +1453,11 @@ public class FloatingPipService extends Service {
             mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
                 @Override
                 public boolean onError(MediaPlayer player, int what, int extra) {
+                    String trace = "hits=" + proxyHitCount.get()
+                            + (lastProxyTrace != null && !lastProxyTrace.isEmpty() ? "," + lastProxyTrace : "");
                     final String detail = (lastProxyError != null && !lastProxyError.isEmpty())
-                            ? lastProxyError
-                            : ("系统解码异常 (" + what + "/" + extra + ")");
+                            ? lastProxyError + " (" + trace + ")"
+                            : "解码异常 " + what + "/" + extra + " (" + trace + ")";
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {

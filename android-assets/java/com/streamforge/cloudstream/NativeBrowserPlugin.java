@@ -1994,6 +1994,7 @@ public class NativeBrowserPlugin extends Plugin {
         Intent svc = new Intent(ctx, FloatingPipService.class);
         svc.setAction(FloatingPipService.ACTION_START);
         svc.putExtra(FloatingPipService.EXTRA_STREAM_URL, streamUrl);
+        svc.putExtra(FloatingPipService.EXTRA_STREAM_TYPE, call.getString("streamType", ""));
         svc.putExtra(FloatingPipService.EXTRA_TITLE, call.getString("title", "悬浮试播"));
         svc.putExtra(FloatingPipService.EXTRA_REFERER, call.getString("referer", ""));
         svc.putExtra(FloatingPipService.EXTRA_ORIGIN, call.getString("origin", ""));

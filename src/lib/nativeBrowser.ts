@@ -166,6 +166,7 @@ interface NativeBrowserPluginInterface {
   } | null>;
   startFloatingPip?: (options: {
     url: string;
+    streamType?: 'hls' | 'mp4' | 'dash';
     title?: string;
     referer?: string;
     origin?: string;
@@ -1068,6 +1069,7 @@ export async function requestNativeOverlayPermission(): Promise<{ canDrawOverlay
 
 export async function startNativeFloatingPip(options: {
   url: string;
+  streamType?: 'hls' | 'mp4' | 'dash';
   title?: string;
   referer?: string;
   origin?: string;
@@ -1110,6 +1112,7 @@ export async function startNativeFloatingPip(options: {
   try {
     const res = await plugin.startFloatingPip({
       url: trimmedUrl,
+      ...(options.streamType ? { streamType: options.streamType } : {}),
       title: options.title || '悬浮试播',
       ...(options.referer ? { referer: options.referer } : {}),
       ...(options.origin ? { origin: options.origin } : {}),

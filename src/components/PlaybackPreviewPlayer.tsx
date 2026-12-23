@@ -613,6 +613,7 @@ export function PlaybackPreviewPlayer({
       const effectiveMuted = Boolean(video?.muted || video?.volume === 0 || isMuted);
       const res = await startNativeFloatingPip({
         url: displayStreamUrl,
+        streamType,
         title: title || '悬浮试播',
         referer: requestHeaders?.referer,
         origin: requestHeaders?.origin,
