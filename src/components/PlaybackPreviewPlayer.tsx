@@ -124,8 +124,20 @@ export function PlaybackPreviewPlayer({
     /^https?:\/\//i.test(src) &&
     !src.includes('/api/media-proxy');
 
-  const systemPipSupported =
+  const getWebkitPipVideo = (video: HTMLVideoElement | null) => {
+    const v = video as (HTMLVideoElement & {
+      webkitSupportsPresentationMode?: (mode: string) => boolean;
+      webkitPresentationMode?: string;
+      webkitSetPresentationMode?: (mode: string) => void;
+    }) | null;
+    if (!v || typeof v.webkitSupportsPresentationMode !== 'function') return null;
+    return v.webkitSupportsPresentationMode('picture-in-picture') ? v : null;
+  };
+
+  const standardPipSupported =
     typeof document !== 'undefined' && Boolean(document.pictureInPictureEnabled);
+  const systemPipSupported =
+    standardPipSupported || Boolean(getWebkitPipVideo(videoRef.current));
 
   const ratioLabel = formatAspectRatioLabel(videoDims.w, videoDims.h);
 
@@ -291,6 +303,10 @@ export function PlaybackPreviewPlayer({
     const syncPlay = () => setIsPlaying(!video.paused && !video.ended);
     const onEnterPip = () => setIsSystemPip(true);
     const onLeavePip = () => setIsSystemPip(false);
+    const onWebkitModeChange = () => {
+      const wv = getWebkitPipVideo(video);
+      if (wv) setIsSystemPip(wv.webkitPresentationMode === 'picture-in-picture');
+    };
 
     syncDims();
     syncMute();
@@ -304,6 +320,7 @@ export function PlaybackPreviewPlayer({
     video.addEventListener('ended', syncPlay);
     video.addEventListener('enterpictureinpicture', onEnterPip);
     video.addEventListener('leavepictureinpicture', onLeavePip);
+    video.addEventListener('webkitpresentationmodechanged', onWebkitModeChange);
 
     return () => {
       video.removeEventListener('loadedmetadata', syncDims);
@@ -314,8 +331,49 @@ export function PlaybackPreviewPlayer({
       video.removeEventListener('ended', syncPlay);
       video.removeEventListener('enterpictureinpicture', onEnterPip);
       video.removeEventListener('leavepictureinpicture', onLeavePip);
+      video.removeEventListener('webkitpresentationmodechanged', onWebkitModeChange);
     };
   }, [isFloating, applyAspectRatio, applyFloatingRect, getHeaderHeight]);
+
+  // Publish MediaSession title & transport actions so desktop/system PiP windows stay informative
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const video = videoRef.current;
+    if (!video || status !== 'ready') return;
+    try {
+      if (typeof MediaMetadata !== 'undefined') {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: title || '在线试播',
+          artist: `云流源工坊 · ${streamType.toUpperCase()}`,
+        });
+      }
+      navigator.mediaSession.setActionHandler('play', () => {
+        void video.play().catch(() => {});
+      });
+      navigator.mediaSession.setActionHandler('pause', () => {
+        video.pause();
+      });
+      navigator.mediaSession.setActionHandler('seekbackward', () => {
+        video.currentTime = Math.max(0, video.currentTime - 10);
+      });
+      navigator.mediaSession.setActionHandler('seekforward', () => {
+        const dur = Number.isFinite(video.duration) ? video.duration : video.currentTime + 10;
+        video.currentTime = Math.min(dur, video.currentTime + 10);
+      });
+    } catch {
+      // ignore restricted WebView mediaSession errors
+    }
+    return () => {
+      try {
+        navigator.mediaSession.setActionHandler('play', null);
+        navigator.mediaSession.setActionHandler('pause', null);
+        navigator.mediaSession.setActionHandler('seekbackward', null);
+        navigator.mediaSession.setActionHandler('seekforward', null);
+      } catch {
+        // ignore
+      }
+    };
+  }, [title, streamType, status]);
 
   // Apply or clear floating PiP geometry whenever mode toggles
   useLayoutEffect(() => {
@@ -390,16 +448,80 @@ export function PlaybackPreviewPlayer({
 
   async function handleToggleSystemPip() {
     const video = videoRef.current;
-    if (!video || !systemPipSupported) return;
+    if (!video) return;
     try {
-      if (document.pictureInPictureElement === video) {
-        await document.exitPictureInPicture();
-      } else {
-        await video.requestPictureInPicture();
+      const webkitVideo = getWebkitPipVideo(video);
+      if (standardPipSupported) {
+        if (document.pictureInPictureElement === video) {
+          await document.exitPictureInPicture();
+        } else {
+          await video.requestPictureInPicture();
+        }
+        return;
       }
-    } catch {
-      // Fall back gracefully to in-app floating PiP if browser blocks system PiP
+      if (webkitVideo && webkitVideo.webkitSetPresentationMode) {
+        const nextMode =
+          webkitVideo.webkitPresentationMode === 'picture-in-picture'
+            ? 'inline'
+            : 'picture-in-picture';
+        webkitVideo.webkitSetPresentationMode(nextMode);
+        return;
+      }
+      // Fallback to in-app floating PiP when browser lacks desktop/system PiP
       setIsFloating(true);
+    } catch {
+      setIsFloating(true);
+    }
+  }
+
+  function handleCyclePipPresetSize() {
+    if (!isFloating || !pipRectRef.current) return;
+    const viewport = getViewportSize();
+    const headerH = getHeaderHeight();
+    const presets = viewport.width < 640 ? [200, 280, 360] : [260, 380, 520];
+    const currentW = pipRectRef.current.width;
+    const nextW = presets.find((p) => p > currentW + 24) ?? presets[0];
+    const rightEdge = pipRectRef.current.x + pipRectRef.current.width;
+    const nextRect = clampPipRect(
+      {
+        x: rightEdge - nextW,
+        y: pipRectRef.current.y,
+        width: nextW,
+      },
+      viewport,
+      aspectRatioRef.current,
+      headerH
+    );
+    applyFloatingRect(nextRect);
+    savePreferredPipWidth(nextRect.width);
+    setResizeIndicator(`${nextRect.width}px${ratioLabel ? ` · ${ratioLabel}` : ''}`);
+    window.setTimeout(() => {
+      setResizeIndicator((cur) =>
+        cur?.startsWith(`${nextRect.width}px`) ? null : cur
+      );
+    }, 900);
+  }
+
+  function handlePlayerKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    const tag = (e.target as HTMLElement)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    const video = videoRef.current;
+    if (e.key === 'm' || e.key === 'M') {
+      e.preventDefault();
+      handleToggleMute();
+    } else if (e.key === 'p' || e.key === 'P') {
+      e.preventDefault();
+      handleToggleFloatingPip();
+    } else if ((e.key === ' ' || e.key === 'k' || e.key === 'K') && video && tag !== 'BUTTON') {
+      e.preventDefault();
+      handleTogglePlayPause();
+    } else if (e.key === 'ArrowLeft' && video) {
+      e.preventDefault();
+      video.currentTime = Math.max(0, video.currentTime - 5);
+    } else if (e.key === 'ArrowRight' && video) {
+      e.preventDefault();
+      const dur = Number.isFinite(video.duration) ? video.duration : video.currentTime + 5;
+      video.currentTime = Math.min(dur, video.currentTime + 5);
     }
   }
 
@@ -594,12 +716,14 @@ export function PlaybackPreviewPlayer({
 
       <div
         ref={cardRef}
+        tabIndex={-1}
+        onKeyDown={handlePlayerKeyDown}
         data-testid="playback-preview-player"
         data-pip-floating={isFloating ? 'true' : 'false'}
         className={
           isFloating
-            ? 'fixed z-50 rounded-xl border border-slate-600/80 bg-slate-950/95 text-white overflow-hidden shadow-2xl shadow-slate-950/70 ring-1 ring-white/10'
-            : 'rounded-lg border border-slate-200 bg-slate-950 text-white overflow-hidden'
+            ? 'fixed z-50 rounded-xl border border-slate-600/80 bg-slate-950/95 text-white overflow-hidden shadow-2xl shadow-slate-950/70 ring-1 ring-white/10 focus:outline-none'
+            : 'rounded-lg border border-slate-200 bg-slate-950 text-white overflow-hidden focus:outline-none focus:ring-2 focus:ring-blue-500/40'
         }
       >
         {/* Header bar (draggable when floating) */}
@@ -716,20 +840,32 @@ export function PlaybackPreviewPlayer({
               {!isFloating && <span className="hidden sm:inline">画中画</span>}
             </button>
 
-            {/* Optional system/browser native PiP (when supported) */}
-            {!isFloating && systemPipSupported && !errorMsg && (
+            {/* System / desktop PiP (floats above desktop, other tabs & apps when supported) */}
+            {systemPipSupported && !errorMsg && status === 'ready' && (
               <button
                 type="button"
+                data-testid="preview-system-pip-btn"
                 onClick={() => void handleToggleSystemPip()}
-                aria-label={isSystemPip ? '退出系统画中画' : '系统画中画'}
-                title={isSystemPip ? '退出浏览器系统画中画' : '弹出为浏览器系统画中画'}
-                className={`p-1 rounded transition-colors ${
+                aria-label={isSystemPip ? '收回桌面画中画' : '弹出桌面画中画'}
+                title={
+                  isSystemPip
+                    ? '退出系统桌面画中画'
+                    : '弹出为桌面小窗（切到其他标签页、桌面或其他应用时仍置顶悬浮）'
+                }
+                className={`inline-flex items-center gap-1 rounded transition-colors ${
+                  isFloating ? 'p-1' : 'px-1.5 py-1 text-[11px]'
+                } ${
                   isSystemPip
                     ? 'bg-blue-600/30 text-blue-300 hover:bg-blue-600/40'
-                    : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                    : 'text-slate-300 hover:text-white hover:bg-slate-800'
                 }`}
               >
-                <AppWindow className="h-3.5 w-3.5" />
+                <AppWindow className="h-3.5 w-3.5 shrink-0" />
+                {!isFloating && (
+                  <span className="hidden md:inline">
+                    {isSystemPip ? '收回小窗' : '桌面小窗'}
+                  </span>
+                )}
               </button>
             )}
 
@@ -832,6 +968,32 @@ export function PlaybackPreviewPlayer({
               className="w-full h-full object-contain"
             />
 
+            {/* Clear status overlay when popped out into system/desktop PiP */}
+            {isSystemPip && (
+              <div
+                data-testid="system-pip-overlay"
+                className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/90 px-4 text-center"
+              >
+                <AppWindow className="h-6 w-6 text-blue-400" />
+                <div className="space-y-0.5">
+                  <div className="text-xs font-medium text-white">
+                    已在系统桌面画中画播放
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    切到桌面、其他标签页或其他应用时也会置顶悬浮
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleToggleSystemPip()}
+                  className="inline-flex items-center gap-1 rounded-md bg-blue-600 hover:bg-blue-700 px-2.5 py-1 text-[11px] font-medium text-white transition-colors"
+                >
+                  <Maximize2 className="h-3 w-3" />
+                  收回播放窗口
+                </button>
+              </div>
+            )}
+
             {/* Live width & locked ratio readout during drag-resize or pinch */}
             {resizeIndicator && (
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
@@ -862,12 +1024,17 @@ export function PlaybackPreviewPlayer({
               <span className="h-2.5 w-2.5 border-b-2 border-l-2 border-slate-400 group-hover:border-blue-400 rounded-bl-[2px] transition-colors" />
             </div>
 
-            <span className="text-[10px] font-mono text-slate-400 truncate px-1">
+            <button
+              type="button"
+              onClick={handleCyclePipPresetSize}
+              title="点击切换小 / 中 / 大尺寸（保持原比例）"
+              className="text-[10px] font-mono text-slate-400 hover:text-blue-300 truncate px-1.5 transition-colors"
+            >
               {resizeIndicator ||
-                [ratioLabel || '原比例', isMuted ? '已静音' : '拖动角落缩放']
+                [ratioLabel || '原比例', isMuted ? '已静音' : '点此切尺寸']
                   .filter(Boolean)
                   .join(' · ')}
-            </span>
+            </button>
 
             <div
               role="separator"
