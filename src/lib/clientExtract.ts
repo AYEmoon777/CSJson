@@ -577,16 +577,17 @@ export async function testSiteSearchSmart(
     };
     return liveSearchSite(site, trimmed, searchFetcher, {
       maxCandidates: 9,
-      timeoutMs: 6000,
-      totalTimeoutMs: 18000,
+      timeoutMs: 9000,
+      primaryTimeoutMs: 15000,
+      totalTimeoutMs: 26000,
     });
   };
 
   if (isNativeAndroidApp() && !hasExplicitBackend) {
     return withClientTimeout(
       runOnDevice(),
-      24000,
-      '搜索测试超时（24秒），已自动停止'
+      30000,
+      '搜索测试超时（30秒），已自动停止'
     );
   }
 
@@ -603,12 +604,12 @@ export async function testSiteSearchSmart(
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       },
-      26000,
-      '搜索实测请求超时（26秒），已自动停止'
+      32000,
+      '搜索实测请求超时（32秒），已自动停止'
     );
     const contentType = (resp.headers.get('content-type') || '').toLowerCase();
     if (!contentType.includes('application/json')) {
-      return withClientTimeout(runOnDevice(), 24000, '搜索测试超时（24秒），已自动停止');
+      return withClientTimeout(runOnDevice(), 30000, '搜索测试超时（30秒），已自动停止');
     }
     const data = (await resp.json()) as LiveSearchTestResult & { error?: string };
     if (!resp.ok) {
@@ -619,7 +620,7 @@ export async function testSiteSearchSmart(
     if (err instanceof Error && !/failed to fetch|networkerror|load failed|json/i.test(err.message)) {
       throw err;
     }
-    return withClientTimeout(runOnDevice(), 24000, '搜索测试超时（24秒），已自动停止');
+    return withClientTimeout(runOnDevice(), 30000, '搜索测试超时（30秒），已自动停止');
   }
 }
 

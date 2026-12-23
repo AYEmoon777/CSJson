@@ -982,6 +982,153 @@ test('extractor and searchEngine filter external social links (Telegram/Discord)
   assert.ok(ajaxPostIdx === -1 || wpIdx < ajaxPostIdx, 'Expected WordPress /?s={query} before generic POST /ajax/search');
 });
 
+test('parseSearchResponse matches /jav/ detail links and ranks URL-slug hits (LTX)', () => {
+  const html = `
+    <html>
+      <head><title>You searched for LTX - JavGG</title></head>
+      <body class="search search-results">
+        <main>
+          <a href="https://javgg.net/jav/dldss-588-reduce-mosaic-ltx/">
+            <img data-src="https://img.example/dldss588.jpg" alt="DLDSS-588" />
+            <span>DLDSS-588</span>
+          </a>
+          <a href="https://javgg.net/jav/hmn-935-reduce-mosaic-ltx/">
+            <img data-src="https://img.example/hmn935.jpg" alt="HMN-935" />
+            <span>HMN-935 Reduce Mosaic LTX</span>
+          </a>
+        </main>
+      </body>
+    </html>
+  `;
+  const parsed = parseSearchResponse(html, 'https://javgg.net/?s=LTX', 'https://javgg.net', 'LTX');
+  assert.equal(parsed.items.length, 2);
+  assert.equal(parsed.directMatchCount, 2);
+  assert.equal(parsed.items[0].posterUrl, 'https://img.example/dldss588.jpg');
+});
+
+test('liveSearchSite flags captchaDetected when verified primary directory hits Cloudflare challenge', async () => {
+  const site = {
+    id: 'javgg',
+    enabled: true,
+    sourceMode: 'live' as const,
+    name: 'JavGG',
+    internalName: 'JavGG',
+    mainUrl: 'https://javgg-cf.example.net',
+    description: '',
+    language: 'en',
+    iconUrl: '',
+    tvTypes: ['Movie' as const],
+    cmsType: 'WordPress / DooPlay',
+    searchUrlTemplate: '/?s={query}',
+    selectors: {
+      listItem: 'article.item',
+      title: 'h3',
+      link: 'a',
+      poster: 'img',
+      posterAttr: 'src',
+      badge: '',
+      episodeItem: '',
+      playerIframe: 'iframe',
+    },
+    categories: [],
+    streamHints: { hasM3u8: true, hasMp4: false, iframeHosts: [], playerPattern: '' },
+    sampleItems: [],
+    matchedCardCount: 0,
+    version: 1,
+    status: 1 as const,
+    warnings: [],
+    extractedAt: '2026-12-23T00:00:00.000Z',
+    searchConfig: {
+      method: 'GET' as const,
+      responseType: 'html' as const,
+      verified: true,
+    },
+  };
+
+  let calls = 0;
+  const res = await liveSearchSite(
+    site,
+    'LTX',
+    async () => {
+      calls += 1;
+      throw new Error('检测到反爬人机验证 (HTTP 403)，请点击“内置浏览器抓源码”完成验证');
+    },
+    { maxCandidates: 9, timeoutMs: 200, primaryTimeoutMs: 300, totalTimeoutMs: 2000 }
+  );
+  assert.equal(res.items.length, 0);
+  assert.equal(res.captchaDetected, true);
+  assert.equal(calls, 1, 'Should stop early when verified primary template hits Cloudflare challenge');
+});
+
+test('liveSearchSite allows primaryTimeoutMs headroom for slow challenge-solving search', async () => {
+  const site = {
+    id: 'javgg-slow',
+    enabled: true,
+    sourceMode: 'live' as const,
+    name: 'JavGG',
+    internalName: 'JavGG',
+    mainUrl: 'https://javgg-slow.example.net',
+    description: '',
+    language: 'en',
+    iconUrl: '',
+    tvTypes: ['Movie' as const],
+    cmsType: 'WordPress / DooPlay',
+    searchUrlTemplate: '/?s={query}',
+    selectors: {
+      listItem: 'article.item',
+      title: 'h3',
+      link: 'a',
+      poster: 'img',
+      posterAttr: 'src',
+      badge: '',
+      episodeItem: '',
+      playerIframe: 'iframe',
+    },
+    categories: [],
+    streamHints: { hasM3u8: true, hasMp4: false, iframeHosts: [], playerPattern: '' },
+    sampleItems: [],
+    matchedCardCount: 0,
+    version: 1,
+    status: 1 as const,
+    warnings: [],
+    extractedAt: '2026-12-23T00:00:00.000Z',
+    searchConfig: {
+      method: 'GET' as const,
+      responseType: 'html' as const,
+      verified: true,
+    },
+  };
+
+  const res = await liveSearchSite(
+    site,
+    'LTX',
+    async (url) => {
+      await new Promise((r) => setTimeout(r, 150));
+      return {
+        finalUrl: url,
+        body: `
+          <html><head><title>You searched for LTX</title></head>
+          <body class="search search-results">
+            <article class="item">
+              <a href="https://javgg-slow.example.net/jav/hmn-935-ltx/">
+                <img src="https://img.example/1.jpg" /><h3>HMN-935 LTX</h3>
+              </a>
+            </article>
+            <article class="item">
+              <a href="https://javgg-slow.example.net/jav/dldss-588-ltx/">
+                <img src="https://img.example/2.jpg" /><h3>DLDSS-588 LTX</h3>
+              </a>
+            </article>
+          </body></html>
+        `,
+      };
+    },
+    { maxCandidates: 5, timeoutMs: 80, primaryTimeoutMs: 1300, totalTimeoutMs: 3000 }
+  );
+  assert.equal(res.items.length, 2);
+  assert.equal(res.directMatchCount, 2);
+});
+
 
 
 

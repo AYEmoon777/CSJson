@@ -65,6 +65,7 @@ export interface LiveSearchTestResult {
   directMatchCount: number;
   discoveredConfig?: SearchRuleConfig;
   discoveredApiEndpoint?: string;
+  captchaDetected?: boolean;
   trace: string[];
 }
 
@@ -150,7 +151,7 @@ export function urlMatchesDetailQuery(url: string, query: string): boolean {
 }
 
 const DETAIL_LINK_HINT_RE =
-  /\/(voddetail|vod\/detail|detail|vodplay|vod\/play|play|watch|movie|movies|film|films|tv|series|drama|anime|bangumi|video|videos|v|item|post|episode|ep)\b/i;
+  /\/(voddetail|vod\/detail|detail|vodplay|vod\/play|play|watch|movie|movies|film|films|tv|series|drama|anime|bangumi|video|videos|v|item|post|episode|ep|jav)\b/i;
 
 export function normalizeSearchText(text: string): string {
   return (text || '')
@@ -2117,7 +2118,9 @@ export function parseSearchResponse(
         }
       }
     });
-    const embMatches = embeddedItems.filter((i) => matchesSearchQuery(i.title, query)).length;
+    const embMatches = embeddedItems.filter(
+      (i) => matchesSearchQuery(i.title, query) || urlMatchesDetailQuery(i.url, query)
+    ).length;
     if (embMatches > bestDirectMatches || (bestItems.length === 0 && embeddedItems.length > 0)) {
       bestDirectMatches = embMatches;
       bestItems = embeddedItems;
@@ -2164,7 +2167,9 @@ export function parseSearchResponse(
       const posterUrl = normalizeSafeUrl((fallbackPosterRaw || '').trim(), baseUrl);
       linkItems.push({ title: title.slice(0, 100), url: fullUrl, posterUrl, badge: '' });
     });
-    const linkMatches = linkItems.filter((i) => matchesSearchQuery(i.title, query)).length;
+    const linkMatches = linkItems.filter(
+      (i) => matchesSearchQuery(i.title, query) || urlMatchesDetailQuery(i.url, query)
+    ).length;
     if (linkMatches > bestDirectMatches || (bestItems.length === 0 && linkItems.length > 0)) {
       bestDirectMatches = linkMatches;
       bestItems = linkItems;
@@ -2173,8 +2178,12 @@ export function parseSearchResponse(
   }
 
   const ranked = [
-    ...bestItems.filter((item) => matchesSearchQuery(item.title, query)),
-    ...bestItems.filter((item) => !matchesSearchQuery(item.title, query)),
+    ...bestItems.filter(
+      (item) => matchesSearchQuery(item.title, query) || urlMatchesDetailQuery(item.url, query)
+    ),
+    ...bestItems.filter(
+      (item) => !matchesSearchQuery(item.title, query) && !urlMatchesDetailQuery(item.url, query)
+    ),
   ];
   const inferredPattern =
     preferredDetailPattern || inferDetailUrlPatternFromSamples(ranked, baseUrl);
@@ -2617,7 +2626,12 @@ export async function liveSearchSite(
   profile: ExtractedSiteProfile,
   rawQuery: string,
   fetcher: GenericSearchFetcher,
-  options?: { maxCandidates?: number; timeoutMs?: number; totalTimeoutMs?: number }
+  options?: {
+    maxCandidates?: number;
+    timeoutMs?: number;
+    primaryTimeoutMs?: number;
+    totalTimeoutMs?: number;
+  }
 ): Promise<LiveSearchTestResult> {
   const query = rawQuery.trim();
   const trace: string[] = [];
@@ -2646,8 +2660,10 @@ export async function liveSearchSite(
     /proxy\.php/i.test(profile.searchUrlTemplate || '') ||
     /proxy\.php/i.test(profile.apiEndpoint || '');
   const timeoutMs = options?.timeoutMs ?? (isProxySite ? 10000 : 6000);
+  const primaryTimeoutMs = Math.max(timeoutMs, options?.primaryTimeoutMs ?? timeoutMs);
   const deadline = Date.now() + (options?.totalTimeoutMs ?? (isProxySite ? 20000 : 15000));
   let timedOut = false;
+  let captchaDetected = false;
 
   // Priority path: if site is already configured for direct pinyin/slug detail search, run it immediately
   if (
@@ -2675,7 +2691,9 @@ export async function liveSearchSite(
       }
     }
     if (merged.length > 0) {
-      const directMatchCount = merged.filter((i) => matchesSearchQuery(i.title, query)).length;
+      const directMatchCount = merged.filter(
+        (i) => matchesSearchQuery(i.title, query) || urlMatchesDetailQuery(i.url, query)
+      ).length;
       trace.push(
         `免验证码拼音/别名直达详情页 (${slugDetailPattern}) 命中 ${merged.length} 条结果`
       );
@@ -2711,7 +2729,7 @@ export async function liveSearchSite(
     parsed: ParsedSearchResult;
   } | null = null;
 
-  for (const candidate of candidates) {
+  for (const [candidateIdx, candidate] of candidates.entries()) {
     if (candidate.template.includes('{slug}')) continue;
     if (Date.now() >= deadline) {
       timedOut = true;
@@ -2724,7 +2742,13 @@ export async function liveSearchSite(
         : buildEncodedSearchUrl(candidate.template, query, profile.mainUrl);
 
     try {
-      const reqTimeout = Math.max(1200, Math.min(timeoutMs, deadline - Date.now()));
+      const isPrimaryVerified =
+        candidateIdx === 0 &&
+        candidate.source === 'current' &&
+        Boolean(profile.searchConfig?.verified);
+      const baseBudget = isPrimaryVerified ? primaryTimeoutMs : timeoutMs;
+      const reqTimeout = Math.max(1200, Math.min(baseBudget, deadline - Date.now()));
+      const raceGraceMs = reqTimeout >= 2000 ? 3000 : 400;
       const rawRes = await Promise.race([
         fetcher(targetUrl, {
           method: candidate.method,
@@ -2743,7 +2767,7 @@ export async function liveSearchSite(
           referer: `${profile.mainUrl}/`,
         }),
         new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('请求超时')), reqTimeout + 400)
+          setTimeout(() => reject(new Error('请求超时')), reqTimeout + raceGraceMs)
         ),
       ]);
       const res = await retryProxySearchWithMathCaptcha(
@@ -2767,6 +2791,7 @@ export async function liveSearchSite(
       );
 
       if (parsed.items.length === 0 && isSearchCaptchaPage(res.body)) {
+        captchaDetected = true;
         const isCfChallenge =
           /checking (?:your )?browser|just a moment|performing security verification|verify you are human|__?cf_chl_opt|cf-turnstile|cf-browser-verification/i.test(
             res.body
@@ -2776,6 +2801,9 @@ export async function liveSearchSite(
             ? `${candidate.label} 检测到 Cloudflare 人机验证（cf_clearance），请先在内置浏览器完成验证并同步 Cookie/UA`
             : `${candidate.label} 触发搜索验证码，跳过`
         );
+        if (isPrimaryVerified && isCfChallenge) {
+          break;
+        }
         continue;
       }
 
@@ -2834,15 +2862,34 @@ export async function liveSearchSite(
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '请求失败';
-      trace.push(`${candidate.label} 跳过 (${msg.slice(0, 48)})`);
+      const isAntiBotErr = /cloudflare|人机验证|反爬|cf_clearance|403|503|turnstile/i.test(msg);
+      if (isAntiBotErr) {
+        captchaDetected = true;
+      }
+      trace.push(`${candidate.label} 跳过 (${msg.slice(0, 80)})`);
+      if (
+        isAntiBotErr &&
+        candidateIdx === 0 &&
+        candidate.source === 'current' &&
+        Boolean(profile.searchConfig?.verified)
+      ) {
+        break;
+      }
     }
   }
+
+  const primaryVerifiedCaptchaBlocked = Boolean(
+    captchaDetected &&
+      candidates[0]?.source === 'current' &&
+      profile.searchConfig?.verified &&
+      trace.length === 1
+  );
 
   // Zero-CAPTCHA fallback: Direct Pinyin / Slug Detail URL + RSS Feed (only while budget remains)
   const effectiveSlugPattern = slugDetailPattern || '/video/{slug}.html';
   const remainingForBypass = deadline - Date.now();
   const slugItems =
-    !timedOut && remainingForBypass > 1500
+    !timedOut && !primaryVerifiedCaptchaBlocked && remainingForBypass > 1500
       ? await Promise.race([
           probeDirectSlugSearch(
             effectiveSlugPattern,
@@ -2858,7 +2905,7 @@ export async function liveSearchSite(
       : [];
   const remainingForRss = deadline - Date.now();
   const rssRes =
-    !timedOut && remainingForRss > 1200
+    !timedOut && !primaryVerifiedCaptchaBlocked && remainingForRss > 1200
       ? await Promise.race([
           probeRssFeedSearch(query, profile.mainUrl, fetcher, Math.min(timeoutMs, 4500, remainingForRss)),
           new Promise<{ items: SampleVideoItem[]; feedPath: string }>((resolve) =>
@@ -2878,7 +2925,9 @@ export async function liveSearchSite(
   if (bypassMerged.length > 0) {
     const usedSlug = slugItems.length > 0;
     const usedTemplate = usedSlug ? effectiveSlugPattern : rssRes.feedPath;
-    const directMatchCount = bypassMerged.filter((i) => matchesSearchQuery(i.title, query)).length;
+    const directMatchCount = bypassMerged.filter(
+      (i) => matchesSearchQuery(i.title, query) || urlMatchesDetailQuery(i.url, query)
+    ).length;
     trace.push(
       usedSlug
         ? `已绕过搜索验证码：通过拼音/别名直达详情页 (${effectiveSlugPattern}) 命中 ${bypassMerged.length} 条`
@@ -2929,6 +2978,7 @@ export async function liveSearchSite(
     usedMethod: profile.searchConfig?.method || 'GET',
     responseType: profile.searchConfig?.responseType || 'html',
     directMatchCount: 0,
+    ...(captchaDetected ? { captchaDetected: true } : {}),
     trace,
   };
 }

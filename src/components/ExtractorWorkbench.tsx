@@ -53,8 +53,10 @@ import {
   verifySitePlaybackSmart,
 } from '../lib/clientExtract';
 import {
+  buildEncodedSearchUrl,
   matchesSearchQuery,
   pickProbeKeywords,
+  urlMatchesDetailQuery,
   type LiveSearchTestResult,
   type SearchDirectoryProbeAttempt,
   type SniffSearchDirectoriesResult,
@@ -531,8 +533,8 @@ export function ExtractorWorkbench({
           customReferer,
           customUserAgent,
         }),
-        28000,
-        '搜索接口实测超时（28秒），已自动停止'
+        34000,
+        '搜索接口实测超时（34秒），已自动停止'
       );
       setSearchTestResult(result);
       setSearchPage(1);
@@ -2840,7 +2842,7 @@ export function ExtractorWorkbench({
                             void handleTestSiteSearch();
                           }
                         }}
-                        placeholder="输入中文或英文片名（留空点击“自动嗅探”将自动取本站片名）"
+                        placeholder="按片名搜多条影片（返回列表与封面）"
                         className="flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
                       />
                       <div className="flex items-center gap-2 shrink-0">
@@ -3059,7 +3061,9 @@ export function ExtractorWorkbench({
                                 ? `实测通过：命中 ${searchTestResult.directMatchCount} 条匹配结果（共 ${searchTestResult.items.length} 条）`
                                 : searchTestResult.items.length > 0
                                   ? `返回 ${searchTestResult.items.length} 条候选，但未包含关键词「${searchTestResult.query}」`
-                                  : `未搜到「${searchTestResult.query}」相关影片，请点击“自动嗅探目录”逐个切换验证`}
+                                  : searchTestResult.captchaDetected
+                                    ? `搜索「${searchTestResult.query}」被 Cloudflare / 人机验证拦截，请先过验证再重测`
+                                    : `未搜到「${searchTestResult.query}」相关影片，可点“自动嗅探目录”或查看下方原因`}
                             </span>
                             <span className="font-mono text-[11px] text-slate-500">
                               {searchTestResult.usedMethod} · {searchTestResult.responseType.toUpperCase()} ·{' '}
@@ -3074,6 +3078,37 @@ export function ExtractorWorkbench({
                           )}
                         </div>
 
+                        {searchTestResult.items.length === 0 && (
+                          <div className="space-y-2 pt-1 border-t border-slate-100">
+                            {searchTestResult.captchaDetected && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const targetUrl = buildEncodedSearchUrl(
+                                    selectedSite.searchUrlTemplate || '/?s={query}',
+                                    searchTestResult.query,
+                                    selectedSite.mainUrl
+                                  );
+                                  handleOpenInAppBrowser(targetUrl);
+                                }}
+                                className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-amber-700"
+                              >
+                                <Compass className="h-3.5 w-3.5" />
+                                <span>内置浏览器打开搜索页过验证</span>
+                              </button>
+                            )}
+                            {searchTestResult.trace.length > 0 && (
+                              <div className="rounded bg-slate-50 border border-slate-200 px-2.5 py-1.5 text-[11px] text-slate-600 space-y-0.5 max-h-28 overflow-y-auto">
+                                {searchTestResult.trace.slice(0, 4).map((line, i) => (
+                                  <div key={i} className="leading-snug break-all">
+                                    · {line}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
                         {searchTestResult.items.length > 0 && (() => {
                           const totalItems = searchTestResult.items.length;
                           const totalPages = Math.max(1, Math.ceil(totalItems / SEARCH_RESULTS_PAGE_SIZE));
@@ -3085,7 +3120,9 @@ export function ExtractorWorkbench({
                             <div className="space-y-2.5">
                               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 items-start gap-2.5">
                                 {pageItems.map((item, idx) => {
-                                  const isDirect = matchesSearchQuery(item.title, searchTestResult.query);
+                                  const isDirect =
+                                    matchesSearchQuery(item.title, searchTestResult.query) ||
+                                    urlMatchesDetailQuery(item.url, searchTestResult.query);
                                   const cacheEntry = selectedSite
                                     ? videoPlaybackCache[cacheKeyFor(selectedSite.id, item.url)]
                                     : undefined;
@@ -3292,21 +3329,39 @@ export function ExtractorWorkbench({
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <input
-                        type="text"
-                        value={searchTestQuery}
-                        onChange={(e) => setSearchTestQuery(e.target.value)}
-                        placeholder="输入片名搜片并测播（留空则直接测详情页/首个样本）"
-                        className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
-                      />
-                      <input
-                        type="url"
-                        value={verifyDetailUrl}
-                        onChange={(e) => setVerifyDetailUrl(e.target.value)}
-                        placeholder="可选：直接指定具体影片详情页 URL（覆盖片名）"
-                        className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
-                      />
+                    <div className="space-y-1.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          value={searchTestQuery}
+                          onChange={(e) => setSearchTestQuery(e.target.value)}
+                          placeholder="联动片名：测单部正片与线路（留空测样本）"
+                          className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                        />
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <input
+                            type="url"
+                            value={verifyDetailUrl}
+                            onChange={(e) => setVerifyDetailUrl(e.target.value)}
+                            placeholder="可选：指定单部详情页 URL（会覆盖片名）"
+                            className="flex-1 min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                          />
+                          {verifyDetailUrl.trim() && (
+                            <button
+                              type="button"
+                              onClick={() => setVerifyDetailUrl('')}
+                              className="shrink-0 rounded-md border border-slate-200 bg-slate-100 px-2 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-200"
+                            >
+                              清空
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {verifyDetailUrl.trim() && searchTestQuery.trim() && (
+                        <p className="text-[11px] text-amber-700 leading-snug">
+                          已指定单部详情页 URL，此处仅测该影片的播放线路（忽略片名「{searchTestQuery.trim()}」）；清空右侧 URL 可改按片名搜片。
+                        </p>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between gap-2">
