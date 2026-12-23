@@ -56,6 +56,7 @@ import {
 import {
   buildEncodedSearchUrl,
   matchesSearchQuery,
+  parseSearchResponse,
   pickSuggestedKeywords,
   urlMatchesDetailQuery,
   type LiveSearchTestResult,
@@ -1512,6 +1513,94 @@ export function ExtractorWorkbench({
 
     setHtmlSiteUrl(target);
     setBrowserUrl(target);
+  }
+
+  async function handleOpenSearchInBrowser(targetUrl: string, query: string) {
+    if (!selectedSite) return;
+    setSearchTestError(null);
+    if (isNativeBrowserAvailable()) {
+      try {
+        const res = await openNativeBrowser({ url: targetUrl, ua: 'mobile' });
+        if (!res) return;
+        const notes = syncBrowserSessionEphemeral({
+          url: res.url || targetUrl,
+          html: res.html || '',
+          title: res.title,
+          source: 'dom',
+          cookies: res.cookies,
+          userAgent: res.userAgent,
+          capturedStreams: res.capturedStreams,
+        });
+        if (res.html && res.html.trim().length > 0) {
+          const parsed = parseSearchResponse(
+            res.html,
+            res.url || targetUrl,
+            selectedSite.mainUrl,
+            query,
+            selectedSite.selectors,
+            selectedSite.searchConfig?.detailUrlPattern
+          );
+          if (parsed.items.length > 0) {
+            const usedTpl = selectedSite.searchUrlTemplate || '/?s={query}';
+            const usedMethod = selectedSite.searchConfig?.method || 'GET';
+            setSearchTestResult({
+              query,
+              items: parsed.items,
+              usedTemplate: usedTpl,
+              usedMethod,
+              usedSelector: parsed.matchedSelector,
+              responseType: parsed.responseType,
+              detailUrlPattern: parsed.detailUrlPattern || selectedSite.searchConfig?.detailUrlPattern,
+              directMatchCount: parsed.directMatchCount,
+              trace: [
+                `已从内置浏览器直接抓回搜索结果：${parsed.items.length} 条（直接匹配 ${parsed.directMatchCount} 条）`,
+                ...notes,
+              ],
+            });
+            setSearchPage(1);
+            if (parsed.directMatchCount > 0) {
+              const verifiedAttempt: SearchDirectoryProbeAttempt = {
+                template: usedTpl,
+                method: usedMethod,
+                paramName: selectedSite.searchConfig?.paramName,
+                kind: parsed.responseType,
+                source: 'current',
+                label: '内置浏览器抓回实测通过',
+                status: 'verified',
+                directMatchCount: parsed.directMatchCount,
+                totalCount: parsed.items.length,
+                matchedSelector: parsed.matchedSelector || selectedSite.searchConfig?.listItemSelector,
+                detailUrlPattern: parsed.detailUrlPattern || selectedSite.searchConfig?.detailUrlPattern,
+                responseType: parsed.responseType,
+                sampleItems: parsed.items.slice(0, 5),
+                discoveredConfig: {
+                  ...selectedSite.searchConfig,
+                  method: usedMethod,
+                  responseType: parsed.responseType,
+                  verified: true,
+                  verifiedQuery: query,
+                  verifiedCount: parsed.directMatchCount,
+                  ...(parsed.matchedSelector ? { listItemSelector: parsed.matchedSelector } : {}),
+                  ...(parsed.detailUrlPattern ? { detailUrlPattern: parsed.detailUrlPattern } : {}),
+                },
+                durationMs: 0,
+              };
+              applySearchAttemptToSite(verifiedAttempt, query);
+            }
+            return;
+          }
+        }
+        // If browser only passed the challenge or synced cookies without HTML results, retry automatically
+        if (res.action === 'challenge_solved' || res.cookies) {
+          void handleTestSiteSearch(query);
+        }
+        return;
+      } catch {
+        // Fall through to web browser modal if native call throws
+      }
+    }
+    setHtmlSiteUrl(targetUrl);
+    setBrowserUrl(targetUrl);
   }
 
   function toggleTvType(site: ExtractedSiteProfile, tvType: TvType) {
@@ -3118,8 +3207,8 @@ export function ExtractorWorkbench({
                                 : searchTestResult.items.length > 0
                                   ? `返回 ${searchTestResult.items.length} 条候选，但未包含关键词「${searchTestResult.query}」`
                                   : searchTestResult.captchaDetected
-                                    ? `搜索「${searchTestResult.query}」被 Cloudflare / 人机验证拦截，请先过验证再重测`
-                                    : `未搜到「${searchTestResult.query}」相关影片，可点“自动嗅探目录”或查看下方原因`}
+                                    ? `搜索「${searchTestResult.query}」暂未通过 Cloudflare 自动检测（可能无需勾选），点下方用内置浏览器直接查看并抓回`
+                                    : `未搜到「${searchTestResult.query}」相关影片，可点“自动嗅探目录”或用内置浏览器直接查看`}
                             </span>
                             <span className="font-mono text-[11px] text-slate-500">
                               {searchTestResult.usedMethod} · {searchTestResult.responseType.toUpperCase()} ·{' '}
@@ -3136,23 +3225,29 @@ export function ExtractorWorkbench({
 
                         {searchTestResult.items.length === 0 && (
                           <div className="space-y-2 pt-1 border-t border-slate-100">
-                            {searchTestResult.captchaDetected && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const targetUrl = buildEncodedSearchUrl(
-                                    selectedSite.searchUrlTemplate || '/?s={query}',
-                                    searchTestResult.query,
-                                    selectedSite.mainUrl
-                                  );
-                                  handleOpenInAppBrowser(targetUrl);
-                                }}
-                                className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-amber-700"
-                              >
-                                <Compass className="h-3.5 w-3.5" />
-                                <span>内置浏览器打开搜索页过验证</span>
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const targetUrl = buildEncodedSearchUrl(
+                                  selectedSite.searchUrlTemplate || '/?s={query}',
+                                  searchTestResult.query,
+                                  selectedSite.mainUrl
+                                );
+                                void handleOpenSearchInBrowser(targetUrl, searchTestResult.query);
+                              }}
+                              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[11px] font-medium text-white ${
+                                searchTestResult.captchaDetected
+                                  ? 'bg-amber-600 hover:bg-amber-700'
+                                  : 'bg-slate-800 hover:bg-slate-900'
+                              }`}
+                            >
+                              <Compass className="h-3.5 w-3.5" />
+                              <span>
+                                {searchTestResult.captchaDetected
+                                  ? '内置浏览器打开并抓回搜索结果'
+                                  : '内置浏览器查看搜索页'}
+                              </span>
+                            </button>
                             {searchTestResult.trace.length > 0 && (
                               <div className="rounded bg-slate-50 border border-slate-200 px-2.5 py-1.5 text-[11px] text-slate-600 space-y-0.5 max-h-28 overflow-y-auto">
                                 {searchTestResult.trace.slice(0, 4).map((line, i) => (

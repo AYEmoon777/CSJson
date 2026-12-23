@@ -301,23 +301,6 @@ async function fetchDirectly(
       hasCfMitigatedHeader(res.headers) ||
       isAntiBotChallengeHtml(body);
 
-    if (isChallenge && retryCount < 2 && isNativeAutoChallengeAvailable()) {
-      const hostSession = getEphemeralHostSession(targetUrl);
-      const hadCookie = Boolean(
-        hostSession?.cookies || /cf_clearance=/i.test(headers['Cookie'] || '')
-      );
-      const shouldForceFresh = hadCookie || retryCount === 1;
-      // Always default to mobile UA for homepage anti-bot challenge solving so playback cookies remain valid
-      const solved = await solveNativeChallenge({
-        url: targetUrl,
-        ua: 'mobile',
-        forceFresh: shouldForceFresh,
-      });
-      if (solved.solved) {
-        return fetchDirectly(targetUrl, opts, extraHeaders, shouldForceFresh ? 2 : retryCount + 1);
-      }
-    }
-
     if (
       (isChallenge || res.status === 403 || res.status === 503) &&
       method === 'GET' &&
@@ -330,14 +313,34 @@ async function fetchDirectly(
         ua: opts?.profile === 'desktop' ? 'desktop' : 'mobile',
         cookie: headers['Cookie'],
         referer: headers['Referer'],
-        timeoutMs: Math.max(timeoutMs, 11000),
+        timeoutMs: Math.max(timeoutMs, 12000),
       });
-      if (hl?.ok && hl.html) {
+      if (hl?.ok && hl.html && !isAntiBotChallengeHtml(hl.html)) {
         return {
           finalUrl: hl.url || targetUrl,
           body: hl.html.slice(0, 2 * 1024 * 1024),
           status: hl.status || 200,
         };
+      }
+      if (hl?.interactiveChallenge) {
+        throw new Error(
+          '检测到 Cloudflare 交互式人机验证，请点击“内置浏览器打开/验证搜索页”完成勾选'
+        );
+      }
+    }
+
+    if (isChallenge && retryCount < 1 && isNativeAutoChallengeAvailable()) {
+      const hostSession = getEphemeralHostSession(targetUrl);
+      const hadCookie = Boolean(
+        hostSession?.cookies || /cf_clearance=/i.test(headers['Cookie'] || '')
+      );
+      const solved = await solveNativeChallenge({
+        url: targetUrl,
+        ua: 'mobile',
+        forceFresh: hadCookie,
+      });
+      if (solved.solved) {
+        return fetchDirectly(targetUrl, opts, extraHeaders, retryCount + 1);
       }
     }
 

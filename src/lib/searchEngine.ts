@@ -664,6 +664,23 @@ export function isRootOnlyUrl(rawUrl: string): boolean {
   }
 }
 
+function hasExplicitSearchQueryParam(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (
+        /^(?:s|q|wd|kw|keyword|search|key|query|name|title|text)$/i.test(k) &&
+        v.trim().length > 0
+      ) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return /[?&](?:s|q|wd|kw|keyword|search|key|query|name|title|text)=[^&]+/i.test(rawUrl);
+  }
+}
+
 function extractHtmlTitle(html: string): string {
   const m = (html || '').match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   return m ? m[1].replace(/\s+/g, ' ').trim().toLowerCase() : '';
@@ -2966,7 +2983,9 @@ export async function liveSearchSite(
   const primaryTimeoutMs = Math.max(timeoutMs, options?.primaryTimeoutMs ?? timeoutMs);
   const deadline = Date.now() + (options?.totalTimeoutMs ?? (isProxySite ? 20000 : 15000));
   let timedOut = false;
-  let captchaDetected = false;
+  let primaryCaptchaDetected = false;
+  let htmlCaptchaDetected = false;
+  let htmlRespondedOk = false;
 
   // Priority path: if site is already configured for direct pinyin/slug detail search, run it immediately
   if (
@@ -3094,20 +3113,31 @@ export async function liveSearchSite(
       );
 
       if (parsed.items.length === 0 && isSearchCaptchaPage(res.body)) {
-        captchaDetected = true;
         const isCfChallenge =
           /checking (?:your )?browser|just a moment|performing security verification|verify you are human|__?cf_chl_opt|cf-turnstile|cf-browser-verification/i.test(
             res.body
           );
+        if (candidate.kind !== 'json') {
+          htmlCaptchaDetected = true;
+          if (candidateIdx === 0 && candidate.source === 'current') {
+            primaryCaptchaDetected = true;
+          }
+        } else if (candidateIdx === 0 && candidate.source === 'current') {
+          primaryCaptchaDetected = true;
+        }
         trace.push(
           isCfChallenge
-            ? `${candidate.label} 检测到 Cloudflare 人机验证（cf_clearance），请先在内置浏览器完成验证并同步 Cookie/UA`
+            ? `${candidate.label} 检测到 Cloudflare 自动检测/验证（Checking Browser），可点下方按钮用内置浏览器直接查看并抓回结果`
             : `${candidate.label} 触发搜索验证码，跳过`
         );
         if (isPrimaryVerified && isCfChallenge) {
           break;
         }
         continue;
+      }
+
+      if (candidate.kind !== 'json') {
+        htmlRespondedOk = true;
       }
 
       const liveHomeUrls = new Set(
@@ -3157,7 +3187,9 @@ export async function liveSearchSite(
         };
       }
 
-      if (parsed.items.length > 0 && !isRootOnlyUrl(res.finalUrl || targetUrl)) {
+      const finalUrlForCheck = res.finalUrl || targetUrl;
+      const isBareRoot = isRootOnlyUrl(finalUrlForCheck) && !hasExplicitSearchQueryParam(finalUrlForCheck);
+      if (parsed.items.length > 0 && !isBareRoot) {
         trace.push(`${candidate.label} 返回 ${parsed.items.length} 条，但标题未直接包含「${query}」`);
         if (!bestFallback) bestFallback = { candidate, parsed };
       } else {
@@ -3167,7 +3199,11 @@ export async function liveSearchSite(
       const msg = err instanceof Error ? err.message : '请求失败';
       const isAntiBotErr = /cloudflare|人机验证|反爬|cf_clearance|403|503|turnstile/i.test(msg);
       if (isAntiBotErr) {
-        captchaDetected = true;
+        if (candidateIdx === 0 && candidate.source === 'current') {
+          primaryCaptchaDetected = true;
+        } else if (candidate.kind !== 'json') {
+          htmlCaptchaDetected = true;
+        }
       }
       trace.push(`${candidate.label} 跳过 (${msg.slice(0, 80)})`);
       if (
@@ -3181,8 +3217,13 @@ export async function liveSearchSite(
     }
   }
 
+  // Only flag captchaDetected when the primary directory or an HTML directory hit anti-bot
+  // and no HTML directory responded cleanly (avoids secondary REST JSON 403 false alarms).
+  const captchaDetected = Boolean(
+    primaryCaptchaDetected || (htmlCaptchaDetected && !htmlRespondedOk)
+  );
   const primaryVerifiedCaptchaBlocked = Boolean(
-    captchaDetected &&
+    primaryCaptchaDetected &&
       candidates[0]?.source === 'current' &&
       profile.searchConfig?.verified &&
       trace.length === 1

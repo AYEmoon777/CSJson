@@ -1176,6 +1176,129 @@ test('extractSuggestedKeywordPool and pickSuggestedKeywords extract clean divers
   assert.deepEqual(emptyPick, { keywords: [], totalPool: 0, hasMore: false });
 });
 
+test('liveSearchSite does not falsely flag captchaDetected when secondary JSON REST fallback returns HTTP 403 after HTML /?s= returns 200', async () => {
+  const site = {
+    id: 'javgg-rest-403',
+    enabled: true,
+    sourceMode: 'live' as const,
+    name: 'JavGG',
+    internalName: 'JavGG',
+    mainUrl: 'https://javgg-rest.example.net',
+    description: '',
+    language: 'en',
+    iconUrl: '',
+    tvTypes: ['Movie' as const],
+    cmsType: 'WordPress / DooPlay',
+    searchUrlTemplate: '/?s={query}',
+    selectors: {
+      listItem: 'article.item',
+      title: 'h3',
+      link: 'a',
+      poster: 'img',
+      posterAttr: 'src',
+      badge: '',
+      episodeItem: '',
+      playerIframe: 'iframe',
+    },
+    categories: [],
+    streamHints: { hasM3u8: true, hasMp4: false, iframeHosts: [], playerPattern: '' },
+    sampleItems: [],
+    matchedCardCount: 0,
+    version: 1,
+    status: 1 as const,
+    warnings: [],
+    extractedAt: '2026-12-23T00:00:00.000Z',
+    searchConfig: {
+      method: 'GET' as const,
+      responseType: 'html' as const,
+      verified: true,
+    },
+  };
+
+  const res = await liveSearchSite(
+    site,
+    'DLDSS',
+    async (url, opts) => {
+      if (opts?.acceptJson || url.includes('wp-json')) {
+        throw new Error('检测到反爬人机验证 (HTTP 403)');
+      }
+      return {
+        finalUrl: url,
+        status: 200,
+        body: '<html><head><title>You searched for DLDSS</title></head><body><p>Nothing found</p></body></html>',
+      };
+    },
+    { maxCandidates: 5, timeoutMs: 300, totalTimeoutMs: 2000 }
+  );
+
+  assert.equal(res.items.length, 0);
+  assert.equal(res.captchaDetected, undefined, 'Secondary JSON 403 must not falsely set captchaDetected');
+});
+
+test('liveSearchSite keeps fallback results on /?s= query URL instead of discarding as bare root', async () => {
+  const site = {
+    id: 'javgg-root-query',
+    enabled: true,
+    sourceMode: 'live' as const,
+    name: 'JavGG',
+    internalName: 'JavGG',
+    mainUrl: 'https://javgg-query.example.net',
+    description: '',
+    language: 'en',
+    iconUrl: '',
+    tvTypes: ['Movie' as const],
+    cmsType: 'WordPress / DooPlay',
+    searchUrlTemplate: '/?s={query}',
+    selectors: {
+      listItem: 'article.item',
+      title: 'h3',
+      link: 'a',
+      poster: 'img',
+      posterAttr: 'src',
+      badge: '',
+      episodeItem: '',
+      playerIframe: 'iframe',
+    },
+    categories: [],
+    streamHints: { hasM3u8: true, hasMp4: false, iframeHosts: [], playerPattern: '' },
+    sampleItems: [],
+    matchedCardCount: 0,
+    version: 1,
+    status: 1 as const,
+    warnings: [],
+    extractedAt: '2026-12-23T00:00:00.000Z',
+    searchConfig: {
+      method: 'GET' as const,
+      responseType: 'html' as const,
+      verified: true,
+    },
+  };
+
+  const res = await liveSearchSite(
+    site,
+    'UNMATCHED',
+    async (url) => {
+      if (url.includes('?s=UNMATCHED')) {
+        return {
+          finalUrl: 'https://javgg-query.example.net/?s=UNMATCHED',
+          status: 200,
+          body: `
+            <html><head><title>You searched for UNMATCHED</title></head>
+            <body class="search search-results">
+              <article class="item"><a href="/jav/demo-001/"><img src="/1.jpg" /><h3>Demo Feature 001</h3></a></article>
+            </body></html>
+          `,
+        };
+      }
+      throw new Error('HTTP 404');
+    },
+    { maxCandidates: 2, timeoutMs: 300, totalTimeoutMs: 2000 }
+  );
+
+  assert.equal(res.items.length, 1, 'Should preserve /?s= results rather than discarding as root-only');
+  assert.equal(res.items[0].title, 'Demo Feature 001');
+});
+
 
 
 
