@@ -172,6 +172,50 @@ interface NativeBrowserPluginInterface {
     usingWebViewRelay?: boolean;
     url?: string;
     error?: string;
+    androidSdk?: number;
+    androidRelease?: string;
+    subtitleEnabled?: boolean;
+    subtitleMode?: 'bilingual' | 'zh' | 'ja';
+    subtitleFontSize?: 'sm' | 'md' | 'lg';
+    subtitleEnginePref?: 'auto' | 'local' | 'cloud';
+    subtitleActiveEngine?: 'system_local' | 'sherpa_local' | 'cloud' | 'none';
+    subtitleJa?: string;
+    subtitleZh?: string;
+    subtitleStatus?: string;
+    subtitleEngine?: string;
+    subtitleSeq?: number;
+    subtitleSherpaAvailable?: boolean;
+    subtitleModelDownloaded?: boolean;
+    subtitleModelDownloading?: boolean;
+    subtitleModelProgress?: number;
+    subtitleModelStatus?: string;
+    subtitleModelSizeBytes?: number;
+  } | null>;
+  setFloatingPipSubtitle?: (options: {
+    enabled: boolean;
+    mode?: 'bilingual' | 'zh' | 'ja';
+    fontSize?: 'sm' | 'md' | 'lg';
+    enginePref?: 'auto' | 'local' | 'cloud';
+    cloudEndpoint?: string;
+  }) => Promise<{
+    ok?: boolean;
+    enabled?: boolean;
+    mode?: 'bilingual' | 'zh' | 'ja';
+    fontSize?: 'sm' | 'md' | 'lg';
+    enginePref?: 'auto' | 'local' | 'cloud';
+  } | null>;
+  manageSubtitleModel?: (options: {
+    action: 'status' | 'download' | 'cancel' | 'delete';
+  }) => Promise<{
+    ok?: boolean;
+    androidSdk?: number;
+    androidRelease?: string;
+    sherpaAvailable?: boolean;
+    downloaded?: boolean;
+    downloading?: boolean;
+    progress?: number;
+    status?: string;
+    sizeBytes?: number;
   } | null>;
   webViewFetch?: (options: {
     url: string;
@@ -1157,6 +1201,35 @@ export interface NativeOverlayStatus {
   usingWebViewRelay?: boolean;
   url?: string;
   error?: string;
+  androidSdk?: number;
+  androidRelease?: string;
+  subtitleEnabled?: boolean;
+  subtitleMode?: 'bilingual' | 'zh' | 'ja';
+  subtitleFontSize?: 'sm' | 'md' | 'lg';
+  subtitleEnginePref?: 'auto' | 'local' | 'cloud';
+  subtitleActiveEngine?: 'system_local' | 'sherpa_local' | 'cloud' | 'none';
+  subtitleJa?: string;
+  subtitleZh?: string;
+  subtitleStatus?: string;
+  subtitleEngine?: string;
+  subtitleSeq?: number;
+  subtitleSherpaAvailable?: boolean;
+  subtitleModelDownloaded?: boolean;
+  subtitleModelDownloading?: boolean;
+  subtitleModelProgress?: number;
+  subtitleModelStatus?: string;
+  subtitleModelSizeBytes?: number;
+}
+
+export interface NativeSubtitleModelState {
+  androidSdk: number;
+  androidRelease: string;
+  sherpaAvailable: boolean;
+  downloaded: boolean;
+  downloading: boolean;
+  progress: number;
+  status: string;
+  sizeBytes: number;
 }
 
 export interface NativeDockRect {
@@ -1228,9 +1301,110 @@ export async function getNativeOverlayStatus(): Promise<NativeOverlayStatus> {
         : {}),
       ...(typeof res?.url === 'string' && res.url ? { url: res.url } : {}),
       ...(typeof res?.error === 'string' && res.error ? { error: res.error } : {}),
+      ...(typeof res?.androidSdk === 'number' && Number.isFinite(res.androidSdk)
+        ? { androidSdk: Math.round(res.androidSdk) }
+        : {}),
+      ...(typeof res?.androidRelease === 'string' && res.androidRelease
+        ? { androidRelease: res.androidRelease }
+        : {}),
+      ...(typeof res?.subtitleEnabled === 'boolean' ? { subtitleEnabled: res.subtitleEnabled } : {}),
+      ...(res?.subtitleMode === 'bilingual' || res?.subtitleMode === 'zh' || res?.subtitleMode === 'ja'
+        ? { subtitleMode: res.subtitleMode }
+        : {}),
+      ...(res?.subtitleFontSize === 'sm' || res?.subtitleFontSize === 'md' || res?.subtitleFontSize === 'lg'
+        ? { subtitleFontSize: res.subtitleFontSize }
+        : {}),
+      ...(res?.subtitleEnginePref === 'auto' ||
+      res?.subtitleEnginePref === 'local' ||
+      res?.subtitleEnginePref === 'cloud'
+        ? { subtitleEnginePref: res.subtitleEnginePref }
+        : {}),
+      ...(res?.subtitleActiveEngine === 'system_local' ||
+      res?.subtitleActiveEngine === 'sherpa_local' ||
+      res?.subtitleActiveEngine === 'cloud' ||
+      res?.subtitleActiveEngine === 'none'
+        ? { subtitleActiveEngine: res.subtitleActiveEngine }
+        : {}),
+      ...(typeof res?.subtitleJa === 'string' ? { subtitleJa: res.subtitleJa } : {}),
+      ...(typeof res?.subtitleZh === 'string' ? { subtitleZh: res.subtitleZh } : {}),
+      ...(typeof res?.subtitleStatus === 'string' ? { subtitleStatus: res.subtitleStatus } : {}),
+      ...(typeof res?.subtitleEngine === 'string' ? { subtitleEngine: res.subtitleEngine } : {}),
+      ...(typeof res?.subtitleSeq === 'number' && Number.isFinite(res.subtitleSeq)
+        ? { subtitleSeq: res.subtitleSeq }
+        : {}),
+      ...(typeof res?.subtitleSherpaAvailable === 'boolean'
+        ? { subtitleSherpaAvailable: res.subtitleSherpaAvailable }
+        : {}),
+      ...(typeof res?.subtitleModelDownloaded === 'boolean'
+        ? { subtitleModelDownloaded: res.subtitleModelDownloaded }
+        : {}),
+      ...(typeof res?.subtitleModelDownloading === 'boolean'
+        ? { subtitleModelDownloading: res.subtitleModelDownloading }
+        : {}),
+      ...(typeof res?.subtitleModelProgress === 'number' && Number.isFinite(res.subtitleModelProgress)
+        ? { subtitleModelProgress: Math.max(0, Math.min(100, Math.round(res.subtitleModelProgress))) }
+        : {}),
+      ...(typeof res?.subtitleModelStatus === 'string'
+        ? { subtitleModelStatus: res.subtitleModelStatus }
+        : {}),
+      ...(typeof res?.subtitleModelSizeBytes === 'number' && Number.isFinite(res.subtitleModelSizeBytes)
+        ? { subtitleModelSizeBytes: Math.max(0, Math.round(res.subtitleModelSizeBytes)) }
+        : {}),
     };
   } catch {
     return { running: false, canDrawOverlays: false };
+  }
+}
+
+export async function setNativeFloatingPipSubtitle(options: {
+  enabled: boolean;
+  mode?: 'bilingual' | 'zh' | 'ja';
+  fontSize?: 'sm' | 'md' | 'lg';
+  enginePref?: 'auto' | 'local' | 'cloud';
+  cloudEndpoint?: string;
+}): Promise<boolean> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.setFloatingPipSubtitle !== 'function') return false;
+  try {
+    const res = await plugin.setFloatingPipSubtitle({
+      enabled: options.enabled,
+      ...(options.mode ? { mode: options.mode } : {}),
+      ...(options.fontSize ? { fontSize: options.fontSize } : {}),
+      ...(options.enginePref ? { enginePref: options.enginePref } : {}),
+      ...(typeof options.cloudEndpoint === 'string' ? { cloudEndpoint: options.cloudEndpoint } : {}),
+    });
+    return Boolean(res?.ok ?? true);
+  } catch {
+    return false;
+  }
+}
+
+export async function manageNativeSubtitleModel(
+  action: 'status' | 'download' | 'cancel' | 'delete'
+): Promise<NativeSubtitleModelState | null> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.manageSubtitleModel !== 'function') return null;
+  try {
+    const res = await plugin.manageSubtitleModel({ action });
+    if (!res) return null;
+    return {
+      androidSdk: typeof res.androidSdk === 'number' ? Math.round(res.androidSdk) : 0,
+      androidRelease: typeof res.androidRelease === 'string' ? res.androidRelease : '',
+      sherpaAvailable: Boolean(res.sherpaAvailable),
+      downloaded: Boolean(res.downloaded),
+      downloading: Boolean(res.downloading),
+      progress:
+        typeof res.progress === 'number' && Number.isFinite(res.progress)
+          ? Math.max(0, Math.min(100, Math.round(res.progress)))
+          : 0,
+      status: typeof res.status === 'string' ? res.status : '',
+      sizeBytes:
+        typeof res.sizeBytes === 'number' && Number.isFinite(res.sizeBytes)
+          ? Math.max(0, Math.round(res.sizeBytes))
+          : 0,
+    };
+  } catch {
+    return null;
   }
 }
 

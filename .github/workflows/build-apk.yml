@@ -90,6 +90,30 @@ jobs:
       - name: Install Capacitor Android toolchain & plugins
         run: npm install --legacy-peer-deps --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/filesystem@6 @capacitor/share@6
 
+      - name: Restore cached Sherpa-ONNX Android AAR
+        uses: actions/cache@v4
+        with:
+          path: .cache/sherpa-onnx-1.12.0.aar
+          key: sherpa-onnx-android-aar-1.12.0
+
+      - name: Download Sherpa-ONNX Android AAR (offline Japanese ASR for Android 11+)
+        run: |
+          mkdir -p .cache
+          AAR_PATH=".cache/sherpa-onnx-1.12.0.aar"
+          if [ ! -f "$AAR_PATH" ] || [ "$(stat -c%s "$AAR_PATH" 2>/dev/null || echo 0)" -lt 20000000 ]; then
+            echo "Downloading sherpa-onnx-1.12.0.aar..."
+            curl -fSL --retry 3 --retry-delay 4 \
+              "https://huggingface.co/csukuangfj/sherpa-onnx-libs/resolve/main/android/aar/sherpa-onnx-1.12.0.aar" \
+              -o "${AAR_PATH}.tmp" \
+            || curl -fSL --retry 3 --retry-delay 4 \
+              "https://hf-mirror.com/csukuangfj/sherpa-onnx-libs/resolve/main/android/aar/sherpa-onnx-1.12.0.aar" \
+              -o "${AAR_PATH}.tmp"
+            mv "${AAR_PATH}.tmp" "$AAR_PATH"
+          else
+            echo "Reusing cached sherpa-onnx-1.12.0.aar"
+          fi
+          ls -lh "$AAR_PATH"
+
       - name: Generate and sync Android Gradle project
         env:
           CI: 'true'
@@ -100,6 +124,11 @@ jobs:
             npx cap add android
           fi
           npx cap sync android
+          if [ -f ".cache/sherpa-onnx-1.12.0.aar" ]; then
+            mkdir -p android/app/libs
+            cp -f ".cache/sherpa-onnx-1.12.0.aar" "android/app/libs/sherpa-onnx.aar"
+            echo "Bundled sherpa-onnx.aar into android/app/libs/"
+          fi
           if [ -d "android-assets/res" ]; then
             cp -rf android-assets/res/* android/app/src/main/res/
             if [ -f "android-assets/res/drawable/splash.png" ]; then
@@ -171,6 +200,9 @@ jobs:
               const queriesXml = [
                 "    <queries>",
                 "        <intent>",
+                "            <action android:name=\"android.speech.RecognitionService\" />",
+                "        </intent>",
+                "        <intent>",
                 "            <action android:name=\"android.intent.action.VIEW\" />",
                 "            <data android:scheme=\"https\" android:mimeType=\"video/*\" />",
                 "        </intent>",
@@ -208,6 +240,13 @@ jobs:
               const versionName = /^v\d/.test(refName) ? refName.slice(1) : `1.0.${runNumber}`;
               gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${versionCode}`);
               gradle = gradle.replace(/versionName\s+"[^"]*"/, `versionName "${versionName}"`);
+              if (!gradle.includes("abiFilters")) {
+                gradle = gradle.replace(
+                  /defaultConfig\s*\{/,
+                  "defaultConfig {\n        ndk {\n            abiFilters \"arm64-v8a\", \"armeabi-v7a\"\n        }"
+                );
+                console.log("Injected ARM-only NDK abiFilters into android/app/build.gradle");
+              }
               if (!gradle.includes("media3-exoplayer")) {
                 const media3Deps = [
                   "    implementation \"com.google.guava:guava:32.1.3-android\"",
@@ -216,6 +255,14 @@ jobs:
                 ].join("\n");
                 gradle = gradle.replace(/dependencies\s*\{/, `dependencies {\n${media3Deps}`);
                 console.log("Injected Media3 ExoPlayer 1.3.1 + HLS dependencies into android/app/build.gradle");
+              }
+              if (fs.existsSync("android/app/libs/sherpa-onnx.aar") && !gradle.includes("sherpa-onnx.aar")) {
+                const sherpaDeps = [
+                  "    implementation files(\"libs/sherpa-onnx.aar\")",
+                  "    implementation \"org.jetbrains.kotlin:kotlin-stdlib:1.9.22\""
+                ].join("\n");
+                gradle = gradle.replace(/dependencies\s*\{/, `dependencies {\n${sherpaDeps}`);
+                console.log("Injected Sherpa-ONNX AAR + kotlin-stdlib into android/app/build.gradle");
               }
               fs.writeFileSync(gradlePath, gradle, "utf8");
               console.log(`Updated Android versionCode=${versionCode}, versionName=${versionName}`);

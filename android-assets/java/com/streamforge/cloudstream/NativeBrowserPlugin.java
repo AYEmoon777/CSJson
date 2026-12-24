@@ -2467,6 +2467,72 @@ public class NativeBrowserPlugin extends Plugin {
         if (!lastErr.isEmpty()) {
             ret.put("error", lastErr);
         }
+        ret.put("androidSdk", Build.VERSION.SDK_INT);
+        ret.put("androidRelease", Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : "");
+        ret.put("subtitleEnabled", FloatingPipService.isSubtitleEnabled());
+        ret.put("subtitleMode", FloatingPipService.getSubtitleMode());
+        ret.put("subtitleFontSize", FloatingPipService.getSubtitleFontSize());
+        ret.put("subtitleEnginePref", FloatingPipService.getSubtitleEnginePref());
+        ret.put("subtitleActiveEngine", FloatingPipService.getSubtitleActiveEngine());
+        ret.put("subtitleJa", FloatingPipService.getSubtitleJa());
+        ret.put("subtitleZh", FloatingPipService.getSubtitleZh());
+        ret.put("subtitleStatus", FloatingPipService.getSubtitleStatus());
+        ret.put("subtitleEngine", FloatingPipService.getSubtitleEngine());
+        ret.put("subtitleSeq", FloatingPipService.getSubtitleSeq());
+        ret.put("subtitleSherpaAvailable", SherpaLocalRecognizer.isLibraryAvailable());
+        ret.put("subtitleModelDownloaded", ctx != null && SherpaLocalRecognizer.isModelDownloaded(ctx));
+        ret.put("subtitleModelDownloading", SherpaLocalRecognizer.isDownloading());
+        ret.put("subtitleModelProgress", SherpaLocalRecognizer.getDownloadProgress());
+        ret.put("subtitleModelStatus", SherpaLocalRecognizer.getDownloadStatus());
+        ret.put("subtitleModelSizeBytes", ctx != null ? SherpaLocalRecognizer.getDownloadedSizeBytes(ctx) : 0L);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void setFloatingPipSubtitle(PluginCall call) {
+        boolean enabled = call.getBoolean("enabled", false);
+        String mode = call.getString("mode", FloatingPipService.getSubtitleMode());
+        String fontSize = call.getString("fontSize", FloatingPipService.getSubtitleFontSize());
+        String enginePref = call.getString("enginePref", FloatingPipService.getSubtitleEnginePref());
+        String cloudEndpoint = call.hasOption("cloudEndpoint")
+                ? call.getString("cloudEndpoint", "")
+                : FloatingPipService.getSubtitleCloudEndpoint();
+        boolean ok = FloatingPipService.setSubtitleConfigStatic(enabled, mode, fontSize, enginePref, cloudEndpoint);
+        JSObject ret = new JSObject();
+        ret.put("ok", ok);
+        ret.put("enabled", FloatingPipService.isSubtitleEnabled());
+        ret.put("mode", FloatingPipService.getSubtitleMode());
+        ret.put("fontSize", FloatingPipService.getSubtitleFontSize());
+        ret.put("enginePref", FloatingPipService.getSubtitleEnginePref());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void manageSubtitleModel(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Context unavailable");
+            return;
+        }
+        String action = call.getString("action", "status");
+        if ("download".equalsIgnoreCase(action)) {
+            SherpaLocalRecognizer.startModelDownload(ctx);
+        } else if ("cancel".equalsIgnoreCase(action)) {
+            SherpaLocalRecognizer.cancelDownload(ctx);
+        } else if ("delete".equalsIgnoreCase(action)) {
+            SherpaLocalRecognizer.deleteModel(ctx);
+            FloatingPipService.notifySubtitleModelChangedStatic();
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        ret.put("androidSdk", Build.VERSION.SDK_INT);
+        ret.put("androidRelease", Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : "");
+        ret.put("sherpaAvailable", SherpaLocalRecognizer.isLibraryAvailable());
+        ret.put("downloaded", SherpaLocalRecognizer.isModelDownloaded(ctx));
+        ret.put("downloading", SherpaLocalRecognizer.isDownloading());
+        ret.put("progress", SherpaLocalRecognizer.getDownloadProgress());
+        ret.put("status", SherpaLocalRecognizer.getDownloadStatus());
+        ret.put("sizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx));
         call.resolve(ret);
     }
 

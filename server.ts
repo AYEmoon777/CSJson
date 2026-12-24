@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cookieParser from 'cookie-parser';
+import { GoogleGenAI } from '@google/genai';
 import { analyzeHtmlDocument } from './src/lib/extractor.ts';
 import {
   buildRetryHeaders,
@@ -97,6 +98,165 @@ const MAX_HTML_BYTES = 2 * 1024 * 1024; // 2 MB
 const MAX_BATCH_URLS = 15;
 const MAX_REDIRECTS = 3;
 const MAX_HOSTED_REPOS = 60;
+const MAX_SUBTITLE_AUDIO_B64_LEN = 2_400_000;
+const SUBTITLE_ZH_CACHE_MAX = 300;
+
+const geminiApiKey = process.env.GEMINI_API_KEY?.trim() || '';
+const geminiAi = geminiApiKey
+  ? new GoogleGenAI({
+      apiKey: geminiApiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    })
+  : null;
+const geminiAudioAi = geminiApiKey
+  ? new GoogleGenAI({
+      apiKey: geminiApiKey,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    })
+  : null;
+
+const subtitleZhCache = new Map<string, string>();
+
+function saveSubtitleZhCache(ja: string, zh: string): void {
+  if (!ja || !zh) return;
+  if (subtitleZhCache.size >= SUBTITLE_ZH_CACHE_MAX) {
+    const oldest = subtitleZhCache.keys().next().value;
+    if (oldest) subtitleZhCache.delete(oldest);
+  }
+  subtitleZhCache.set(ja, zh);
+}
+
+function extractInteractionText(interaction: unknown): string {
+  if (!interaction || typeof interaction !== 'object') return '';
+  const obj = interaction as {
+    outputs?: unknown;
+    steps?: Array<{ outputs?: unknown; content?: unknown }>;
+    text?: unknown;
+  };
+  const collectParts = (list: unknown, out: string[]): void => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        (item as { type?: unknown }).type === 'text' &&
+        typeof (item as { text?: unknown }).text === 'string'
+      ) {
+        out.push((item as { text: string }).text);
+      }
+    }
+  };
+  const parts: string[] = [];
+  collectParts(obj.outputs, parts);
+  if (parts.length === 0 && Array.isArray(obj.steps)) {
+    for (const step of obj.steps) {
+      if (step && typeof step === 'object') {
+        collectParts(step.outputs, parts);
+        collectParts(step.content, parts);
+      }
+    }
+  }
+  if (parts.length === 0 && typeof obj.text === 'string') {
+    parts.push(obj.text);
+  }
+  return parts.join('').replace(/\s+/g, ' ').trim();
+}
+
+function cleanTranscribedJapanese(raw: string): string {
+  const cleaned = raw
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/^["'「『]+|["'」』]+$/g, '')
+    .replace(/^(?:日语|日本語|字幕|transcript)\s*[:：]\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  // Drop hallucinated silence/sound-only tags
+  if (/^(?:\[.*?\]|\(.*?\)|（.*?）|【.*?】|无语音|無音|音楽|music|silence|applause|♪+|\.+)$/i.test(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
+async function translateJapaneseViaFreeGtx(jaText: string): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
+  try {
+    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=ja&tl=zh-CN&dt=t&q=${encodeURIComponent(
+      jaText
+    )}`;
+    const resp = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+        Accept: 'application/json,*/*',
+      },
+    });
+    if (!resp.ok) return '';
+    const data = (await resp.json()) as unknown;
+    if (!Array.isArray(data) || !Array.isArray(data[0])) return '';
+    const out: string[] = [];
+    for (const seg of data[0] as unknown[]) {
+      if (Array.isArray(seg) && typeof seg[0] === 'string') {
+        out.push(seg[0]);
+      }
+    }
+    return out.join('').trim();
+  } catch {
+    return '';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function translateJapaneseSubtitleToChinese(
+  jaText: string,
+  prevContext?: string
+): Promise<{ zh: string; engine: string; cached: boolean }> {
+  const trimmed = jaText.trim();
+  if (!trimmed) return { zh: '', engine: 'none', cached: false };
+
+  const cached = subtitleZhCache.get(trimmed);
+  if (cached) {
+    return { zh: cached, engine: 'cache', cached: true };
+  }
+
+  if (geminiAi) {
+    try {
+      const ctxHint = prevContext?.trim()
+        ? `上句参考：${prevContext.trim().slice(0, 80)}\n`
+        : '';
+      const interaction = await withServerTimeout(
+        geminiAi.interactions.create({
+          model: 'gemini-helium',
+          input: `将下面这句日语视频对白翻译成自然、简洁、口语化的简体中文字幕。只输出中文译文，不要加引号、括号或任何解释。\n${ctxHint}日语：${trimmed}`,
+          generation_config: {
+            thinking_level: 'minimal',
+          },
+          store: false,
+        }),
+        6000,
+        '字幕翻译超时'
+      );
+      const zh = extractInteractionText(interaction)
+        .replace(/^["'「『]+|["'」』]+$/g, '')
+        .trim();
+      if (zh) {
+        saveSubtitleZhCache(trimmed, zh);
+        return { zh, engine: 'gemini-helium', cached: false };
+      }
+    } catch {
+      // Fall through to free zero-key translate endpoint
+    }
+  }
+
+  const gtx = await translateJapaneseViaFreeGtx(trimmed);
+  if (gtx) {
+    saveSubtitleZhCache(trimmed, gtx);
+    return { zh: gtx, engine: 'free-translate', cached: false };
+  }
+  return { zh: '', engine: 'none', cached: false };
+}
 
 interface HostedBundle {
   id: string;
@@ -2462,6 +2622,97 @@ async function createServer(): Promise<void> {
     }
 
     res.status(502).json({ error: '媒体代理重定向次数过多' });
+  });
+
+  // --- Real-time Japanese Audio -> Dual JA/ZH Subtitle Endpoints ---
+  app.post('/api/subtitle/transcribe-ja', async (req, res) => {
+    const startedAt = Date.now();
+    const audioBase64 = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64.trim() : '';
+    const rawMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim() : 'audio/wav';
+    const prevContext = typeof req.body?.prevContext === 'string' ? req.body.prevContext.slice(0, 120) : '';
+
+    if (!audioBase64 || audioBase64.length > MAX_SUBTITLE_AUDIO_B64_LEN) {
+      res.status(400).json({ error: '音频片段无效或超出大小限制' });
+      return;
+    }
+
+    const safeMime = /^audio\/(?:wav|mp3|mpeg|ogg|webm|mp4|aac|flac)$/i.test(rawMime)
+      ? rawMime.toLowerCase()
+      : 'audio/wav';
+
+    if (!geminiAudioAi) {
+      res.status(503).json({
+        error: '服务端尚未启用云端语音识别接口（Android 13+ 客户端可直接使用本地离线日语识别）',
+        ja: '',
+        zh: '',
+      });
+      return;
+    }
+
+    try {
+      const asrInteraction = await withServerTimeout(
+        geminiAudioAi.interactions.create({
+          model: 'gemini-3.5-transcribe',
+          input: [
+            {
+              type: 'text',
+              text: 'Transcribe the Japanese speech in this audio clip accurately with natural punctuation. Output ONLY the spoken Japanese text. If there is only silence, background music, or breathing with no words, output an empty string.',
+            },
+            {
+              type: 'audio',
+              data: audioBase64,
+              mime_type: safeMime,
+            },
+          ],
+          store: false,
+        }),
+        12000,
+        '日语语音识别超时'
+      );
+
+      const ja = cleanTranscribedJapanese(extractInteractionText(asrInteraction));
+      if (!ja) {
+        res.json({
+          ja: '',
+          zh: '',
+          engine: 'gemini-3.5-transcribe',
+          latencyMs: Date.now() - startedAt,
+        });
+        return;
+      }
+
+      const translated = await translateJapaneseSubtitleToChinese(ja, prevContext);
+      res.json({
+        ja,
+        zh: translated.zh,
+        engine: `gemini-3.5-transcribe + ${translated.engine}`,
+        latencyMs: Date.now() - startedAt,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : '实时日语识别失败',
+        ja: '',
+        zh: '',
+      });
+    }
+  });
+
+  app.post('/api/subtitle/translate-ja', async (req, res) => {
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, 300) : '';
+    const prevContext = typeof req.body?.prevContext === 'string' ? req.body.prevContext.slice(0, 120) : '';
+    if (!text) {
+      res.json({ zh: '', cached: false, engine: 'none' });
+      return;
+    }
+    try {
+      const result = await translateJapaneseSubtitleToChinese(text, prevContext);
+      res.json(result);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : '日语字幕翻译失败',
+        zh: '',
+      });
+    }
   });
 
   app.post('/api/hosted', (req, res) => {

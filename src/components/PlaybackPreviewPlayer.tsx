@@ -3,8 +3,12 @@ import Hls from 'hls.js';
 import {
   AlertTriangle,
   AppWindow,
+  Captions,
   Check,
+  Cloud,
   Copy,
+  Cpu,
+  Download,
   ExternalLink,
   GripHorizontal,
   Layers,
@@ -14,23 +18,42 @@ import {
   PictureInPicture2,
   Play,
   RotateCw,
+  ScrollText,
+  Sparkles,
   Square,
+  Trash2,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
+import { apiUrl, getApiBaseUrl } from '../lib/api';
 import {
   createCapacitorHlsLoaderClass,
   getNativeHttpClient,
 } from '../lib/hlsNativeBridge';
 import {
+  appendSubtitleHistory,
+  loadSubtitlePrefs,
+  resolveAutoSubtitlePlan,
+  saveSubtitlePrefs,
+  startWebVideoSubtitleTap,
+  type SubtitleActiveEngine,
+  type SubtitleDisplayMode,
+  type SubtitleEnginePref,
+  type SubtitleEntry,
+  type SubtitleFontSize,
+  type WebSubtitleTapController,
+} from '../lib/liveSubtitle';
+import {
   controlNativeFloatingPip,
   getNativeOverlayStatus,
   isNativeFloatingPipAvailable,
   isNativeSeamlessDockAvailable,
+  manageNativeSubtitleModel,
   revealNativeFloatingPip,
   setNativeFloatingPipMode,
   setNativeFloatingPipMuted,
+  setNativeFloatingPipSubtitle,
   startNativeFloatingPip,
   stopNativeFloatingPip,
   updateNativeFloatingPipBounds,
@@ -133,6 +156,38 @@ export function PlaybackPreviewPlayer({
   const [nativeSeeking, setNativeSeeking] = useState(false);
   const [usingWebViewRelay, setUsingWebViewRelay] = useState(false);
 
+  // Real-time Japanese -> Chinese dual subtitle state
+  const [subtitleEnabled, setSubtitleEnabled] = useState(false);
+  const [subtitleMode, setSubtitleMode] = useState<SubtitleDisplayMode>(
+    () => loadSubtitlePrefs().mode
+  );
+  const [subtitleFontSize, setSubtitleFontSize] = useState<SubtitleFontSize>(
+    () => loadSubtitlePrefs().fontSize
+  );
+  const [subtitleEnginePref, setSubtitleEnginePref] = useState<SubtitleEnginePref>(
+    () => loadSubtitlePrefs().enginePref
+  );
+  const [subtitleActiveEngine, setSubtitleActiveEngine] = useState<SubtitleActiveEngine>('none');
+  const [nativeAndroidSdk, setNativeAndroidSdk] = useState(0);
+  const [nativeAndroidRelease, setNativeAndroidRelease] = useState('');
+  const [subtitleModelState, setSubtitleModelState] = useState({
+    sherpaAvailable: true,
+    downloaded: false,
+    downloading: false,
+    progress: 0,
+    status: '',
+    sizeBytes: 0,
+  });
+  const [confirmDeleteModel, setConfirmDeleteModel] = useState(false);
+  const [subtitleJa, setSubtitleJa] = useState('');
+  const [subtitleZh, setSubtitleZh] = useState('');
+  const [subtitleStatus, setSubtitleStatus] = useState('');
+  const [subtitleEngine, setSubtitleEngine] = useState('');
+  const [subtitleVisible, setSubtitleVisible] = useState(false);
+  const [subtitleHistory, setSubtitleHistory] = useState<SubtitleEntry[]>([]);
+  const [showSubtitleHistory, setShowSubtitleHistory] = useState(false);
+  const [copiedTranscript, setCopiedTranscript] = useState(false);
+
   const aspectRatioRef = useRef(16 / 9);
   const pipRectRef = useRef<PipRect | null>(null);
   const flipPrevRectRef = useRef<DOMRect | null>(null);
@@ -145,6 +200,13 @@ export function PlaybackPreviewPlayer({
   const lastPlayedPosMsRef = useRef(0);
   const lastStreamKeyRef = useRef('');
   const tapSeekDebounceRef = useRef<number | null>(null);
+  const webSubtitleTapRef = useRef<WebSubtitleTapController | null>(null);
+  const subtitleFadeTimerRef = useRef<number | null>(null);
+  const lastNativeSubtitleSeqRef = useRef(-1);
+  const subtitleEnabledRef = useRef(false);
+  const subtitleModeRef = useRef<SubtitleDisplayMode>(subtitleMode);
+  const subtitleFontSizeRef = useRef<SubtitleFontSize>(subtitleFontSize);
+  const subtitleEnginePrefRef = useRef<SubtitleEnginePref>(subtitleEnginePref);
   const dragStateRef = useRef<{
     pointerId: number;
     startX: number;
@@ -363,6 +425,16 @@ export function PlaybackPreviewPlayer({
       nativeDockedStartedRef.current = true;
       isPhoneOverlayActiveRef.current = false;
       setIsPhoneOverlayActive(false);
+      if (subtitleEnabledRef.current) {
+        const cloudBase = getApiBaseUrl();
+        void setNativeFloatingPipSubtitle({
+          enabled: true,
+          mode: subtitleModeRef.current,
+          fontSize: subtitleFontSizeRef.current,
+          enginePref: subtitleEnginePrefRef.current,
+          cloudEndpoint: cloudBase ? apiUrl('/api/subtitle/transcribe-ja') : '',
+        });
+      }
       // Push crisp post-layout rect right after service attaches
       window.setTimeout(() => {
         if (!cancelled && !isPhoneOverlayActiveRef.current) {
@@ -390,6 +462,59 @@ export function PlaybackPreviewPlayer({
       }
       if (typeof st.usingWebViewRelay === 'boolean') {
         setUsingWebViewRelay(st.usingWebViewRelay);
+      }
+      if (typeof st.androidSdk === 'number' && st.androidSdk > 0) {
+        setNativeAndroidSdk((prev) => (prev === st.androidSdk ? prev : st.androidSdk!));
+      }
+      if (st.androidRelease) {
+        setNativeAndroidRelease((prev) => (prev === st.androidRelease ? prev : st.androidRelease!));
+      }
+      if (st.subtitleActiveEngine) {
+        setSubtitleActiveEngine((prev) =>
+          prev === st.subtitleActiveEngine ? prev : st.subtitleActiveEngine!
+        );
+      }
+      if (
+        typeof st.subtitleModelDownloaded === 'boolean' ||
+        typeof st.subtitleModelDownloading === 'boolean'
+      ) {
+        setSubtitleModelState((prev) => {
+          const next = {
+            sherpaAvailable: st.subtitleSherpaAvailable ?? prev.sherpaAvailable,
+            downloaded: st.subtitleModelDownloaded ?? prev.downloaded,
+            downloading: st.subtitleModelDownloading ?? prev.downloading,
+            progress: st.subtitleModelProgress ?? prev.progress,
+            status: st.subtitleModelStatus ?? prev.status,
+            sizeBytes: st.subtitleModelSizeBytes ?? prev.sizeBytes,
+          };
+          if (
+            prev.sherpaAvailable === next.sherpaAvailable &&
+            prev.downloaded === next.downloaded &&
+            prev.downloading === next.downloading &&
+            prev.progress === next.progress &&
+            prev.status === next.status &&
+            prev.sizeBytes === next.sizeBytes
+          ) {
+            return prev;
+          }
+          return next;
+        });
+      }
+      if (
+        subtitleEnabledRef.current &&
+        typeof st.subtitleSeq === 'number' &&
+        st.subtitleSeq !== lastNativeSubtitleSeqRef.current
+      ) {
+        lastNativeSubtitleSeqRef.current = st.subtitleSeq;
+        const ja = st.subtitleJa || '';
+        const zh = st.subtitleZh || '';
+        setSubtitleJa(ja);
+        setSubtitleZh(zh);
+        setSubtitleStatus(st.subtitleStatus || '');
+        if (st.subtitleEngine) setSubtitleEngine(st.subtitleEngine);
+        if (ja || zh) {
+          setSubtitleHistory((prev) => appendSubtitleHistory(prev, ja, zh));
+        }
       }
       if (!nativeSeekingRef.current && typeof st.positionMs === 'number') {
         setNativePosMs(st.positionMs);
@@ -826,10 +951,145 @@ export function PlaybackPreviewPlayer({
     applyLocalPositionFromOverlay,
   ]);
 
+  // Keep subtitle refs synced & persist user preferences
+  useEffect(() => {
+    subtitleEnabledRef.current = subtitleEnabled;
+    subtitleModeRef.current = subtitleMode;
+    subtitleFontSizeRef.current = subtitleFontSize;
+    subtitleEnginePrefRef.current = subtitleEnginePref;
+    saveSubtitlePrefs({
+      mode: subtitleMode,
+      fontSize: subtitleFontSize,
+      enginePref: subtitleEnginePref,
+    });
+  }, [subtitleEnabled, subtitleMode, subtitleFontSize, subtitleEnginePref]);
+
+  // Query native Android SDK version & offline Japanese model status when subtitles are enabled
+  useEffect(() => {
+    if (!nativeFloatingPipAvailable || !subtitleEnabled) return;
+    let cancelled = false;
+    const syncModelStatus = async () => {
+      const info = await manageNativeSubtitleModel('status');
+      if (cancelled || !info) return;
+      if (info.androidSdk > 0) setNativeAndroidSdk(info.androidSdk);
+      if (info.androidRelease) setNativeAndroidRelease(info.androidRelease);
+      setSubtitleModelState({
+        sherpaAvailable: info.sherpaAvailable,
+        downloaded: info.downloaded,
+        downloading: info.downloading,
+        progress: info.progress,
+        status: info.status,
+        sizeBytes: info.sizeBytes,
+      });
+    };
+    void syncModelStatus();
+    const poll = subtitleModelState.downloading
+      ? window.setInterval(() => {
+          void syncModelStatus();
+        }, 550)
+      : null;
+    return () => {
+      cancelled = true;
+      if (poll !== null) window.clearInterval(poll);
+    };
+  }, [nativeFloatingPipAvailable, subtitleEnabled, subtitleModelState.downloading]);
+
+  // Push subtitle configuration (mode, font size, engine preference & cloud endpoint) to native ExoPlayer engine
+  useEffect(() => {
+    if (!useSingleNativeEngine && !isPhoneOverlayActive) return;
+    lastNativeSubtitleSeqRef.current = -1;
+    const cloudBase = getApiBaseUrl();
+    void setNativeFloatingPipSubtitle({
+      enabled: subtitleEnabled,
+      mode: subtitleMode,
+      fontSize: subtitleFontSize,
+      enginePref: subtitleEnginePref,
+      cloudEndpoint: cloudBase ? apiUrl('/api/subtitle/transcribe-ja') : '',
+    });
+    if (!subtitleEnabled) {
+      setSubtitleJa('');
+      setSubtitleZh('');
+      setSubtitleStatus('');
+      setSubtitleEngine('');
+      setSubtitleActiveEngine('none');
+      setSubtitleVisible(false);
+    }
+  }, [
+    useSingleNativeEngine,
+    isPhoneOverlayActive,
+    subtitleEnabled,
+    subtitleMode,
+    subtitleFontSize,
+    subtitleEnginePref,
+  ]);
+
+  // Web <video> real-time Japanese -> Chinese subtitle audio tap (VAD -> /api/subtitle/transcribe-ja)
+  useEffect(() => {
+    if (useSingleNativeEngine || isPhoneOverlayActive || !subtitleEnabled) {
+      webSubtitleTapRef.current?.stop();
+      webSubtitleTapRef.current = null;
+      return;
+    }
+    const video = videoRef.current;
+    if (!video) return;
+
+    const bumpAutoFade = () => {
+      setSubtitleVisible(true);
+      if (subtitleFadeTimerRef.current !== null) {
+        window.clearTimeout(subtitleFadeTimerRef.current);
+      }
+      subtitleFadeTimerRef.current = window.setTimeout(() => {
+        subtitleFadeTimerRef.current = null;
+        setSubtitleVisible(false);
+      }, 5500);
+    };
+
+    const controller = startWebVideoSubtitleTap(
+      video,
+      {
+        onCaption: ({ ja, zh, engine }) => {
+          setSubtitleJa(ja);
+          setSubtitleZh(zh);
+          setSubtitleStatus('');
+          if (engine) setSubtitleEngine(engine);
+          setSubtitleActiveEngine('cloud');
+          setSubtitleHistory((prev) => appendSubtitleHistory(prev, ja, zh));
+          bumpAutoFade();
+        },
+        onStatus: (nextStatus, engine) => {
+          setSubtitleStatus(nextStatus);
+          if (engine) setSubtitleEngine(engine);
+        },
+      },
+      apiUrl('/api/subtitle/transcribe-ja')
+    );
+    webSubtitleTapRef.current = controller;
+
+    const onSeeking = () => {
+      controller.reset();
+      setSubtitleJa('');
+      setSubtitleZh('');
+      setSubtitleVisible(false);
+    };
+    video.addEventListener('seeking', onSeeking);
+
+    return () => {
+      video.removeEventListener('seeking', onSeeking);
+      controller.stop();
+      webSubtitleTapRef.current = null;
+    };
+  }, [useSingleNativeEngine, isPhoneOverlayActive, subtitleEnabled, src]);
+
   // Cancel any in-flight warm-up and exit system PiP cleanly on unmount
   useEffect(() => {
     return () => {
       warmupAttemptIdRef.current += 1;
+      webSubtitleTapRef.current?.stop();
+      webSubtitleTapRef.current = null;
+      if (subtitleFadeTimerRef.current !== null) {
+        window.clearTimeout(subtitleFadeTimerRef.current);
+        subtitleFadeTimerRef.current = null;
+      }
       if (tapSeekDebounceRef.current !== null) {
         window.clearTimeout(tapSeekDebounceRef.current);
         tapSeekDebounceRef.current = null;
@@ -842,6 +1102,59 @@ export function PlaybackPreviewPlayer({
       }
     };
   }, []);
+
+  function handleToggleSubtitle() {
+    setSubtitleEnabled((prev) => {
+      const next = !prev;
+      if (!next) {
+        setShowSubtitleHistory(false);
+        setSubtitleJa('');
+        setSubtitleZh('');
+        setSubtitleStatus('');
+        setSubtitleVisible(false);
+      }
+      return next;
+    });
+  }
+
+  function handleCycleSubtitleFontSize() {
+    setSubtitleFontSize((cur) => (cur === 'sm' ? 'md' : cur === 'md' ? 'lg' : 'sm'));
+  }
+
+  async function handleSubtitleModelAction(action: 'download' | 'cancel' | 'delete') {
+    if (action === 'delete' && !confirmDeleteModel) {
+      setConfirmDeleteModel(true);
+      window.setTimeout(() => setConfirmDeleteModel(false), 3500);
+      return;
+    }
+    setConfirmDeleteModel(false);
+    const info = await manageNativeSubtitleModel(action);
+    if (!info) return;
+    if (info.androidSdk > 0) setNativeAndroidSdk(info.androidSdk);
+    if (info.androidRelease) setNativeAndroidRelease(info.androidRelease);
+    setSubtitleModelState({
+      sherpaAvailable: info.sherpaAvailable,
+      downloaded: info.downloaded,
+      downloading: info.downloading,
+      progress: info.progress,
+      status: info.status,
+      sizeBytes: info.sizeBytes,
+    });
+  }
+
+  async function handleCopySubtitleHistory() {
+    if (subtitleHistory.length === 0) return;
+    const text = subtitleHistory
+      .map((item) => [item.zh, item.ja].filter(Boolean).join('\n'))
+      .join('\n\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedTranscript(true);
+      window.setTimeout(() => setCopiedTranscript(false), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  }
 
   function handleToggleMute() {
     if (useSingleNativeEngine) {
@@ -1155,6 +1468,9 @@ export function PlaybackPreviewPlayer({
     if (e.key === 'm' || e.key === 'M') {
       e.preventDefault();
       handleToggleMute();
+    } else if (e.key === 'c' || e.key === 'C') {
+      e.preventDefault();
+      handleToggleSubtitle();
     } else if (e.key === 'p' || e.key === 'P') {
       e.preventDefault();
       handleToggleFloatingPip();
@@ -1443,6 +1759,25 @@ export function PlaybackPreviewPlayer({
               </button>
             )}
 
+            {/* Real-time Japanese -> Chinese Dual Subtitle toggle */}
+            {!errorMsg && (
+              <button
+                type="button"
+                data-testid="preview-subtitle-btn"
+                onClick={handleToggleSubtitle}
+                aria-label={subtitleEnabled ? '关闭实时日语双语字幕' : '开启实时日语→中文字幕'}
+                title={subtitleEnabled ? '关闭实时字幕 (C)' : '实时日语识别 + 中文字幕 (C)'}
+                className={`h-6 px-1.5 inline-flex items-center justify-center gap-1 rounded-md text-[10px] font-medium transition-all ${
+                  subtitleEnabled
+                    ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/40 hover:bg-emerald-500/30'
+                    : 'text-slate-300 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                <Captions className="h-3.5 w-3.5 shrink-0" />
+                {!isFloating && <span className="hidden xs:inline sm:inline">日中</span>}
+              </button>
+            )}
+
             {/* Icon-only Mute / Unmute toggle */}
             <button
               type="button"
@@ -1710,6 +2045,7 @@ export function PlaybackPreviewPlayer({
                 ref={videoRef}
                 controls
                 playsInline
+                crossOrigin={src.startsWith('/api/media-proxy') ? 'anonymous' : undefined}
                 className="w-full h-full object-contain"
               />
             ) : (
@@ -1727,6 +2063,70 @@ export function PlaybackPreviewPlayer({
                 )}
               </div>
             )}
+
+            {/* Web <video> real-time Japanese -> Chinese dual subtitle overlay */}
+            {!useSingleNativeEngine &&
+              subtitleEnabled &&
+              !isPhoneOverlayActive &&
+              !isSystemPip &&
+              ((subtitleVisible && (subtitleZh || subtitleJa)) || (!subtitleZh && !subtitleJa && subtitleStatus)) && (
+                <div
+                  data-testid="web-live-subtitle-overlay"
+                  className={`pointer-events-none absolute inset-x-2.5 flex justify-center z-10 transition-opacity duration-200 ${
+                    isFloating ? 'bottom-3' : 'bottom-11'
+                  }`}
+                >
+                  <div className="max-w-[94%] rounded-lg bg-slate-950/80 backdrop-blur-md border border-white/15 px-3 py-1.5 text-center shadow-xl">
+                    {subtitleZh || subtitleJa ? (
+                      <>
+                        {(subtitleMode === 'bilingual' || subtitleMode === 'zh') && (subtitleZh || subtitleJa) && (
+                          <div
+                            className={`font-semibold text-white leading-snug drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)] ${
+                              subtitleFontSize === 'sm'
+                                ? 'text-xs'
+                                : subtitleFontSize === 'lg'
+                                  ? 'text-base'
+                                  : 'text-sm'
+                            }`}
+                          >
+                            {subtitleZh || subtitleJa}
+                          </div>
+                        )}
+                        {subtitleMode === 'bilingual' && subtitleJa && (
+                          <div
+                            className={`text-slate-200/90 leading-snug mt-0.5 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)] ${
+                              subtitleFontSize === 'sm'
+                                ? 'text-[10px]'
+                                : subtitleFontSize === 'lg'
+                                  ? 'text-xs'
+                                  : 'text-[11px]'
+                            }`}
+                          >
+                            {subtitleJa}
+                          </div>
+                        )}
+                        {subtitleMode === 'ja' && (subtitleJa || subtitleZh) && (
+                          <div
+                            className={`font-semibold text-white leading-snug drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)] ${
+                              subtitleFontSize === 'sm'
+                                ? 'text-xs'
+                                : subtitleFontSize === 'lg'
+                                  ? 'text-base'
+                                  : 'text-sm'
+                            }`}
+                          >
+                            {subtitleJa || subtitleZh}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div className="text-[11px] text-sky-200/95 leading-snug">
+                        {subtitleStatus}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
 
             {/* Subtle status badge when warming up screen-top overlay on legacy fallback */}
             {phoneOverlayStarting && !isPhoneOverlayActive && (
@@ -1890,6 +2290,312 @@ export function PlaybackPreviewPlayer({
             </span>
           </div>
         )}
+
+        {/* Slim real-time Japanese -> Chinese subtitle toolbar (only visible when subtitles are ON) */}
+        {subtitleEnabled && !errorMsg && !isFloating && (() => {
+          const isNativeSubtitle = useSingleNativeEngine || isPhoneOverlayActive;
+          const hasCloudBackend = Boolean(getApiBaseUrl());
+          const plan = resolveAutoSubtitlePlan({
+            isNative: isNativeSubtitle,
+            androidSdk: nativeAndroidSdk,
+            androidRelease: nativeAndroidRelease,
+            enginePref: subtitleEnginePref,
+            hasCloudEndpoint: hasCloudBackend,
+            modelDownloaded: subtitleModelState.downloaded,
+          });
+          const showModelDownloadPrompt =
+            isNativeSubtitle &&
+            !subtitleModelState.downloaded &&
+            !subtitleModelState.downloading &&
+            subtitleModelState.sherpaAvailable &&
+            (plan.needsModelDownload ||
+              subtitleActiveEngine === 'sherpa_local' ||
+              (subtitleEnginePref === 'local' && nativeAndroidSdk > 0 && nativeAndroidSdk < 33));
+          const showModelReadyStrip =
+            isNativeSubtitle &&
+            subtitleModelState.downloaded &&
+            !subtitleModelState.downloading &&
+            (subtitleEnginePref === 'local' || subtitleActiveEngine === 'sherpa_local');
+          const showCloudMissingNotice =
+            isNativeSubtitle &&
+            subtitleEnginePref === 'cloud' &&
+            !hasCloudBackend;
+          const dotColor = subtitleModelState.downloading
+            ? 'bg-sky-400'
+            : showModelDownloadPrompt || showCloudMissingNotice
+              ? 'bg-amber-400'
+              : 'bg-emerald-400';
+          const modelMb =
+            subtitleModelState.sizeBytes > 0
+              ? Math.round(subtitleModelState.sizeBytes / (1024 * 1024))
+              : 226;
+
+          return (
+            <div
+              data-testid="live-subtitle-toolbar"
+              className="bg-slate-900/95 border-t border-white/5 px-2.5 py-2 space-y-1.5 select-none"
+            >
+              {/* Row 1: Live engine badge + OS auto-adapt readout + transcript history */}
+              <div className="flex items-center justify-between gap-2 min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                  <span className={`h-1.5 w-1.5 rounded-full animate-pulse shrink-0 ${dotColor}`} />
+                  <span className="text-[10.5px] font-medium text-emerald-300 shrink-0">
+                    {subtitleEngine || plan.shortSummary}
+                  </span>
+                  {isNativeSubtitle && subtitleEnginePref === 'auto' && nativeAndroidSdk > 0 && (
+                    <span className="hidden xs:inline-flex items-center rounded bg-white/5 border border-white/10 px-1 py-0.5 text-[9px] text-slate-300 shrink-0">
+                      {nativeAndroidSdk >= 33 ? `${plan.osTag} 智能` : `${plan.osTag} 兼容`}
+                    </span>
+                  )}
+                  {(subtitleStatus || (subtitleModelState.downloading && subtitleModelState.status)) && (
+                    <span className="text-[10px] text-slate-400 truncate">
+                      · {subtitleModelState.downloading ? subtitleModelState.status : subtitleStatus}
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setShowSubtitleHistory((v) => !v)}
+                  title="查看与复制最近识别的双语字幕记录"
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] transition-colors shrink-0 ${
+                    showSubtitleHistory
+                      ? 'bg-sky-500/20 border-sky-400/35 text-sky-200'
+                      : 'bg-slate-800/90 border-white/10 text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <ScrollText className="h-3 w-3" />
+                  <span>{subtitleHistory.length}</span>
+                </button>
+              </div>
+
+              {/* Row 2: Engine selector (Auto / Local / Cloud) + Display mode + Font size */}
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <div
+                  className="inline-flex items-center rounded-md bg-slate-800/90 border border-white/10 p-0.5"
+                  role="group"
+                  aria-label="语音识别引擎"
+                >
+                  {(
+                    [
+                      ['auto', '自动', Sparkles, '自动识别 Android 11/12 与 13+ 系统选择最佳低耗方案'],
+                      ['local', '本地', Cpu, '本地离线识别（Android 13+ 优先系统 NPU，Android 11+ 支持 SenseVoice 离线模型）'],
+                      ['cloud', '云端', Cloud, '云端低耗识别（手机零算力发热，仅发送人声片段）'],
+                    ] as const
+                  ).map(([val, label, Icon, tip]) => {
+                    const disabled = !isNativeSubtitle && val === 'local';
+                    const active = isNativeSubtitle
+                      ? subtitleEnginePref === val
+                      : val === 'cloud';
+                    return (
+                      <button
+                        key={val}
+                        type="button"
+                        disabled={disabled}
+                        title={disabled ? '本地离线识别仅限 Android 客户端使用' : tip}
+                        onClick={() => {
+                          if (!disabled) {
+                            setSubtitleEnginePref(val);
+                            setConfirmDeleteModel(false);
+                          }
+                        }}
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                          active
+                            ? val === 'cloud'
+                              ? 'bg-sky-500/25 text-sky-200'
+                              : 'bg-emerald-500/25 text-emerald-200'
+                            : disabled
+                              ? 'text-slate-600 cursor-not-allowed'
+                              : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        <Icon className="h-2.5 w-2.5" />
+                        <span>{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <div
+                    className="inline-flex items-center rounded-md bg-slate-800/90 border border-white/10 p-0.5"
+                    role="group"
+                    aria-label="字幕显示模式"
+                  >
+                    {(
+                      [
+                        ['bilingual', '双语'],
+                        ['zh', '中'],
+                        ['ja', '日'],
+                      ] as const
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        onClick={() => setSubtitleMode(val)}
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                          subtitleMode === val
+                            ? 'bg-emerald-500/25 text-emerald-200'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleCycleSubtitleFontSize}
+                    title="切换字幕字号（小 / 中 / 大）"
+                    className="px-1.5 py-0.5 rounded-md bg-slate-800/90 border border-white/10 text-[10px] text-slate-300 hover:text-white transition-colors"
+                  >
+                    {subtitleFontSize === 'sm' ? '小字' : subtitleFontSize === 'lg' ? '大字' : '中字'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Contextual Row 3A: Live offline model download progress bar */}
+              {isNativeSubtitle && subtitleModelState.downloading && (
+                <div className="rounded-lg bg-slate-950/85 border border-sky-500/25 px-2.5 py-1.5 space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-[10px]">
+                    <span className="text-sky-200 truncate">
+                      {subtitleModelState.status || `下载离线日语模型 ${subtitleModelState.progress}%`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleSubtitleModelAction('cancel')}
+                      className="rounded px-1.5 py-0.5 bg-white/5 hover:bg-rose-500/20 text-slate-300 hover:text-rose-200 transition-colors shrink-0"
+                    >
+                      取消
+                    </button>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-sky-400 to-emerald-400 transition-all duration-300"
+                      style={{ width: `${Math.max(4, subtitleModelState.progress)}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Contextual Row 3B: 1-tap offline model download card (Android 11/12 or manual local without NPU) */}
+              {showModelDownloadPrompt && (
+                <div className="rounded-lg bg-slate-950/85 border border-emerald-500/25 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="text-[10.5px] font-medium text-slate-100">
+                      本地离线日语模型（SenseVoice INT8 · 约 226MB）
+                    </div>
+                    <div className="text-[9.5px] text-slate-400 leading-snug">
+                      下载一次即可在 Android 11+ 全离线识别，双线程低热不卡顿，支持随时清理。
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleSubtitleModelAction('download')}
+                      className="inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-500 px-2 py-1 text-[10px] font-medium text-white shadow-sm transition-colors"
+                    >
+                      <Download className="h-3 w-3" />
+                      <span>下载离线模型</span>
+                    </button>
+                    {hasCloudBackend && (
+                      <button
+                        type="button"
+                        onClick={() => setSubtitleEnginePref('cloud')}
+                        className="rounded-md bg-slate-800 hover:bg-slate-700 border border-white/10 px-2 py-1 text-[10px] text-sky-200 transition-colors"
+                      >
+                        先用云端
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Contextual Row 3C: Compact ready strip with safe 2-tap model cleanup */}
+              {showModelReadyStrip && (
+                <div className="flex items-center justify-between gap-2 rounded-md bg-slate-950/70 border border-white/5 px-2 py-1 text-[10px]">
+                  <span className="text-slate-400 truncate">
+                    离线模型已就绪 · SenseVoice INT8 ({modelMb} MB · 双线程低热)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleSubtitleModelAction('delete')}
+                    className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors shrink-0 ${
+                      confirmDeleteModel
+                        ? 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/40'
+                        : 'text-slate-400 hover:text-rose-200 hover:bg-white/5'
+                    }`}
+                  >
+                    <Trash2 className="h-2.5 w-2.5" />
+                    <span>{confirmDeleteModel ? '再点确认清理' : '清理模型'}</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Contextual Row 3D: Cloud mode selected on APK without backend configured */}
+              {showCloudMissingNotice && (
+                <div className="flex items-center justify-between gap-2 rounded-md bg-amber-950/60 border border-amber-500/25 px-2.5 py-1.5 text-[10px] text-amber-200">
+                  <span className="truncate">当前未配置云端后端地址，无法使用云端低耗模式</span>
+                  <button
+                    type="button"
+                    onClick={() => setSubtitleEnginePref('local')}
+                    className="rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 px-2 py-0.5 text-[10px] font-medium text-amber-100 shrink-0 transition-colors"
+                  >
+                    切回本地离线
+                  </button>
+                </div>
+              )}
+
+              {showSubtitleHistory && (
+                <div className="rounded-lg bg-slate-950/90 border border-white/10 p-2 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                    <span>最近识别双语台词（最多保留 30 条）</span>
+                    <div className="flex items-center gap-1.5">
+                      {subtitleHistory.length > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopySubtitleHistory()}
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 bg-white/5 hover:bg-white/10 text-slate-200 transition-colors"
+                          >
+                            {copiedTranscript ? (
+                              <Check className="h-2.5 w-2.5 text-emerald-400" />
+                            ) : (
+                              <Copy className="h-2.5 w-2.5" />
+                            )}
+                            <span>{copiedTranscript ? '已复制' : '复制'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSubtitleHistory([])}
+                            className="rounded px-1.5 py-0.5 bg-white/5 hover:bg-rose-500/20 text-slate-400 hover:text-rose-200 transition-colors"
+                          >
+                            清空
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  {subtitleHistory.length === 0 ? (
+                    <div className="text-[11px] text-slate-500 py-1 text-center">
+                      等待日语人声出现后自动记录...
+                    </div>
+                  ) : (
+                    <div className="max-h-28 overflow-y-auto space-y-1.5 pr-1">
+                      {subtitleHistory.slice(-15).map((item) => (
+                        <div key={item.id} className="text-[11px] leading-snug border-b border-white/5 pb-1 last:border-b-0 last:pb-0">
+                          {item.zh && <div className="text-slate-100 font-medium">{item.zh}</div>}
+                          {item.ja && <div className="text-slate-400 text-[10px]">{item.ja}</div>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* Dedicated bottom resize strip in floating mode (keeps native video controls unobstructed) */}
         {isFloating && !errorMsg && (

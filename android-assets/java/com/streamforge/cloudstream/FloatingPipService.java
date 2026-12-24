@@ -53,8 +53,13 @@ import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.VideoSize;
+import androidx.media3.common.audio.AudioProcessor;
+import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.audio.AudioSink;
+import androidx.media3.exoplayer.audio.DefaultAudioSink;
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory;
 import androidx.media3.exoplayer.hls.HlsMediaSource;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
@@ -107,6 +112,7 @@ import java.util.regex.Pattern;
  * BMP/PNG/GIF/JPEG/WebP/WOFF disguised header stripping, and strict MIME
  * normalization so disguised HLS (e.g. font/woff, image/png) plays reliably.
  */
+@UnstableApi
 public class FloatingPipService extends Service {
     public static final String ACTION_START = "com.streamforge.cloudstream.action.START_PIP";
     public static final String ACTION_REVEAL = "com.streamforge.cloudstream.action.REVEAL_PIP";
@@ -162,6 +168,17 @@ public class FloatingPipService extends Service {
     private static volatile int sVideoHeight = 0;
     private static volatile String sLastError = "";
     private static volatile boolean sUsingWebViewRelay = false;
+    private static volatile boolean sSubtitleEnabled = false;
+    private static volatile String sSubtitleMode = "bilingual";
+    private static volatile String sSubtitleFontSize = "md";
+    private static volatile String sSubtitleEnginePref = LiveSubtitleEngine.PREF_AUTO;
+    private static volatile String sSubtitleActiveEngine = LiveSubtitleEngine.ENGINE_NONE;
+    private static volatile String sSubtitleCloudEndpoint = "";
+    private static volatile String sSubtitleJa = "";
+    private static volatile String sSubtitleZh = "";
+    private static volatile String sSubtitleStatus = "";
+    private static volatile String sSubtitleEngine = "";
+    private static volatile long sSubtitleSeq = 0L;
 
     public static boolean isRunning() {
         return sRunning;
@@ -213,6 +230,104 @@ public class FloatingPipService extends Service {
 
     public static boolean isUsingWebViewRelay() {
         return sUsingWebViewRelay;
+    }
+
+    public static boolean isSubtitleEnabled() {
+        return sSubtitleEnabled;
+    }
+
+    public static String getSubtitleMode() {
+        return sSubtitleMode != null ? sSubtitleMode : "bilingual";
+    }
+
+    public static String getSubtitleFontSize() {
+        return sSubtitleFontSize != null ? sSubtitleFontSize : "md";
+    }
+
+    public static String getSubtitleJa() {
+        return sSubtitleJa != null ? sSubtitleJa : "";
+    }
+
+    public static String getSubtitleZh() {
+        return sSubtitleZh != null ? sSubtitleZh : "";
+    }
+
+    public static String getSubtitleStatus() {
+        return sSubtitleStatus != null ? sSubtitleStatus : "";
+    }
+
+    public static String getSubtitleEngine() {
+        return sSubtitleEngine != null ? sSubtitleEngine : "";
+    }
+
+    public static String getSubtitleEnginePref() {
+        return sSubtitleEnginePref != null ? sSubtitleEnginePref : LiveSubtitleEngine.PREF_AUTO;
+    }
+
+    public static String getSubtitleActiveEngine() {
+        return sSubtitleActiveEngine != null ? sSubtitleActiveEngine : LiveSubtitleEngine.ENGINE_NONE;
+    }
+
+    public static String getSubtitleCloudEndpoint() {
+        return sSubtitleCloudEndpoint != null ? sSubtitleCloudEndpoint : "";
+    }
+
+    public static long getSubtitleSeq() {
+        return sSubtitleSeq;
+    }
+
+    public static boolean setSubtitleConfigStatic(
+            final boolean enabled,
+            final String mode,
+            final String fontSize,
+            final String enginePref,
+            final String cloudEndpoint
+    ) {
+        sSubtitleEnabled = enabled;
+        if ("zh".equals(mode) || "ja".equals(mode) || "bilingual".equals(mode)) {
+            sSubtitleMode = mode;
+        }
+        if ("sm".equals(fontSize) || "md".equals(fontSize) || "lg".equals(fontSize)) {
+            sSubtitleFontSize = fontSize;
+        }
+        if (enginePref != null && !enginePref.isEmpty()) {
+            sSubtitleEnginePref = LiveSubtitleEngine.normalizeEnginePreference(enginePref);
+        }
+        if (cloudEndpoint != null) {
+            sSubtitleCloudEndpoint = cloudEndpoint.trim();
+        }
+        final FloatingPipService inst = sInstance;
+        if (inst == null || !sRunning) return false;
+        inst.mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                inst.applySubtitleConfig(
+                        sSubtitleEnabled,
+                        sSubtitleMode,
+                        sSubtitleFontSize,
+                        sSubtitleEnginePref,
+                        sSubtitleCloudEndpoint
+                );
+            }
+        });
+        return true;
+    }
+
+    public static void notifySubtitleModelChangedStatic() {
+        final FloatingPipService inst = sInstance;
+        if (inst == null || !sRunning || !sSubtitleEnabled) return;
+        inst.mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                inst.applySubtitleConfig(
+                        sSubtitleEnabled,
+                        sSubtitleMode,
+                        sSubtitleFontSize,
+                        sSubtitleEnginePref,
+                        sSubtitleCloudEndpoint
+                );
+            }
+        });
     }
 
     // --- High-frequency zero-IPC direct static hooks (called from NativeBrowserPlugin) ---
@@ -343,6 +458,26 @@ public class FloatingPipService extends Service {
     private ImageView muteBtn;
     private TextView ratioLabelView;
     private TextView errorView;
+    private LinearLayout subtitleContainer;
+    private TextView subtitleZhView;
+    private TextView subtitleJaView;
+    private LiveSubtitleEngine subtitleEngine;
+    private final Runnable hideSubtitleRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (subtitleContainer != null) {
+                subtitleContainer.animate().cancel();
+                subtitleContainer.animate().alpha(0f).setDuration(240L).withEndAction(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (subtitleContainer != null && subtitleContainer.getAlpha() < 0.05f) {
+                            subtitleContainer.setVisibility(View.GONE);
+                        }
+                    }
+                }).start();
+            }
+        }
+    };
     private ValueAnimator sizeAnimator;
     private ValueAnimator morphAnimator;
 
@@ -792,6 +927,7 @@ public class FloatingPipService extends Service {
                 errorView.setVisibility(View.VISIBLE);
             }
         }
+        updateSubtitleTypography();
         safeUpdateLayout();
     }
 
@@ -890,6 +1026,7 @@ public class FloatingPipService extends Service {
             if (elapsed >= 90L) {
                 lastSeekDispatchAtMs = now;
                 exoPlayer.seekTo(targetMs);
+                if (subtitleEngine != null) subtitleEngine.onSeek();
                 updateProgressBar();
             } else {
                 pendingSeekRunnable = new Runnable() {
@@ -899,6 +1036,7 @@ public class FloatingPipService extends Service {
                         if (exoPlayer != null) {
                             lastSeekDispatchAtMs = System.currentTimeMillis();
                             exoPlayer.seekTo(targetMs);
+                            if (subtitleEngine != null) subtitleEngine.onSeek();
                             sLastPositionMs = targetMs;
                             updateProgressBar();
                         }
@@ -2512,7 +2650,48 @@ public class FloatingPipService extends Service {
         progParams.gravity = Gravity.BOTTOM;
         rootView.addView(progressBar, progParams);
 
-        // 6. Error message overlay (overlay mode only)
+        // 6. Real-time Japanese -> Chinese dual subtitle overlay (shared in docked & floating modes)
+        subtitleContainer = new LinearLayout(this);
+        subtitleContainer.setOrientation(LinearLayout.VERTICAL);
+        subtitleContainer.setGravity(Gravity.CENTER_HORIZONTAL);
+        subtitleContainer.setClickable(false);
+        subtitleContainer.setFocusable(false);
+        subtitleContainer.setBackground(roundedBg(Color.parseColor("#B8020617"), Color.parseColor("#2EFFFFFF"), 8));
+        subtitleContainer.setPadding(dp(10), dp(4), dp(10), dp(5));
+        subtitleContainer.setVisibility(View.GONE);
+        subtitleContainer.setAlpha(0f);
+
+        subtitleZhView = new TextView(this);
+        subtitleZhView.setTextColor(Color.WHITE);
+        subtitleZhView.setTypeface(Typeface.DEFAULT_BOLD);
+        subtitleZhView.setGravity(Gravity.CENTER);
+        subtitleZhView.setMaxLines(2);
+        subtitleZhView.setEllipsize(TextUtils.TruncateAt.END);
+        subtitleZhView.setShadowLayer(4f, 0f, 1.5f, Color.parseColor("#E6000000"));
+        subtitleContainer.addView(subtitleZhView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        subtitleJaView = new TextView(this);
+        subtitleJaView.setTextColor(Color.parseColor("#CBD5E1"));
+        subtitleJaView.setGravity(Gravity.CENTER);
+        subtitleJaView.setMaxLines(2);
+        subtitleJaView.setEllipsize(TextUtils.TruncateAt.END);
+        subtitleJaView.setShadowLayer(3f, 0f, 1f, Color.parseColor("#CC000000"));
+        LinearLayout.LayoutParams jaLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        jaLp.topMargin = dp(1);
+        subtitleContainer.addView(subtitleJaView, jaLp);
+
+        FrameLayout.LayoutParams subParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        subParams.leftMargin = dp(10);
+        subParams.rightMargin = dp(10);
+        subParams.bottomMargin = dp(8);
+        rootView.addView(subtitleContainer, subParams);
+        updateSubtitleTypography();
+
+        // 7. Error message overlay (overlay mode only)
         errorView = new TextView(this);
         errorView.setTextColor(Color.parseColor("#FDE68A"));
         errorView.setTextSize(10.5f);
@@ -2823,10 +3002,32 @@ public class FloatingPipService extends Service {
                     .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
                     .build();
 
+            ensureSubtitleEngine();
+            DefaultRenderersFactory renderersFactory = new DefaultRenderersFactory(this) {
+                @Override
+                protected AudioSink buildAudioSink(
+                        Context context,
+                        boolean enableFloatOutput,
+                        boolean enableAudioOutputPlaybackParams
+                ) {
+                    LiveSubtitleEngine eng = subtitleEngine;
+                    DefaultAudioSink.Builder builder = new DefaultAudioSink.Builder(context)
+                            .setEnableFloatOutput(false);
+                    if (eng != null) {
+                        builder.setAudioProcessors(new AudioProcessor[]{ eng.getAudioProcessor() });
+                    }
+                    return builder.build();
+                }
+            };
+
             // handleAudioFocus = false -> 100% independent audio focus!
-            final ExoPlayer player = new ExoPlayer.Builder(this)
+            final ExoPlayer player = new ExoPlayer.Builder(this, renderersFactory)
                     .setAudioAttributes(audioAttrs, false)
                     .build();
+            if (subtitleEngine != null) {
+                subtitleEngine.setEngineConfig(sSubtitleEnginePref, sSubtitleCloudEndpoint);
+                subtitleEngine.setEnabled(sSubtitleEnabled);
+            }
 
             player.setVideoTextureView(textureView);
             player.setVolume(isMuted ? 0f : 1f);
@@ -3081,6 +3282,162 @@ public class FloatingPipService extends Service {
         ratioLabelView.setText(ratioText);
     }
 
+    private void ensureSubtitleEngine() {
+        if (subtitleEngine != null) return;
+        subtitleEngine = new LiveSubtitleEngine(this, new LiveSubtitleEngine.Listener() {
+            @Override
+            public void onSubtitleUpdate(
+                    String jaText,
+                    String zhText,
+                    boolean isFinal,
+                    String statusText,
+                    String engineLabel,
+                    String activeEngineId
+            ) {
+                sSubtitleJa = jaText != null ? jaText : "";
+                sSubtitleZh = zhText != null ? zhText : "";
+                sSubtitleStatus = statusText != null ? statusText : "";
+                sSubtitleEngine = engineLabel != null ? engineLabel : "";
+                sSubtitleActiveEngine = activeEngineId != null ? activeEngineId : LiveSubtitleEngine.ENGINE_NONE;
+                sSubtitleSeq++;
+                renderNativeSubtitleOverlay();
+            }
+        });
+        subtitleEngine.setEngineConfig(sSubtitleEnginePref, sSubtitleCloudEndpoint);
+    }
+
+    private void applySubtitleConfig(
+            boolean enabled,
+            String mode,
+            String fontSize,
+            String enginePref,
+            String cloudEndpoint
+    ) {
+        sSubtitleEnabled = enabled;
+        sSubtitleMode = mode;
+        sSubtitleFontSize = fontSize;
+        sSubtitleEnginePref = LiveSubtitleEngine.normalizeEnginePreference(enginePref);
+        sSubtitleCloudEndpoint = cloudEndpoint != null ? cloudEndpoint.trim() : "";
+        ensureSubtitleEngine();
+        if (subtitleEngine != null) {
+            subtitleEngine.setEngineConfig(sSubtitleEnginePref, sSubtitleCloudEndpoint);
+            subtitleEngine.setEnabled(enabled);
+        }
+        updateSubtitleTypography();
+        renderNativeSubtitleOverlay();
+    }
+
+    private void updateSubtitleTypography() {
+        if (subtitleZhView == null || subtitleJaView == null) return;
+        float scale = isDockedMode ? 1.0f : 0.84f;
+        float zhSp;
+        float jaSp;
+        if ("sm".equals(sSubtitleFontSize)) {
+            zhSp = 11.5f * scale;
+            jaSp = 9.5f * scale;
+        } else if ("lg".equals(sSubtitleFontSize)) {
+            zhSp = 15.5f * scale;
+            jaSp = 12.0f * scale;
+        } else {
+            zhSp = 13.5f * scale;
+            jaSp = 10.5f * scale;
+        }
+        subtitleZhView.setTextSize(zhSp);
+        subtitleJaView.setTextSize(jaSp);
+        if (subtitleContainer != null && subtitleContainer.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) subtitleContainer.getLayoutParams();
+            lp.bottomMargin = isDockedMode ? dp(8) : dp(10);
+            subtitleContainer.setLayoutParams(lp);
+        }
+    }
+
+    private void renderNativeSubtitleOverlay() {
+        if (subtitleContainer == null || subtitleZhView == null || subtitleJaView == null) return;
+        mainHandler.removeCallbacks(hideSubtitleRunnable);
+
+        if (!sSubtitleEnabled) {
+            subtitleContainer.animate().cancel();
+            subtitleContainer.setAlpha(0f);
+            subtitleContainer.setVisibility(View.GONE);
+            return;
+        }
+
+        String ja = sSubtitleJa != null ? sSubtitleJa.trim() : "";
+        String zh = sSubtitleZh != null ? sSubtitleZh.trim() : "";
+        String status = sSubtitleStatus != null ? sSubtitleStatus.trim() : "";
+        String mode = sSubtitleMode != null ? sSubtitleMode : "bilingual";
+
+        boolean hasSpeech = !ja.isEmpty() || !zh.isEmpty();
+        if (!hasSpeech) {
+            if (!status.isEmpty()) {
+                subtitleZhView.setVisibility(View.GONE);
+                subtitleJaView.setText(status);
+                subtitleJaView.setTextColor(Color.parseColor("#93C5FD"));
+                subtitleJaView.setVisibility(View.VISIBLE);
+                showSubtitleContainerAnimated();
+                return;
+            }
+            subtitleContainer.animate().cancel();
+            subtitleContainer.setAlpha(0f);
+            subtitleContainer.setVisibility(View.GONE);
+            return;
+        }
+
+        subtitleJaView.setTextColor(Color.parseColor("#CBD5E1"));
+        if ("ja".equals(mode)) {
+            subtitleZhView.setVisibility(View.GONE);
+            subtitleJaView.setText(ja.isEmpty() ? zh : ja);
+            subtitleJaView.setTextColor(Color.WHITE);
+            subtitleJaView.setVisibility(View.VISIBLE);
+        } else if ("zh".equals(mode)) {
+            subtitleJaView.setVisibility(View.GONE);
+            subtitleZhView.setText(zh.isEmpty() ? ja : zh);
+            subtitleZhView.setVisibility(View.VISIBLE);
+        } else {
+            // Bilingual: Chinese primary on top, Japanese secondary below
+            if (!zh.isEmpty()) {
+                subtitleZhView.setText(zh);
+                subtitleZhView.setVisibility(View.VISIBLE);
+            } else {
+                subtitleZhView.setVisibility(View.GONE);
+            }
+            if (!ja.isEmpty()) {
+                subtitleJaView.setText(ja);
+                subtitleJaView.setVisibility(View.VISIBLE);
+            } else {
+                subtitleJaView.setVisibility(View.GONE);
+            }
+        }
+
+        showSubtitleContainerAnimated();
+        mainHandler.postDelayed(hideSubtitleRunnable, 5500L);
+    }
+
+    private void showSubtitleContainerAnimated() {
+        if (subtitleContainer == null) return;
+        subtitleContainer.animate().cancel();
+        if (subtitleContainer.getVisibility() != View.VISIBLE || subtitleContainer.getAlpha() < 0.95f) {
+            subtitleContainer.setVisibility(View.VISIBLE);
+            subtitleContainer.animate().alpha(1f).setDuration(140L).start();
+        }
+    }
+
+    private void releaseSubtitleEngine() {
+        mainHandler.removeCallbacks(hideSubtitleRunnable);
+        if (subtitleEngine != null) {
+            try {
+                subtitleEngine.release();
+            } catch (Exception ignored) {
+            }
+            subtitleEngine = null;
+        }
+        sSubtitleJa = "";
+        sSubtitleZh = "";
+        sSubtitleStatus = "";
+        sSubtitleEngine = "";
+        sSubtitleActiveEngine = LiveSubtitleEngine.ENGINE_NONE;
+    }
+
     private void releaseExoPlayer() {
         if (exoPlayer != null) {
             try {
@@ -3123,6 +3480,7 @@ public class FloatingPipService extends Service {
         }
         cancelSizeAnimator();
         cancelMorphAnimator();
+        releaseSubtitleEngine();
         releaseExoPlayer();
         stopProxy();
         removeOverlayView();
@@ -3145,6 +3503,7 @@ public class FloatingPipService extends Service {
         mainHandler.removeCallbacks(hideHudRunnable);
         cancelSizeAnimator();
         cancelMorphAnimator();
+        releaseSubtitleEngine();
         releaseExoPlayer();
         stopProxy();
         removeOverlayView();
