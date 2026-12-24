@@ -1669,6 +1669,15 @@ public class FloatingPipService extends Service {
         }
     }
 
+    private static void safeClose(InputStream in) {
+        if (in != null) {
+            try {
+                in.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     // --- Foreground service notification ---
 
     private void createNotificationChannel() {
