@@ -117,6 +117,7 @@ import {
   isSitePlayableVerified,
   isSitePlaybackTrailerOnly,
   isSiteSearchVerified,
+  normalizeSiteHost,
 } from '../lib/siteMemory';
 import heroPrismArtwork from '../assets/images/studio_optical_prism_1797802232618.jpg';
 
@@ -199,6 +200,7 @@ export function ExtractorWorkbench({
   const [htmlSiteUrl, setHtmlSiteUrl] = useState('');
   const [htmlSource, setHtmlSource] = useState('');
   const [browserUrl, setBrowserUrl] = useState<string | null>(null);
+  const [browserVerifyOnly, setBrowserVerifyOnly] = useState(false);
   const pendingAutoBrowserCbRef = useRef<
     | ((capture: {
         url: string;
@@ -1006,7 +1008,10 @@ export function ExtractorWorkbench({
             ...prev,
             `检测到 Cloudflare / CDN 人机拦截，正在自动跳转内置浏览器打开视频页过验证：${challengeTarget}`,
           ]);
-          void handleOpenInAppBrowser(challengeTarget);
+          void handleOpenInAppBrowser(challengeTarget, {
+            verifyOnly: true,
+            autoCloseOnStream: true,
+          });
         }
       }
     } catch (err) {
@@ -1027,6 +1032,7 @@ export function ExtractorWorkbench({
         : undefined;
     const targetUrl = candidateDetail || resolveSiteHomeUrl(selectedSite);
     if (!isNativeBrowserAvailable()) {
+      setBrowserVerifyOnly(true);
       setBrowserUrl(targetUrl);
       return;
     }
@@ -1047,6 +1053,7 @@ export function ExtractorWorkbench({
           url: targetUrl,
           ua: 'mobile',
           forceFresh: true,
+          verifyOnly: true,
         });
         ok = Boolean(res);
       }
@@ -1668,6 +1675,35 @@ export function ExtractorWorkbench({
     );
   }
 
+  function findExistingSiteByRootDomain(rawUrl: string): ExtractedSiteProfile | undefined {
+    const targetHost = normalizeSiteHost(rawUrl);
+    if (!targetHost) return undefined;
+    const pool = selectedSite ? [selectedSite, ...sites] : sites;
+    return pool.find((s) => {
+      const sh = normalizeSiteHost(s.mainUrl);
+      if (sh && sh.rootDomain === targetHost.rootDomain) return true;
+      if (s.homePageUrl) {
+        const hh = normalizeSiteHost(s.homePageUrl);
+        if (hh && hh.rootDomain === targetHost.rootDomain) return true;
+      }
+      return false;
+    });
+  }
+
+  function looksLikeVideoDetailUrl(rawUrl: string): boolean {
+    try {
+      const parsed = new URL(rawUrl);
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      if (segments.length === 0) return false;
+      if (segments.length === 1 && /^[a-z]{2}(?:-[a-z]{2})?$/i.test(segments[0])) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function handleApplyBrowserExtract(capture: InAppBrowserCapture) {
     setFormError(null);
     setExtractErrors([]);
@@ -1675,6 +1711,21 @@ export function ExtractorWorkbench({
     setHtmlSource(capture.html);
     const notes = syncBrowserSessionEphemeral(capture);
     let site = parseHtmlWithFallback(capture.url, capture.html);
+    const existing = findExistingSiteByRootDomain(capture.url);
+    if (existing) {
+      if (existing.homePageUrl) {
+        site = { ...site, homePageUrl: existing.homePageUrl };
+      }
+      if (existing.searchTemplateLocked) {
+        site = {
+          ...site,
+          searchTemplateLocked: true,
+          searchUrlTemplate: existing.searchUrlTemplate,
+          searchConfig: existing.searchConfig,
+          savedSniffResult: existing.savedSniffResult,
+        };
+      }
+    }
     site = applyCapturedStreamsToSite(site, capture);
     site.fallbackTrace = [
       capture.source === 'dom'
@@ -1697,7 +1748,10 @@ export function ExtractorWorkbench({
     );
   }
 
-  async function handleOpenInAppBrowser(rawCandidate?: string) {
+  async function handleOpenInAppBrowser(
+    rawCandidate?: string,
+    opts?: { verifyOnly?: boolean; autoCloseOnStream?: boolean }
+  ) {
     setFormError(null);
     const firstUrlLine = (urlBatchText || '')
       .split(/\r?\n/)
@@ -1710,10 +1764,22 @@ export function ExtractorWorkbench({
       return;
     }
 
+    const existingForTarget = findExistingSiteByRootDomain(target);
+    const effectiveVerifyOnly = Boolean(opts?.verifyOnly || existingForTarget);
+    const effectiveAutoCloseOnStream = Boolean(
+      opts?.autoCloseOnStream ??
+        (effectiveVerifyOnly && !isMediaResourceUrl(target) && looksLikeVideoDetailUrl(target))
+    );
+
     // In standalone Android APK, open the real native Chromium WebView browser directly
     if (isNativeBrowserAvailable()) {
       try {
-        const res = await openNativeBrowser({ url: target, ua: 'mobile' });
+        const res = await openNativeBrowser({
+          url: target,
+          ua: 'mobile',
+          verifyOnly: effectiveVerifyOnly,
+          autoCloseOnStream: effectiveAutoCloseOnStream,
+        });
         if (res) {
           const capture: InAppBrowserCapture = {
             url: res.url || target,
@@ -1725,9 +1791,9 @@ export function ExtractorWorkbench({
             capturedStreams: res.capturedStreams,
           };
           const syncNotes = syncBrowserSessionEphemeral(capture);
-          if (res.action === 'fill' && capture.html) {
+          if (res.action === 'fill' && capture.html && !effectiveVerifyOnly) {
             handleApplyBrowserFill(capture);
-          } else if (res.action === 'extract' && capture.html) {
+          } else if (res.action === 'extract' && capture.html && !effectiveVerifyOnly) {
             handleApplyBrowserExtract(capture);
           } else if (selectedSite && capture.capturedStreams && capture.capturedStreams.length > 0) {
             const withStreams = applyCapturedStreamsToSite(selectedSite, capture);
@@ -1757,7 +1823,7 @@ export function ExtractorWorkbench({
                     logs: [
                       ...(existing?.logs || []),
                       ...syncNotes,
-                      `已从内置浏览器直接回填 ${withStreams.playbackVerification!.playableCount} 条实时捕获流`,
+                      `已从内置浏览器自动捕获并回填 ${withStreams.playbackVerification!.playableCount} 条播放流`,
                     ],
                     mediaProxyToken: existing?.mediaProxyToken,
                     cachedAt: Date.now(),
@@ -1767,7 +1833,7 @@ export function ExtractorWorkbench({
               setPlaybackVerifyLogs((prev) => [
                 ...prev,
                 ...syncNotes,
-                `已从内置浏览器直接回填 ${withStreams.playbackVerification!.playableCount} 条实时捕获流`,
+                `已从内置浏览器自动捕获并回填 ${withStreams.playbackVerification!.playableCount} 条播放流`,
               ]);
             }
           } else if (syncNotes.length > 0) {
@@ -1782,6 +1848,7 @@ export function ExtractorWorkbench({
     }
 
     setHtmlSiteUrl(target);
+    setBrowserVerifyOnly(effectiveVerifyOnly);
     setBrowserUrl(target);
   }
 
@@ -1795,6 +1862,7 @@ export function ExtractorWorkbench({
           ua: 'mobile',
           autoCloseOnPass: true,
           autoCaptureHtml: true,
+          verifyOnly: true,
         });
         if (!res) return;
         const notes = syncBrowserSessionEphemeral({
@@ -1877,6 +1945,7 @@ export function ExtractorWorkbench({
       }
     }
     setHtmlSiteUrl(targetUrl);
+    setBrowserVerifyOnly(true);
     setBrowserUrl(targetUrl);
   }
 
@@ -2203,6 +2272,7 @@ export function ExtractorWorkbench({
             }}
             onRequestWebBrowser={(url, onCaptured) => {
               pendingAutoBrowserCbRef.current = onCaptured;
+              setBrowserVerifyOnly(Boolean(findExistingSiteByRootDomain(url)));
               setBrowserUrl(url);
             }}
             onGoToMemory={onGoToMemory}
@@ -4447,7 +4517,10 @@ export function ExtractorWorkbench({
                                       <button
                                         type="button"
                                         onClick={() =>
-                                          void handleOpenInAppBrowser(pvDetailUrl || selectedSite.mainUrl)
+                                          void handleOpenInAppBrowser(
+                                            pvDetailUrl || selectedSite.mainUrl,
+                                            { verifyOnly: true, autoCloseOnStream: true }
+                                          )
                                         }
                                         className="inline-flex shrink-0 items-center gap-1 rounded-md bg-red-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-red-700"
                                       >
@@ -4475,7 +4548,10 @@ export function ExtractorWorkbench({
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    void handleOpenInAppBrowser(pvDetailUrl || selectedSite.mainUrl)
+                                    void handleOpenInAppBrowser(
+                                      pvDetailUrl || selectedSite.mainUrl,
+                                      { verifyOnly: true, autoCloseOnStream: true }
+                                    )
                                   }
                                   className="inline-flex shrink-0 items-center gap-1 rounded bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-700"
                                 >
@@ -4723,7 +4799,8 @@ export function ExtractorWorkbench({
                                             type="button"
                                             onClick={() =>
                                               void handleOpenInAppBrowser(
-                                                route.embedUrl || pv.testedDetailUrl || route.streamUrl
+                                                route.embedUrl || pv.testedDetailUrl || route.streamUrl,
+                                                { verifyOnly: true, autoCloseOnStream: true }
                                               )
                                             }
                                             className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
@@ -4967,7 +5044,8 @@ export function ExtractorWorkbench({
                         embedUrl={previewRoute.embedUrl}
                         onOpenEmbed={() =>
                           void handleOpenInAppBrowser(
-                            previewRoute.embedUrl || previewRoute.rawUrl
+                            previewRoute.embedUrl || previewRoute.rawUrl,
+                            { verifyOnly: true, autoCloseOnStream: true }
                           )
                         }
                         onClose={() => setPreviewRoute(null)}
@@ -5317,18 +5395,28 @@ export function ExtractorWorkbench({
           customCookie={customCookie}
           customReferer={customReferer}
           customUserAgent={customUserAgent}
+          verifyOnly={browserVerifyOnly}
           onClose={() => {
             pendingAutoBrowserCbRef.current = null;
             setBrowserUrl(null);
+            setBrowserVerifyOnly(false);
+          }}
+          onVerifyDone={() => {
+            pendingAutoBrowserCbRef.current = null;
+            setBrowserUrl(null);
+            setBrowserVerifyOnly(false);
+            setSessionNowTick(Date.now());
           }}
           onFillSource={(capture) => {
             const cb = pendingAutoBrowserCbRef.current;
             if (cb) {
               pendingAutoBrowserCbRef.current = null;
               setBrowserUrl(null);
+              setBrowserVerifyOnly(false);
               cb(capture);
               return;
             }
+            if (browserVerifyOnly) return;
             handleApplyBrowserFill(capture);
           }}
           onExtractNow={(capture) => {
@@ -5336,9 +5424,11 @@ export function ExtractorWorkbench({
             if (cb) {
               pendingAutoBrowserCbRef.current = null;
               setBrowserUrl(null);
+              setBrowserVerifyOnly(false);
               cb(capture);
               return;
             }
+            if (browserVerifyOnly) return;
             handleApplyBrowserExtract(capture);
           }}
         />

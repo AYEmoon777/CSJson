@@ -5,7 +5,7 @@ import type {
   ExtractedSiteProfile,
   RepoConfig,
   ValidationIssue,
-} from '../types/cloudstream';
+} from '../types/cloudstream.ts';
 
 /**
  * Converts any display name or domain slug into a valid ASCII PascalCase

@@ -41,7 +41,9 @@ interface InAppBrowserProps {
   customCookie?: string;
   customReferer?: string;
   customUserAgent?: string;
+  verifyOnly?: boolean;
   onClose: () => void;
+  onVerifyDone?: () => void;
   onFillSource: (capture: InAppBrowserCapture) => void;
   onExtractNow: (capture: InAppBrowserCapture) => void;
 }
@@ -66,7 +68,9 @@ export function InAppBrowser({
   customCookie,
   customReferer,
   customUserAgent,
+  verifyOnly = false,
   onClose,
+  onVerifyDone,
   onFillSource,
   onExtractNow,
 }: InAppBrowserProps) {
@@ -311,6 +315,7 @@ export function InAppBrowser({
   }, [currentUrl, customCookie, customReferer, customUserAgent, engineMode, pageTitle, uaMode]);
 
   async function handleCopySource() {
+    if (verifyOnly) return;
     const capture = await captureCurrentPage();
     if (!capture) return;
     try {
@@ -331,6 +336,7 @@ export function InAppBrowser({
   }
 
   async function handleFillSource() {
+    if (verifyOnly) return;
     const capture = await captureCurrentPage();
     if (!capture) return;
     onFillSource(capture);
@@ -338,6 +344,7 @@ export function InAppBrowser({
   }
 
   async function handleExtractNow() {
+    if (verifyOnly) return;
     const capture = await captureCurrentPage();
     if (!capture) return;
     onExtractNow(capture);
@@ -592,6 +599,19 @@ export function InAppBrowser({
         </div>
       </header>
 
+      {verifyOnly && (
+        <div
+          role="note"
+          data-testid="inapp-browser-verify-banner"
+          className="px-3 py-1.5 bg-blue-50 border-b border-blue-200 text-[11px] sm:text-xs text-blue-800 flex items-center gap-1.5 shrink-0"
+        >
+          <Lock className="w-3.5 h-3.5 text-blue-600 shrink-0" aria-hidden="true" />
+          <span className="leading-snug">
+            本站已提取 · 仅验证模式（已禁用下方源码提取按钮，保护已锁定搜索目录与主页）
+          </span>
+        </div>
+      )}
+
       {/* Main Adaptive Browser Canvas */}
       <main className="flex-1 min-h-0 w-full overflow-hidden flex flex-col bg-slate-200/70">
         <div className={`flex-1 min-h-0 bg-white ${frameWidthClass}`}>
@@ -644,48 +664,98 @@ export function InAppBrowser({
 
       {/* Thumb-friendly Bottom Source Extraction Action Bar */}
       <footer className="bg-white border-t border-slate-200 px-3 py-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] shrink-0">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
+        {verifyOnly ? (
+          <div className="space-y-2">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled
+                aria-disabled="true"
+                className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-100 text-slate-400 text-xs font-medium whitespace-nowrap cursor-not-allowed"
+              >
+                <ClipboardCopy className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>复制源码</span>
+              </button>
+              <button
+                type="button"
+                disabled
+                aria-disabled="true"
+                className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-100 text-slate-400 text-xs font-medium whitespace-nowrap cursor-not-allowed"
+              >
+                <Code2 className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>回填源码</span>
+              </button>
+              <button
+                type="button"
+                disabled
+                aria-disabled="true"
+                data-testid="inapp-browser-extract-btn"
+                className="flex-[1.3] inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-200/80 text-slate-500 text-xs font-medium whitespace-nowrap cursor-not-allowed"
+              >
+                <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>一键提取(已锁)</span>
+              </button>
+            </div>
             <button
               type="button"
-              onClick={handleCopySource}
-              disabled={isCapturing}
-              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-50 text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 min-h-[40px]"
+              onClick={() => {
+                if (onVerifyDone) {
+                  onVerifyDone();
+                } else {
+                  onClose();
+                }
+              }}
+              data-testid="inapp-browser-verify-done-btn"
+              className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 text-xs sm:text-sm font-medium whitespace-nowrap min-h-[40px]"
             >
-              <ClipboardCopy className="w-4 h-4" aria-hidden="true" />
-              <span>复制源码</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleFillSource}
-              disabled={isCapturing}
-              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-50 text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 min-h-[40px]"
-            >
-              <Code2 className="w-4 h-4" aria-hidden="true" />
-              <span>回填源码</span>
+              <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+              <span>完成验证并返回</span>
             </button>
           </div>
+        ) : (
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={handleCopySource}
+                disabled={isCapturing}
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-50 text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 min-h-[40px]"
+              >
+                <ClipboardCopy className="w-4 h-4" aria-hidden="true" />
+                <span>复制源码</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleFillSource}
+                disabled={isCapturing}
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-50 text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 min-h-[40px]"
+              >
+                <Code2 className="w-4 h-4" aria-hidden="true" />
+                <span>回填源码</span>
+              </button>
+            </div>
 
-          <button
-            type="button"
-            onClick={handleExtractNow}
-            disabled={isCapturing}
-            data-testid="inapp-browser-extract-btn"
-            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-blue-400 text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 min-h-[40px]"
-          >
-            {isCapturing ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                <span>提取中...</span>
-              </>
-            ) : (
-              <>
-                <Sparkles className="w-4 h-4" aria-hidden="true" />
-                <span>一键提取当前页</span>
-              </>
-            )}
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={handleExtractNow}
+              disabled={isCapturing}
+              data-testid="inapp-browser-extract-btn"
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-blue-400 text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 min-h-[40px]"
+            >
+              {isCapturing ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                  <span>提取中...</span>
+                </>
+              ) : (
+                <>
+                  <Sparkles className="w-4 h-4" aria-hidden="true" />
+                  <span>一键提取当前页</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
       </footer>
     </div>
   );

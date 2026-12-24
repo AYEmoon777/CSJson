@@ -7,8 +7,8 @@ import type {
   SampleVideoItem,
   StreamHints,
   TvType,
-} from '../types/cloudstream';
-import { sanitizeInternalName } from './cloudstream';
+} from '../types/cloudstream.ts';
+import { sanitizeInternalName } from './cloudstream.ts';
 
 interface CandidatePattern {
   cmsHint: string;

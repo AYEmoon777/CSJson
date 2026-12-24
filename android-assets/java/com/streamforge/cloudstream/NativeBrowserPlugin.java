@@ -630,6 +630,8 @@ public class NativeBrowserPlugin extends Plugin {
         boolean forceFresh = call.getBoolean("forceFresh", false);
         boolean autoCloseOnPass = call.getBoolean("autoCloseOnPass", false);
         boolean autoCaptureHtml = call.getBoolean("autoCaptureHtml", false);
+        boolean verifyOnly = call.getBoolean("verifyOnly", false);
+        boolean autoCloseOnStream = call.getBoolean("autoCloseOnStream", false);
 
         Intent intent = new Intent(getContext(), InAppBrowserActivity.class);
         intent.putExtra(InAppBrowserActivity.EXTRA_URL, url);
@@ -637,6 +639,8 @@ public class NativeBrowserPlugin extends Plugin {
         intent.putExtra(InAppBrowserActivity.EXTRA_FORCE_FRESH, forceFresh);
         intent.putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_PASS, autoCloseOnPass);
         intent.putExtra(InAppBrowserActivity.EXTRA_AUTO_CAPTURE_HTML, autoCaptureHtml);
+        intent.putExtra(InAppBrowserActivity.EXTRA_VERIFY_ONLY, verifyOnly);
+        intent.putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_STREAM, autoCloseOnStream);
         startActivityForResult(call, intent, "handleBrowserResult");
     }
 
@@ -807,6 +811,7 @@ public class NativeBrowserPlugin extends Plugin {
                                             intent.putExtra(InAppBrowserActivity.EXTRA_URL, targetUrl);
                                             intent.putExtra(InAppBrowserActivity.EXTRA_UA, uaMode);
                                             intent.putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_PASS, true);
+                                            intent.putExtra(InAppBrowserActivity.EXTRA_VERIFY_ONLY, true);
                                             startActivityForResult(call, intent, "handleSolveChallengeResult");
                                             return;
                                         }

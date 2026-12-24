@@ -1,11 +1,11 @@
-import { clearAdblockWarmed, markAdblockWarmed } from './adblockBypass';
-import type { BrowserSniffResult } from './playbackVerifier';
+import { clearAdblockWarmed, markAdblockWarmed } from './adblockBypass.ts';
+import type { BrowserSniffResult } from './playbackVerifier.ts';
 import {
   mergeDiscoveredExternalPlayers,
   PRESET_EXTERNAL_PLAYERS,
   SYSTEM_PLAYER_CHOOSER_PKG,
   type ExternalPlayerApp,
-} from './externalPlayer';
+} from './externalPlayer.ts';
 
 export interface CapturedBrowserStream {
   url: string;
@@ -29,7 +29,7 @@ export interface NativeBrowserResult {
   url: string;
   title?: string;
   html: string;
-  action: 'extract' | 'fill' | 'copy' | 'challenge_solved';
+  action: 'extract' | 'fill' | 'copy' | 'challenge_solved' | 'verify_done';
   cookies?: string;
   userAgent?: string;
   capturedStreams?: CapturedBrowserStream[];
@@ -70,6 +70,8 @@ interface NativeBrowserPluginInterface {
     forceFresh?: boolean;
     autoCloseOnPass?: boolean;
     autoCaptureHtml?: boolean;
+    verifyOnly?: boolean;
+    autoCloseOnStream?: boolean;
   }): Promise<NativeBrowserResult | null>;
   solveChallenge?: (options: {
     url: string;
@@ -608,6 +610,8 @@ export async function openNativeBrowser(options: {
   forceFresh?: boolean;
   autoCloseOnPass?: boolean;
   autoCaptureHtml?: boolean;
+  verifyOnly?: boolean;
+  autoCloseOnStream?: boolean;
 }): Promise<NativeBrowserResult | null> {
   const plugin = getNativeBrowserPlugin();
   if (!plugin) return null;
@@ -620,6 +624,8 @@ export async function openNativeBrowser(options: {
     ...(options.forceFresh ? { forceFresh: true } : {}),
     ...(options.autoCloseOnPass ? { autoCloseOnPass: true } : {}),
     ...(options.autoCaptureHtml ? { autoCaptureHtml: true } : {}),
+    ...(options.verifyOnly ? { verifyOnly: true } : {}),
+    ...(options.autoCloseOnStream ? { autoCloseOnStream: true } : {}),
   });
   if (!result || !result.url) return null;
   if (result.cookies || result.userAgent) {

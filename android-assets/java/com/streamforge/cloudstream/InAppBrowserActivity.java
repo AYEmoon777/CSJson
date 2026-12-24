@@ -67,6 +67,8 @@ public class InAppBrowserActivity extends Activity {
     public static final String EXTRA_AUTO_CLOSE_ON_PASS = "extra_auto_close_on_pass";
     public static final String EXTRA_AUTO_CAPTURE_HTML = "extra_auto_capture_html";
     public static final String EXTRA_FORCE_FRESH = "extra_force_fresh";
+    public static final String EXTRA_VERIFY_ONLY = "extra_verify_only";
+    public static final String EXTRA_AUTO_CLOSE_ON_STREAM = "extra_auto_close_on_stream";
     public static final String RESULT_URL = "result_url";
     public static final String RESULT_TITLE = "result_title";
     public static final String RESULT_FILE_PATH = "result_file_path";
@@ -98,16 +100,25 @@ public class InAppBrowserActivity extends Activity {
     private TextView streamBadgeView;
     private Button backBtn;
     private Button forwardBtn;
+    private Button verifyDoneBtn;
     private boolean isDesktopMode = false;
     private boolean blockPopups = true;
+    private boolean challengeCleared = false;
+    private boolean sawChallengeOnCurrentPage = false;
     private boolean allowNextManualNav = false;
     private int blockedPopupCount = 0;
     private long lastPopupToastAt = 0L;
     private boolean autoCloseOnPass = false;
     private boolean autoCaptureHtml = false;
+    private boolean verifyOnly = false;
+    private boolean autoCloseOnStream = false;
+    private boolean autoCloseStreamScheduled = false;
     private boolean autoCloseFinished = false;
     private final Handler challengeHandler = new Handler(Looper.getMainLooper());
     private Runnable challengePollRunnable;
+    private Runnable challengeShieldPollRunnable;
+    private Runnable overlayCleanRunnable;
+    private Runnable autoCloseStreamRunnable;
     private String initialUrl = "https://example.com";
     private final Map<String, JSONObject> capturedStreams = new LinkedHashMap<>();
 
@@ -138,6 +149,8 @@ public class InAppBrowserActivity extends Activity {
         isDesktopMode = "desktop".equalsIgnoreCase(extraUa);
         autoCloseOnPass = getIntent().getBooleanExtra(EXTRA_AUTO_CLOSE_ON_PASS, false);
         autoCaptureHtml = getIntent().getBooleanExtra(EXTRA_AUTO_CAPTURE_HTML, false);
+        verifyOnly = getIntent().getBooleanExtra(EXTRA_VERIFY_ONLY, false);
+        autoCloseOnStream = getIntent().getBooleanExtra(EXTRA_AUTO_CLOSE_ON_STREAM, false);
         if (autoCaptureHtml) {
             autoCloseOnPass = true;
         }
@@ -160,6 +173,10 @@ public class InAppBrowserActivity extends Activity {
         closeBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                if (verifyOnly && hasAnyCapturedStream()) {
+                    finishWithVerifiedSession();
+                    return;
+                }
                 setResult(RESULT_CANCELED);
                 finish();
             }
@@ -287,11 +304,13 @@ public class InAppBrowserActivity extends Activity {
                 Toast.makeText(
                         InAppBrowserActivity.this,
                         blockPopups
-                                ? "已开启防弹窗广告拦截（原页点击播放不跳转）"
+                                ? (challengeCleared
+                                        ? "已开启防弹窗广告拦截（原页点击播放不跳转）"
+                                        : "已开启防弹窗拦截（验证通过后自动生效，避免影响勾选验证）")
                                 : "已暂停防弹窗拦截，允许新窗口/跨站跳转",
                         Toast.LENGTH_SHORT
                 ).show();
-                if (blockPopups && webView != null) {
+                if (blockPopups && challengeCleared && webView != null) {
                     injectPopupShield(webView, true);
                 }
             }
@@ -396,9 +415,20 @@ public class InAppBrowserActivity extends Activity {
             TextView banner = new TextView(this);
             banner.setText(autoCaptureHtml
                     ? "正在加载页面，完成后将自动回填源码并退出内置浏览器"
-                    : "已打开网站首页进行人机验证，完成勾选后将自动返回并继续搜索");
+                    : "已打开网站进行人机验证，完成勾选后将自动返回并继续操作");
             banner.setTextSize(12f);
             banner.setTextColor(Color.parseColor("#1D4ED8"));
+            banner.setBackgroundColor(Color.parseColor("#EFF6FF"));
+            banner.setPadding(dp(12), dp(6), dp(12), dp(6));
+            root.addView(banner, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        } else if (verifyOnly) {
+            TextView banner = new TextView(this);
+            banner.setText(autoCloseOnStream
+                    ? "本站已提取 · 仅验证模式（已锁定提取按钮）；通过验证并点播正片后将自动返回"
+                    : "本站已提取 · 仅验证模式（已锁定提取按钮，保护已锁定搜索目录与主页）");
+            banner.setTextSize(12f);
+            banner.setTextColor(Color.parseColor("#1E40AF"));
             banner.setBackgroundColor(Color.parseColor("#EFF6FF"));
             banner.setPadding(dp(12), dp(6), dp(12), dp(6));
             root.addView(banner, new LinearLayout.LayoutParams(
@@ -446,8 +476,8 @@ public class InAppBrowserActivity extends Activity {
                     allowNextManualNav = false;
                     return false;
                 }
-                // Block gesture-triggered cross-domain main-frame ad redirects (popunder fallback)
-                if (blockPopups
+                // Block gesture-triggered cross-domain main-frame ad redirects only after challenge clears
+                if (isPopupShieldActive()
                         && request.isForMainFrame()
                         && request.hasGesture()) {
                     String currentUrl = view.getUrl() != null ? view.getUrl() : initialUrl;
@@ -466,9 +496,10 @@ public class InAppBrowserActivity extends Activity {
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
                 allowNextManualNav = false;
-                if (blockPopups) {
-                    injectPopupShield(view, false);
-                }
+                challengeCleared = false;
+                sawChallengeOnCurrentPage = false;
+                cancelChallengeShieldTimers();
+                updatePopupBlockButton();
             }
 
             @Override
@@ -484,17 +515,8 @@ public class InAppBrowserActivity extends Activity {
                 }
                 updateNavButtons();
                 progressBar.setVisibility(View.GONE);
-                if (blockPopups) {
-                    injectPopupShield(view, false);
-                    challengeHandler.postDelayed(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (webView != null && blockPopups && !isFinishing()) {
-                                runOverlayCleaner(webView, false);
-                            }
-                        }
-                    }, 900L);
-                }
+                // Always verify page is past Cloudflare/Turnstile before enabling popup & overlay shields
+                scheduleChallengeShieldCheck(view);
                 if (autoCloseOnPass && !autoCloseFinished) {
                     scheduleAutoCloseCheck();
                 }
@@ -514,7 +536,7 @@ public class InAppBrowserActivity extends Activity {
 
             @Override
             public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
-                if (!blockPopups) {
+                if (!isPopupShieldActive()) {
                     return false;
                 }
                 if (resultMsg == null || !(resultMsg.obj instanceof WebView.WebViewTransport)) {
@@ -582,43 +604,87 @@ public class InAppBrowserActivity extends Activity {
         root.addView(border, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
 
         LinearLayout bottomBar = new LinearLayout(this);
-        bottomBar.setOrientation(LinearLayout.HORIZONTAL);
-        bottomBar.setGravity(Gravity.CENTER_VERTICAL);
+        bottomBar.setOrientation(LinearLayout.VERTICAL);
         bottomBar.setBackgroundColor(Color.WHITE);
-        bottomBar.setPadding(dp(10), dp(10), dp(10), dp(10));
+        bottomBar.setPadding(dp(10), dp(8), dp(10), dp(10));
 
-        Button copyBtn = createActionBtn("复制源码", Color.WHITE, Color.parseColor("#0F172A"), Color.parseColor("#CBD5E1"));
-        copyBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                captureDomAndFinish("copy");
-            }
-        });
-        LinearLayout.LayoutParams copyParams = new LinearLayout.LayoutParams(0, dp(42), 1f);
-        copyParams.setMargins(0, 0, dp(6), 0);
-        bottomBar.addView(copyBtn, copyParams);
+        LinearLayout actionRow = new LinearLayout(this);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        Button fillBtn = createActionBtn("回填源码", Color.WHITE, Color.parseColor("#0F172A"), Color.parseColor("#CBD5E1"));
-        fillBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                captureDomAndFinish("fill");
-            }
-        });
-        LinearLayout.LayoutParams fillParams = new LinearLayout.LayoutParams(0, dp(42), 1f);
-        fillParams.setMargins(0, 0, dp(6), 0);
-        bottomBar.addView(fillBtn, fillParams);
+        if (verifyOnly) {
+            Button copyBtn = createActionBtn("复制源码", Color.parseColor("#F1F5F9"), Color.parseColor("#94A3B8"), Color.parseColor("#E2E8F0"));
+            copyBtn.setEnabled(false);
+            copyBtn.setAlpha(0.75f);
+            LinearLayout.LayoutParams copyParams = new LinearLayout.LayoutParams(0, dp(34), 1f);
+            copyParams.setMargins(0, 0, dp(6), 0);
+            actionRow.addView(copyBtn, copyParams);
 
-        Button extractBtn = createActionBtn("一键提取当前页", Color.parseColor("#2563EB"), Color.WHITE, Color.TRANSPARENT);
-        extractBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        extractBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                captureDomAndFinish("extract");
-            }
-        });
-        LinearLayout.LayoutParams extractParams = new LinearLayout.LayoutParams(0, dp(42), 1.4f);
-        bottomBar.addView(extractBtn, extractParams);
+            Button fillBtn = createActionBtn("回填源码", Color.parseColor("#F1F5F9"), Color.parseColor("#94A3B8"), Color.parseColor("#E2E8F0"));
+            fillBtn.setEnabled(false);
+            fillBtn.setAlpha(0.75f);
+            LinearLayout.LayoutParams fillParams = new LinearLayout.LayoutParams(0, dp(34), 1f);
+            fillParams.setMargins(0, 0, dp(6), 0);
+            actionRow.addView(fillBtn, fillParams);
+
+            Button extractBtn = createActionBtn("一键提取(已锁)", Color.parseColor("#E2E8F0"), Color.parseColor("#64748B"), Color.parseColor("#CBD5E1"));
+            extractBtn.setEnabled(false);
+            extractBtn.setAlpha(0.8f);
+            LinearLayout.LayoutParams extractParams = new LinearLayout.LayoutParams(0, dp(34), 1.3f);
+            actionRow.addView(extractBtn, extractParams);
+
+            bottomBar.addView(actionRow, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            verifyDoneBtn = createActionBtn("完成验证并返回", Color.parseColor("#059669"), Color.WHITE, Color.TRANSPARENT);
+            verifyDoneBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            verifyDoneBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    finishWithVerifiedSession();
+                }
+            });
+            LinearLayout.LayoutParams doneParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+            doneParams.setMargins(0, dp(8), 0, 0);
+            bottomBar.addView(verifyDoneBtn, doneParams);
+        } else {
+            Button copyBtn = createActionBtn("复制源码", Color.WHITE, Color.parseColor("#0F172A"), Color.parseColor("#CBD5E1"));
+            copyBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    captureDomAndFinish("copy");
+                }
+            });
+            LinearLayout.LayoutParams copyParams = new LinearLayout.LayoutParams(0, dp(42), 1f);
+            copyParams.setMargins(0, 0, dp(6), 0);
+            actionRow.addView(copyBtn, copyParams);
+
+            Button fillBtn = createActionBtn("回填源码", Color.WHITE, Color.parseColor("#0F172A"), Color.parseColor("#CBD5E1"));
+            fillBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    captureDomAndFinish("fill");
+                }
+            });
+            LinearLayout.LayoutParams fillParams = new LinearLayout.LayoutParams(0, dp(42), 1f);
+            fillParams.setMargins(0, 0, dp(6), 0);
+            actionRow.addView(fillBtn, fillParams);
+
+            Button extractBtn = createActionBtn("一键提取当前页", Color.parseColor("#2563EB"), Color.WHITE, Color.TRANSPARENT);
+            extractBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            extractBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    captureDomAndFinish("extract");
+                }
+            });
+            LinearLayout.LayoutParams extractParams = new LinearLayout.LayoutParams(0, dp(42), 1.4f);
+            actionRow.addView(extractBtn, extractParams);
+
+            bottomBar.addView(actionRow, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
 
         root.addView(bottomBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -745,17 +811,125 @@ public class InAppBrowserActivity extends Activity {
         uaToggleBtn.setText(isDesktopMode ? "桌面UA" : "手机UA");
     }
 
+    private boolean isPopupShieldActive() {
+        return blockPopups && challengeCleared;
+    }
+
+    private void cancelChallengeShieldTimers() {
+        if (challengeShieldPollRunnable != null) {
+            challengeHandler.removeCallbacks(challengeShieldPollRunnable);
+            challengeShieldPollRunnable = null;
+        }
+        if (overlayCleanRunnable != null) {
+            challengeHandler.removeCallbacks(overlayCleanRunnable);
+            overlayCleanRunnable = null;
+        }
+    }
+
+    private void scheduleChallengeShieldCheck(final WebView view) {
+        if (view == null || isFinishing() || autoCloseFinished) return;
+        cancelChallengeShieldTimers();
+        if (challengeCleared) {
+            if (blockPopups) {
+                injectPopupShield(view, false);
+            }
+            return;
+        }
+        challengeShieldPollRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (autoCloseFinished || isFinishing() || webView == null) {
+                    challengeShieldPollRunnable = null;
+                    return;
+                }
+                webView.evaluateJavascript(
+                        "(function(){var h=document.documentElement?document.documentElement.outerHTML:'';"
+                                + "var clean=h.replace(/data:image\\/[^\"'\\s>]+/gi,'data:img');"
+                                + "var cf=Boolean(window._cf_chl_opt||document.querySelector('script[src*=\"/cdn-cgi/challenge-platform/\"],iframe[src*=\"challenges.cloudflare.com\"],#challenge-error-text,#challenge-running,.cf-turnstile,input[name=\"cf-turnstile-response\"]'));"
+                                + "return JSON.stringify({t:document.title||'',l:h.length,s:clean.slice(0,8000),cf:cf});})()",
+                        new ValueCallback<String>() {
+                            @Override
+                            public void onReceiveValue(String value) {
+                                if (autoCloseFinished || isFinishing() || webView == null) {
+                                    challengeShieldPollRunnable = null;
+                                    return;
+                                }
+                                boolean cleared = false;
+                                boolean isChallenge = false;
+                                try {
+                                    if (value != null && !"null".equals(value)) {
+                                        Object parsed = new JSONTokener(value).nextValue();
+                                        String jsonStr = parsed instanceof String ? (String) parsed : value;
+                                        JSONObject obj = new JSONObject(jsonStr);
+                                        String t = obj.optString("t", "");
+                                        int htmlLen = obj.optInt("l", 0);
+                                        String snippet = obj.optString("s", "");
+                                        boolean domCf = obj.optBoolean("cf", false);
+                                        isChallenge = domCf || looksLikeChallengePage(t, snippet);
+                                        if (!isChallenge && htmlLen > 300) {
+                                            cleared = true;
+                                        }
+                                    }
+                                } catch (Exception ignored) {
+                                    cleared = false;
+                                }
+                                if (cleared) {
+                                    challengeCleared = true;
+                                    challengeShieldPollRunnable = null;
+                                    updatePopupBlockButton();
+                                    if (blockPopups) {
+                                        injectPopupShield(webView, false);
+                                        overlayCleanRunnable = new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                overlayCleanRunnable = null;
+                                                if (webView != null && isPopupShieldActive() && !isFinishing() && !autoCloseFinished) {
+                                                    runOverlayCleaner(webView, false);
+                                                }
+                                            }
+                                        };
+                                        challengeHandler.postDelayed(overlayCleanRunnable, 900L);
+                                        if (sawChallengeOnCurrentPage) {
+                                            Toast.makeText(
+                                                    InAppBrowserActivity.this,
+                                                    "已通过人机验证，防弹窗拦截已自动开启",
+                                                    Toast.LENGTH_SHORT
+                                            ).show();
+                                        }
+                                    }
+                                    maybeScheduleAutoCloseOnStream();
+                                    return;
+                                }
+                                if (isChallenge) {
+                                    sawChallengeOnCurrentPage = true;
+                                }
+                                updatePopupBlockButton();
+                                if (challengeShieldPollRunnable != null) {
+                                    challengeHandler.postDelayed(challengeShieldPollRunnable, 850L);
+                                }
+                            }
+                        }
+                );
+            }
+        };
+        challengeHandler.postDelayed(challengeShieldPollRunnable, 450L);
+    }
+
     private void updatePopupBlockButton() {
         if (popupBlockBtn == null) return;
-        if (blockPopups) {
+        if (!blockPopups) {
+            popupBlockBtn.setText("防弹窗:关");
+            popupBlockBtn.setTextColor(Color.parseColor("#475569"));
+            popupBlockBtn.setBackground(roundedBg(Color.parseColor("#F1F5F9"), Color.parseColor("#CBD5E1"), 6));
+        } else if (!challengeCleared) {
+            popupBlockBtn.setText("验证中·暂缓");
+            popupBlockBtn.setTextColor(Color.parseColor("#B45309"));
+            popupBlockBtn.setBackground(roundedBg(Color.parseColor("#FFFBEB"), Color.parseColor("#FCD34D"), 6));
+        } else {
             String label = blockedPopupCount > 0 ? "防弹窗·拦" + blockedPopupCount : "防弹窗:开";
             popupBlockBtn.setText(label);
             popupBlockBtn.setTextColor(Color.parseColor("#047857"));
             popupBlockBtn.setBackground(roundedBg(Color.parseColor("#ECFDF5"), Color.parseColor("#6EE7B7"), 6));
-        } else {
-            popupBlockBtn.setText("防弹窗:关");
-            popupBlockBtn.setTextColor(Color.parseColor("#475569"));
-            popupBlockBtn.setBackground(roundedBg(Color.parseColor("#F1F5F9"), Color.parseColor("#CBD5E1"), 6));
         }
     }
 
@@ -1003,11 +1177,99 @@ public class InAppBrowserActivity extends Activity {
                     streamBadgeView.setText("已捕流 " + count);
                     streamBadgeView.setVisibility(View.VISIBLE);
                 }
-                if (isFirst) {
-                    Toast.makeText(InAppBrowserActivity.this, "已捕获播放流，点底部按钮可一并回填", Toast.LENGTH_SHORT).show();
+                if (verifyDoneBtn != null && !autoCloseStreamScheduled) {
+                    verifyDoneBtn.setText("已捕流 " + count + " · 返回播放");
+                    verifyDoneBtn.setBackground(roundedBg(Color.parseColor("#047857"), Color.TRANSPARENT, 8));
+                }
+                boolean willAutoClose = maybeScheduleAutoCloseOnStream();
+                if (isFirst && !willAutoClose) {
+                    Toast.makeText(
+                            InAppBrowserActivity.this,
+                            verifyOnly
+                                    ? "已捕获播放流，点底部「返回播放」即可回填"
+                                    : "已捕获播放流，点底部按钮可一并回填",
+                            Toast.LENGTH_SHORT
+                    ).show();
                 }
             }
         });
+    }
+
+    private boolean hasAnyCapturedStream() {
+        synchronized (capturedStreams) {
+            return !capturedStreams.isEmpty();
+        }
+    }
+
+    private boolean hasFullMediaStreamCaptured() {
+        synchronized (capturedStreams) {
+            for (JSONObject item : capturedStreams.values()) {
+                String t = item.optString("streamType", "");
+                if ("hls".equalsIgnoreCase(t) || "dash".equalsIgnoreCase(t)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean maybeScheduleAutoCloseOnStream() {
+        if (!autoCloseOnStream || autoCloseFinished || autoCloseStreamScheduled || !challengeCleared) {
+            return false;
+        }
+        if (!hasFullMediaStreamCaptured()) {
+            return false;
+        }
+        autoCloseStreamScheduled = true;
+        if (verifyDoneBtn != null) {
+            verifyDoneBtn.setText("已捕流 · 即将返回播放...");
+        }
+        Toast.makeText(InAppBrowserActivity.this, "已捕获正片流，即将自动返回播放", Toast.LENGTH_SHORT).show();
+        autoCloseStreamRunnable = new Runnable() {
+            @Override
+            public void run() {
+                finishWithVerifiedSession();
+            }
+        };
+        challengeHandler.postDelayed(autoCloseStreamRunnable, 1200L);
+        return true;
+    }
+
+    private void finishWithVerifiedSession() {
+        if (autoCloseFinished || isFinishing()) return;
+        autoCloseFinished = true;
+        cancelAllPendingRunnables();
+        String currentUrl = (webView != null && webView.getUrl() != null) ? webView.getUrl() : initialUrl;
+        String currentTitle = (webView != null && webView.getTitle() != null) ? webView.getTitle() : "";
+        String currentUa = (webView != null) ? sanitizeHeaderValue(webView.getSettings().getUserAgentString()) : "";
+        try {
+            CookieManager.getInstance().flush();
+        } catch (Exception ignored) {
+            // ignore cookie flush error
+        }
+        String cookies = readCookiesForUrl(currentUrl);
+        String streamsJson = serializeCapturedStreams();
+        Intent result = new Intent();
+        result.putExtra(RESULT_URL, currentUrl);
+        result.putExtra(RESULT_TITLE, currentTitle);
+        result.putExtra(RESULT_ACTION, "verify_done");
+        result.putExtra(RESULT_COOKIES, cookies);
+        result.putExtra(RESULT_USER_AGENT, currentUa);
+        result.putExtra(RESULT_STREAMS_JSON, streamsJson);
+        setResult(RESULT_OK, result);
+        finish();
+    }
+
+    private void cancelAllPendingRunnables() {
+        if (challengePollRunnable != null) {
+            challengeHandler.removeCallbacks(challengePollRunnable);
+            challengePollRunnable = null;
+        }
+        cancelChallengeShieldTimers();
+        if (autoCloseStreamRunnable != null) {
+            challengeHandler.removeCallbacks(autoCloseStreamRunnable);
+            autoCloseStreamRunnable = null;
+        }
     }
 
     private String readCookiesForUrl(String url) {
@@ -1057,6 +1319,10 @@ public class InAppBrowserActivity extends Activity {
 
     private void captureDomAndFinish(final String action) {
         if (webView == null) return;
+        if (verifyOnly && !autoCaptureHtml && ("copy".equals(action) || "fill".equals(action) || "extract".equals(action))) {
+            Toast.makeText(InAppBrowserActivity.this, "本站已提取，仅验证模式下已禁用源码提取", Toast.LENGTH_SHORT).show();
+            return;
+        }
         final String currentUrl = webView.getUrl() != null ? webView.getUrl() : initialUrl;
         final String currentTitle = webView.getTitle() != null ? webView.getTitle() : "";
         final String currentUa = sanitizeHeaderValue(webView.getSettings().getUserAgentString());
@@ -1121,6 +1387,8 @@ public class InAppBrowserActivity extends Activity {
     public void onBackPressed() {
         if (webView != null && webView.canGoBack()) {
             webView.goBack();
+        } else if (verifyOnly && (hasAnyCapturedStream() || challengeCleared)) {
+            finishWithVerifiedSession();
         } else {
             setResult(RESULT_CANCELED);
             super.onBackPressed();
@@ -1130,10 +1398,7 @@ public class InAppBrowserActivity extends Activity {
     @Override
     protected void onDestroy() {
         autoCloseFinished = true;
-        if (challengePollRunnable != null) {
-            challengeHandler.removeCallbacks(challengePollRunnable);
-            challengePollRunnable = null;
-        }
+        cancelAllPendingRunnables();
         if (webView != null) {
             ViewGroup parent = (ViewGroup) webView.getParent();
             if (parent != null) {
