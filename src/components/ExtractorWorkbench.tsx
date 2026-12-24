@@ -5691,22 +5691,22 @@ export function ExtractorWorkbench({
                             return (
                               <div className="rounded-lg border border-slate-200/90 bg-slate-50/70 p-2.5 space-y-2.5 min-w-0 overflow-hidden">
                                 {/* Light timing summary header + batch re-probe */}
-                                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                                <div className="flex items-center justify-between gap-1.5 text-[11px] text-slate-600 min-w-0">
                                   <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                                    <span className="font-semibold text-slate-800">
+                                    <span className="font-semibold text-slate-800 whitespace-nowrap">
                                       线路列表 ({visibleRoutesWithIdx.length})
                                     </span>
                                     {typeof pv.totalDecryptMs === 'number' && (
-                                      <span className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
+                                      <span className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-600 whitespace-nowrap">
                                         解密 {formatLatencyLabel(pv.totalDecryptMs)}
                                       </span>
                                     )}
                                     {typeof fastestMs === 'number' && (
-                                      <span className="rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700">
+                                      <span className="rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700 whitespace-nowrap">
                                         最快 {formatLatencyLabel(fastestMs)}
                                       </span>
                                     )}
-                                    <span className="text-[10px] text-slate-400">
+                                    <span className="hidden sm:inline text-[10px] text-slate-400">
                                       按速度与质量自动排序
                                     </span>
                                   </div>
@@ -5715,7 +5715,7 @@ export function ExtractorWorkbench({
                                     disabled={isAnyProbing}
                                     data-testid="probe-all-routes-btn"
                                     onClick={() => void handleProbeRoutes(pv)}
-                                    className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 disabled:opacity-60"
+                                    className="shrink-0 inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 disabled:opacity-60 transition-colors whitespace-nowrap"
                                   >
                                     {isAnyProbing ? (
                                       <Loader2 className="h-2.5 w-2.5 animate-spin text-blue-600" />
@@ -5892,14 +5892,14 @@ export function ExtractorWorkbench({
                                     {route.streamUrl}
                                   </div>
 
-                                  <div className="w-full min-w-0 flex flex-wrap items-center gap-1.5">
+                                  <div className="w-full min-w-0 flex flex-wrap items-center gap-1 sm:gap-1.5">
                                     {(route.playable || route.source === 'browser-sniff') && (
                                       <button
                                         type="button"
                                         onClick={() =>
                                           void handleOpenPreview(pv, route, originalIdx)
                                         }
-                                        className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium text-white ${
+                                        className={`inline-flex items-center gap-1 rounded px-2 sm:px-2.5 py-1 text-[11px] font-medium text-white transition-colors whitespace-nowrap ${
                                           isActivePlaying
                                             ? 'bg-blue-700'
                                             : 'bg-blue-600 hover:bg-blue-700'
@@ -5917,7 +5917,7 @@ export function ExtractorWorkbench({
                                           { verifyOnly: true, autoCloseOnStream: true }
                                         )
                                       }
-                                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-1.5 sm:px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
                                     >
                                       <ExternalLink className="h-3 w-3 shrink-0" />
                                       <span>直开播放页</span>
@@ -5937,7 +5937,7 @@ export function ExtractorWorkbench({
                                         }
                                         void handleCopyRouteInfo(route, originalIdx);
                                       }}
-                                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 select-none [-webkit-touch-callout:none]"
+                                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-1.5 sm:px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 transition-colors select-none [-webkit-touch-callout:none] whitespace-nowrap"
                                     >
                                       {copiedRouteIdx === originalIdx ? (
                                         <Check className="h-3 w-3 shrink-0 text-emerald-600" />
@@ -5950,7 +5950,7 @@ export function ExtractorWorkbench({
                                       type="button"
                                       disabled={isRouteProbing}
                                       onClick={() => void handleProbeRoutes(pv, route.streamUrl)}
-                                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 disabled:opacity-60"
+                                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-1.5 sm:px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 disabled:opacity-60 transition-colors whitespace-nowrap"
                                     >
                                       {isRouteProbing ? (
                                         <Loader2 className="h-3 w-3 animate-spin text-blue-600 shrink-0" />

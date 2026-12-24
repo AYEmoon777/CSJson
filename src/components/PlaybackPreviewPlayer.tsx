@@ -131,6 +131,7 @@ export function PlaybackPreviewPlayer({
   const [nativePosMs, setNativePosMs] = useState(0);
   const [nativeDurMs, setNativeDurMs] = useState(0);
   const [nativeSeeking, setNativeSeeking] = useState(false);
+  const [usingWebViewRelay, setUsingWebViewRelay] = useState(false);
 
   const aspectRatioRef = useRef(16 / 9);
   const pipRectRef = useRef<PipRect | null>(null);
@@ -315,6 +316,7 @@ export function PlaybackPreviewPlayer({
     setErrorMsg(null);
     setNativePosMs(0);
     setNativeDurMs(0);
+    setUsingWebViewRelay(false);
     nativeDockedStartedRef.current = false;
 
     const boot = async () => {
@@ -373,6 +375,9 @@ export function PlaybackPreviewPlayer({
       }
       if (typeof st.playing === 'boolean') {
         setIsPlaying(st.playing);
+      }
+      if (typeof st.usingWebViewRelay === 'boolean') {
+        setUsingWebViewRelay(st.usingWebViewRelay);
       }
       if (!nativeSeekingRef.current && typeof st.positionMs === 'number') {
         setNativePosMs(st.positionMs);
@@ -449,11 +454,14 @@ export function PlaybackPreviewPlayer({
 
     setStatus('loading');
     setErrorMsg(null);
+    setUsingWebViewRelay(false);
     let hls: Hls | null = null;
 
     if (streamType === 'hls' && Hls.isSupported()) {
       const CustomLoader = useCapacitorLoader
-        ? createCapacitorHlsLoaderClass(requestHeaders)
+        ? createCapacitorHlsLoaderClass(requestHeaders, undefined, {
+            onRelayActivated: () => setUsingWebViewRelay(true),
+          })
         : undefined;
       hls = new Hls({
         enableWorker: false,
@@ -1381,7 +1389,15 @@ export function PlaybackPreviewPlayer({
                     {ratioLabel ? ` · ${ratioLabel}` : ''}
                   </span>
                 )}
-                {useCapacitorLoader && (
+                {usingWebViewRelay && (
+                  <span
+                    title="已自动启用浏览器内核代理以绕过 CDN/Cloudflare TLS 校验"
+                    className="inline-flex px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 text-[10px] font-medium shrink-0"
+                  >
+                    内核代理
+                  </span>
+                )}
+                {useCapacitorLoader && !usingWebViewRelay && (
                   <span className="hidden md:inline-flex px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/25 text-[10px] shrink-0">
                     原生请求
                   </span>
@@ -1591,20 +1607,25 @@ export function PlaybackPreviewPlayer({
                 </div>
               )}
               {!isFloating && (
-                <>
-                  <div className="text-[11px] text-slate-400 break-all">{displayStreamUrl}</div>
+                <div className="space-y-1">
+                  <div
+                    title="左右滑动查看完整直链"
+                    className="w-full min-w-0 overflow-x-auto whitespace-nowrap rounded border border-white/10 bg-slate-950/70 px-2 py-1 font-mono text-[10.5px] text-slate-300 select-all"
+                  >
+                    {displayStreamUrl}
+                  </div>
                   {requestHeaders?.referer && (
-                    <div className="text-[11px] text-slate-400 break-all">
+                    <div className="w-full min-w-0 overflow-x-auto whitespace-nowrap text-[10.5px] font-mono text-slate-400">
                       Referer: {requestHeaders.referer}
                     </div>
                   )}
                   {requestHeaders?.origin &&
                     (!requestHeaders.referer || !requestHeaders.referer.startsWith(requestHeaders.origin)) && (
-                      <div className="text-[11px] text-slate-400 break-all">
+                      <div className="w-full min-w-0 overflow-x-auto whitespace-nowrap text-[10.5px] font-mono text-slate-400">
                         Origin: {requestHeaders.origin}
                       </div>
                     )}
-                </>
+                </div>
               )}
               <div className="flex flex-wrap items-center gap-2 pt-1">
                 <button
@@ -1671,7 +1692,12 @@ export function PlaybackPreviewPlayer({
                 className="w-full h-full bg-black flex items-center justify-center"
               >
                 {status === 'loading' && !isPhoneOverlayActive && (
-                  <Loader2 className="h-6 w-6 text-sky-400/80 animate-spin" />
+                  <div className="flex flex-col items-center gap-2 text-slate-400">
+                    <Loader2 className="h-6 w-6 text-sky-400/85 animate-spin" />
+                    <span className="text-[11px] tracking-wide">
+                      {usingWebViewRelay ? '正在通过内核代理缓冲视频...' : '正在连接播放源...'}
+                    </span>
+                  </div>
                 )}
               </div>
             )}

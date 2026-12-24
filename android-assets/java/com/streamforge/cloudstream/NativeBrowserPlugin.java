@@ -18,6 +18,7 @@ import android.os.Looper;
 import android.os.Message;
 import android.os.Process;
 import android.provider.Settings;
+import android.util.Base64;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
@@ -114,6 +115,8 @@ public class NativeBrowserPlugin extends Plugin {
     private final AtomicBoolean updateCleanupRunning = new AtomicBoolean(false);
     private volatile long lastInstallerLaunchAtMs = 0L;
     private volatile long lastUpdateCleanupCheckAtMs = 0L;
+    private final Object pluginRelayLock = new Object();
+    private volatile WebViewStreamRelay pluginStreamRelay = null;
 
     @Override
     public void load() {
@@ -2455,6 +2458,7 @@ public class NativeBrowserPlugin extends Plugin {
         ret.put("durationMs", FloatingPipService.getDurationMs());
         ret.put("videoWidth", FloatingPipService.getVideoWidth());
         ret.put("videoHeight", FloatingPipService.getVideoHeight());
+        ret.put("usingWebViewRelay", FloatingPipService.isUsingWebViewRelay());
         String curUrl = FloatingPipService.getCurrentUrl();
         if (!curUrl.isEmpty()) {
             ret.put("url", curUrl);
@@ -2724,6 +2728,89 @@ public class NativeBrowserPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    private WebViewStreamRelay getOrCreatePluginStreamRelay(Context ctx) {
+        WebViewStreamRelay relay = pluginStreamRelay;
+        if (relay != null) return relay;
+        synchronized (pluginRelayLock) {
+            if (pluginStreamRelay == null) {
+                pluginStreamRelay = new WebViewStreamRelay(ctx.getApplicationContext());
+            }
+            return pluginStreamRelay;
+        }
+    }
+
+    @PluginMethod
+    public void webViewFetch(final PluginCall call) {
+        final Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Context unavailable");
+            return;
+        }
+        final String targetUrl = call.getString("url", "").trim();
+        if (!isAllowedHttpUrl(targetUrl)) {
+            call.reject("Only http/https URLs are allowed");
+            return;
+        }
+        final String baseUrl = call.getString("baseUrl", "").trim();
+        final String userAgent = call.getString("userAgent", MOBILE_UA);
+        final String rangeHeader = call.getString("range", "");
+        final String responseType = call.getString("responseType", "text");
+        final int timeoutMs = Math.max(5000, Math.min(25000, call.getInt("timeoutMs", 15000)));
+        final boolean wantBinary = "arraybuffer".equalsIgnoreCase(responseType)
+                || "blob".equalsIgnoreCase(responseType);
+
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    WebViewStreamRelay relay = getOrCreatePluginStreamRelay(ctx);
+                    String reqId = relay.allocateRequestId();
+                    WebViewStreamRelay.RelayResult res = relay.fetch(
+                            reqId,
+                            targetUrl,
+                            baseUrl,
+                            userAgent,
+                            (rangeHeader != null && !rangeHeader.trim().isEmpty()) ? rangeHeader.trim() : null,
+                            null,
+                            timeoutMs
+                    );
+                    JSObject ret = new JSObject();
+                    if (res == null) {
+                        ret.put("status", 0);
+                        ret.put("url", targetUrl);
+                        ret.put("error", "webview_relay_null");
+                        ret.put("data", "");
+                        call.resolve(ret);
+                        return;
+                    }
+                    ret.put("status", res.status);
+                    ret.put("url", (res.finalUrl != null && !res.finalUrl.isEmpty()) ? res.finalUrl : targetUrl);
+                    ret.put("contentType", res.contentType != null ? res.contentType : "");
+                    if (res.contentRange != null && !res.contentRange.isEmpty()) {
+                        ret.put("contentRange", res.contentRange);
+                    }
+                    if (res.acceptRanges != null && !res.acceptRanges.isEmpty()) {
+                        ret.put("acceptRanges", res.acceptRanges);
+                    }
+                    if (res.error != null && !res.error.isEmpty()) {
+                        ret.put("error", res.error);
+                    }
+                    byte[] body = res.body != null ? res.body : new byte[0];
+                    if (wantBinary) {
+                        ret.put("data", body.length > 0 ? Base64.encodeToString(body, Base64.NO_WRAP) : "");
+                    } else {
+                        ret.put("data", body.length > 0 ? new String(body, StandardCharsets.UTF_8) : "");
+                    }
+                    call.resolve(ret);
+                } catch (Throwable t) {
+                    call.reject(t.getMessage() != null ? t.getMessage() : "webViewFetch failed");
+                }
+            }
+        }, "sf-plugin-wv-fetch");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
     @Override
     protected void handleOnPause() {
         FloatingPipService.setAppVisibleStatic(false);
@@ -2738,6 +2825,14 @@ public class NativeBrowserPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
+        final WebViewStreamRelay relayToDestroy;
+        synchronized (pluginRelayLock) {
+            relayToDestroy = pluginStreamRelay;
+            pluginStreamRelay = null;
+        }
+        if (relayToDestroy != null) {
+            relayToDestroy.destroy();
+        }
         mainHandler.post(new Runnable() {
             @Override
             public void run() {

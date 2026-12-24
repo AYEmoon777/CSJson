@@ -169,7 +169,24 @@ interface NativeBrowserPluginInterface {
     durationMs?: number;
     videoWidth?: number;
     videoHeight?: number;
+    usingWebViewRelay?: boolean;
     url?: string;
+    error?: string;
+  } | null>;
+  webViewFetch?: (options: {
+    url: string;
+    baseUrl?: string;
+    userAgent?: string;
+    range?: string;
+    responseType?: 'text' | 'arraybuffer';
+    timeoutMs?: number;
+  }) => Promise<{
+    status: number;
+    url?: string;
+    contentType?: string;
+    contentRange?: string;
+    acceptRanges?: string;
+    data?: string;
     error?: string;
   } | null>;
   revealFloatingPip?: (options: {
@@ -1137,6 +1154,7 @@ export interface NativeOverlayStatus {
   durationMs?: number;
   videoWidth?: number;
   videoHeight?: number;
+  usingWebViewRelay?: boolean;
   url?: string;
   error?: string;
 }
@@ -1205,11 +1223,68 @@ export async function getNativeOverlayStatus(): Promise<NativeOverlayStatus> {
       ...(typeof res?.videoHeight === 'number' && Number.isFinite(res.videoHeight)
         ? { videoHeight: Math.max(0, Math.round(res.videoHeight)) }
         : {}),
+      ...(typeof res?.usingWebViewRelay === 'boolean'
+        ? { usingWebViewRelay: res.usingWebViewRelay }
+        : {}),
       ...(typeof res?.url === 'string' && res.url ? { url: res.url } : {}),
       ...(typeof res?.error === 'string' && res.error ? { error: res.error } : {}),
     };
   } catch {
     return { running: false, canDrawOverlays: false };
+  }
+}
+
+export interface NativeWebViewFetchResult {
+  status: number;
+  url?: string;
+  contentType?: string;
+  contentRange?: string;
+  acceptRanges?: string;
+  data: string;
+  error?: string;
+}
+
+export function isNativeWebViewFetchAvailable(): boolean {
+  const plugin = getNativeBrowserPlugin();
+  return Boolean(plugin && typeof plugin.webViewFetch === 'function');
+}
+
+export async function nativeWebViewFetch(options: {
+  url: string;
+  baseUrl?: string;
+  userAgent?: string;
+  range?: string;
+  responseType?: 'text' | 'arraybuffer';
+  timeoutMs?: number;
+}): Promise<NativeWebViewFetchResult | null> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.webViewFetch !== 'function') return null;
+  try {
+    const res = await plugin.webViewFetch({
+      url: options.url,
+      ...(options.baseUrl ? { baseUrl: options.baseUrl } : {}),
+      ...(options.userAgent ? { userAgent: options.userAgent } : {}),
+      ...(options.range ? { range: options.range } : {}),
+      responseType: options.responseType || 'text',
+      timeoutMs: options.timeoutMs ?? 15000,
+    });
+    if (!res) return null;
+    return {
+      status: Number(res.status) || 0,
+      url: res.url || options.url,
+      contentType: res.contentType || '',
+      ...(res.contentRange ? { contentRange: res.contentRange } : {}),
+      ...(res.acceptRanges ? { acceptRanges: res.acceptRanges } : {}),
+      data: typeof res.data === 'string' ? res.data : '',
+      ...(res.error ? { error: res.error } : {}),
+    };
+  } catch (err) {
+    return {
+      status: 0,
+      url: options.url,
+      data: '',
+      error: err instanceof Error ? err.message : 'webview_fetch_failed',
+    };
   }
 }
 

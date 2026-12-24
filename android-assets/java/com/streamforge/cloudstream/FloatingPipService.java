@@ -38,6 +38,7 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
+import android.webkit.CookieManager;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -60,11 +61,9 @@ import androidx.media3.exoplayer.source.MediaSource;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
-import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
@@ -72,9 +71,11 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -157,6 +158,7 @@ public class FloatingPipService extends Service {
     private static volatile int sVideoWidth = 0;
     private static volatile int sVideoHeight = 0;
     private static volatile String sLastError = "";
+    private static volatile boolean sUsingWebViewRelay = false;
 
     public static boolean isRunning() {
         return sRunning;
@@ -204,6 +206,10 @@ public class FloatingPipService extends Service {
 
     public static String getLastError() {
         return sLastError != null ? sLastError : "";
+    }
+
+    public static boolean isUsingWebViewRelay() {
+        return sUsingWebViewRelay;
     }
 
     // --- High-frequency zero-IPC direct static hooks (called from NativeBrowserPlugin) ---
@@ -382,6 +388,8 @@ public class FloatingPipService extends Service {
     private final ConcurrentHashMap<String, String> proxyIdToUrl = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> proxyUrlToId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Integer> winningHeaderModeByHost = new ConcurrentHashMap<>();
+    private final Set<String> webviewRelayHosts = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private volatile WebViewStreamRelay streamRelay = null;
     private final AtomicInteger proxyHitCount = new AtomicInteger(0);
     private volatile String lastProxyError = "";
     private volatile String lastProxyTrace = "";
@@ -564,6 +572,7 @@ public class FloatingPipService extends Service {
             sReady = false;
             sPlaying = false;
             sLastError = "";
+            sUsingWebViewRelay = false;
             lastProxyError = "";
             lastProxyTrace = "";
             liveWindowRetried = false;
@@ -975,6 +984,13 @@ public class FloatingPipService extends Service {
         }
     }
 
+    private synchronized WebViewStreamRelay getOrCreateStreamRelay() {
+        if (streamRelay == null) {
+            streamRelay = new WebViewStreamRelay(this);
+        }
+        return streamRelay;
+    }
+
     private synchronized void stopProxy() {
         proxyActive = false;
         if (proxyServer != null) {
@@ -987,6 +1003,10 @@ public class FloatingPipService extends Service {
         if (proxyExecutor != null) {
             proxyExecutor.shutdownNow();
             proxyExecutor = null;
+        }
+        if (streamRelay != null) {
+            streamRelay.destroy();
+            streamRelay = null;
         }
         proxyAcceptThread = null;
         proxyPort = 0;
@@ -1004,13 +1024,26 @@ public class FloatingPipService extends Service {
         return "http://127.0.0.1:" + proxyPort + "/" + proxyToken + "/" + id + "/" + fileName;
     }
 
+    private static String readAsciiLine(InputStream in) throws IOException {
+        ByteArrayOutputStream lineBuf = new ByteArrayOutputStream(128);
+        int b;
+        boolean sawAny = false;
+        while ((b = in.read()) != -1) {
+            sawAny = true;
+            if (b == '\n') break;
+            if (b != '\r' && lineBuf.size() < 16384) {
+                lineBuf.write(b);
+            }
+        }
+        if (!sawAny) return null;
+        return new String(lineBuf.toByteArray(), StandardCharsets.US_ASCII);
+    }
+
     private void handleProxyClient(Socket socket) {
         try {
-            socket.setSoTimeout(15000);
-            BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII)
-            );
-            String requestLine = reader.readLine();
+            socket.setSoTimeout(20000);
+            BufferedInputStream sockIn = new BufferedInputStream(socket.getInputStream(), 16384);
+            String requestLine = readAsciiLine(sockIn);
             if (requestLine == null || requestLine.isEmpty()) {
                 safeClose(socket);
                 return;
@@ -1023,24 +1056,17 @@ public class FloatingPipService extends Service {
             String method = parts[0].toUpperCase(Locale.US);
             String rawPath = parts[1];
 
-            String rangeHeader = null;
+            Map<String, String> reqHeaders = new HashMap<>();
             String line;
-            while ((line = reader.readLine()) != null && !line.isEmpty()) {
+            while ((line = readAsciiLine(sockIn)) != null && !line.isEmpty()) {
                 int colon = line.indexOf(':');
                 if (colon > 0) {
                     String name = line.substring(0, colon).trim().toLowerCase(Locale.US);
-                    if ("range".equals(name)) {
-                        rangeHeader = line.substring(colon + 1).trim();
-                    }
+                    reqHeaders.put(name, line.substring(colon + 1).trim());
                 }
             }
 
             OutputStream out = new BufferedOutputStream(socket.getOutputStream());
-            if (!"GET".equals(method) && !"HEAD".equals(method)) {
-                writeSimpleError(out, 405, "Method Not Allowed");
-                return;
-            }
-
             String expectedPrefix = "/" + proxyToken + "/";
             if (!rawPath.startsWith(expectedPrefix)) {
                 writeSimpleError(out, 403, "Forbidden");
@@ -1050,6 +1076,88 @@ public class FloatingPipService extends Service {
             int qIdx = rawPath.indexOf('?');
             String pathOnly = qIdx >= 0 ? rawPath.substring(0, qIdx) : rawPath;
             String rest = pathOnly.substring(expectedPrefix.length());
+            String reqOrigin = reqHeaders.get("origin");
+            String allowOrigin = (reqOrigin != null && !reqOrigin.isEmpty()) ? reqOrigin : "*";
+
+            if ("OPTIONS".equals(method)) {
+                String hdr = "HTTP/1.1 204 No Content\r\n"
+                        + "Access-Control-Allow-Origin: " + allowOrigin + "\r\n"
+                        + "Access-Control-Allow-Methods: POST, GET, HEAD, OPTIONS\r\n"
+                        + "Access-Control-Allow-Headers: Content-Type, X-SF-Status, X-SF-CT, X-SF-Final-Url, X-SF-CR, X-SF-AR, X-SF-Err\r\n"
+                        + "Access-Control-Allow-Private-Network: true\r\n"
+                        + "Access-Control-Max-Age: 600\r\n"
+                        + "Content-Length: 0\r\n"
+                        + "Connection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                return;
+            }
+
+            if ("POST".equals(method) && rest.startsWith("relay/")) {
+                String reqId = rest.substring("relay/".length());
+                int contentLen = 0;
+                String clStr = reqHeaders.get("content-length");
+                if (clStr != null && !clStr.isEmpty()) {
+                    try {
+                        contentLen = Integer.parseInt(clStr);
+                    } catch (Exception ignored) {
+                        contentLen = 0;
+                    }
+                }
+                if (contentLen < 0 || contentLen > 32 * 1024 * 1024) {
+                    writeSimpleError(out, 413, "Payload Too Large");
+                    return;
+                }
+                byte[] body = new byte[contentLen];
+                int readTotal = 0;
+                while (readTotal < contentLen) {
+                    int n = sockIn.read(body, readTotal, contentLen - readTotal);
+                    if (n == -1) break;
+                    readTotal += n;
+                }
+                if (readTotal < contentLen) {
+                    byte[] trimmed = new byte[readTotal];
+                    System.arraycopy(body, 0, trimmed, 0, readTotal);
+                    body = trimmed;
+                }
+                int relayStatus = 0;
+                String stStr = reqHeaders.get("x-sf-status");
+                if (stStr != null && !stStr.isEmpty()) {
+                    try {
+                        relayStatus = Integer.parseInt(stStr);
+                    } catch (Exception ignored) {
+                    }
+                }
+                WebViewStreamRelay relay = streamRelay;
+                if (relay != null) {
+                    relay.deliverDirectBytes(
+                            reqId,
+                            relayStatus,
+                            reqHeaders.get("x-sf-ct"),
+                            reqHeaders.get("x-sf-final-url"),
+                            reqHeaders.get("x-sf-cr"),
+                            reqHeaders.get("x-sf-ar"),
+                            body,
+                            reqHeaders.get("x-sf-err")
+                    );
+                }
+                String okHdr = "HTTP/1.1 200 OK\r\n"
+                        + "Access-Control-Allow-Origin: " + allowOrigin + "\r\n"
+                        + "Access-Control-Allow-Private-Network: true\r\n"
+                        + "Content-Type: text/plain\r\n"
+                        + "Content-Length: 2\r\n"
+                        + "Connection: close\r\n\r\nOK";
+                out.write(okHdr.getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                return;
+            }
+
+            if (!"GET".equals(method) && !"HEAD".equals(method)) {
+                writeSimpleError(out, 405, "Method Not Allowed");
+                return;
+            }
+
+            String rangeHeader = reqHeaders.get("range");
             int slashIdx = rest.indexOf('/');
             String id = slashIdx >= 0 ? rest.substring(0, slashIdx) : "";
             String fileName = slashIdx >= 0 ? rest.substring(slashIdx + 1) : "";
@@ -1093,6 +1201,172 @@ public class FloatingPipService extends Service {
         return false;
     }
 
+    private String resolveRelayBaseUrl(String targetUrl) {
+        String streamHost = "";
+        String streamOrigin = "";
+        try {
+            URL su = new URL(targetUrl);
+            streamHost = su.getHost() != null ? su.getHost().toLowerCase(Locale.US) : "";
+            streamOrigin = su.getProtocol() + "://" + su.getAuthority() + "/";
+        } catch (Exception ignored) {
+        }
+        String[] candidates = new String[]{
+                currentHeaders.get("Origin"),
+                currentHeaders.get("Referer"),
+                currentPageUrl
+        };
+        for (String cand : candidates) {
+            if (cand == null || cand.trim().isEmpty()) continue;
+            try {
+                URL cu = new URL(cand.trim());
+                String host = cu.getHost() != null ? cu.getHost().toLowerCase(Locale.US) : "";
+                if (!host.isEmpty() && !host.equals(streamHost)) {
+                    return cu.getProtocol() + "://" + cu.getAuthority() + "/";
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return !streamOrigin.isEmpty() ? streamOrigin : "https://localhost/";
+    }
+
+    private void forwardViaWebViewRelay(
+            String initialUrl,
+            String hostKey,
+            String fileName,
+            String rangeHeader,
+            boolean headOnly,
+            OutputStream out
+    ) throws IOException {
+        WebViewStreamRelay relay = getOrCreateStreamRelay();
+        String reqId = relay.allocateRequestId();
+        String relayPostUrl = (proxyActive && proxyPort > 0)
+                ? ("http://127.0.0.1:" + proxyPort + "/" + proxyToken + "/relay/" + reqId)
+                : "";
+        String baseOriginUrl = resolveRelayBaseUrl(initialUrl);
+        String ua = currentHeaders.get("User-Agent");
+        WebViewStreamRelay.RelayResult wv = relay.fetch(
+                reqId,
+                initialUrl,
+                baseOriginUrl,
+                ua,
+                headOnly ? null : rangeHeader,
+                relayPostUrl,
+                16000
+        );
+        if (wv == null) {
+            lastProxyError = "浏览器内核代理无响应";
+            lastProxyTrace = "wv-null@" + fileName;
+            writeSimpleError(out, 502, "WebView relay unavailable");
+            return;
+        }
+        int status = wv.status;
+        if (status < 200 || status >= 400) {
+            lastProxyError = (status == 403 || status == 503)
+                    ? "CDN/Cloudflare 拦截直连 (内核 HTTP " + status + ")"
+                    : (status > 0 ? "CDN HTTP " + status : "浏览器内核拉流失败" + (!wv.error.isEmpty() ? " (" + wv.error + ")" : ""));
+            lastProxyTrace = "wv" + status + "@" + fileName;
+            writeSimpleError(out, status >= 400 ? status : 502, "WebView relay HTTP " + status);
+            return;
+        }
+
+        byte[] body = wv.body != null ? wv.body : new byte[0];
+        String contentType = wv.contentType != null ? wv.contentType : "";
+        String lowerCt = contentType.toLowerCase(Locale.US);
+        String lowerName = fileName != null ? fileName.toLowerCase(Locale.US) : "";
+        String finalUrl = (wv.finalUrl != null && !wv.finalUrl.isEmpty()) ? wv.finalUrl : initialUrl;
+
+        if (lowerCt.contains("text/html") || lowerCt.contains("application/xhtml")) {
+            lastProxyError = "上游返回 HTML 拦截页";
+            lastProxyTrace = "wv-html@" + fileName;
+            writeSimpleError(out, 502, "HTML error response");
+            return;
+        }
+        if (body.length == 0) {
+            lastProxyError = "上游返回空内容";
+            lastProxyTrace = "wv-empty@" + fileName;
+            writeSimpleError(out, 502, "Empty upstream body");
+            return;
+        }
+        if (looksLikeHtmlBytes(body, body.length)) {
+            lastProxyError = "分片返回 HTML 报错页";
+            lastProxyTrace = "wv-htmlbody@" + fileName;
+            writeSimpleError(out, 502, "HTML snippet response");
+            return;
+        }
+
+        if (!hostKey.isEmpty()) {
+            webviewRelayHosts.add(hostKey);
+        }
+        sUsingWebViewRelay = true;
+        lastProxyError = "";
+
+        if (headOnly) {
+            String headCt = lowerName.endsWith(".m3u8")
+                    ? "application/vnd.apple.mpegurl"
+                    : lowerName.endsWith(".ts")
+                            ? "video/mp2t"
+                            : (lowerName.endsWith(".mp4") || lowerName.endsWith(".m4s"))
+                                    ? "video/mp4"
+                                    : (contentType.isEmpty() ? "application/octet-stream" : contentType);
+            StringBuilder hdr = new StringBuilder();
+            hdr.append("HTTP/1.1 ").append(status).append(status == 206 ? " Partial Content\r\n" : " OK\r\n");
+            hdr.append("Content-Type: ").append(headCt).append("\r\n");
+            hdr.append("Content-Length: ").append(body.length).append("\r\n");
+            if (wv.acceptRanges != null && !wv.acceptRanges.isEmpty()) {
+                hdr.append("Accept-Ranges: ").append(wv.acceptRanges).append("\r\n");
+            }
+            hdr.append("Connection: close\r\n\r\n");
+            out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            return;
+        }
+
+        boolean urlLooksM3u8 = finalUrl.toLowerCase(Locale.US).contains(".m3u8") || lowerName.endsWith(".m3u8");
+        boolean ctLooksM3u8 = lowerCt.contains("mpegurl") || lowerCt.contains("x-mpegurl");
+        boolean bodyLooksM3u8 = startsWithExtM3u(body, body.length);
+
+        if (bodyLooksM3u8 || (ctLooksM3u8 && !isBinaryMediaMagic(body, body.length)) || (urlLooksM3u8 && body[0] == '#')) {
+            String rawPlaylist = new String(body, StandardCharsets.UTF_8);
+            String rewritten = rewriteM3u8Playlist(rawPlaylist, finalUrl);
+            byte[] outBytes = rewritten.getBytes(StandardCharsets.UTF_8);
+            lastProxyTrace = "wv" + status + ",m3u8," + outBytes.length + "B";
+            String hdr = "HTTP/1.1 200 OK\r\n"
+                    + "Content-Type: application/vnd.apple.mpegurl\r\n"
+                    + "Content-Length: " + outBytes.length + "\r\n"
+                    + "Cache-Control: no-store\r\n"
+                    + "Connection: close\r\n\r\n";
+            out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+            out.write(outBytes);
+            out.flush();
+            return;
+        }
+
+        int scanLen = Math.min(body.length, 16384);
+        int stripOffset = lowerName.endsWith(".bin") ? 0 : findWrappedTsOffset(body, scanLen);
+        int outLen = Math.max(0, body.length - stripOffset);
+        String resolvedCt = lowerName.endsWith(".bin")
+                ? "application/octet-stream"
+                : resolveMediaContentType(body, stripOffset, scanLen, lowerCt, finalUrl, lowerName);
+        lastProxyTrace = "wv" + status + "," + resolvedCt + "," + outLen + "B";
+
+        StringBuilder hdr = new StringBuilder();
+        hdr.append("HTTP/1.1 ").append(status).append(status == 206 ? " Partial Content\r\n" : " OK\r\n");
+        hdr.append("Content-Type: ").append(resolvedCt).append("\r\n");
+        hdr.append("Content-Length: ").append(outLen).append("\r\n");
+        if (stripOffset == 0) {
+            if (wv.contentRange != null && !wv.contentRange.isEmpty()) {
+                hdr.append("Content-Range: ").append(wv.contentRange).append("\r\n");
+            }
+            if (wv.acceptRanges != null && !wv.acceptRanges.isEmpty()) {
+                hdr.append("Accept-Ranges: ").append(wv.acceptRanges).append("\r\n");
+            }
+        }
+        hdr.append("Connection: close\r\n\r\n");
+        out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
+        out.write(body, stripOffset, outLen);
+        out.flush();
+    }
+
     private void forwardUpstream(String initialUrl, String fileName, String rangeHeader, boolean headOnly, OutputStream out) throws IOException {
         String hostKey = "";
         try {
@@ -1100,6 +1374,13 @@ public class FloatingPipService extends Service {
             if (u.getHost() != null) hostKey = u.getHost().toLowerCase(Locale.US);
         } catch (Exception ignored) {
         }
+
+        // Fast-path: hosts previously verified to require Chromium Blink TLS/HTTP2 skip HttpURLConnection 403 retries
+        if (!hostKey.isEmpty() && webviewRelayHosts.contains(hostKey)) {
+            forwardViaWebViewRelay(initialUrl, hostKey, fileName, rangeHeader, headOnly, out);
+            return;
+        }
+
         Integer learnedMode = !hostKey.isEmpty() ? winningHeaderModeByHost.get(hostKey) : null;
         int startMode = (learnedMode != null && learnedMode >= 0 && learnedMode <= 6) ? learnedMode : 0;
 
@@ -1129,6 +1410,13 @@ public class FloatingPipService extends Service {
             }
         } else if (res.status >= 200 && res.status < 400 && !hostKey.isEmpty()) {
             winningHeaderModeByHost.put(hostKey, startMode);
+        }
+
+        // Escalate 403/503 (Cloudflare TLS/JA3/HTTP2 fingerprint blocks) to real Chromium WebView relay!
+        if (res.status == 403 || res.status == 503) {
+            drainAndDisconnect(res.conn);
+            forwardViaWebViewRelay(initialUrl, hostKey, fileName, rangeHeader, headOnly, out);
+            return;
         }
 
         HttpURLConnection conn = res.conn;
@@ -1181,7 +1469,7 @@ public class FloatingPipService extends Service {
             }
 
             BufferedInputStream in = new BufferedInputStream(conn.getInputStream(), 16384);
-            byte[] peek = new byte[4096];
+            byte[] peek = new byte[16384];
             int peekLen = readUpTo(in, peek);
 
             if (peekLen <= 0) {
@@ -1442,7 +1730,15 @@ public class FloatingPipService extends Service {
                     }
                 }
                 if (sendCookie) {
-                    String cookie = currentHeaders.get("Cookie");
+                    String hostCookie = "";
+                    try {
+                        String cmCookie = CookieManager.getInstance().getCookie(current);
+                        if (cmCookie != null && !cmCookie.trim().isEmpty()) {
+                            hostCookie = cmCookie.trim();
+                        }
+                    } catch (Exception ignored) {
+                    }
+                    String cookie = !hostCookie.isEmpty() ? hostCookie : currentHeaders.get("Cookie");
                     if (cookie != null && !cookie.isEmpty()) {
                         conn.setRequestProperty("Cookie", cookie);
                     }
@@ -1616,7 +1912,7 @@ public class FloatingPipService extends Service {
         boolean isWoff = bytes[0] == 'w' && bytes[1] == 'O' && bytes[2] == 'F' && (bytes[3] == 'F' || bytes[3] == '2');
 
         if (isBmp || isPng || isGif || isJpg || isWebp || isWoff) {
-            int limit = Math.min(len - 1, 4096);
+            int limit = Math.min(len - 1, 16384);
             for (int i = 8; i < limit; i++) {
                 if ((bytes[i] & 0xFF) == 0x47
                         && (i + 188 < len && (bytes[i + 188] & 0xFF) == 0x47)
@@ -2616,6 +2912,7 @@ public class FloatingPipService extends Service {
         sReady = false;
         sRevealed = false;
         sPlaying = false;
+        sUsingWebViewRelay = false;
         sCurrentUrl = "";
         mainHandler.removeCallbacks(positionSyncRunnable);
         mainHandler.removeCallbacks(hideHudRunnable);

@@ -6,6 +6,11 @@ import type {
   LoaderStats,
 } from 'hls.js';
 import type { CapturedStreamHeaders } from '../types/cloudstream';
+import {
+  isNativeWebViewFetchAvailable,
+  nativeWebViewFetch,
+  type NativeWebViewFetchResult,
+} from './nativeBrowser.ts';
 
 export interface NativeHttpGetOptions {
   url: string;
@@ -25,6 +30,15 @@ export interface NativeHttpResponse {
 export interface NativeHttpClient {
   get: (options: NativeHttpGetOptions) => Promise<NativeHttpResponse>;
 }
+
+export type WebViewRelayFetchFn = (options: {
+  url: string;
+  baseUrl?: string;
+  userAgent?: string;
+  range?: string;
+  responseType?: 'text' | 'arraybuffer';
+  timeoutMs?: number;
+}) => Promise<NativeWebViewFetchResult | null>;
 
 const DEFAULT_NATIVE_HLS_UA =
   'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
@@ -94,19 +108,28 @@ export function decodeCapacitorBinaryData(data: unknown): Uint8Array {
 }
 
 /**
- * Strips BMP ("BM") disguised header padding from MPEG-TS segments so HTML5 MSE / hls.js
- * sees clean 0x47 sync bytes at offset 0.
+ * Strips BMP/PNG/JPEG/GIF disguised image-header padding from MPEG-TS segments so
+ * HTML5 MSE / hls.js sees clean 0x47 sync bytes at offset 0.
  */
 export function unwrapBmpDisguisedTs(bytes: Uint8Array): Uint8Array {
-  if (bytes.byteLength > 32 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
-    const limit = Math.min(bytes.byteLength - 1, 4096);
-    for (let i = 14; i < limit; i++) {
-      if (
-        bytes[i] === 0x47 &&
-        (i + 188 >= bytes.byteLength || bytes[i + 188] === 0x47)
-      ) {
-        return bytes.subarray(i);
-      }
+  if (bytes.byteLength <= 32 || bytes[0] === 0x47) {
+    return bytes;
+  }
+  const isBmp = bytes[0] === 0x42 && bytes[1] === 0x4d;
+  const isPng =
+    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+  const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  const isGif = bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46;
+  if (!isBmp && !isPng && !isJpeg && !isGif) {
+    return bytes;
+  }
+  const limit = Math.min(bytes.byteLength - 1, 16384);
+  for (let i = 14; i < limit; i++) {
+    if (
+      bytes[i] === 0x47 &&
+      (i + 188 >= bytes.byteLength || bytes[i + 188] === 0x47)
+    ) {
+      return bytes.subarray(i);
     }
   }
   return bytes;
@@ -176,6 +199,14 @@ export function buildHlsNativeHeaders(params: {
   return headers;
 }
 
+function extractHostKey(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
 function createEmptyStats(): LoaderStats {
   const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
   return {
@@ -192,14 +223,25 @@ function createEmptyStats(): LoaderStats {
 }
 
 /**
- * Custom hls.js Loader backed by Android CapacitorHttp.
- * Executes requests natively via OkHttp/HttpURLConnection using the phone's own IP,
- * injecting exact Referer/Origin/Cookie headers without Android WebView CORS restrictions.
+ * Custom hls.js Loader backed by Android CapacitorHttp with automatic Chromium
+ * WebView fetch relay escalation on Cloudflare/CDN TLS-fingerprint HTTP 403/503 blocks.
  */
 export function createCapacitorHlsLoaderClass(
   capturedHeaders?: CapturedStreamHeaders,
-  clientOverride?: NativeHttpClient
+  clientOverride?: NativeHttpClient,
+  options?: {
+    webViewFetchOverride?: WebViewRelayFetchFn;
+    onRelayActivated?: () => void;
+  }
 ): new (config: unknown) => Loader<LoaderContext> {
+  // Remember hosts that require Chromium WebView relay across playlists & segments for this player session
+  const webViewRelayHosts = new Set<string>();
+
+  const resolveWebViewFetch = (): WebViewRelayFetchFn | null => {
+    if (options?.webViewFetchOverride) return options.webViewFetchOverride;
+    return isNativeWebViewFetchAvailable() ? nativeWebViewFetch : null;
+  };
+
   return class CapacitorHlsLoader implements Loader<LoaderContext> {
     context: LoaderContext | null = null;
     stats: LoaderStats = createEmptyStats();
@@ -263,6 +305,7 @@ export function createCapacitorHlsLoaderClass(
 
       const run = async () => {
         try {
+          const hostKey = extractHostKey(context.url);
           const initialHeaders = buildHlsNativeHeaders({
             captured: capturedHeaders,
             contextHeaders: context.headers,
@@ -270,37 +313,88 @@ export function createCapacitorHlsLoaderClass(
             rangeEnd: context.rangeEnd,
             includeReferer: true,
           });
+          const wvFetch = resolveWebViewFetch();
+          const baseOrigin =
+            capturedHeaders?.referer?.trim() ||
+            capturedHeaders?.origin?.trim() ||
+            context.url;
 
-          let res = await nativeHttp.get({
-            url: context.url,
-            headers: initialHeaders,
-            connectTimeout: timeoutMs,
-            readTimeout: timeoutMs,
-            responseType: wantBinary ? 'arraybuffer' : 'text',
-          });
-
-          if (this.aborted || this.destroyed) return;
-
-          // Retry without Referer/Origin on cross-host CDN 400/403 (matches video interceptor behavior)
-          if (
-            (res.status === 400 || res.status === 403) &&
-            (initialHeaders['Referer'] || initialHeaders['Origin'])
-          ) {
-            const strippedHeaders = buildHlsNativeHeaders({
-              captured: capturedHeaders,
-              contextHeaders: context.headers,
-              rangeStart: context.rangeStart,
-              rangeEnd: context.rangeEnd,
-              includeReferer: false,
+          const tryWebViewRelay = async (): Promise<NativeHttpResponse | null> => {
+            if (!wvFetch) return null;
+            const wvRes = await wvFetch({
+              url: context.url,
+              baseUrl: baseOrigin,
+              userAgent: capturedHeaders?.userAgent?.trim() || DEFAULT_NATIVE_HLS_UA,
+              ...(initialHeaders['Range'] ? { range: initialHeaders['Range'] } : {}),
+              responseType: wantBinary ? 'arraybuffer' : 'text',
+              timeoutMs,
             });
+            if (!wvRes || wvRes.status < 200 || wvRes.status >= 400) {
+              return null;
+            }
+            const hdrs: Record<string, string> = {};
+            if (wvRes.contentType) hdrs['content-type'] = wvRes.contentType;
+            if (wvRes.contentRange) hdrs['content-range'] = wvRes.contentRange;
+            if (wvRes.acceptRanges) hdrs['accept-ranges'] = wvRes.acceptRanges;
+            if (hostKey) webViewRelayHosts.add(hostKey);
+            options?.onRelayActivated?.();
+            return {
+              status: wvRes.status,
+              url: wvRes.url || context.url,
+              data: wvRes.data,
+              headers: hdrs,
+            };
+          };
+
+          let res: NativeHttpResponse | null = null;
+
+          // Fast path: host already learned to need Chromium WebView relay
+          if (hostKey && webViewRelayHosts.has(hostKey)) {
+            res = await tryWebViewRelay();
+            if (this.aborted || this.destroyed) return;
+          }
+
+          if (!res) {
             res = await nativeHttp.get({
               url: context.url,
-              headers: strippedHeaders,
+              headers: initialHeaders,
               connectTimeout: timeoutMs,
               readTimeout: timeoutMs,
               responseType: wantBinary ? 'arraybuffer' : 'text',
             });
+
             if (this.aborted || this.destroyed) return;
+
+            // Retry without Referer/Origin on cross-host CDN 400/403 (matches video interceptor behavior)
+            if (
+              (res.status === 400 || res.status === 403) &&
+              (initialHeaders['Referer'] || initialHeaders['Origin'])
+            ) {
+              const strippedHeaders = buildHlsNativeHeaders({
+                captured: capturedHeaders,
+                contextHeaders: context.headers,
+                rangeStart: context.rangeStart,
+                rangeEnd: context.rangeEnd,
+                includeReferer: false,
+              });
+              res = await nativeHttp.get({
+                url: context.url,
+                headers: strippedHeaders,
+                connectTimeout: timeoutMs,
+                readTimeout: timeoutMs,
+                responseType: wantBinary ? 'arraybuffer' : 'text',
+              });
+              if (this.aborted || this.destroyed) return;
+            }
+
+            // Escalate Cloudflare/CDN TLS-fingerprint 403/503 blocks to Chromium WebView fetch relay
+            if ((res.status === 403 || res.status === 503) && wvFetch) {
+              const relayRes = await tryWebViewRelay();
+              if (this.aborted || this.destroyed) return;
+              if (relayRes) {
+                res = relayRes;
+              }
+            }
           }
 
           this.responseHeaders = res.headers || {};
