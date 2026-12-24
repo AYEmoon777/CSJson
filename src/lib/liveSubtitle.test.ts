@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   appendSubtitleHistory,
   bytesToBase64,
+  cleanCloudSubtitleJapanese,
   computeFloatRms,
   downsampleFloat32ToInt16,
   encodePcm16ToWavBytes,
@@ -70,14 +71,23 @@ describe('liveSubtitle utilities', () => {
     assert.equal(hist[1].zh, '请稍等一下');
   });
 
-  it('auto-routes Android 11/12 vs Android 13+ and respects manual local/cloud selection', () => {
+  it('cleans SenseVoice emotion tags, emojis, single-char noise, and Whisper hallucinations', () => {
+    assert.equal(cleanCloudSubtitleJapanese('<|ja|><|HAPPY|>😊 こんにちは！'), 'こんにちは！');
+    assert.equal(cleanCloudSubtitleJapanese('🎼 そ。'), '');
+    assert.equal(cleanCloudSubtitleJapanese('はい。'), 'はい。');
+    assert.equal(cleanCloudSubtitleJapanese('Subtitles by the Amara.org community'), '');
+    assert.equal(cleanCloudSubtitleJapanese('ご視聴ありがとうございました'), '');
+  });
+
+  it('auto-routes Android 11/12 vs Android 13+ with free cloud ready out of the box', () => {
     // Android 13+ Auto prefers system on-device NPU
     const a14Auto = resolveAutoSubtitlePlan({
       isNative: true,
       androidSdk: 34,
       androidRelease: '14',
       enginePref: 'auto',
-      hasCloudEndpoint: true,
+      cloudProvider: 'free_cloud',
+      hasCloudEndpoint: false,
       modelDownloaded: false,
     });
     assert.equal(a14Auto.recommendedEngine, 'system_local');
@@ -90,46 +100,64 @@ describe('liveSubtitle utilities', () => {
       androidSdk: 30,
       androidRelease: '11',
       enginePref: 'auto',
-      hasCloudEndpoint: true,
+      cloudProvider: 'free_cloud',
+      hasCloudEndpoint: false,
       modelDownloaded: true,
     });
     assert.equal(a11LocalReady.recommendedEngine, 'sherpa_local');
     assert.equal(a11LocalReady.needsModelDownload, false);
 
-    // Android 11 Auto without model but with cloud backend routes to cloud zero-heat ASR
-    const a11Cloud = resolveAutoSubtitlePlan({
+    // Android 11 Auto without model immediately routes to zero-config Free Cloud ASR
+    const a11FreeCloud = resolveAutoSubtitlePlan({
       isNative: true,
       androidSdk: 30,
       androidRelease: '11',
       enginePref: 'auto',
-      hasCloudEndpoint: true,
-      modelDownloaded: false,
-    });
-    assert.equal(a11Cloud.recommendedEngine, 'cloud');
-    assert.equal(a11Cloud.needsModelDownload, false);
-
-    // Android 11 Auto without model and without cloud backend prompts 1-tap offline model download
-    const a11NeedsDl = resolveAutoSubtitlePlan({
-      isNative: true,
-      androidSdk: 30,
-      androidRelease: '11',
-      enginePref: 'auto',
+      cloudProvider: 'free_cloud',
       hasCloudEndpoint: false,
       modelDownloaded: false,
     });
-    assert.equal(a11NeedsDl.recommendedEngine, 'sherpa_local');
-    assert.equal(a11NeedsDl.needsModelDownload, true);
+    assert.equal(a11FreeCloud.recommendedEngine, 'cloud');
+    assert.equal(a11FreeCloud.needsModelDownload, false);
+    assert.equal(a11FreeCloud.needsCloudConfig, false);
 
-    // Manual cloud without backend flags needsCloudConfig
-    const manualCloudNoUrl = resolveAutoSubtitlePlan({
+    // Android 11 Auto with custom_backend selected but no URL prompts offline model download
+    const a11CustomNoUrl = resolveAutoSubtitlePlan({
       isNative: true,
-      androidSdk: 33,
-      androidRelease: '13',
+      androidSdk: 30,
+      androidRelease: '11',
+      enginePref: 'auto',
+      cloudProvider: 'custom_backend',
+      hasCloudEndpoint: false,
+      modelDownloaded: false,
+    });
+    assert.equal(a11CustomNoUrl.recommendedEngine, 'sherpa_local');
+    assert.equal(a11CustomNoUrl.needsModelDownload, true);
+
+    // Manual cloud with free_cloud needs NO config
+    const manualFreeCloud = resolveAutoSubtitlePlan({
+      isNative: true,
+      androidSdk: 30,
+      androidRelease: '11',
       enginePref: 'cloud',
+      cloudProvider: 'free_cloud',
       hasCloudEndpoint: false,
-      modelDownloaded: true,
+      modelDownloaded: false,
     });
-    assert.equal(manualCloudNoUrl.recommendedEngine, 'cloud');
-    assert.equal(manualCloudNoUrl.needsCloudConfig, true);
+    assert.equal(manualFreeCloud.recommendedEngine, 'cloud');
+    assert.equal(manualFreeCloud.needsCloudConfig, false);
+
+    // Manual cloud with custom_backend without backend URL flags needsCloudConfig
+    const manualCustomNoUrl = resolveAutoSubtitlePlan({
+      isNative: true,
+      androidSdk: 30,
+      androidRelease: '11',
+      enginePref: 'cloud',
+      cloudProvider: 'custom_backend',
+      hasCloudEndpoint: false,
+      modelDownloaded: false,
+    });
+    assert.equal(manualCustomNoUrl.recommendedEngine, 'cloud');
+    assert.equal(manualCustomNoUrl.needsCloudConfig, true);
   });
 });

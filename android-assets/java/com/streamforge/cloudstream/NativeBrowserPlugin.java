@@ -2473,6 +2473,7 @@ public class NativeBrowserPlugin extends Plugin {
         ret.put("subtitleMode", FloatingPipService.getSubtitleMode());
         ret.put("subtitleFontSize", FloatingPipService.getSubtitleFontSize());
         ret.put("subtitleEnginePref", FloatingPipService.getSubtitleEnginePref());
+        ret.put("subtitleCloudProvider", FloatingPipService.getSubtitleCloudProvider());
         ret.put("subtitleActiveEngine", FloatingPipService.getSubtitleActiveEngine());
         ret.put("subtitleJa", FloatingPipService.getSubtitleJa());
         ret.put("subtitleZh", FloatingPipService.getSubtitleZh());
@@ -2494,16 +2495,25 @@ public class NativeBrowserPlugin extends Plugin {
         String mode = call.getString("mode", FloatingPipService.getSubtitleMode());
         String fontSize = call.getString("fontSize", FloatingPipService.getSubtitleFontSize());
         String enginePref = call.getString("enginePref", FloatingPipService.getSubtitleEnginePref());
+        String cloudProvider = call.getString("cloudProvider", FloatingPipService.getSubtitleCloudProvider());
         String cloudEndpoint = call.hasOption("cloudEndpoint")
                 ? call.getString("cloudEndpoint", "")
                 : FloatingPipService.getSubtitleCloudEndpoint();
-        boolean ok = FloatingPipService.setSubtitleConfigStatic(enabled, mode, fontSize, enginePref, cloudEndpoint);
+        boolean ok = FloatingPipService.setSubtitleConfigStatic(
+                enabled,
+                mode,
+                fontSize,
+                enginePref,
+                cloudProvider,
+                cloudEndpoint
+        );
         JSObject ret = new JSObject();
         ret.put("ok", ok);
         ret.put("enabled", FloatingPipService.isSubtitleEnabled());
         ret.put("mode", FloatingPipService.getSubtitleMode());
         ret.put("fontSize", FloatingPipService.getSubtitleFontSize());
         ret.put("enginePref", FloatingPipService.getSubtitleEnginePref());
+        ret.put("cloudProvider", FloatingPipService.getSubtitleCloudProvider());
         call.resolve(ret);
     }
 

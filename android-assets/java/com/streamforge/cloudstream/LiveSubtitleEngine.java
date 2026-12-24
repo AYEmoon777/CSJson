@@ -20,9 +20,11 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -42,6 +44,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 
 /**
  * Dual-engine real-time Japanese speech recognition & Chinese subtitle engine
@@ -71,6 +74,9 @@ public class LiveSubtitleEngine {
     public static final String PREF_AUTO = "auto";
     public static final String PREF_LOCAL = "local";
     public static final String PREF_CLOUD = "cloud";
+
+    public static final String CLOUD_PROVIDER_FREE = "free_cloud";
+    public static final String CLOUD_PROVIDER_CUSTOM = "custom_backend";
 
     public static final String ENGINE_NONE = "none";
     public static final String ENGINE_SYSTEM_LOCAL = "system_local";
@@ -115,6 +121,28 @@ public class LiveSubtitleEngine {
     private static final int MAX_SPEECH_BYTES = BYTES_PER_SEC * 3; // 3.0s max chunk
     private static final long PAUSE_FLUSH_MS = 430L;
 
+    // 3-tier free public Gradio cloud ASR cascade (zero API key, zero backend needed)
+    private static final String[] FREE_CLOUD_HOSTS = new String[]{
+            "https://funaudiollm-sensevoice.hf.space",
+            "https://funaudiollm-sensevoice.hf.space",
+            "https://hf-audio-whisper-large-v3.hf.space"
+    };
+    private static final String[] FREE_CLOUD_ENDPOINTS = new String[]{
+            "recognize_cpu",
+            "model_inference",
+            "transcribe"
+    };
+    private static final String[] FREE_CLOUD_LABELS = new String[]{
+            "免费云端 SenseVoice",
+            "免费云端 GPU 备用",
+            "免费云端 Whisper"
+    };
+    private static final long QUOTA_COOLDOWN_MS = 10L * 60L * 1000L;
+    private static final long TRANSIENT_COOLDOWN_MS = 45L * 1000L;
+    private static final Pattern SENSEVOICE_TAG_PATTERN = Pattern.compile("<\\|[^|>]*\\|>");
+    private static final Pattern NON_CONTENT_PUNCT_PATTERN =
+            Pattern.compile("[\\p{P}\\p{Z}\\p{S}。、！？「」『』（）…・〜ー]+");
+
     private final Context appContext;
     private final Listener listener;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -125,6 +153,7 @@ public class LiveSubtitleEngine {
     private final AtomicReference<byte[]> latestSpeechChunk = new AtomicReference<>(null);
     private final Object chunkSignal = new Object();
     private final SherpaLocalRecognizer sherpaRecognizer = new SherpaLocalRecognizer();
+    private final long[] freeTierCooldownUntilMs = new long[]{0L, 0L, 0L};
 
     private final Map<String, String> translationCache = Collections.synchronizedMap(
             new LinkedHashMap<String, String>(TRANSLATE_CACHE_SIZE, 0.75f, true) {
@@ -138,6 +167,7 @@ public class LiveSubtitleEngine {
     private volatile boolean enabled = false;
     private volatile boolean released = false;
     private volatile String enginePreference = PREF_AUTO;
+    private volatile String cloudProvider = CLOUD_PROVIDER_FREE;
     private volatile String cloudEndpoint = "";
     private volatile String activeEngineId = ENGINE_NONE;
     private volatile boolean onDeviceFallbackUsed = false;
@@ -212,6 +242,10 @@ public class LiveSubtitleEngine {
         return enginePreference;
     }
 
+    public String getCloudProvider() {
+        return cloudProvider;
+    }
+
     public String getActiveEngineId() {
         return activeEngineId;
     }
@@ -238,17 +272,29 @@ public class LiveSubtitleEngine {
         return PREF_AUTO;
     }
 
-    public void setEngineConfig(final String pref, final String endpoint) {
+    public static String normalizeCloudProvider(String raw) {
+        if (CLOUD_PROVIDER_CUSTOM.equalsIgnoreCase(raw)) return CLOUD_PROVIDER_CUSTOM;
+        return CLOUD_PROVIDER_FREE;
+    }
+
+    public void setEngineConfig(final String pref, final String provider, final String endpoint) {
         if (released) return;
         final String nextPref = normalizeEnginePreference(pref);
+        final String nextProvider = normalizeCloudProvider(provider);
         final String nextEndpoint = sanitizeEndpoint(endpoint);
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
                 if (released) return;
-                boolean changed = !nextPref.equals(enginePreference) || !nextEndpoint.equals(cloudEndpoint);
+                boolean changed = !nextPref.equals(enginePreference)
+                        || !nextProvider.equals(cloudProvider)
+                        || !nextEndpoint.equals(cloudEndpoint);
                 enginePreference = nextPref;
+                cloudProvider = nextProvider;
                 cloudEndpoint = nextEndpoint;
+                if (changed) {
+                    Arrays.fill(freeTierCooldownUntilMs, 0L);
+                }
                 if (changed && enabled) {
                     onDeviceFallbackUsed = false;
                     lastJaText = "";
@@ -340,6 +386,10 @@ public class LiveSubtitleEngine {
         return cloudEndpoint != null && !cloudEndpoint.isEmpty();
     }
 
+    private boolean isCloudReady() {
+        return CLOUD_PROVIDER_FREE.equals(cloudProvider) || hasCloudEndpoint();
+    }
+
     private synchronized void ensureTranslateExecutor() {
         if (translateExecutor == null || translateExecutor.isShutdown()) {
             translateExecutor = Executors.newSingleThreadExecutor();
@@ -349,13 +399,13 @@ public class LiveSubtitleEngine {
     /**
      * Resolves the optimal recognition engine based on user selection AND Android OS version:
      * - Android 13+ (API 33+): supports hardware/NPU SpeechRecognizer pipe + Sherpa-ONNX + Cloud
-     * - Android 11/12 (API < 33): supports Sherpa-ONNX local offline + Cloud low-heat ASR
+     * - Android 11/12 (API < 33): uses Sherpa-ONNX if already downloaded, otherwise Free Cloud ASR immediately
      */
     private String resolveTargetEngine() {
         boolean isApi33Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU;
         boolean sherpaLibReady = SherpaLocalRecognizer.isLibraryAvailable();
         boolean sherpaModelReady = sherpaLibReady && SherpaLocalRecognizer.isModelDownloaded(appContext);
-        boolean cloudReady = hasCloudEndpoint();
+        boolean cloudReady = isCloudReady();
         boolean sysOnDeviceReady = isApi33Plus && !onDeviceFallbackUsed
                 && SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext);
         boolean sysAnyReady = isApi33Plus && SpeechRecognizer.isRecognitionAvailable(appContext);
@@ -472,19 +522,27 @@ public class LiveSubtitleEngine {
 
     private void startCloudChunkSession() {
         activeEngineId = ENGINE_CLOUD;
-        boolean autoMode = PREF_AUTO.equals(enginePreference);
-        currentEngineLabel = autoMode ? ("云端低耗 · " + osPrefix()) : "云端低耗日语";
+        final boolean autoMode = PREF_AUTO.equals(enginePreference);
+        final boolean useFreeCloud = CLOUD_PROVIDER_FREE.equals(cloudProvider);
 
-        if (!hasCloudEndpoint()) {
-            currentStatus = "未配置云端字幕后端地址，请先配置后端或切回「本地」离线模式";
+        if (!useFreeCloud && !hasCloudEndpoint()) {
+            currentEngineLabel = autoMode ? ("自建云端 · " + osPrefix()) : "自建云端日语";
+            currentStatus = "未配置自建后端地址，点下方「云端设置」可一键切回免费公益云端或填入后端地址";
             dispatchUpdate("", "", true, currentStatus, currentEngineLabel);
             return;
+        }
+
+        if (useFreeCloud) {
+            currentEngineLabel = autoMode ? ("免费云端 · " + osPrefix()) : FREE_CLOUD_LABELS[0];
+            currentStatus = "免费云端监听日语中（零配置·低发热）...";
+        } else {
+            currentEngineLabel = autoMode ? ("自建云端 · " + osPrefix()) : "自建云端日语";
+            currentStatus = "自建云端监听日语中...";
         }
 
         final long gen = ++sessionGeneration;
         chunkGen.incrementAndGet();
         latestSpeechChunk.set(null);
-        currentStatus = "云端低耗监听日语中...";
         dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
 
         startVadCollectorThread(gen);
@@ -497,21 +555,28 @@ public class LiveSubtitleEngine {
                     byte[] pcmChunk = takeLatestSpeechChunk(gen);
                     if (pcmChunk == null || gen != sessionGeneration || !enabled || released) continue;
                     int activeChunkGen = chunkGen.get();
-                    CloudResult res = postCloudTranscribe(endpoint, pcmChunk, lastJaText);
+                    CloudResult res = useFreeCloud
+                            ? transcribeViaFreeCloudCascade(pcmChunk)
+                            : postCloudTranscribe(endpoint, pcmChunk, lastJaText);
                     if (gen != sessionGeneration || !enabled || released || activeChunkGen != chunkGen.get()) {
                         continue;
                     }
                     if (res == null) {
-                        currentStatus = "云端字幕接口暂不可达，请检查网络或切回「本地」";
+                        currentStatus = useFreeCloud
+                                ? "免费云端通道暂忙，正在自动重试（也可点「本地」下载离线模型）"
+                                : "自建云端字幕接口暂不可达，请检查后端地址或一键切回免费云端";
                         dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
-                        sleepQuietly(1800L);
+                        sleepQuietly(useFreeCloud ? 2400L : 1800L);
                         continue;
                     }
                     if (res.error != null && !res.error.isEmpty()) {
                         currentStatus = res.error;
                         dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
-                        sleepQuietly(2200L);
+                        sleepQuietly(2500L);
                         continue;
+                    }
+                    if (res.tierLabel != null && !res.tierLabel.isEmpty()) {
+                        currentEngineLabel = res.tierLabel;
                     }
                     if (!res.ja.isEmpty() || !res.zh.isEmpty()) {
                         currentStatus = "";
@@ -650,7 +715,7 @@ public class LiveSubtitleEngine {
     private void startSystemSpeechSession() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
             // Safety guard: Android 11/12 never enters SpeechRecognizer pipe
-            if (hasCloudEndpoint()) {
+            if (isCloudReady()) {
                 startCloudChunkSession();
             } else {
                 startSherpaLocalSession();
@@ -667,7 +732,7 @@ public class LiveSubtitleEngine {
                 startSherpaLocalSession();
                 return;
             }
-            if (PREF_AUTO.equals(enginePreference) && hasCloudEndpoint()) {
+            if (PREF_AUTO.equals(enginePreference) && isCloudReady()) {
                 startCloudChunkSession();
                 return;
             }
@@ -729,9 +794,9 @@ public class LiveSubtitleEngine {
                                 scheduleSessionRestart(220L);
                                 return;
                             }
-                            if (PREF_AUTO.equals(enginePreference) && hasCloudEndpoint()) {
-                                currentStatus = "系统未装日语离线包，已自动切换云端低耗识别";
-                                dispatchUpdate(lastJaText, lastZhText, false, currentStatus, "云端低耗日语");
+                            if (PREF_AUTO.equals(enginePreference) && isCloudReady()) {
+                                currentStatus = "系统未装日语离线包，已自动切换免费云端低耗识别";
+                                dispatchUpdate(lastJaText, lastZhText, false, currentStatus, FREE_CLOUD_LABELS[0]);
                                 scheduleSessionRestart(220L);
                                 return;
                             }
@@ -1002,12 +1067,271 @@ public class LiveSubtitleEngine {
         final String ja;
         final String zh;
         final String error;
+        final String tierLabel;
 
-        CloudResult(String ja, String zh, String error) {
+        CloudResult(String ja, String zh, String error, String tierLabel) {
             this.ja = ja != null ? ja : "";
             this.zh = zh != null ? zh : "";
             this.error = error != null ? error : "";
+            this.tierLabel = tierLabel != null ? tierLabel : "";
         }
+    }
+
+    private static final class GradioAsrResponse {
+        final boolean ok;
+        final String text;
+        final boolean quotaExceeded;
+
+        GradioAsrResponse(boolean ok, String text, boolean quotaExceeded) {
+            this.ok = ok;
+            this.text = text != null ? text : "";
+            this.quotaExceeded = quotaExceeded;
+        }
+    }
+
+    /**
+     * 3-tier free public cloud Japanese ASR cascade (zero API key, zero backend):
+     * 1) SenseVoice-Small CPU (always-on, ~420ms, no ZeroGPU quota burn)
+     * 2) SenseVoice-Small ZeroGPU A10G (daily free GPU quota backup)
+     * 3) Whisper Large v3 ZeroGPU A10G (daily free GPU quota backup)
+     */
+    private CloudResult transcribeViaFreeCloudCascade(byte[] pcm16Le) {
+        byte[] wav = wrapPcm16AsWav(pcm16Le, TARGET_SAMPLE_RATE);
+        long now = System.currentTimeMillis();
+        boolean sawQuota = false;
+
+        for (int tier = 0; tier < FREE_CLOUD_HOSTS.length; tier++) {
+            if (!enabled || released) return null;
+            if (now < freeTierCooldownUntilMs[tier]) {
+                if (freeTierCooldownUntilMs[tier] - now > TRANSIENT_COOLDOWN_MS) {
+                    sawQuota = true;
+                }
+                continue;
+            }
+            boolean isWhisper = (tier == 2);
+            GradioAsrResponse resp = callGradioSpaceAsr(
+                    FREE_CLOUD_HOSTS[tier],
+                    FREE_CLOUD_ENDPOINTS[tier],
+                    wav,
+                    isWhisper
+            );
+            if (resp.ok) {
+                String cleanJa = cleanCloudAsrJapanese(resp.text);
+                return new CloudResult(cleanJa, "", "", FREE_CLOUD_LABELS[tier]);
+            }
+            if (resp.quotaExceeded) {
+                sawQuota = true;
+                freeTierCooldownUntilMs[tier] = System.currentTimeMillis() + QUOTA_COOLDOWN_MS;
+            } else {
+                freeTierCooldownUntilMs[tier] = System.currentTimeMillis() + TRANSIENT_COOLDOWN_MS;
+            }
+        }
+
+        if (sawQuota) {
+            return new CloudResult(
+                    "",
+                    "",
+                    "免费公益云端时段额度已满，可点「本地」下载离线模型或稍后自动恢复",
+                    ""
+            );
+        }
+        return null;
+    }
+
+    private static GradioAsrResponse callGradioSpaceAsr(
+            String host,
+            String endpointName,
+            byte[] wavBytes,
+            boolean isWhisper
+    ) {
+        String remotePath = uploadWavToGradio(host, wavBytes);
+        if (remotePath == null || remotePath.isEmpty()) {
+            return new GradioAsrResponse(false, "", false);
+        }
+
+        HttpURLConnection callConn = null;
+        String eventId = "";
+        try {
+            JSONObject fileObj = new JSONObject();
+            fileObj.put("path", remotePath);
+            fileObj.put("orig_name", "chunk.wav");
+            fileObj.put("mime_type", "audio/wav");
+            JSONObject meta = new JSONObject();
+            meta.put("_type", "gradio.FileData");
+            fileObj.put("meta", meta);
+
+            JSONArray dataArr = new JSONArray();
+            dataArr.put(fileObj);
+            dataArr.put(isWhisper ? "transcribe" : "ja");
+            JSONObject reqObj = new JSONObject();
+            reqObj.put("data", dataArr);
+            byte[] reqBytes = reqObj.toString().getBytes(StandardCharsets.UTF_8);
+
+            URL callUrl = new URL(host + "/gradio_api/call/" + endpointName);
+            callConn = (HttpURLConnection) callUrl.openConnection();
+            callConn.setConnectTimeout(5000);
+            callConn.setReadTimeout(8000);
+            callConn.setRequestMethod("POST");
+            callConn.setDoOutput(true);
+            callConn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            callConn.setRequestProperty("Accept", "application/json");
+            callConn.setFixedLengthStreamingMode(reqBytes.length);
+            OutputStream os = callConn.getOutputStream();
+            try {
+                os.write(reqBytes);
+                os.flush();
+            } finally {
+                os.close();
+            }
+
+            int callCode = callConn.getResponseCode();
+            if (callCode == 429) {
+                return new GradioAsrResponse(false, "", true);
+            }
+            if (callCode < 200 || callCode >= 300) {
+                return new GradioAsrResponse(false, "", false);
+            }
+            String callResp = readStreamUtf8(callConn.getInputStream(), 16384);
+            JSONObject callJson = new JSONObject(callResp);
+            eventId = callJson.optString("event_id", "").trim();
+            if (eventId.isEmpty()) {
+                return new GradioAsrResponse(false, "", false);
+            }
+        } catch (Exception ignored) {
+            return new GradioAsrResponse(false, "", false);
+        } finally {
+            if (callConn != null) callConn.disconnect();
+        }
+
+        HttpURLConnection sseConn = null;
+        try {
+            URL sseUrl = new URL(host + "/gradio_api/call/" + endpointName + "/" + eventId);
+            sseConn = (HttpURLConnection) sseUrl.openConnection();
+            sseConn.setConnectTimeout(5000);
+            sseConn.setReadTimeout(14000);
+            sseConn.setRequestMethod("GET");
+            sseConn.setRequestProperty("Accept", "text/event-stream");
+
+            int sseCode = sseConn.getResponseCode();
+            if (sseCode == 429) {
+                return new GradioAsrResponse(false, "", true);
+            }
+            if (sseCode < 200 || sseCode >= 300) {
+                return new GradioAsrResponse(false, "", false);
+            }
+
+            BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(sseConn.getInputStream(), StandardCharsets.UTF_8)
+            );
+            try {
+                String lastEvent = "";
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (line.startsWith("event:")) {
+                        lastEvent = line.substring(6).trim();
+                    } else if (line.startsWith("data:")) {
+                        String payload = line.substring(5).trim();
+                        if ("complete".equals(lastEvent)) {
+                            if (payload.startsWith("[")) {
+                                JSONArray arr = new JSONArray(payload);
+                                String text = arr.length() > 0 ? arr.optString(0, "") : "";
+                                return new GradioAsrResponse(true, text, false);
+                            }
+                            return new GradioAsrResponse(true, payload, false);
+                        } else if ("error".equals(lastEvent)) {
+                            String low = payload.toLowerCase(Locale.ROOT);
+                            boolean quota = low.contains("quota")
+                                    || low.contains("exceeded")
+                                    || low.contains("rate")
+                                    || low.contains("429")
+                                    || low.contains("limit")
+                                    || low.contains("gpu");
+                            return new GradioAsrResponse(false, "", quota);
+                        }
+                    }
+                }
+            } finally {
+                reader.close();
+            }
+        } catch (Exception ignored) {
+            return new GradioAsrResponse(false, "", false);
+        } finally {
+            if (sseConn != null) sseConn.disconnect();
+        }
+        return new GradioAsrResponse(false, "", false);
+    }
+
+    private static String uploadWavToGradio(String host, byte[] wavBytes) {
+        HttpURLConnection conn = null;
+        try {
+            String boundary = "----StreamForgeWav" + System.currentTimeMillis();
+            byte[] headerPart = ("--" + boundary + "\r\n"
+                    + "Content-Disposition: form-data; name=\"files\"; filename=\"chunk.wav\"\r\n"
+                    + "Content-Type: audio/wav\r\n\r\n").getBytes(StandardCharsets.UTF_8);
+            byte[] footerPart = ("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8);
+
+            URL url = new URL(host + "/gradio_api/upload");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(8000);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setFixedLengthStreamingMode(headerPart.length + wavBytes.length + footerPart.length);
+
+            OutputStream os = conn.getOutputStream();
+            try {
+                os.write(headerPart);
+                os.write(wavBytes);
+                os.write(footerPart);
+                os.flush();
+            } finally {
+                os.close();
+            }
+
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) return null;
+            String body = readStreamUtf8(conn.getInputStream(), 16384).trim();
+            if (!body.startsWith("[")) return null;
+            JSONArray arr = new JSONArray(body);
+            return arr.length() > 0 ? arr.optString(0, "").trim() : null;
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static String cleanCloudAsrJapanese(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        String cleaned = SENSEVOICE_TAG_PATTERN.matcher(raw).replaceAll("");
+        StringBuilder sb = new StringBuilder(cleaned.length());
+        for (int i = 0; i < cleaned.length(); i++) {
+            char c = cleaned.charAt(i);
+            if (Character.isSurrogate(c) || (c >= '\u2600' && c <= '\u27BF')) {
+                continue;
+            }
+            sb.append(c);
+        }
+        String text = sb.toString().replace('\r', ' ').replace('\n', ' ').replaceAll("\\s+", " ").trim();
+        if (text.isEmpty()) return "";
+
+        String low = text.toLowerCase(Locale.ROOT);
+        if (low.contains("subtitles by")
+                || low.contains("amara.org")
+                || low.contains("thank you for watching")
+                || low.contains("thanks for watching")
+                || text.contains("ご視聴ありがとう")
+                || text.contains("チャンネル登録")) {
+            return "";
+        }
+
+        String meaningful = NON_CONTENT_PUNCT_PATTERN.matcher(text).replaceAll("");
+        if (meaningful.length() <= 1) {
+            return "";
+        }
+        return text;
     }
 
     private static CloudResult postCloudTranscribe(String endpoint, byte[] pcm16Le, String prevContext) {
@@ -1046,11 +1370,11 @@ public class LiveSubtitleEngine {
             JSONObject obj = respText.trim().startsWith("{") ? new JSONObject(respText) : new JSONObject();
             if (code < 200 || code >= 300) {
                 String err = obj.optString("error", "云端字幕服务异常 (HTTP " + code + ")");
-                return new CloudResult("", "", err);
+                return new CloudResult("", "", err, "");
             }
-            String ja = obj.optString("ja", "").replace('\r', ' ').replace('\n', ' ').trim();
+            String ja = cleanCloudAsrJapanese(obj.optString("ja", ""));
             String zh = obj.optString("zh", "").replace('\r', ' ').replace('\n', ' ').trim();
-            return new CloudResult(ja, zh, "");
+            return new CloudResult(ja, zh, "", "");
         } catch (Exception ignored) {
             return null;
         } finally {

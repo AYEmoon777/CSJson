@@ -1,6 +1,7 @@
 export type SubtitleDisplayMode = 'bilingual' | 'zh' | 'ja';
 export type SubtitleFontSize = 'sm' | 'md' | 'lg';
 export type SubtitleEnginePref = 'auto' | 'local' | 'cloud';
+export type SubtitleCloudProvider = 'free_cloud' | 'custom_backend';
 export type SubtitleActiveEngine = 'system_local' | 'sherpa_local' | 'cloud' | 'none';
 
 export interface SubtitleEntry {
@@ -14,14 +15,21 @@ export interface SubtitlePrefs {
   mode: SubtitleDisplayMode;
   fontSize: SubtitleFontSize;
   enginePref: SubtitleEnginePref;
+  cloudProvider: SubtitleCloudProvider;
 }
 
 const SUBTITLE_PREFS_KEY = 'sf_live_subtitle_prefs_v1';
 
 export function loadSubtitlePrefs(): SubtitlePrefs {
+  const defaults: SubtitlePrefs = {
+    mode: 'bilingual',
+    fontSize: 'md',
+    enginePref: 'auto',
+    cloudProvider: 'free_cloud',
+  };
   try {
     const raw = window.localStorage.getItem(SUBTITLE_PREFS_KEY);
-    if (!raw) return { mode: 'bilingual', fontSize: 'md', enginePref: 'auto' };
+    if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<SubtitlePrefs>;
     const mode: SubtitleDisplayMode =
       parsed.mode === 'zh' || parsed.mode === 'ja' || parsed.mode === 'bilingual'
@@ -35,9 +43,13 @@ export function loadSubtitlePrefs(): SubtitlePrefs {
       parsed.enginePref === 'local' || parsed.enginePref === 'cloud' || parsed.enginePref === 'auto'
         ? parsed.enginePref
         : 'auto';
-    return { mode, fontSize, enginePref };
+    const cloudProvider: SubtitleCloudProvider =
+      parsed.cloudProvider === 'custom_backend' || parsed.cloudProvider === 'free_cloud'
+        ? parsed.cloudProvider
+        : 'free_cloud';
+    return { mode, fontSize, enginePref, cloudProvider };
   } catch {
-    return { mode: 'bilingual', fontSize: 'md', enginePref: 'auto' };
+    return defaults;
   }
 }
 
@@ -67,6 +79,7 @@ export function resolveAutoSubtitlePlan(input: {
   androidSdk?: number;
   androidRelease?: string;
   enginePref: SubtitleEnginePref;
+  cloudProvider?: SubtitleCloudProvider;
   hasCloudEndpoint: boolean;
   modelDownloaded: boolean;
 }): AutoSubtitlePlan {
@@ -77,12 +90,14 @@ export function resolveAutoSubtitlePlan(input: {
       : input.isNative
         ? 'Android'
         : 'Web';
+  const cloudProvider: SubtitleCloudProvider = input.cloudProvider || 'free_cloud';
+  const cloudReady = cloudProvider === 'free_cloud' || input.hasCloudEndpoint;
 
   if (!input.isNative) {
     return {
       recommendedEngine: 'cloud',
       osTag,
-      shortSummary: '云端低耗识别',
+      shortSummary: '云端免费识别',
       needsModelDownload: false,
       needsCloudConfig: false,
     };
@@ -94,9 +109,9 @@ export function resolveAutoSubtitlePlan(input: {
     return {
       recommendedEngine: 'cloud',
       osTag,
-      shortSummary: '手动·云端低耗',
+      shortSummary: cloudProvider === 'free_cloud' ? '免费公益云端' : '自建云端低耗',
       needsModelDownload: false,
-      needsCloudConfig: !input.hasCloudEndpoint,
+      needsCloudConfig: !cloudReady,
     };
   }
 
@@ -149,11 +164,14 @@ export function resolveAutoSubtitlePlan(input: {
     };
   }
 
-  if (input.hasCloudEndpoint) {
+  if (cloudReady) {
     return {
       recommendedEngine: 'cloud',
       osTag,
-      shortSummary: `${osTag} 自动→云端低耗`,
+      shortSummary:
+        cloudProvider === 'free_cloud'
+          ? `${osTag} 自动→免费云端`
+          : `${osTag} 自动→自建云端`,
       needsModelDownload: false,
       needsCloudConfig: false,
     };
@@ -170,6 +188,35 @@ export function resolveAutoSubtitlePlan(input: {
 
 export function normalizeSubtitleLine(raw: string): string {
   return (raw || '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Strips SenseVoice metadata tags, emojis, known silence hallucinations, and
+ * single-character noise blips from free cloud ASR outputs.
+ */
+export function cleanCloudSubtitleJapanese(raw: string): string {
+  if (!raw) return '';
+  const stripped = raw
+    .replace(/<\|[^|>]*\|>/g, '')
+    .replace(/[\uD800-\uDFFF\u2600-\u27BF]/g, '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!stripped) return '';
+  const low = stripped.toLowerCase();
+  if (
+    low.includes('subtitles by') ||
+    low.includes('amara.org') ||
+    low.includes('thank you for watching') ||
+    low.includes('thanks for watching') ||
+    stripped.includes('ご視聴ありがとう') ||
+    stripped.includes('チャンネル登録')
+  ) {
+    return '';
+  }
+  const meaningful = stripped.replace(/[\p{P}\p{Z}\p{S}。、！？「」『』（）…・〜ー]+/gu, '');
+  if (meaningful.length <= 1) return '';
+  return stripped;
 }
 
 export function computeFloatRms(samples: Float32Array): number {

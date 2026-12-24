@@ -173,6 +173,7 @@ public class FloatingPipService extends Service {
     private static volatile String sSubtitleFontSize = "md";
     private static volatile String sSubtitleEnginePref = LiveSubtitleEngine.PREF_AUTO;
     private static volatile String sSubtitleActiveEngine = LiveSubtitleEngine.ENGINE_NONE;
+    private static volatile String sSubtitleCloudProvider = LiveSubtitleEngine.CLOUD_PROVIDER_FREE;
     private static volatile String sSubtitleCloudEndpoint = "";
     private static volatile String sSubtitleJa = "";
     private static volatile String sSubtitleZh = "";
@@ -268,6 +269,10 @@ public class FloatingPipService extends Service {
         return sSubtitleActiveEngine != null ? sSubtitleActiveEngine : LiveSubtitleEngine.ENGINE_NONE;
     }
 
+    public static String getSubtitleCloudProvider() {
+        return sSubtitleCloudProvider != null ? sSubtitleCloudProvider : LiveSubtitleEngine.CLOUD_PROVIDER_FREE;
+    }
+
     public static String getSubtitleCloudEndpoint() {
         return sSubtitleCloudEndpoint != null ? sSubtitleCloudEndpoint : "";
     }
@@ -281,6 +286,7 @@ public class FloatingPipService extends Service {
             final String mode,
             final String fontSize,
             final String enginePref,
+            final String cloudProvider,
             final String cloudEndpoint
     ) {
         sSubtitleEnabled = enabled;
@@ -292,6 +298,9 @@ public class FloatingPipService extends Service {
         }
         if (enginePref != null && !enginePref.isEmpty()) {
             sSubtitleEnginePref = LiveSubtitleEngine.normalizeEnginePreference(enginePref);
+        }
+        if (cloudProvider != null && !cloudProvider.isEmpty()) {
+            sSubtitleCloudProvider = LiveSubtitleEngine.normalizeCloudProvider(cloudProvider);
         }
         if (cloudEndpoint != null) {
             sSubtitleCloudEndpoint = cloudEndpoint.trim();
@@ -306,6 +315,7 @@ public class FloatingPipService extends Service {
                         sSubtitleMode,
                         sSubtitleFontSize,
                         sSubtitleEnginePref,
+                        sSubtitleCloudProvider,
                         sSubtitleCloudEndpoint
                 );
             }
@@ -324,6 +334,7 @@ public class FloatingPipService extends Service {
                         sSubtitleMode,
                         sSubtitleFontSize,
                         sSubtitleEnginePref,
+                        sSubtitleCloudProvider,
                         sSubtitleCloudEndpoint
                 );
             }
@@ -3025,7 +3036,7 @@ public class FloatingPipService extends Service {
                     .setAudioAttributes(audioAttrs, false)
                     .build();
             if (subtitleEngine != null) {
-                subtitleEngine.setEngineConfig(sSubtitleEnginePref, sSubtitleCloudEndpoint);
+                subtitleEngine.setEngineConfig(sSubtitleEnginePref, sSubtitleCloudProvider, sSubtitleCloudEndpoint);
                 subtitleEngine.setEnabled(sSubtitleEnabled);
             }
 
@@ -3303,7 +3314,7 @@ public class FloatingPipService extends Service {
                 renderNativeSubtitleOverlay();
             }
         });
-        subtitleEngine.setEngineConfig(sSubtitleEnginePref, sSubtitleCloudEndpoint);
+        subtitleEngine.setEngineConfig(sSubtitleEnginePref, sSubtitleCloudProvider, sSubtitleCloudEndpoint);
     }
 
     private void applySubtitleConfig(
@@ -3311,16 +3322,18 @@ public class FloatingPipService extends Service {
             String mode,
             String fontSize,
             String enginePref,
+            String cloudProvider,
             String cloudEndpoint
     ) {
         sSubtitleEnabled = enabled;
         sSubtitleMode = mode;
         sSubtitleFontSize = fontSize;
         sSubtitleEnginePref = LiveSubtitleEngine.normalizeEnginePreference(enginePref);
+        sSubtitleCloudProvider = LiveSubtitleEngine.normalizeCloudProvider(cloudProvider);
         sSubtitleCloudEndpoint = cloudEndpoint != null ? cloudEndpoint.trim() : "";
         ensureSubtitleEngine();
         if (subtitleEngine != null) {
-            subtitleEngine.setEngineConfig(sSubtitleEnginePref, sSubtitleCloudEndpoint);
+            subtitleEngine.setEngineConfig(sSubtitleEnginePref, sSubtitleCloudProvider, sSubtitleCloudEndpoint);
             subtitleEngine.setEnabled(enabled);
         }
         updateSubtitleTypography();

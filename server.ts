@@ -2624,6 +2624,83 @@ async function createServer(): Promise<void> {
     res.status(502).json({ error: '媒体代理重定向次数过多' });
   });
 
+  const transcribeViaFreeSenseVoiceCpu = async (audioBase64: string): Promise<string> => {
+    const host = 'https://funaudiollm-sensevoice.hf.space';
+    const wavBytes = Buffer.from(audioBase64, 'base64');
+    const form = new FormData();
+    form.append('files', new Blob([wavBytes], { type: 'audio/wav' }), 'chunk.wav');
+
+    const upResp = await withServerTimeout(
+      fetch(`${host}/gradio_api/upload`, { method: 'POST', body: form }),
+      8000,
+      '免费云端音频上传超时'
+    );
+    if (!upResp.ok) throw new Error(`免费云端上传失败 (HTTP ${upResp.status})`);
+    const uploaded = (await upResp.json()) as unknown;
+    const remotePath = Array.isArray(uploaded) && typeof uploaded[0] === 'string' ? uploaded[0] : '';
+    if (!remotePath) throw new Error('免费云端未返回音频路径');
+
+    const callResp = await withServerTimeout(
+      fetch(`${host}/gradio_api/call/recognize_cpu`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          data: [
+            {
+              path: remotePath,
+              orig_name: 'chunk.wav',
+              mime_type: 'audio/wav',
+              meta: { _type: 'gradio.FileData' },
+            },
+            'ja',
+          ],
+        }),
+      }),
+      8000,
+      '免费云端识别提交超时'
+    );
+    if (!callResp.ok) throw new Error(`免费云端识别暂忙 (HTTP ${callResp.status})`);
+    const callJson = (await callResp.json()) as { event_id?: string };
+    if (!callJson.event_id) throw new Error('免费云端未返回任务编号');
+
+    const sseResp = await withServerTimeout(
+      fetch(`${host}/gradio_api/call/recognize_cpu/${callJson.event_id}`, {
+        headers: { Accept: 'text/event-stream' },
+      }),
+      13000,
+      '免费云端识别响应超时'
+    );
+    if (!sseResp.ok) throw new Error(`免费云端识别异常 (HTTP ${sseResp.status})`);
+    const sseText = await sseResp.text();
+    let lastEvent = '';
+    for (const line of sseText.split(/\r?\n/)) {
+      if (line.startsWith('event:')) {
+        lastEvent = line.slice(6).trim();
+      } else if (line.startsWith('data:') && lastEvent === 'complete') {
+        const payload = line.slice(5).trim();
+        let rawText = payload;
+        if (payload.startsWith('[')) {
+          try {
+            const parsed = JSON.parse(payload) as unknown;
+            if (Array.isArray(parsed) && typeof parsed[0] === 'string') {
+              rawText = parsed[0];
+            }
+          } catch {
+            // keep raw payload
+          }
+        }
+        const stripped = rawText
+          .replace(/<\|[^|>]*\|>/g, '')
+          .replace(/[\uD800-\uDFFF\u2600-\u27BF]/g, '')
+          .trim();
+        const ja = cleanTranscribedJapanese(stripped);
+        const meaningful = ja.replace(/[\p{P}\p{Z}\p{S}。、！？「」『』（）…・〜ー]+/gu, '');
+        return meaningful.length <= 1 ? '' : ja;
+      }
+    }
+    return '';
+  };
+
   // --- Real-time Japanese Audio -> Dual JA/ZH Subtitle Endpoints ---
   app.post('/api/subtitle/transcribe-ja', async (req, res) => {
     const startedAt = Date.now();
@@ -2640,42 +2717,46 @@ async function createServer(): Promise<void> {
       ? rawMime.toLowerCase()
       : 'audio/wav';
 
-    if (!geminiAudioAi) {
-      res.status(503).json({
-        error: '服务端尚未启用云端语音识别接口（Android 13+ 客户端可直接使用本地离线日语识别）',
-        ja: '',
-        zh: '',
-      });
-      return;
-    }
-
     try {
-      const asrInteraction = await withServerTimeout(
-        geminiAudioAi.interactions.create({
-          model: 'gemini-3.5-transcribe',
-          input: [
-            {
-              type: 'text',
-              text: 'Transcribe the Japanese speech in this audio clip accurately with natural punctuation. Output ONLY the spoken Japanese text. If there is only silence, background music, or breathing with no words, output an empty string.',
-            },
-            {
-              type: 'audio',
-              data: audioBase64,
-              mime_type: safeMime,
-            },
-          ],
-          store: false,
-        }),
-        12000,
-        '日语语音识别超时'
-      );
+      let ja = '';
+      let asrEngine = '免费云端 SenseVoice';
 
-      const ja = cleanTranscribedJapanese(extractInteractionText(asrInteraction));
+      if (geminiAudioAi) {
+        try {
+          const asrInteraction = await withServerTimeout(
+            geminiAudioAi.interactions.create({
+              model: 'gemini-3.5-transcribe',
+              input: [
+                {
+                  type: 'text',
+                  text: 'Transcribe the Japanese speech in this audio clip accurately with natural punctuation. Output ONLY the spoken Japanese text. If there is only silence, background music, or breathing with no words, output an empty string.',
+                },
+                {
+                  type: 'audio',
+                  data: audioBase64,
+                  mime_type: safeMime,
+                },
+              ],
+              store: false,
+            }),
+            12000,
+            '日语语音识别超时'
+          );
+          ja = cleanTranscribedJapanese(extractInteractionText(asrInteraction));
+          asrEngine = 'gemini-3.5-transcribe';
+        } catch {
+          ja = await transcribeViaFreeSenseVoiceCpu(audioBase64);
+          asrEngine = '免费云端 SenseVoice';
+        }
+      } else {
+        ja = await transcribeViaFreeSenseVoiceCpu(audioBase64);
+      }
+
       if (!ja) {
         res.json({
           ja: '',
           zh: '',
-          engine: 'gemini-3.5-transcribe',
+          engine: asrEngine,
           latencyMs: Date.now() - startedAt,
         });
         return;
@@ -2685,7 +2766,7 @@ async function createServer(): Promise<void> {
       res.json({
         ja,
         zh: translated.zh,
-        engine: `gemini-3.5-transcribe + ${translated.engine}`,
+        engine: `${asrEngine} + ${translated.engine}`,
         latencyMs: Date.now() - startedAt,
       });
     } catch (err) {

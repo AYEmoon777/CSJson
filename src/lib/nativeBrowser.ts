@@ -178,6 +178,7 @@ interface NativeBrowserPluginInterface {
     subtitleMode?: 'bilingual' | 'zh' | 'ja';
     subtitleFontSize?: 'sm' | 'md' | 'lg';
     subtitleEnginePref?: 'auto' | 'local' | 'cloud';
+    subtitleCloudProvider?: 'free_cloud' | 'custom_backend';
     subtitleActiveEngine?: 'system_local' | 'sherpa_local' | 'cloud' | 'none';
     subtitleJa?: string;
     subtitleZh?: string;
@@ -196,6 +197,7 @@ interface NativeBrowserPluginInterface {
     mode?: 'bilingual' | 'zh' | 'ja';
     fontSize?: 'sm' | 'md' | 'lg';
     enginePref?: 'auto' | 'local' | 'cloud';
+    cloudProvider?: 'free_cloud' | 'custom_backend';
     cloudEndpoint?: string;
   }) => Promise<{
     ok?: boolean;
@@ -203,6 +205,7 @@ interface NativeBrowserPluginInterface {
     mode?: 'bilingual' | 'zh' | 'ja';
     fontSize?: 'sm' | 'md' | 'lg';
     enginePref?: 'auto' | 'local' | 'cloud';
+    cloudProvider?: 'free_cloud' | 'custom_backend';
   } | null>;
   manageSubtitleModel?: (options: {
     action: 'status' | 'download' | 'cancel' | 'delete';
@@ -1207,6 +1210,7 @@ export interface NativeOverlayStatus {
   subtitleMode?: 'bilingual' | 'zh' | 'ja';
   subtitleFontSize?: 'sm' | 'md' | 'lg';
   subtitleEnginePref?: 'auto' | 'local' | 'cloud';
+  subtitleCloudProvider?: 'free_cloud' | 'custom_backend';
   subtitleActiveEngine?: 'system_local' | 'sherpa_local' | 'cloud' | 'none';
   subtitleJa?: string;
   subtitleZh?: string;
@@ -1319,6 +1323,10 @@ export async function getNativeOverlayStatus(): Promise<NativeOverlayStatus> {
       res?.subtitleEnginePref === 'cloud'
         ? { subtitleEnginePref: res.subtitleEnginePref }
         : {}),
+      ...(res?.subtitleCloudProvider === 'free_cloud' ||
+      res?.subtitleCloudProvider === 'custom_backend'
+        ? { subtitleCloudProvider: res.subtitleCloudProvider }
+        : {}),
       ...(res?.subtitleActiveEngine === 'system_local' ||
       res?.subtitleActiveEngine === 'sherpa_local' ||
       res?.subtitleActiveEngine === 'cloud' ||
@@ -1361,6 +1369,7 @@ export async function setNativeFloatingPipSubtitle(options: {
   mode?: 'bilingual' | 'zh' | 'ja';
   fontSize?: 'sm' | 'md' | 'lg';
   enginePref?: 'auto' | 'local' | 'cloud';
+  cloudProvider?: 'free_cloud' | 'custom_backend';
   cloudEndpoint?: string;
 }): Promise<boolean> {
   const plugin = getNativeBrowserPlugin();
@@ -1371,6 +1380,7 @@ export async function setNativeFloatingPipSubtitle(options: {
       ...(options.mode ? { mode: options.mode } : {}),
       ...(options.fontSize ? { fontSize: options.fontSize } : {}),
       ...(options.enginePref ? { enginePref: options.enginePref } : {}),
+      ...(options.cloudProvider ? { cloudProvider: options.cloudProvider } : {}),
       ...(typeof options.cloudEndpoint === 'string' ? { cloudEndpoint: options.cloudEndpoint } : {}),
     });
     return Boolean(res?.ok ?? true);

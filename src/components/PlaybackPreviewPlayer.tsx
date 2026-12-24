@@ -19,14 +19,17 @@ import {
   Play,
   RotateCw,
   ScrollText,
+  Settings2,
   Sparkles,
   Square,
   Trash2,
   Volume2,
   VolumeX,
+  Wifi,
   X,
+  Zap,
 } from 'lucide-react';
-import { apiUrl, getApiBaseUrl } from '../lib/api';
+import { apiUrl, clearApiBaseUrl, getApiBaseUrl, setApiBaseUrl } from '../lib/api';
 import {
   createCapacitorHlsLoaderClass,
   getNativeHttpClient,
@@ -38,6 +41,7 @@ import {
   saveSubtitlePrefs,
   startWebVideoSubtitleTap,
   type SubtitleActiveEngine,
+  type SubtitleCloudProvider,
   type SubtitleDisplayMode,
   type SubtitleEnginePref,
   type SubtitleEntry,
@@ -167,7 +171,17 @@ export function PlaybackPreviewPlayer({
   const [subtitleEnginePref, setSubtitleEnginePref] = useState<SubtitleEnginePref>(
     () => loadSubtitlePrefs().enginePref
   );
+  const [subtitleCloudProvider, setSubtitleCloudProvider] = useState<SubtitleCloudProvider>(
+    () => loadSubtitlePrefs().cloudProvider
+  );
   const [subtitleActiveEngine, setSubtitleActiveEngine] = useState<SubtitleActiveEngine>('none');
+  const [showCloudSettings, setShowCloudSettings] = useState(false);
+  const [cloudBackendInput, setCloudBackendInput] = useState(() => getApiBaseUrl());
+  const [cloudBackendVersion, setCloudBackendVersion] = useState(0);
+  const [cloudBackendHint, setCloudBackendHint] = useState<{ ok: boolean; text: string } | null>(
+    null
+  );
+  const [cloudTesting, setCloudTesting] = useState(false);
   const [nativeAndroidSdk, setNativeAndroidSdk] = useState(0);
   const [nativeAndroidRelease, setNativeAndroidRelease] = useState('');
   const [subtitleModelState, setSubtitleModelState] = useState({
@@ -207,6 +221,7 @@ export function PlaybackPreviewPlayer({
   const subtitleModeRef = useRef<SubtitleDisplayMode>(subtitleMode);
   const subtitleFontSizeRef = useRef<SubtitleFontSize>(subtitleFontSize);
   const subtitleEnginePrefRef = useRef<SubtitleEnginePref>(subtitleEnginePref);
+  const subtitleCloudProviderRef = useRef<SubtitleCloudProvider>(subtitleCloudProvider);
   const dragStateRef = useRef<{
     pointerId: number;
     startX: number;
@@ -432,6 +447,7 @@ export function PlaybackPreviewPlayer({
           mode: subtitleModeRef.current,
           fontSize: subtitleFontSizeRef.current,
           enginePref: subtitleEnginePrefRef.current,
+          cloudProvider: subtitleCloudProviderRef.current,
           cloudEndpoint: cloudBase ? apiUrl('/api/subtitle/transcribe-ja') : '',
         });
       }
@@ -957,12 +973,14 @@ export function PlaybackPreviewPlayer({
     subtitleModeRef.current = subtitleMode;
     subtitleFontSizeRef.current = subtitleFontSize;
     subtitleEnginePrefRef.current = subtitleEnginePref;
+    subtitleCloudProviderRef.current = subtitleCloudProvider;
     saveSubtitlePrefs({
       mode: subtitleMode,
       fontSize: subtitleFontSize,
       enginePref: subtitleEnginePref,
+      cloudProvider: subtitleCloudProvider,
     });
-  }, [subtitleEnabled, subtitleMode, subtitleFontSize, subtitleEnginePref]);
+  }, [subtitleEnabled, subtitleMode, subtitleFontSize, subtitleEnginePref, subtitleCloudProvider]);
 
   // Query native Android SDK version & offline Japanese model status when subtitles are enabled
   useEffect(() => {
@@ -994,7 +1012,7 @@ export function PlaybackPreviewPlayer({
     };
   }, [nativeFloatingPipAvailable, subtitleEnabled, subtitleModelState.downloading]);
 
-  // Push subtitle configuration (mode, font size, engine preference & cloud endpoint) to native ExoPlayer engine
+  // Push subtitle configuration (mode, font size, engine preference & cloud provider/endpoint) to native ExoPlayer engine
   useEffect(() => {
     if (!useSingleNativeEngine && !isPhoneOverlayActive) return;
     lastNativeSubtitleSeqRef.current = -1;
@@ -1004,6 +1022,7 @@ export function PlaybackPreviewPlayer({
       mode: subtitleMode,
       fontSize: subtitleFontSize,
       enginePref: subtitleEnginePref,
+      cloudProvider: subtitleCloudProvider,
       cloudEndpoint: cloudBase ? apiUrl('/api/subtitle/transcribe-ja') : '',
     });
     if (!subtitleEnabled) {
@@ -1021,6 +1040,8 @@ export function PlaybackPreviewPlayer({
     subtitleMode,
     subtitleFontSize,
     subtitleEnginePref,
+    subtitleCloudProvider,
+    cloudBackendVersion,
   ]);
 
   // Web <video> real-time Japanese -> Chinese subtitle audio tap (VAD -> /api/subtitle/transcribe-ja)
@@ -1108,6 +1129,7 @@ export function PlaybackPreviewPlayer({
       const next = !prev;
       if (!next) {
         setShowSubtitleHistory(false);
+        setShowCloudSettings(false);
         setSubtitleJa('');
         setSubtitleZh('');
         setSubtitleStatus('');
@@ -1119,6 +1141,83 @@ export function PlaybackPreviewPlayer({
 
   function handleCycleSubtitleFontSize() {
     setSubtitleFontSize((cur) => (cur === 'sm' ? 'md' : cur === 'md' ? 'lg' : 'sm'));
+  }
+
+  function handleOneTapFreeCloud() {
+    setSubtitleCloudProvider('free_cloud');
+    setSubtitleEnginePref('cloud');
+    setConfirmDeleteModel(false);
+    setCloudBackendHint({
+      ok: true,
+      text: '已一键启用免费公益云端（SenseVoice CPU 优先 + GPU 限额兜底，零配置低发热）',
+    });
+  }
+
+  function handleSaveCustomBackend() {
+    const raw = cloudBackendInput.trim().replace(/\/+$/, '');
+    if (!raw) {
+      setCloudBackendHint({ ok: false, text: '请输入自建后端地址（如 https://your-server.example）' });
+      return;
+    }
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('invalid_protocol');
+      }
+    } catch {
+      setCloudBackendHint({ ok: false, text: '地址格式无效，请以 http:// 或 https:// 开头' });
+      return;
+    }
+    setApiBaseUrl(raw);
+    setCloudBackendInput(getApiBaseUrl());
+    setSubtitleCloudProvider('custom_backend');
+    setSubtitleEnginePref('cloud');
+    setCloudBackendVersion((v) => v + 1);
+    setCloudBackendHint({ ok: true, text: '已保存自建后端地址并切换至自建云端通道' });
+  }
+
+  function handleClearCustomBackend() {
+    clearApiBaseUrl();
+    setCloudBackendInput('');
+    setSubtitleCloudProvider('free_cloud');
+    setCloudBackendVersion((v) => v + 1);
+    setCloudBackendHint({ ok: true, text: '已清空自建后端地址，已自动切回免费公益云端' });
+  }
+
+  async function handleTestCustomBackend() {
+    const candidate = (cloudBackendInput.trim() || getApiBaseUrl()).replace(/\/+$/, '');
+    if (!candidate) {
+      setCloudBackendHint({ ok: false, text: '请先填入自建后端地址再测速' });
+      return;
+    }
+    setCloudTesting(true);
+    setCloudBackendHint(null);
+    const t0 = Date.now();
+    try {
+      const ctrl = new AbortController();
+      const timer = window.setTimeout(() => ctrl.abort(), 6500);
+      const resp = await fetch(`${candidate}/api/subtitle/translate-ja`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'テスト' }),
+        signal: ctrl.signal,
+      });
+      window.clearTimeout(timer);
+      const elapsed = Date.now() - t0;
+      if (!resp.ok) {
+        setCloudBackendHint({ ok: false, text: `后端响应异常 (HTTP ${resp.status} · ${elapsed}ms)` });
+        return;
+      }
+      const data = (await resp.json().catch(() => ({}))) as { zh?: string };
+      setCloudBackendHint({
+        ok: true,
+        text: `连接正常 (${elapsed}ms${data.zh ? ` · 译文「${data.zh}」` : ''})`,
+      });
+    } catch {
+      setCloudBackendHint({ ok: false, text: '无法连接该后端地址，请检查域名与网络或使用免费公益云端' });
+    } finally {
+      setCloudTesting(false);
+    }
   }
 
   async function handleSubtitleModelAction(action: 'download' | 'cancel' | 'delete') {
@@ -2294,12 +2393,14 @@ export function PlaybackPreviewPlayer({
         {/* Slim real-time Japanese -> Chinese subtitle toolbar (only visible when subtitles are ON) */}
         {subtitleEnabled && !errorMsg && !isFloating && (() => {
           const isNativeSubtitle = useSingleNativeEngine || isPhoneOverlayActive;
-          const hasCloudBackend = Boolean(getApiBaseUrl());
+          const savedCloudBase = cloudBackendVersion >= 0 ? getApiBaseUrl() : '';
+          const hasCloudBackend = Boolean(savedCloudBase);
           const plan = resolveAutoSubtitlePlan({
             isNative: isNativeSubtitle,
             androidSdk: nativeAndroidSdk,
             androidRelease: nativeAndroidRelease,
             enginePref: subtitleEnginePref,
+            cloudProvider: subtitleCloudProvider,
             hasCloudEndpoint: hasCloudBackend,
             modelDownloaded: subtitleModelState.downloaded,
           });
@@ -2318,7 +2419,8 @@ export function PlaybackPreviewPlayer({
             (subtitleEnginePref === 'local' || subtitleActiveEngine === 'sherpa_local');
           const showCloudMissingNotice =
             isNativeSubtitle &&
-            subtitleEnginePref === 'cloud' &&
+            plan.needsCloudConfig &&
+            subtitleCloudProvider === 'custom_backend' &&
             !hasCloudBackend;
           const dotColor = subtitleModelState.downloading
             ? 'bg-sky-400'
@@ -2335,8 +2437,8 @@ export function PlaybackPreviewPlayer({
               data-testid="live-subtitle-toolbar"
               className="bg-slate-900/95 border-t border-white/5 px-2.5 py-2 space-y-1.5 select-none"
             >
-              {/* Row 1: Live engine badge + OS auto-adapt readout + transcript history */}
-              <div className="flex items-center justify-between gap-2 min-w-0">
+              {/* Row 1: Live engine badge + OS auto-adapt readout + 1-tap Cloud Settings + transcript history */}
+              <div className="flex items-center justify-between gap-1.5 min-w-0">
                 <div className="flex items-center gap-1.5 min-w-0 flex-1">
                   <span className={`h-1.5 w-1.5 rounded-full animate-pulse shrink-0 ${dotColor}`} />
                   <span className="text-[10.5px] font-medium text-emerald-300 shrink-0">
@@ -2354,19 +2456,47 @@ export function PlaybackPreviewPlayer({
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setShowSubtitleHistory((v) => !v)}
-                  title="查看与复制最近识别的双语字幕记录"
-                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] transition-colors shrink-0 ${
-                    showSubtitleHistory
-                      ? 'bg-sky-500/20 border-sky-400/35 text-sky-200'
-                      : 'bg-slate-800/90 border-white/10 text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <ScrollText className="h-3 w-3" />
-                  <span>{subtitleHistory.length}</span>
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    data-testid="subtitle-cloud-settings-btn"
+                    onClick={() => {
+                      setShowCloudSettings((v) => {
+                        const next = !v;
+                        if (next) {
+                          setCloudBackendInput(getApiBaseUrl());
+                          setCloudBackendHint(null);
+                        }
+                        return next;
+                      });
+                    }}
+                    title="一键配置免费公益云端或自建云端字幕接口"
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] transition-colors shrink-0 ${
+                      showCloudSettings
+                        ? 'bg-sky-500/20 border-sky-400/40 text-sky-200'
+                        : showCloudMissingNotice
+                          ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                          : 'bg-slate-800/90 border-white/10 text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <Settings2 className="h-3 w-3" />
+                    <span>云端设置</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowSubtitleHistory((v) => !v)}
+                    title="查看与复制最近识别的双语字幕记录"
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] transition-colors shrink-0 ${
+                      showSubtitleHistory
+                        ? 'bg-sky-500/20 border-sky-400/35 text-sky-200'
+                        : 'bg-slate-800/90 border-white/10 text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <ScrollText className="h-3 w-3" />
+                    <span>{subtitleHistory.length}</span>
+                  </button>
+                </div>
               </div>
 
               {/* Row 2: Engine selector (Auto / Local / Cloud) + Display mode + Font size */}
@@ -2380,7 +2510,7 @@ export function PlaybackPreviewPlayer({
                     [
                       ['auto', '自动', Sparkles, '自动识别 Android 11/12 与 13+ 系统选择最佳低耗方案'],
                       ['local', '本地', Cpu, '本地离线识别（Android 13+ 优先系统 NPU，Android 11+ 支持 SenseVoice 离线模型）'],
-                      ['cloud', '云端', Cloud, '云端低耗识别（手机零算力发热，仅发送人声片段）'],
+                      ['cloud', '云端', Cloud, '云端低耗识别（默认免费公益云端免配置，手机零算力发热）'],
                     ] as const
                   ).map(([val, label, Icon, tip]) => {
                     const disabled = !isNativeSubtitle && val === 'local';
@@ -2455,6 +2585,162 @@ export function PlaybackPreviewPlayer({
                 </div>
               </div>
 
+              {/* Collapsible 1-Tap Cloud Settings Panel (works on Android 11/12, Android 13+, and Web) */}
+              {showCloudSettings && (
+                <div
+                  data-testid="subtitle-cloud-settings-panel"
+                  className="rounded-lg bg-slate-950/95 border border-sky-500/25 p-2.5 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Cloud className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                      <span className="text-[11px] font-medium text-slate-100 truncate">
+                        云端识别一键设置
+                      </span>
+                      <span className="rounded bg-white/5 border border-white/10 px-1 py-0.5 text-[9px] text-slate-300 shrink-0">
+                        {plan.osTag}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowCloudSettings(false)}
+                      className="text-[10px] text-slate-400 hover:text-slate-200 px-1 py-0.5 rounded hover:bg-white/5 transition-colors shrink-0"
+                    >
+                      收起
+                    </button>
+                  </div>
+
+                  {/* Two 1-tap cloud provider cards */}
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="cloud-provider-free-btn"
+                      onClick={handleOneTapFreeCloud}
+                      className={`text-left rounded-lg border p-2 transition-all ${
+                        subtitleCloudProvider === 'free_cloud'
+                          ? 'bg-sky-500/15 border-sky-400/50 ring-1 ring-sky-400/25'
+                          : 'bg-slate-900/90 border-white/10 hover:border-white/20'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-slate-100">
+                          <Zap className="h-3 w-3 text-sky-300 shrink-0" />
+                          <span>免费公益云端</span>
+                        </span>
+                        <span className="rounded bg-emerald-500/20 text-emerald-300 px-1 py-0.5 text-[8.5px] font-medium shrink-0">
+                          免配置
+                        </span>
+                      </div>
+                      <div className="text-[9.5px] text-slate-400 leading-snug mt-1">
+                        SenseVoice CPU 优先 + GPU 每日限额自动兜底，零设置即开即用
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="cloud-provider-custom-btn"
+                      onClick={() => {
+                        setSubtitleCloudProvider('custom_backend');
+                        setCloudBackendHint(null);
+                      }}
+                      className={`text-left rounded-lg border p-2 transition-all ${
+                        subtitleCloudProvider === 'custom_backend'
+                          ? 'bg-sky-500/15 border-sky-400/50 ring-1 ring-sky-400/25'
+                          : 'bg-slate-900/90 border-white/10 hover:border-white/20'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-slate-100">
+                          <Wifi className="h-3 w-3 text-indigo-300 shrink-0" />
+                          <span>自建后端接口</span>
+                        </span>
+                        {hasCloudBackend && (
+                          <span className="rounded bg-sky-500/20 text-sky-300 px-1 py-0.5 text-[8.5px] font-medium shrink-0">
+                            已配
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[9.5px] text-slate-400 leading-snug mt-1">
+                        连接你部署的 /api/subtitle 服务，适合高频独享使用
+                      </div>
+                    </button>
+                  </div>
+
+                  {/* Custom backend URL bar (only shown when custom_backend selected; never asks for API keys) */}
+                  {subtitleCloudProvider === 'custom_backend' && (
+                    <div className="space-y-1.5 pt-0.5">
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="url"
+                          value={cloudBackendInput}
+                          onChange={(e) => setCloudBackendInput(e.target.value)}
+                          placeholder="https://你的后端域名（无需填密钥）"
+                          className="flex-1 min-w-0 rounded-md bg-slate-900 border border-white/15 px-2 py-1 text-[10.5px] font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400/60 select-text"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleSaveCustomBackend}
+                          className="rounded-md bg-sky-600 hover:bg-sky-500 px-2 py-1 text-[10px] font-medium text-white transition-colors shrink-0"
+                        >
+                          保存
+                        </button>
+                        <button
+                          type="button"
+                          disabled={cloudTesting}
+                          onClick={() => void handleTestCustomBackend()}
+                          className="rounded-md bg-slate-800 hover:bg-slate-700 border border-white/10 px-2 py-1 text-[10px] text-slate-200 transition-colors shrink-0 disabled:opacity-50"
+                        >
+                          {cloudTesting ? '测速中' : '测速'}
+                        </button>
+                        {hasCloudBackend && (
+                          <button
+                            type="button"
+                            onClick={handleClearCustomBackend}
+                            className="rounded-md bg-slate-800 hover:bg-rose-500/20 border border-white/10 px-1.5 py-1 text-[10px] text-slate-400 hover:text-rose-200 transition-colors shrink-0"
+                          >
+                            清空
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {cloudBackendHint && (
+                    <div
+                      className={`text-[10px] leading-snug rounded-md px-2 py-1 border ${
+                        cloudBackendHint.ok
+                          ? 'bg-emerald-950/60 border-emerald-500/25 text-emerald-200'
+                          : 'bg-amber-950/60 border-amber-500/25 text-amber-200'
+                      }`}
+                    >
+                      {cloudBackendHint.text}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5 border-t border-white/5 text-[9.5px] text-slate-400">
+                    <span className="leading-snug flex-1 min-w-0">
+                      仅发送说话人声片段，静音自动跳过。免费节点高峰偶发限额时，可随时切换本地离线模型。
+                    </span>
+                    {isNativeSubtitle &&
+                      !subtitleModelState.downloaded &&
+                      !subtitleModelState.downloading &&
+                      subtitleModelState.sherpaAvailable && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSubtitleEnginePref('local');
+                            void handleSubtitleModelAction('download');
+                          }}
+                          className="inline-flex items-center gap-1 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/30 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-200 transition-colors shrink-0"
+                        >
+                          <Download className="h-2.5 w-2.5" />
+                          <span>下离线模型</span>
+                        </button>
+                      )}
+                  </div>
+                </div>
+              )}
+
               {/* Contextual Row 3A: Live offline model download progress bar */}
               {isNativeSubtitle && subtitleModelState.downloading && (
                 <div className="rounded-lg bg-slate-950/85 border border-sky-500/25 px-2.5 py-1.5 space-y-1">
@@ -2479,7 +2765,7 @@ export function PlaybackPreviewPlayer({
                 </div>
               )}
 
-              {/* Contextual Row 3B: 1-tap offline model download card (Android 11/12 or manual local without NPU) */}
+              {/* Contextual Row 3B: 1-tap offline model download card (manual local without NPU) */}
               {showModelDownloadPrompt && (
                 <div className="rounded-lg bg-slate-950/85 border border-emerald-500/25 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2">
                   <div className="min-w-0 flex-1 space-y-0.5">
@@ -2487,7 +2773,7 @@ export function PlaybackPreviewPlayer({
                       本地离线日语模型（SenseVoice INT8 · 约 226MB）
                     </div>
                     <div className="text-[9.5px] text-slate-400 leading-snug">
-                      下载一次即可在 Android 11+ 全离线识别，双线程低热不卡顿，支持随时清理。
+                      下载一次即可在 Android 11+ 全离线无限次识别，也可先一键用免费云端免下载体验。
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
@@ -2499,15 +2785,14 @@ export function PlaybackPreviewPlayer({
                       <Download className="h-3 w-3" />
                       <span>下载离线模型</span>
                     </button>
-                    {hasCloudBackend && (
-                      <button
-                        type="button"
-                        onClick={() => setSubtitleEnginePref('cloud')}
-                        className="rounded-md bg-slate-800 hover:bg-slate-700 border border-white/10 px-2 py-1 text-[10px] text-sky-200 transition-colors"
-                      >
-                        先用云端
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={handleOneTapFreeCloud}
+                      className="inline-flex items-center gap-1 rounded-md bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/35 px-2 py-1 text-[10px] font-medium text-sky-200 transition-colors"
+                    >
+                      <Zap className="h-3 w-3" />
+                      <span>先用免费云端</span>
+                    </button>
                   </div>
                 </div>
               )}
@@ -2533,17 +2818,32 @@ export function PlaybackPreviewPlayer({
                 </div>
               )}
 
-              {/* Contextual Row 3D: Cloud mode selected on APK without backend configured */}
+              {/* Contextual Row 3D: Custom backend selected on APK without URL configured */}
               {showCloudMissingNotice && (
-                <div className="flex items-center justify-between gap-2 rounded-md bg-amber-950/60 border border-amber-500/25 px-2.5 py-1.5 text-[10px] text-amber-200">
-                  <span className="truncate">当前未配置云端后端地址，无法使用云端低耗模式</span>
-                  <button
-                    type="button"
-                    onClick={() => setSubtitleEnginePref('local')}
-                    className="rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 px-2 py-0.5 text-[10px] font-medium text-amber-100 shrink-0 transition-colors"
-                  >
-                    切回本地离线
-                  </button>
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-amber-950/60 border border-amber-500/25 px-2.5 py-1.5 text-[10px] text-amber-200">
+                  <span className="truncate flex-1 min-w-0">
+                    当前选择了「自建后端」但未填地址，可一键切换免费公益云端直接用
+                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleOneTapFreeCloud}
+                      className="inline-flex items-center gap-1 rounded bg-sky-500/25 hover:bg-sky-500/35 border border-sky-400/40 px-2 py-0.5 text-[10px] font-medium text-sky-100 transition-colors"
+                    >
+                      <Zap className="h-2.5 w-2.5" />
+                      <span>一键用免费云端</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCloudBackendInput(getApiBaseUrl());
+                        setShowCloudSettings(true);
+                      }}
+                      className="rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 px-2 py-0.5 text-[10px] font-medium text-amber-100 transition-colors"
+                    >
+                      填后端地址
+                    </button>
+                  </div>
                 </div>
               )}
 
