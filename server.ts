@@ -115,17 +115,31 @@ function saveHostedBundle(bundle: HostedBundle): void {
   hostedStore.set(bundle.id, bundle);
 }
 
+const PUBLIC_DNS_CACHE_TTL_MS = 30_000;
+const PUBLIC_DNS_CACHE_MAX = 256;
+const publicDnsCache = new Map<string, number>();
+
 async function assertResolvedPublicHost(url: URL): Promise<void> {
-  const host = url.hostname.replace(/^\[|\]$/g, '');
+  const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const cachedAt = publicDnsCache.get(host);
+  if (cachedAt && Date.now() - cachedAt < PUBLIC_DNS_CACHE_TTL_MS) {
+    return;
+  }
   const records = await dns.lookup(host, { all: true, verbatim: true });
   if (!records || records.length === 0) {
     throw new Error('域名 DNS 解析失败');
   }
   for (const rec of records) {
     if (isPrivateIp(rec.address)) {
+      publicDnsCache.delete(host);
       throw new Error('目标域名解析到了受限的内网或保留 IP 地址');
     }
   }
+  if (publicDnsCache.size >= PUBLIC_DNS_CACHE_MAX) {
+    const oldest = publicDnsCache.keys().next().value;
+    if (oldest) publicDnsCache.delete(oldest);
+  }
+  publicDnsCache.set(host, Date.now());
 }
 
 interface SafeFetchOptions {

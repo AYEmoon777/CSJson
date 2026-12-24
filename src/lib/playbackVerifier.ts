@@ -109,9 +109,74 @@ export interface VerifyPlaybackResult {
 export const DEFAULT_VERIFIER_UA =
   'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
 
-// In-memory player script cache (keyed by script URL; avoids re-downloading the same theme JS on every video click)
+// In-memory player script cache + in-flight fetch dedup (avoids N parallel clicks downloading the same theme JS)
 const playerScriptCache = new Map<string, { text: string; fetchedAt: number }>();
+const inFlightScriptFetches = new Map<string, Promise<string>>();
 const SCRIPT_CACHE_TTL_MS = 15 * 60 * 1000;
+
+// Learned winning playlist header mode per CDN hostname (skips wasted 403 RTTs on subsequent videos)
+const learnedPlaylistHeaderMode = new Map<string, { modeKey: string; learnedAt: number }>();
+const HEADER_MODE_CACHE_TTL_MS = 30 * 60 * 1000;
+
+function getPlaylistHeaderModeKey(
+  captured: CapturedStreamHeaders,
+  hasCookie: boolean,
+  altReferer?: string
+): string {
+  if (!captured.referer && !captured.origin && !hasCookie) return 'no-referer';
+  if (captured.referer && captured.origin && altReferer && captured.referer === altReferer) {
+    return 'alt-referer';
+  }
+  if (!captured.referer && captured.origin) return 'origin-only';
+  return `${captured.referer ? 'ref' : 'noref'}-${captured.origin ? 'org' : 'noorg'}-${hasCookie ? 'c' : 'nc'}`;
+}
+
+function prioritizeLearnedHeaderVariant<
+  T extends { headers: Record<string, string>; captured: CapturedStreamHeaders },
+>(variants: T[], playlistUrl: string, altReferer?: string): T[] {
+  if (variants.length <= 1) return variants;
+  let host = '';
+  try {
+    host = new URL(playlistUrl).hostname.toLowerCase();
+  } catch {
+    return variants;
+  }
+  const entry = learnedPlaylistHeaderMode.get(host);
+  if (!entry) return variants;
+  if (Date.now() - entry.learnedAt > HEADER_MODE_CACHE_TTL_MS) {
+    learnedPlaylistHeaderMode.delete(host);
+    return variants;
+  }
+  const idx = variants.findIndex(
+    (v) =>
+      getPlaylistHeaderModeKey(v.captured, Boolean(v.headers['Cookie']), altReferer) ===
+      entry.modeKey
+  );
+  if (idx <= 0) return variants;
+  return [variants[idx], ...variants.slice(0, idx), ...variants.slice(idx + 1)];
+}
+
+function rememberPlaylistHeaderMode(
+  playlistUrl: string,
+  captured: CapturedStreamHeaders,
+  hasCookie: boolean,
+  altReferer?: string
+): void {
+  try {
+    const host = new URL(playlistUrl).hostname.toLowerCase();
+    if (!host) return;
+    if (learnedPlaylistHeaderMode.size > 128) {
+      const oldest = learnedPlaylistHeaderMode.keys().next().value;
+      if (oldest) learnedPlaylistHeaderMode.delete(oldest);
+    }
+    learnedPlaylistHeaderMode.set(host, {
+      modeKey: getPlaylistHeaderModeKey(captured, hasCookie, altReferer),
+      learnedAt: Date.now(),
+    });
+  } catch {
+    // ignore invalid playlist URL
+  }
+}
 
 function getCachedScript(url: string): string | undefined {
   const entry = playerScriptCache.get(url);
@@ -176,11 +241,16 @@ export function clearLearnedSitePlayerMemory(origin?: string): void {
   if (!origin) {
     learnedSitePlayerMemory.clear();
     playerScriptCache.clear();
+    inFlightScriptFetches.clear();
+    learnedPlaylistHeaderMode.clear();
     return;
   }
   learnedSitePlayerMemory.delete(origin);
   for (const key of Array.from(playerScriptCache.keys())) {
     if (key.startsWith(origin)) playerScriptCache.delete(key);
+  }
+  for (const key of Array.from(inFlightScriptFetches.keys())) {
+    if (key.startsWith(origin)) inFlightScriptFetches.delete(key);
   }
 }
 
@@ -1050,9 +1120,13 @@ async function verifyStreamPlayabilityInner(
 
   if (effectiveType === 'hls') {
     try {
-      const headerVariants = buildPlaylistHeaderVariants(
-        reqHeaders,
-        candidate.headers,
+      const headerVariants = prioritizeLearnedHeaderVariant(
+        buildPlaylistHeaderVariants(
+          reqHeaders,
+          candidate.headers,
+          candidate.streamUrl,
+          candidate.embedUrl
+        ),
         candidate.streamUrl,
         candidate.embedUrl
       );
@@ -1086,6 +1160,12 @@ async function verifyStreamPlayabilityInner(
             mRes = winner.retryRes;
             activeReqHeaders = winner.variant.headers;
             activeCapturedHeaders = winner.variant.captured;
+            rememberPlaylistHeaderMode(
+              candidate.streamUrl,
+              activeCapturedHeaders,
+              Boolean(activeReqHeaders['Cookie']),
+              candidate.embedUrl
+            );
           } catch {
             // none of the alternate header variants succeeded
           }
@@ -1151,9 +1231,13 @@ async function verifyStreamPlayabilityInner(
           headers: activeReqHeaders,
         });
         if (shouldRetryPlaylistStatus(subRes.status) || !(subRes.text || '').includes('#EXTM3U')) {
-          const subVariants = buildPlaylistHeaderVariants(
-            activeReqHeaders,
-            activeCapturedHeaders,
+          const subVariants = prioritizeLearnedHeaderVariant(
+            buildPlaylistHeaderVariants(
+              activeReqHeaders,
+              activeCapturedHeaders,
+              subPlaylistUrl,
+              candidate.embedUrl
+            ),
             subPlaylistUrl,
             candidate.embedUrl
           ).slice(1);
@@ -1178,6 +1262,12 @@ async function verifyStreamPlayabilityInner(
               subRes = winner.retrySub;
               activeReqHeaders = winner.variant.headers;
               activeCapturedHeaders = winner.variant.captured;
+              rememberPlaylistHeaderMode(
+                subPlaylistUrl,
+                activeCapturedHeaders,
+                Boolean(activeReqHeaders['Cookie']),
+                candidate.embedUrl
+              );
             } catch {
               // continue
             }
@@ -1813,51 +1903,58 @@ export async function verifyPlayableStreamsForDetailPage(
           }
         }
         if (filecode) {
-          for (const apiOrigin of apiOrigins) {
-            try {
-              const streamApiRes = await session.request(`${apiOrigin}/api/stream`, {
-                method: 'POST',
-                jsonBody: {
-                  filecode,
-                  device: 'desktop',
-                  codecs: ['h264', 'hevc', 'av1'],
-                },
-                timeoutMs: 4000,
-                acceptJson: true,
-                headers: {
-                  Referer: apiOrigin === embedOrigin ? embedUrl : `${apiOrigin}/e/${filecode}`,
-                  Origin: apiOrigin,
-                  Accept: 'application/json',
-                },
-              });
-              if (streamApiRes.text?.trim().startsWith('{')) {
-                const sJson = JSON.parse(streamApiRes.text.trim()) as Record<string, unknown>;
-                let matchedAny = false;
-                for (const k of ['streaming_url', 'src', 'url', 'hls', 'm3u8', 'file']) {
-                  const v = sJson[k];
-                  if (typeof v === 'string' && /^https?:\/\//i.test(v)) {
-                    matchedAny = true;
-                    pushCandidate({
-                      serverLabel: `${serverLabel} POST /api/stream`,
-                      embedUrl,
-                      streamUrl: v,
-                      decryptionChain: [...baseChain, 'POST /api/stream'],
-                      headers: {
-                        referer: `${apiOrigin}/`,
-                        origin: apiOrigin,
-                        userAgent: session.ua,
-                        cookie: session.getCookieFor(v),
-                      },
-                      keys,
-                      source: 'http-decrypt',
-                    });
+          try {
+            const winningApi = await Promise.any(
+              apiOrigins.map(async (apiOrigin) => {
+                const streamApiRes = await session.request(`${apiOrigin}/api/stream`, {
+                  method: 'POST',
+                  jsonBody: {
+                    filecode,
+                    device: 'desktop',
+                    codecs: ['h264', 'hevc', 'av1'],
+                  },
+                  timeoutMs: 4000,
+                  acceptJson: true,
+                  headers: {
+                    Referer: apiOrigin === embedOrigin ? embedUrl : `${apiOrigin}/e/${filecode}`,
+                    Origin: apiOrigin,
+                    Accept: 'application/json',
+                  },
+                });
+                if (streamApiRes.text?.trim().startsWith('{')) {
+                  const sJson = JSON.parse(streamApiRes.text.trim()) as Record<string, unknown>;
+                  const urls: string[] = [];
+                  for (const k of ['streaming_url', 'src', 'url', 'hls', 'm3u8', 'file']) {
+                    const v = sJson[k];
+                    if (typeof v === 'string' && /^https?:\/\//i.test(v)) {
+                      urls.push(v);
+                    }
+                  }
+                  if (urls.length > 0) {
+                    return { apiOrigin, urls };
                   }
                 }
-                if (matchedAny) break;
-              }
-            } catch {
-              // continue to mirror or static decryptors
+                throw new Error('no-stream-url');
+              })
+            );
+            for (const v of winningApi.urls) {
+              pushCandidate({
+                serverLabel: `${serverLabel} POST /api/stream`,
+                embedUrl,
+                streamUrl: v,
+                decryptionChain: [...baseChain, 'POST /api/stream'],
+                headers: {
+                  referer: `${winningApi.apiOrigin}/`,
+                  origin: winningApi.apiOrigin,
+                  userAgent: session.ua,
+                  cookie: session.getCookieFor(v),
+                },
+                keys,
+                source: 'http-decrypt',
+              });
             }
+          } catch {
+            // continue to static decryptors
           }
         }
       }
@@ -1963,28 +2060,33 @@ export async function verifyPlayableStreamsForDetailPage(
         const originalStatus = detRes.status;
         let recovered = false;
         const altUrls = buildAlternateDetailUrls(effectiveDetailUrl);
-        for (const altUrl of altUrls) {
+        if (altUrls.length > 0) {
           try {
-            const altRes = await session.request(altUrl, {
-              timeoutMs: 3000,
-              headers: { Referer: options?.customReferer || `${site.mainUrl}/` },
-            });
-            if (altRes.status >= 200 && altRes.status < 400 && (altRes.text || '').length > 500) {
-              logs.push(
-                `原详情页返回 HTTP ${originalStatus}，已自动修正路径 → ${altRes.finalUrl || altUrl} (${altRes.status})`
-              );
-              effectiveDetailUrl = altRes.finalUrl || altUrl;
-              try {
-                detailOrigin = new URL(effectiveDetailUrl).origin;
-              } catch {
-                // ignore
-              }
-              detRes = altRes;
-              recovered = true;
-              break;
+            const winner = await Promise.any(
+              altUrls.map(async (altUrl) => {
+                const altRes = await session.request(altUrl, {
+                  timeoutMs: 3000,
+                  headers: { Referer: options?.customReferer || `${site.mainUrl}/` },
+                });
+                if (altRes.status >= 200 && altRes.status < 400 && (altRes.text || '').length > 500) {
+                  return { altUrl, altRes };
+                }
+                throw new Error('alt-miss');
+              })
+            );
+            logs.push(
+              `原详情页返回 HTTP ${originalStatus}，已自动修正路径（并发探测） → ${winner.altRes.finalUrl || winner.altUrl} (${winner.altRes.status})`
+            );
+            effectiveDetailUrl = winner.altRes.finalUrl || winner.altUrl;
+            try {
+              detailOrigin = new URL(effectiveDetailUrl).origin;
+            } catch {
+              // ignore
             }
+            detRes = winner.altRes;
+            recovered = true;
           } catch {
-            // keep trying next alternate path
+            // none of the alternate paths succeeded
           }
         }
 
@@ -2100,19 +2202,27 @@ export async function verifyPlayableStreamsForDetailPage(
       const fetchScriptText = async (sUrl: string): Promise<string> => {
         const cached = getCachedScript(sUrl);
         if (cached !== undefined) return cached;
-        try {
-          const sRes = await session.request(sUrl, {
-            timeoutMs: 3200,
-            headers: { Referer: effectiveDetailUrl },
-          });
-          if (sRes.text && sRes.text.length < 400_000) {
-            setCachedScript(sUrl, sRes.text);
-            return sRes.text;
+        const inFlight = inFlightScriptFetches.get(sUrl);
+        if (inFlight) return inFlight;
+        const reqPromise = (async () => {
+          try {
+            const sRes = await session.request(sUrl, {
+              timeoutMs: 3200,
+              headers: { Referer: effectiveDetailUrl },
+            });
+            if (sRes.text && sRes.text.length < 400_000) {
+              setCachedScript(sUrl, sRes.text);
+              return sRes.text;
+            }
+          } catch {
+            // ignore single script failure
+          } finally {
+            inFlightScriptFetches.delete(sUrl);
           }
-        } catch {
-          // ignore single script failure
-        }
-        return '';
+          return '';
+        })();
+        inFlightScriptFetches.set(sUrl, reqPromise);
+        return reqPromise;
       };
 
       // Race broad script scan: resolve IMMEDIATELY once any single script yields a dynamic player config
@@ -3406,30 +3516,42 @@ export async function verifyPlayableStreamsForDetailPage(
     if (sniff.logs.length > 0) logs.push(...sniff.logs);
     if (sniff.error) logs.push(`浏览器抓流提示：${sniff.error}`);
 
-    for (const s of sniff.streams.slice(0, maxRoutes)) {
-      if (verifiedRoutes.some((v) => v.streamUrl === s.streamUrl && v.playable)) continue;
+    const sniffToVerify = sniff.streams
+      .slice(0, maxRoutes)
+      .filter((s) => !verifiedRoutes.some((v) => v.streamUrl === s.streamUrl && v.playable));
+    if (sniffToVerify.length > 0) {
       discoveredMethods.add('browser-network-sniff');
-      const verifySniff = await verifyStreamPlayability(
-        {
-          serverLabel: s.serverLabel || '浏览器捕获流',
-          embedUrl: s.embedUrl,
-          streamUrl: s.streamUrl,
-          streamType: s.streamType,
-          decryptionChain: ['Playwright 真机抓流', s.embedUrl ? 'Iframe 拦截' : '直连捕获'],
-          headers: {
-            referer: s.referer || s.embedUrl || detailUrl,
-            origin: s.origin,
-            userAgent: s.userAgent || sniff.userAgent || session.ua,
-            cookie: s.cookie || sniff.cookies,
-          },
-          source: 'browser-sniff',
-        },
-        session.request
+      const sniffResults = await Promise.all(
+        sniffToVerify.map((s) =>
+          verifyStreamPlayability(
+            {
+              serverLabel: s.serverLabel || '浏览器捕获流',
+              embedUrl: s.embedUrl,
+              streamUrl: s.streamUrl,
+              streamType: s.streamType,
+              decryptionChain: ['Playwright 真机抓流', s.embedUrl ? 'Iframe 拦截' : '直连捕获'],
+              headers: {
+                referer: s.referer || s.embedUrl || detailUrl,
+                origin: s.origin,
+                userAgent: s.userAgent || sniff.userAgent || session.ua,
+                cookie: s.cookie || sniff.cookies,
+              },
+              source: 'browser-sniff',
+            },
+            session.request
+          ).catch(() => null)
+        )
       );
-      verifiedRoutes.push(verifySniff);
-      logs.push(
-        `[真机抓流实测] ${verifySniff.serverLabel}: ${verifySniff.playable ? 'PASS' : 'FAIL'} (${verifySniff.statusText})`
-      );
+      for (const verifySniff of sniffResults) {
+        if (!verifySniff) continue;
+        if (!verifiedRouteUrls.has(verifySniff.streamUrl)) {
+          verifiedRouteUrls.add(verifySniff.streamUrl);
+        }
+        verifiedRoutes.push(verifySniff);
+        logs.push(
+          `[真机抓流实测] ${verifySniff.serverLabel}: ${verifySniff.playable ? 'PASS' : 'FAIL'} (${verifySniff.statusText})`
+        );
+      }
     }
 
     // Bridge WebView-discovered player iframes into our static multi-scheme embed decryptor when no full-length stream was caught yet
@@ -3451,10 +3573,16 @@ export async function verifyPlayableStreamsForDetailPage(
       if (inFlightVerifyPromises.length > 0) {
         await Promise.all(inFlightVerifyPromises);
       }
-      if (candidates.length > beforeEmbedCandCount) {
-        for (const cand of candidates.slice(beforeEmbedCandCount)) {
-          if (verifiedRouteUrls.has(cand.streamUrl)) continue;
-          const res = await verifyStreamPlayability(cand, session.request).catch(() => null);
+      const pendingEmbedCands = candidates
+        .slice(beforeEmbedCandCount)
+        .filter((cand) => !verifiedRouteUrls.has(cand.streamUrl));
+      if (pendingEmbedCands.length > 0) {
+        const embedResults = await Promise.all(
+          pendingEmbedCands.map((cand) =>
+            verifyStreamPlayability(cand, session.request).catch(() => null)
+          )
+        );
+        for (const res of embedResults) {
           if (res && !verifiedRouteUrls.has(res.streamUrl)) {
             verifiedRouteUrls.add(res.streamUrl);
             verifiedRoutes.push(res);

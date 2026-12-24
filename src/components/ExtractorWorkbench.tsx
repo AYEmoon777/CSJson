@@ -119,6 +119,15 @@ import {
   isSiteSearchVerified,
   normalizeSiteHost,
 } from '../lib/siteMemory';
+import {
+  clampSearchPageSize,
+  createAsyncVerifyPool,
+  DEFAULT_SEARCH_PAGE_SIZE,
+  DEFAULT_VERIFY_CONCURRENCY,
+  MAX_SEARCH_PAGE_SIZE,
+  QueueCancelledError,
+  type VerifyQueueSnapshot,
+} from '../lib/verifyQueue';
 import heroPrismArtwork from '../assets/images/studio_optical_prism_1797802232618.jpg';
 
 const COPY_SOURCE_BOOKMARKLET = `javascript:(function(){var h=document.documentElement.outerHTML;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(h).then(function(){alert('已复制当前网页完整源码，请切回云流源工坊粘贴');}).catch(function(){prompt('请全选复制网页源码：',h);});}else{prompt('请全选复制网页源码：',h);}})();`;
@@ -159,7 +168,8 @@ interface ExtractorWorkbenchProps {
 
 type InputMode = 'auto' | 'url' | 'html';
 
-const SEARCH_RESULTS_PAGE_SIZE = 5;
+const SEARCH_PAGE_SIZE_STORAGE_KEY = 'cloudstream_forge_search_page_size_v1';
+const SEARCH_PAGE_SIZE_PRESETS = [5, 10, 15, 20];
 
 interface CachedVideoPlayback {
   siteId: string;
@@ -267,11 +277,25 @@ export function ExtractorWorkbench({
 
   const [verifyDetailUrl, setVerifyDetailUrl] = useState('');
   const [enableBrowserSniff, setEnableBrowserSniff] = useState(true);
-  const [isVerifyingPlayback, setIsVerifyingPlayback] = useState(false);
+  const [verifyQueueSnap, setVerifyQueueSnap] = useState<VerifyQueueSnapshot>({
+    activeKeys: [],
+    queuedKeys: [],
+    totalActive: 0,
+    totalQueued: 0,
+  });
+  const [verifyErrorsByKey, setVerifyErrorsByKey] = useState<Record<string, string>>({});
   const [playbackVerifyError, setPlaybackVerifyError] = useState<string | null>(null);
   const [playbackVerifyLogs, setPlaybackVerifyLogs] = useState<string[]>([]);
   const [showPlaybackLogs, setShowPlaybackLogs] = useState(false);
   const [showFilteredSamples, setShowFilteredSamples] = useState(false);
+  const verifyPoolRef = useRef(
+    createAsyncVerifyPool<void>({ concurrency: DEFAULT_VERIFY_CONCURRENCY })
+  );
+  const focusedVideoUrlRef = useRef<string | null>(null);
+  const videoPlaybackCacheRef = useRef<Record<string, CachedVideoPlayback>>({});
+  useEffect(() => {
+    return verifyPoolRef.current.subscribe(setVerifyQueueSnap);
+  }, []);
   const [mediaProxyToken, setMediaProxyToken] = useState<string | undefined>(undefined);
   const [appliedPlaybackPatch, setAppliedPlaybackPatch] = useState(false);
   const [copiedRouteIdx, setCopiedRouteIdx] = useState<number | null>(null);
@@ -303,7 +327,40 @@ export function ExtractorWorkbench({
   const [videoPlaybackCache, setVideoPlaybackCache] = useState<Record<string, CachedVideoPlayback>>({});
   const [selectedVideoUrl, setSelectedVideoUrl] = useState<string | null>(null);
   const [searchPage, setSearchPage] = useState(1);
+  const [searchPageSize, setSearchPageSize] = useState<number>(() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage.getItem(SEARCH_PAGE_SIZE_STORAGE_KEY) : null;
+      return raw ? clampSearchPageSize(raw) : DEFAULT_SEARCH_PAGE_SIZE;
+    } catch {
+      return DEFAULT_SEARCH_PAGE_SIZE;
+    }
+  });
+  const [searchPageSizeDraft, setSearchPageSizeDraft] = useState<string>(() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage.getItem(SEARCH_PAGE_SIZE_STORAGE_KEY) : null;
+      return String(raw ? clampSearchPageSize(raw) : DEFAULT_SEARCH_PAGE_SIZE);
+    } catch {
+      return String(DEFAULT_SEARCH_PAGE_SIZE);
+    }
+  });
   const [resolvedPosters, setResolvedPosters] = useState<Record<string, string>>({});
+  useEffect(() => {
+    videoPlaybackCacheRef.current = videoPlaybackCache;
+  }, [videoPlaybackCache]);
+  useEffect(() => {
+    focusedVideoUrlRef.current = selectedVideoUrl;
+  }, [selectedVideoUrl]);
+  const updateSearchPageSize = (raw: number | string) => {
+    const next = clampSearchPageSize(raw);
+    setSearchPageSize(next);
+    setSearchPageSizeDraft(String(next));
+    setSearchPage(1);
+    try {
+      window.localStorage.setItem(SEARCH_PAGE_SIZE_STORAGE_KEY, String(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  };
   const [expandedDescription, setExpandedDescription] = useState(false);
   const [homeEntryDraft, setHomeEntryDraft] = useState('');
   const [isReExtractingHome, setIsReExtractingHome] = useState(false);
@@ -844,8 +901,28 @@ export function ExtractorWorkbench({
     return [...list, nextStep];
   }
 
+  function getTaskKey(siteId: string, detailUrlOrQuery: string): string {
+    return cacheKeyFor(siteId, detailUrlOrQuery);
+  }
+
+  function getVideoTaskState(siteId: string, detailUrl: string): {
+    status: 'idle' | 'running' | 'queued';
+    queuePos: number;
+  } {
+    const key = getTaskKey(siteId, detailUrl);
+    if (verifyQueueSnap.activeKeys.includes(key)) {
+      return { status: 'running', queuePos: 0 };
+    }
+    const qIdx = verifyQueueSnap.queuedKeys.indexOf(key);
+    if (qIdx >= 0) {
+      return { status: 'queued', queuePos: qIdx + 1 };
+    }
+    return { status: 'idle', queuePos: -1 };
+  }
+
   function handleSelectCachedVideo(entry: CachedVideoPlayback) {
     if (!selectedSite) return;
+    focusedVideoUrlRef.current = entry.detailUrl;
     setSelectedVideoUrl(entry.detailUrl);
     setVerifyDetailUrl(entry.detailUrl);
     setPlaybackVerifyLogs(entry.logs);
@@ -866,160 +943,226 @@ export function ExtractorWorkbench({
     posterUrl?: string;
     forceBrowserSniff?: boolean;
     skipAutoBrowserPrompt?: boolean;
+    forceRefresh?: boolean;
+    focusOnClick?: boolean;
   }) {
     if (!selectedSite) return;
+    const siteSnapshot = selectedSite;
+    const siteId = siteSnapshot.id;
     const effectiveDetailUrl = (opts?.detailUrl ?? verifyDetailUrl).trim() || undefined;
     const effectiveQuery = effectiveDetailUrl
       ? undefined
       : (opts?.query ?? searchTestQuery).trim() || undefined;
+    const taskKey = effectiveDetailUrl
+      ? getTaskKey(siteId, effectiveDetailUrl)
+      : getTaskKey(siteId, `__query__:${effectiveQuery || '__auto__'}`);
+    const shouldFocus = opts?.focusOnClick !== false;
 
-    if (opts?.detailUrl) {
-      setVerifyDetailUrl(opts.detailUrl);
-      setSelectedVideoUrl(opts.detailUrl);
+    if (shouldFocus) {
+      if (effectiveDetailUrl) {
+        focusedVideoUrlRef.current = effectiveDetailUrl;
+        setVerifyDetailUrl(effectiveDetailUrl);
+        setSelectedVideoUrl(effectiveDetailUrl);
+      } else {
+        focusedVideoUrlRef.current = null;
+      }
+      setPlaybackVerifyError(null);
+      setAppliedPlaybackPatch(false);
+      setPreviewRoute(null);
     }
 
-    setIsVerifyingPlayback(true);
-    setPlaybackVerifyError(null);
-    setAppliedPlaybackPatch(false);
-    setPreviewRoute(null);
+    // Instant 0ms cache hit when clicking an already-resolved card without explicit re-test
+    if (
+      effectiveDetailUrl &&
+      !opts?.forceRefresh &&
+      !opts?.forceBrowserSniff &&
+      videoPlaybackCacheRef.current[taskKey]
+    ) {
+      handleSelectCachedVideo(videoPlaybackCacheRef.current[taskKey]);
+      return;
+    }
+
+    // If this exact card is already running or queued, keep user focused on it without duplicating network calls
+    if (verifyPoolRef.current.isRunningOrQueued(taskKey)) {
+      return;
+    }
+
+    setVerifyErrorsByKey((prev) => {
+      if (!(taskKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[taskKey];
+      return next;
+    });
+
+    const isStillFocused = (resolvedUrl?: string) => {
+      const currentFocus = focusedVideoUrlRef.current;
+      if (!currentFocus && !effectiveDetailUrl) return true;
+      if (effectiveDetailUrl && currentFocus === effectiveDetailUrl) return true;
+      if (resolvedUrl && currentFocus === resolvedUrl) return true;
+      return false;
+    };
 
     try {
-      const result = await withUiTimeout(
-        verifySitePlaybackSmart(
-          selectedSite,
-          {
-            query: effectiveQuery,
-            detailUrl: effectiveDetailUrl,
-            enableBrowserSniff: Boolean(enableBrowserSniff || opts?.forceBrowserSniff),
-            forceBrowserSniff: Boolean(opts?.forceBrowserSniff),
-          },
-          {
-            customCookie,
-            customReferer,
-            customUserAgent,
-          }
-        ),
-        45000,
-        '视频解密与分片检验超时（45秒），已自动停止'
-      );
-
-      setMediaProxyToken(result.mediaProxyToken);
-      setPlaybackVerifyLogs(result.logs || []);
-      if (result.searchItems && result.searchItems.length > 0) {
-        setSearchTestResult((prev) =>
-          prev || {
-            query: result.searchQueryUsed || effectiveQuery || '',
-            items: result.searchItems!,
-            usedTemplate: selectedSite.searchUrlTemplate,
-            usedMethod: selectedSite.searchConfig?.method || 'GET',
-            responseType: selectedSite.searchConfig?.responseType || 'html',
-            directMatchCount: result.searchItems!.length,
-            trace: ['由播前实测搜片返回'],
-          }
+      await verifyPoolRef.current.enqueue(taskKey, async () => {
+        const result = await withUiTimeout(
+          verifySitePlaybackSmart(
+            siteSnapshot,
+            {
+              query: effectiveQuery,
+              detailUrl: effectiveDetailUrl,
+              enableBrowserSniff: Boolean(enableBrowserSniff || opts?.forceBrowserSniff),
+              forceBrowserSniff: Boolean(opts?.forceBrowserSniff),
+            },
+            {
+              customCookie,
+              customReferer,
+              customUserAgent,
+            }
+          ),
+          45000,
+          '视频解密与分片检验超时（45秒），已自动停止'
         );
-      }
 
-      const resolvedDetailUrl = result.verification.testedDetailUrl || effectiveDetailUrl || '';
-      const meta = result.verification.testedMetadata;
-      const matchedPoster =
-        opts?.posterUrl ||
-        searchTestResult?.items.find((it) => it.url === resolvedDetailUrl || it.url === effectiveDetailUrl)?.posterUrl ||
-        result.searchItems?.find((it) => it.url === resolvedDetailUrl || it.url === effectiveDetailUrl)?.posterUrl ||
-        meta?.posterUrl ||
-        undefined;
+        const resolvedDetailUrl = result.verification.testedDetailUrl || effectiveDetailUrl || '';
+        const meta = result.verification.testedMetadata;
+        const matchedPoster =
+          opts?.posterUrl ||
+          searchTestResult?.items.find(
+            (it) => it.url === resolvedDetailUrl || it.url === effectiveDetailUrl
+          )?.posterUrl ||
+          result.searchItems?.find(
+            (it) => it.url === resolvedDetailUrl || it.url === effectiveDetailUrl
+          )?.posterUrl ||
+          meta?.posterUrl ||
+          undefined;
 
-      // Backfill poster from detail page into GridView cards (e.g. when search API omitted posters)
-      if (meta?.posterUrl) {
-        setResolvedPosters((prev) => ({
-          ...prev,
-          ...(effectiveDetailUrl ? { [effectiveDetailUrl]: meta.posterUrl! } : {}),
-          ...(resolvedDetailUrl ? { [resolvedDetailUrl]: meta.posterUrl! } : {}),
-        }));
-      }
-
-      setExpandedDescription(false);
-      const pickBestDisplayTitle = (
-        tested?: string,
-        fallbackQuery?: string,
-        code?: string
-      ): string => {
-        if (tested && !isGenericOrLanguageTitle(tested)) return tested.trim();
-        if (fallbackQuery && !isGenericOrLanguageTitle(fallbackQuery)) return fallbackQuery.trim();
-        if (code?.trim()) return code.trim();
-        return tested?.trim() || fallbackQuery?.trim() || '未命名影片';
-      };
-      const resolvedDisplayTitle = pickBestDisplayTitle(
-        result.verification.testedTitle,
-        opts?.query,
-        meta?.code
-      );
-      if (resolvedDetailUrl) {
-        setSelectedVideoUrl(resolvedDetailUrl);
-        const entry: CachedVideoPlayback = {
-          siteId: selectedSite.id,
-          detailUrl: resolvedDetailUrl,
-          title: resolvedDisplayTitle,
-          posterUrl: matchedPoster || meta?.posterUrl,
-          metadata: meta,
-          verification: result.verification,
-          logs: result.logs || [],
-          mediaProxyToken: result.mediaProxyToken,
-          cachedAt: Date.now(),
-        };
-        setVideoPlaybackCache((prev) => ({
-          ...prev,
-          [cacheKeyFor(selectedSite.id, resolvedDetailUrl)]: entry,
-        }));
-      }
-
-      const updatedSiteSnapshot: ExtractedSiteProfile = {
-        ...selectedSite,
-        playbackVerification: result.verification,
-        toolSteps: upsertPlaybackToolStep(selectedSite.toolSteps, result.verification),
-      };
-      onUpdateSite(selectedSite.id, (prev) => ({
-        ...prev,
-        playbackVerification: result.verification,
-        toolSteps: upsertPlaybackToolStep(prev.toolSteps, result.verification),
-      }));
-      if (
-        result.verification.status === 'playable' ||
-        result.verification.playableCount > 0
-      ) {
-        onMemorizeSite?.(updatedSiteSnapshot);
-      }
-
-      // Automatically open the built-in browser on the REAL video detail page (never on a CDN domain)
-      // when Cloudflare / WAF 403 blocks full-length playback, so the user can check the Turnstile box directly.
-      const fullLengthCount = result.verification.routes.filter(
-        (r) => r.playable && !r.isAdSuspect && !r.isShortClip
-      ).length;
-      if (
-        !opts?.skipAutoBrowserPrompt &&
-        result.verification.challengeExpired &&
-        fullLengthCount === 0
-      ) {
-        const challengeTarget =
-          resolvedDetailUrl && !isMediaResourceUrl(resolvedDetailUrl)
-            ? resolvedDetailUrl
-            : resolveSiteHomeUrl(selectedSite);
-        if (challengeTarget && !isMediaResourceUrl(challengeTarget)) {
-          setPlaybackVerifyLogs((prev) => [
+        if (meta?.posterUrl) {
+          setResolvedPosters((prev) => ({
             ...prev,
-            `检测到 Cloudflare / CDN 人机拦截，正在自动跳转内置浏览器打开视频页过验证：${challengeTarget}`,
-          ]);
-          void handleOpenInAppBrowser(challengeTarget, {
-            verifyOnly: true,
-            autoCloseOnStream: true,
-          });
+            ...(effectiveDetailUrl ? { [effectiveDetailUrl]: meta.posterUrl! } : {}),
+            ...(resolvedDetailUrl ? { [resolvedDetailUrl]: meta.posterUrl! } : {}),
+          }));
         }
-      }
+
+        const pickBestDisplayTitle = (
+          tested?: string,
+          fallbackQuery?: string,
+          code?: string
+        ): string => {
+          if (tested && !isGenericOrLanguageTitle(tested)) return tested.trim();
+          if (fallbackQuery && !isGenericOrLanguageTitle(fallbackQuery)) return fallbackQuery.trim();
+          if (code?.trim()) return code.trim();
+          return tested?.trim() || fallbackQuery?.trim() || '未命名影片';
+        };
+        const resolvedDisplayTitle = pickBestDisplayTitle(
+          result.verification.testedTitle,
+          opts?.query,
+          meta?.code
+        );
+
+        if (resolvedDetailUrl) {
+          const entry: CachedVideoPlayback = {
+            siteId,
+            detailUrl: resolvedDetailUrl,
+            title: resolvedDisplayTitle,
+            posterUrl: matchedPoster || meta?.posterUrl,
+            metadata: meta,
+            verification: result.verification,
+            logs: result.logs || [],
+            mediaProxyToken: result.mediaProxyToken,
+            cachedAt: Date.now(),
+          };
+          setVideoPlaybackCache((prev) => ({
+            ...prev,
+            [cacheKeyFor(siteId, resolvedDetailUrl)]: entry,
+            ...(effectiveDetailUrl && effectiveDetailUrl !== resolvedDetailUrl
+              ? { [cacheKeyFor(siteId, effectiveDetailUrl)]: entry }
+              : {}),
+          }));
+        }
+
+        if (result.searchItems && result.searchItems.length > 0) {
+          setSearchTestResult((prev) =>
+            prev || {
+              query: result.searchQueryUsed || effectiveQuery || '',
+              items: result.searchItems!,
+              usedTemplate: siteSnapshot.searchUrlTemplate,
+              usedMethod: siteSnapshot.searchConfig?.method || 'GET',
+              responseType: siteSnapshot.searchConfig?.responseType || 'html',
+              directMatchCount: result.searchItems!.length,
+              trace: ['由播前实测搜片返回'],
+            }
+          );
+        }
+
+        const focusedNow = isStillFocused(resolvedDetailUrl);
+        if (focusedNow) {
+          setMediaProxyToken(result.mediaProxyToken);
+          setPlaybackVerifyLogs(result.logs || []);
+          setExpandedDescription(false);
+          if (resolvedDetailUrl) {
+            focusedVideoUrlRef.current = resolvedDetailUrl;
+            setSelectedVideoUrl(resolvedDetailUrl);
+          }
+          setPlaybackVerifyError(null);
+        }
+
+        const updatedSiteSnapshot: ExtractedSiteProfile = {
+          ...siteSnapshot,
+          playbackVerification: result.verification,
+          toolSteps: upsertPlaybackToolStep(siteSnapshot.toolSteps, result.verification),
+        };
+        if (focusedNow || !siteSnapshot.playbackVerification?.playableCount) {
+          onUpdateSite(siteId, (prev) => ({
+            ...prev,
+            playbackVerification: result.verification,
+            toolSteps: upsertPlaybackToolStep(prev.toolSteps, result.verification),
+          }));
+        }
+        if (
+          result.verification.status === 'playable' ||
+          result.verification.playableCount > 0
+        ) {
+          onMemorizeSite?.(updatedSiteSnapshot);
+        }
+
+        // Only auto-open built-in browser for Cloudflare/CDN 403 if this video is still the user's focused video
+        const fullLengthCount = result.verification.routes.filter(
+          (r) => r.playable && !r.isAdSuspect && !r.isShortClip
+        ).length;
+        if (
+          focusedNow &&
+          !opts?.skipAutoBrowserPrompt &&
+          result.verification.challengeExpired &&
+          fullLengthCount === 0
+        ) {
+          const challengeTarget =
+            resolvedDetailUrl && !isMediaResourceUrl(resolvedDetailUrl)
+              ? resolvedDetailUrl
+              : resolveSiteHomeUrl(siteSnapshot);
+          if (challengeTarget && !isMediaResourceUrl(challengeTarget)) {
+            setPlaybackVerifyLogs((prev) => [
+              ...prev,
+              `检测到 Cloudflare / CDN 人机拦截，正在自动跳转内置浏览器打开视频页过验证：${challengeTarget}`,
+            ]);
+            void handleOpenInAppBrowser(challengeTarget, {
+              verifyOnly: true,
+              autoCloseOnStream: true,
+            });
+          }
+        }
+        setSessionNowTick(Date.now());
+      });
     } catch (err) {
-      setPlaybackVerifyError(
-        err instanceof Error ? err.message : '视频解密与可播性实测失败，请检查网络连接或目标网址'
-      );
-    } finally {
-      setIsVerifyingPlayback(false);
+      if (err instanceof QueueCancelledError) {
+        return;
+      }
+      const msg =
+        err instanceof Error ? err.message : '视频解密与可播性实测失败，请检查网络连接或目标网址';
+      setVerifyErrorsByKey((prev) => ({ ...prev, [taskKey]: msg }));
+      if (isStillFocused()) {
+        setPlaybackVerifyError(msg);
+      }
       setSessionNowTick(Date.now());
     }
   }
@@ -3903,21 +4046,61 @@ export function ExtractorWorkbench({
 
                         {searchTestResult.items.length > 0 && (() => {
                           const totalItems = searchTestResult.items.length;
-                          const totalPages = Math.max(1, Math.ceil(totalItems / SEARCH_RESULTS_PAGE_SIZE));
+                          const totalPages = Math.max(1, Math.ceil(totalItems / searchPageSize));
                           const safePage = Math.min(Math.max(1, searchPage), totalPages);
-                          const startIdx = (safePage - 1) * SEARCH_RESULTS_PAGE_SIZE;
-                          const pageItems = searchTestResult.items.slice(startIdx, startIdx + SEARCH_RESULTS_PAGE_SIZE);
+                          const startIdx = (safePage - 1) * searchPageSize;
+                          const pageItems = searchTestResult.items.slice(startIdx, startIdx + searchPageSize);
 
                           return (
                             <div className="space-y-2.5">
+                              {(verifyQueueSnap.totalActive > 0 || verifyQueueSnap.totalQueued > 0) && (
+                                <div
+                                  role="status"
+                                  data-testid="verify-queue-status"
+                                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-blue-200 bg-blue-50/80 px-2.5 py-1.5 text-[11px] text-blue-800"
+                                >
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <Loader2 className="h-3 w-3 animate-spin text-blue-600 shrink-0" />
+                                    <span>
+                                      并行解析中 <strong>{verifyQueueSnap.totalActive}</strong>/{DEFAULT_VERIFY_CONCURRENCY}
+                                      {verifyQueueSnap.totalQueued > 0 && (
+                                        <>
+                                          {' · '}排队 <strong>{verifyQueueSnap.totalQueued}</strong>
+                                        </>
+                                      )}
+                                      （其他封面可继续自由点击）
+                                    </span>
+                                  </span>
+                                  {verifyQueueSnap.totalQueued > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => verifyPoolRef.current.cancelQueued()}
+                                      className="rounded border border-blue-300 bg-white px-2 py-0.5 text-[10px] font-medium text-blue-700 hover:bg-blue-100"
+                                    >
+                                      取消排队
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+
                               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 items-start gap-2.5">
                                 {pageItems.map((item, idx) => {
                                   const isDirect =
                                     matchesSearchQuery(item.title, searchTestResult.query) ||
                                     urlMatchesDetailQuery(item.url, searchTestResult.query);
-                                  const cacheEntry = selectedSite
-                                    ? videoPlaybackCache[cacheKeyFor(selectedSite.id, item.url)]
+                                  const itemKey = selectedSite
+                                    ? cacheKeyFor(selectedSite.id, item.url)
+                                    : '';
+                                  const cacheEntry = itemKey
+                                    ? videoPlaybackCache[itemKey]
                                     : undefined;
+                                  const itemError = itemKey ? verifyErrorsByKey[itemKey] : undefined;
+                                  const taskState = selectedSite
+                                    ? getVideoTaskState(selectedSite.id, item.url)
+                                    : { status: 'idle' as const, queuePos: -1 };
+                                  const isItemRunning = taskState.status === 'running';
+                                  const isItemQueued = taskState.status === 'queued';
+                                  const isItemBusy = isItemRunning || isItemQueued;
                                   const isSelectedCard = selectedVideoUrl === item.url;
                                   const displayPoster =
                                     resolvedPosters[item.url] ||
@@ -3935,6 +4118,18 @@ export function ExtractorWorkbench({
                                       ).length
                                     : 0;
 
+                                  const triggerCardAction = () => {
+                                    if (cacheEntry) {
+                                      handleSelectCachedVideo(cacheEntry);
+                                    } else {
+                                      void handleVerifyPlayback({
+                                        detailUrl: item.url,
+                                        query: item.title,
+                                        posterUrl: displayPoster || undefined,
+                                      });
+                                    }
+                                  };
+
                                   return (
                                     <div
                                       key={`${item.url}-${startIdx + idx}`}
@@ -3948,18 +4143,7 @@ export function ExtractorWorkbench({
                                         src={displayPoster}
                                         alt={item.title}
                                         siteUrl={selectedSite?.mainUrl}
-                                        disabled={isVerifyingPlayback}
-                                        onTap={() => {
-                                          if (cacheEntry) {
-                                            handleSelectCachedVideo(cacheEntry);
-                                          } else {
-                                            void handleVerifyPlayback({
-                                              detailUrl: item.url,
-                                              query: item.title,
-                                              posterUrl: displayPoster || undefined,
-                                            });
-                                          }
-                                        }}
+                                        onTap={triggerCardAction}
                                         overlay={
                                           <>
                                             {isDirect && (
@@ -3967,11 +4151,19 @@ export function ExtractorWorkbench({
                                                 命中
                                               </span>
                                             )}
-                                            {cacheEntry && (
-                                              <span className="rounded bg-blue-600/95 px-1.5 py-0.5 text-[10px] font-medium text-white shadow-sm">
+                                            {cacheEntry ? (
+                                              <span
+                                                className={`rounded px-1.5 py-0.5 text-[10px] font-medium text-white shadow-sm ${
+                                                  cachedFullCount > 0 ? 'bg-blue-600/95' : 'bg-amber-600/95'
+                                                }`}
+                                              >
                                                 {cachedFullCount > 0 ? `${cachedFullCount}条正片` : '已查看'}
                                               </span>
-                                            )}
+                                            ) : itemError ? (
+                                              <span className="rounded bg-red-600/95 px-1.5 py-0.5 text-[10px] font-medium text-white shadow-sm">
+                                                失败
+                                              </span>
+                                            ) : null}
                                           </>
                                         }
                                       />
@@ -3987,42 +4179,67 @@ export function ExtractorWorkbench({
                                         <div className="flex items-center gap-1">
                                           <button
                                             type="button"
-                                            disabled={isVerifyingPlayback}
-                                            onClick={() => {
-                                              if (cacheEntry) {
-                                                handleSelectCachedVideo(cacheEntry);
-                                              } else {
-                                                void handleVerifyPlayback({
-                                                  detailUrl: item.url,
-                                                  query: item.title,
-                                                  posterUrl: displayPoster || undefined,
-                                                });
-                                              }
-                                            }}
-                                            className={`flex-1 inline-flex items-center justify-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-white disabled:opacity-50 ${
-                                              cacheEntry
-                                                ? 'bg-blue-600 hover:bg-blue-700'
-                                                : 'bg-emerald-600 hover:bg-emerald-700'
+                                            disabled={isItemBusy && !cacheEntry}
+                                            onClick={triggerCardAction}
+                                            data-testid={`search-card-action-${startIdx + idx}`}
+                                            className={`flex-1 inline-flex items-center justify-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-white transition-colors whitespace-nowrap ${
+                                              isItemRunning && !cacheEntry
+                                                ? 'bg-emerald-500 cursor-wait'
+                                                : isItemQueued && !cacheEntry
+                                                  ? 'bg-slate-500 cursor-wait'
+                                                  : cacheEntry
+                                                    ? 'bg-blue-600 hover:bg-blue-700'
+                                                    : itemError
+                                                      ? 'bg-red-600 hover:bg-red-700'
+                                                      : 'bg-emerald-600 hover:bg-emerald-700'
                                             }`}
                                           >
-                                            <Play className="h-2.5 w-2.5" />
-                                            {cacheEntry ? '查看线路' : '测播取线'}
+                                            {isItemRunning && !cacheEntry ? (
+                                              <>
+                                                <Loader2 className="h-2.5 w-2.5 animate-spin shrink-0" />
+                                                <span>解析中</span>
+                                              </>
+                                            ) : isItemQueued && !cacheEntry ? (
+                                              <span>排队 #{taskState.queuePos}</span>
+                                            ) : cacheEntry ? (
+                                              <>
+                                                <Play className="h-2.5 w-2.5 shrink-0" />
+                                                <span>查看线路</span>
+                                              </>
+                                            ) : itemError ? (
+                                              <>
+                                                <RotateCcw className="h-2.5 w-2.5 shrink-0" />
+                                                <span>重试</span>
+                                              </>
+                                            ) : (
+                                              <>
+                                                <Play className="h-2.5 w-2.5 shrink-0" />
+                                                <span>测播取线</span>
+                                              </>
+                                            )}
                                           </button>
                                           {cacheEntry && (
                                             <button
                                               type="button"
-                                              disabled={isVerifyingPlayback}
+                                              disabled={isItemBusy}
                                               title="重新抓取并测播"
                                               onClick={() =>
                                                 void handleVerifyPlayback({
                                                   detailUrl: item.url,
                                                   query: item.title,
                                                   posterUrl: displayPoster || undefined,
+                                                  forceRefresh: true,
                                                 })
                                               }
-                                              className="shrink-0 rounded border border-slate-200 bg-white px-1.5 py-1 text-[10px] text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                                              className="shrink-0 inline-flex items-center justify-center rounded border border-slate-200 bg-white px-1.5 py-1 text-[10px] text-slate-600 hover:bg-slate-50 disabled:opacity-60"
                                             >
-                                              重测
+                                              {isItemRunning ? (
+                                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                              ) : isItemQueued ? (
+                                                `#${taskState.queuePos}`
+                                              ) : (
+                                                '重测'
+                                              )}
                                             </button>
                                           )}
                                         </div>
@@ -4032,11 +4249,64 @@ export function ExtractorWorkbench({
                                 })}
                               </div>
 
-                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100 text-[11px] text-slate-600">
-                                <span>
-                                  第 <strong className="text-slate-900">{safePage}</strong> / {totalPages} 页 · 共{' '}
-                                  <strong className="text-slate-900">{totalItems}</strong> 条（每页 {SEARCH_RESULTS_PAGE_SIZE} 条）
-                                </span>
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-100 text-[11px] text-slate-600">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span>
+                                    第 <strong className="text-slate-900">{safePage}</strong> / {totalPages} 页 · 共{' '}
+                                    <strong className="text-slate-900">{totalItems}</strong> 条
+                                  </span>
+                                  <div className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5">
+                                    <span className="text-slate-500">每页</span>
+                                    <div className="hidden sm:inline-flex items-center gap-0.5">
+                                      {SEARCH_PAGE_SIZE_PRESETS.map((n) => (
+                                        <button
+                                          key={n}
+                                          type="button"
+                                          onClick={() => updateSearchPageSize(n)}
+                                          className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                                            searchPageSize === n
+                                              ? 'bg-blue-600 text-white'
+                                              : 'text-slate-600 hover:bg-white'
+                                          }`}
+                                        >
+                                          {n}
+                                        </button>
+                                      ))}
+                                    </div>
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      max={MAX_SEARCH_PAGE_SIZE}
+                                      value={searchPageSizeDraft}
+                                      aria-label="每页显示视频封面数量"
+                                      data-testid="search-page-size-input"
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setSearchPageSizeDraft(val);
+                                        const parsed = Number.parseInt(val, 10);
+                                        if (Number.isFinite(parsed) && parsed >= 1) {
+                                          const clamped = clampSearchPageSize(parsed);
+                                          setSearchPageSize(clamped);
+                                          setSearchPage(1);
+                                          try {
+                                            window.localStorage.setItem(SEARCH_PAGE_SIZE_STORAGE_KEY, String(clamped));
+                                          } catch {
+                                            // ignore
+                                          }
+                                        }
+                                      }}
+                                      onBlur={() => updateSearchPageSize(searchPageSizeDraft)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.currentTarget.blur();
+                                        }
+                                      }}
+                                      className="w-10 rounded border border-slate-300 bg-white px-1 py-0.5 text-center font-mono text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
+                                    />
+                                    <span className="text-slate-400 text-[10px]">/{MAX_SEARCH_PAGE_SIZE}</span>
+                                  </div>
+                                </div>
+
                                 <div className="flex items-center gap-1.5">
                                   <button
                                     type="button"
@@ -4181,37 +4451,55 @@ export function ExtractorWorkbench({
                         <span>静态/API 解密失败时启用无头浏览器真机抓流兜底 (Playwright)</span>
                       </label>
 
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          data-testid="force-browser-sniff-btn"
-                          disabled={isVerifyingPlayback}
-                          onClick={() => void handleVerifyPlayback({ forceBrowserSniff: true })}
-                          className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                        >
-                          <Compass className="h-3.5 w-3.5 text-blue-600" />
-                          <span>真机抓流强制重测</span>
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="verify-playback-btn"
-                          disabled={isVerifyingPlayback}
-                          onClick={() => void handleVerifyPlayback()}
-                          className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
-                        >
-                          {isVerifyingPlayback ? (
-                            <>
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              解密与分片检验中...
-                            </>
-                          ) : (
-                            <>
-                              <Play className="h-3.5 w-3.5" />
-                              搜片并验证可播性
-                            </>
-                          )}
-                        </button>
-                      </div>
+                      {(() => {
+                        const focusedTarget = verifyDetailUrl.trim() || selectedVideoUrl || '';
+                        const focusedKey = focusedTarget
+                          ? getTaskKey(selectedSite.id, focusedTarget)
+                          : getTaskKey(selectedSite.id, `__query__:${searchTestQuery.trim() || '__auto__'}`);
+                        const isFocusedBusy =
+                          verifyQueueSnap.activeKeys.includes(focusedKey) ||
+                          verifyQueueSnap.queuedKeys.includes(focusedKey);
+                        return (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              data-testid="force-browser-sniff-btn"
+                              disabled={isFocusedBusy}
+                              onClick={() =>
+                                void handleVerifyPlayback({
+                                  forceBrowserSniff: true,
+                                  forceRefresh: true,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                            >
+                              <Compass className="h-3.5 w-3.5 text-blue-600" />
+                              <span>真机抓流强制重测</span>
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="verify-playback-btn"
+                              disabled={isFocusedBusy}
+                              onClick={() =>
+                                void handleVerifyPlayback({ forceRefresh: true })
+                              }
+                              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                            >
+                              {isFocusedBusy ? (
+                                <>
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  解密与分片检验中...
+                                </>
+                              ) : (
+                                <>
+                                  <Play className="h-3.5 w-3.5" />
+                                  搜片并验证可播性
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     {playbackVerifyError && (
@@ -4528,7 +4816,7 @@ export function ExtractorWorkbench({
                                       </button>
                                       <button
                                         type="button"
-                                        disabled={isReverifyingChallenge || isVerifyingPlayback}
+                                        disabled={isReverifyingChallenge}
                                         onClick={() => void handleReverifyChallenge(pvDetailUrl || undefined)}
                                         className="inline-flex shrink-0 items-center gap-1 rounded-md border border-red-200 bg-white px-2.5 py-1 text-[11px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-60"
                                       >
@@ -5313,17 +5601,34 @@ export function ExtractorWorkbench({
                               </div>
                               <button
                                 type="button"
-                                disabled={isVerifyingPlayback}
+                                disabled={
+                                  selectedSite
+                                    ? getVideoTaskState(selectedSite.id, item.url).status !== 'idle'
+                                    : false
+                                }
                                 onClick={() =>
                                   void handleVerifyPlayback({
                                     detailUrl: item.url,
                                     query: item.title,
                                   })
                                 }
-                                className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 shrink-0"
+                                className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-60 shrink-0"
                               >
-                                <Play className="w-3 h-3" aria-hidden="true" />
-                                <span>测播</span>
+                                {selectedSite &&
+                                getVideoTaskState(selectedSite.id, item.url).status === 'running' ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                                ) : (
+                                  <Play className="w-3 h-3" aria-hidden="true" />
+                                )}
+                                <span>
+                                  {selectedSite &&
+                                  getVideoTaskState(selectedSite.id, item.url).status === 'running'
+                                    ? '解析中'
+                                    : selectedSite &&
+                                        getVideoTaskState(selectedSite.id, item.url).status === 'queued'
+                                      ? `排队`
+                                      : '测播'}
+                                </span>
                               </button>
                             </div>
                           ))}
@@ -5348,17 +5653,29 @@ export function ExtractorWorkbench({
                                     <div className="inline-flex items-center justify-end gap-2">
                                       <button
                                         type="button"
-                                        disabled={isVerifyingPlayback}
+                                        disabled={
+                                          selectedSite
+                                            ? getVideoTaskState(selectedSite.id, item.url).status !== 'idle'
+                                            : false
+                                        }
                                         onClick={() =>
                                           void handleVerifyPlayback({
                                             detailUrl: item.url,
                                             query: item.title,
                                           })
                                         }
-                                        className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 font-sans text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+                                        className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 font-sans text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-60"
                                       >
-                                        <Play className="w-2.5 h-2.5" aria-hidden="true" />
-                                        测播
+                                        {selectedSite &&
+                                        getVideoTaskState(selectedSite.id, item.url).status === 'running' ? (
+                                          <Loader2 className="w-2.5 h-2.5 animate-spin" aria-hidden="true" />
+                                        ) : (
+                                          <Play className="w-2.5 h-2.5" aria-hidden="true" />
+                                        )}
+                                        {selectedSite &&
+                                        getVideoTaskState(selectedSite.id, item.url).status === 'running'
+                                          ? '解析中'
+                                          : '测播'}
                                       </button>
                                       <a
                                         href={item.url}
