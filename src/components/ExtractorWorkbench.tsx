@@ -48,6 +48,7 @@ import {
 import { apiUrl } from '../lib/api';
 import {
   classifyTvType,
+  isUiOrAccountNoiseTitle,
   normalizeHomePageUrl,
   parseUrlBatch,
   proofreadCategories,
@@ -65,6 +66,7 @@ import {
 } from '../lib/clientExtract';
 import {
   buildEncodedSearchUrl,
+  isAdOrNoiseTitle,
   matchesSearchQuery,
   parseSearchResponse,
   pickSuggestedKeywords,
@@ -4978,100 +4980,83 @@ export function ExtractorWorkbench({
               </div>
 
               {/* Sample Extracted Items Verification (Cards on mobile, Table on desktop) */}
-              <div className="pt-2 border-t border-slate-100 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    实时抓取样本校验 ({selectedSite.sampleItems.length} 条)
-                  </h3>
-                </div>
+              {(() => {
+                const NON_VIDEO_SAMPLE_PATH_RE =
+                  /\/(?:login|signin|sign-in|signup|sign-up|register|logout|account|auth|oauth|forgot|reset-password|privacy|terms|dmca|contact|advertise|about|help|faq|cookie|cookies|policy|settings|profile|notifications?)(?:\/|$|\?|\.)/i;
+                const cleanSampleItems = selectedSite.sampleItems.filter((item) => {
+                  const title = (item.title || '').trim();
+                  if (!title || isUiOrAccountNoiseTitle(title) || isAdOrNoiseTitle(title)) {
+                    return false;
+                  }
+                  try {
+                    const p = new URL(item.url).pathname;
+                    if (NON_VIDEO_SAMPLE_PATH_RE.test(p)) return false;
+                  } catch {
+                    if (NON_VIDEO_SAMPLE_PATH_RE.test(item.url || '')) return false;
+                  }
+                  return true;
+                });
+                const filteredNoiseCount = selectedSite.sampleItems.length - cleanSampleItems.length;
+                const detailPrefixes = new Set<string>();
+                for (const item of cleanSampleItems) {
+                  try {
+                    const segs = new URL(item.url).pathname.split('/').filter(Boolean);
+                    if (segs.length >= 2) {
+                      detailPrefixes.add(`/${segs.slice(0, -1).join('/')}`);
+                    } else if (segs.length === 1) {
+                      detailPrefixes.add('/');
+                    }
+                  } catch {
+                    // ignore malformed URL
+                  }
+                }
+                const hasMixedDetailPrefixes = detailPrefixes.size > 1;
 
-                {selectedSite.sampleItems.length === 0 ? (
-                  <p className="text-xs text-slate-500 py-3">
-                    暂无样本条目，建议检查站点是否需要手动调整 listItem 选择器。
-                  </p>
-                ) : (
-                  <>
-                    {/* Mobile stacked cards */}
-                    <div className="sm:hidden border border-slate-200 rounded-xl divide-y divide-slate-100 bg-white overflow-hidden">
-                      {selectedSite.sampleItems.map((item, idx) => (
-                        <div key={`${item.url}-${idx}`} className="p-3 flex items-center justify-between gap-2.5">
-                          <div className="min-w-0 flex-1">
-                            <div className="text-xs font-semibold text-slate-900 line-clamp-2 leading-snug">
-                              {item.title}
-                            </div>
-                            <div className="mt-1 flex items-center gap-1.5 text-[11px] text-slate-500 min-w-0">
-                              {item.badge && (
-                                <span className="shrink-0 px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
-                                  {item.badge}
-                                </span>
-                              )}
-                              <a
-                                href={item.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-0.5 font-mono truncate hover:text-blue-600"
-                              >
-                                <span className="truncate">
-                                  {item.url.replace(selectedSite.mainUrl, '') || '/'}
-                                </span>
-                                <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
-                              </a>
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            disabled={isVerifyingPlayback}
-                            onClick={() =>
-                              void handleVerifyPlayback({
-                                detailUrl: item.url,
-                                query: item.title,
-                              })
-                            }
-                            className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 shrink-0"
-                          >
-                            <Play className="w-3 h-3" aria-hidden="true" />
-                            <span>测播</span>
-                          </button>
-                        </div>
-                      ))}
+                return (
+                  <div className="pt-2 border-t border-slate-100 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-sm font-semibold text-slate-900">
+                          实时抓取样本校验 ({cleanSampleItems.length} 条)
+                        </h3>
+                        {filteredNoiseCount > 0 && (
+                          <span className="text-[11px] text-slate-500 bg-slate-100 px-2 py-0.5 rounded-md">
+                            已过滤 {filteredNoiseCount} 条登录/无关噪声
+                          </span>
+                        )}
+                      </div>
+                      {hasMixedDetailPrefixes && (
+                        <span className="text-[11px] text-sky-700 bg-sky-50 border border-sky-200/80 px-2 py-0.5 rounded-md">
+                          检测到多级动态路径，将保留每条真实链接
+                        </span>
+                      )}
                     </div>
 
-                    {/* Desktop table */}
-                    <div className="hidden sm:block border border-slate-200 rounded-lg overflow-hidden">
-                      <table className="w-full text-left border-collapse">
-                        <thead>
-                          <tr className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600">
-                            <th className="py-2 px-3 font-medium">片名</th>
-                            <th className="py-2 px-3 font-medium">标注</th>
-                            <th className="py-2 px-3 font-medium text-right">详情路径</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 text-xs">
-                          {selectedSite.sampleItems.map((item, idx) => (
-                            <tr key={`${item.url}-${idx}`} className="hover:bg-slate-50/70">
-                              <td className="py-2 px-3 font-medium text-slate-900">{item.title}</td>
-                              <td className="py-2 px-3 text-slate-500">{item.badge || '—'}</td>
-                              <td className="py-2 px-3 text-right font-mono text-slate-500">
-                                <div className="inline-flex items-center justify-end gap-2">
-                                  <button
-                                    type="button"
-                                    disabled={isVerifyingPlayback}
-                                    onClick={() =>
-                                      void handleVerifyPlayback({
-                                        detailUrl: item.url,
-                                        query: item.title,
-                                      })
-                                    }
-                                    className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 font-sans text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
-                                  >
-                                    <Play className="w-2.5 h-2.5" aria-hidden="true" />
-                                    测播
-                                  </button>
+                    {cleanSampleItems.length === 0 ? (
+                      <p className="text-xs text-slate-500 py-3">
+                        暂无有效视频样本条目，建议检查站点是否需要手动调整 listItem 选择器。
+                      </p>
+                    ) : (
+                      <>
+                        {/* Mobile stacked cards */}
+                        <div className="sm:hidden border border-slate-200 rounded-xl divide-y divide-slate-100 bg-white overflow-hidden">
+                          {cleanSampleItems.map((item, idx) => (
+                            <div key={`${item.url}-${idx}`} className="p-3 flex items-center justify-between gap-2.5">
+                              <div className="min-w-0 flex-1">
+                                <div className="text-xs font-semibold text-slate-900 line-clamp-2 leading-snug">
+                                  {item.title}
+                                </div>
+                                <div className="mt-1 flex items-center gap-1.5 text-[11px] text-slate-500 min-w-0">
+                                  {item.badge && (
+                                    <span className="shrink-0 px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                                      {item.badge}
+                                    </span>
+                                  )}
                                   <a
                                     href={item.url}
                                     target="_blank"
                                     rel="noopener noreferrer"
-                                    className="inline-flex items-center gap-1 hover:text-blue-600 max-w-[160px] truncate align-bottom"
+                                    className="inline-flex items-center gap-0.5 font-mono truncate hover:text-blue-600"
                                   >
                                     <span className="truncate">
                                       {item.url.replace(selectedSite.mainUrl, '') || '/'}
@@ -5079,15 +5064,79 @@ export function ExtractorWorkbench({
                                     <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
                                   </a>
                                 </div>
-                              </td>
-                            </tr>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={isVerifyingPlayback}
+                                onClick={() =>
+                                  void handleVerifyPlayback({
+                                    detailUrl: item.url,
+                                    query: item.title,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 shrink-0"
+                              >
+                                <Play className="w-3 h-3" aria-hidden="true" />
+                                <span>测播</span>
+                              </button>
+                            </div>
                           ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </>
-                )}
-              </div>
+                        </div>
+
+                        {/* Desktop table */}
+                        <div className="hidden sm:block border border-slate-200 rounded-lg overflow-hidden">
+                          <table className="w-full text-left border-collapse">
+                            <thead>
+                              <tr className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600">
+                                <th className="py-2 px-3 font-medium">片名</th>
+                                <th className="py-2 px-3 font-medium">标注</th>
+                                <th className="py-2 px-3 font-medium text-right">详情路径</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 text-xs">
+                              {cleanSampleItems.map((item, idx) => (
+                                <tr key={`${item.url}-${idx}`} className="hover:bg-slate-50/70">
+                                  <td className="py-2 px-3 font-medium text-slate-900">{item.title}</td>
+                                  <td className="py-2 px-3 text-slate-500">{item.badge || '—'}</td>
+                                  <td className="py-2 px-3 text-right font-mono text-slate-500">
+                                    <div className="inline-flex items-center justify-end gap-2">
+                                      <button
+                                        type="button"
+                                        disabled={isVerifyingPlayback}
+                                        onClick={() =>
+                                          void handleVerifyPlayback({
+                                            detailUrl: item.url,
+                                            query: item.title,
+                                          })
+                                        }
+                                        className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 font-sans text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+                                      >
+                                        <Play className="w-2.5 h-2.5" aria-hidden="true" />
+                                        测播
+                                      </button>
+                                      <a
+                                        href={item.url}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-1 hover:text-blue-600 max-w-[200px] truncate align-bottom"
+                                      >
+                                        <span className="truncate">
+                                          {item.url.replace(selectedSite.mainUrl, '') || '/'}
+                                        </span>
+                                        <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                      </a>
+                                    </div>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })()}
               </div>
             </section>
           )}

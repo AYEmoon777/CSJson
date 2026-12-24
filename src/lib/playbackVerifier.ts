@@ -12,9 +12,12 @@ import {
   xorDecryptBase64,
 } from './extractor.ts';
 import {
+  buildEncodedSearchUrl,
   extractJsCookieGate,
   liveSearchSite,
   matchesSearchQuery,
+  parseSearchResponse,
+  urlMatchesDetailQuery,
   type GenericSearchFetcher,
 } from './searchEngine.ts';
 import { isAntiBotChallengeHtml } from './fallbackExtract.ts';
@@ -228,25 +231,75 @@ function buildAlternateDetailUrls(detailUrl: string): string[] {
   try {
     const parsed = new URL(detailUrl);
     const alts: string[] = [];
+    const seen = new Set<string>([detailUrl]);
+    const pushAlt = (pathname: string) => {
+      const normalized = pathname.startsWith('/') ? pathname : `/${pathname}`;
+      const candidate = `${parsed.origin}${normalized}${parsed.search}`;
+      if (!seen.has(candidate)) {
+        seen.add(candidate);
+        alts.push(candidate);
+      }
+    };
+
     const pathname = parsed.pathname;
     // Strip accidental `/v/` prefix (e.g. sextb.net `/v/sdmm-248-rm` -> `/sdmm-248-rm`)
     const strippedV = pathname.match(/^\/v\/([^/]+\/?)$/i);
     if (strippedV?.[1]) {
-      alts.push(`${parsed.origin}/${strippedV[1]}${parsed.search}`);
+      pushAlt(`/${strippedV[1]}`);
     }
     // Strip accidental `/video/` prefix
     const strippedVideo = pathname.match(/^\/video\/([^/]+\/?)$/i);
     if (strippedVideo?.[1]) {
-      alts.push(`${parsed.origin}/${strippedVideo[1]}${parsed.search}`);
+      pushAlt(`/${strippedVideo[1]}`);
     }
+
+    // Strip leading shard / mirror / locale prefixes one segment at a time
+    // e.g. `/dm43/en/club-176` -> `/en/club-176` -> `/club-176`
+    //      `/en/dldss-588` -> `/dldss-588`
+    const parts = pathname.split('/').filter(Boolean);
+    const trailingSlash = pathname.endsWith('/') && parts.length > 0 ? '/' : '';
+    const isPrefixSegment = (seg: string) =>
+      /^(?:dm\d{1,4}|s\d{1,3}|c\d{1,3}|en|ja|jp|cn|zh|ko|tw|hk|vi|th|id|ms|de|fr|es|pt|ru|v|video|videos|watch|movie|movies|play|detail)$/i.test(
+        seg
+      );
+    for (let i = 0; i < Math.min(parts.length - 1, 3); i++) {
+      if (!isPrefixSegment(parts[i])) break;
+      const rest = parts.slice(i + 1).join('/');
+      if (rest) {
+        pushAlt(`/${rest}${trailingSlash}`);
+      }
+    }
+
     // Try adding `/v/` prefix for root-level slugs
     const rootSlug = pathname.match(/^\/([a-z0-9][a-z0-9_-]{2,}(?:\.html?)?)\/?$/i);
     if (rootSlug?.[1]) {
-      alts.push(`${parsed.origin}/v/${rootSlug[1]}${parsed.search}`);
+      pushAlt(`/v/${rootSlug[1]}`);
     }
-    return alts.filter((u) => u !== detailUrl);
+    return alts;
   } catch {
     return [];
+  }
+}
+
+function extractRecoveryQueryFromDetailUrl(detailUrl: string, titleHint?: string): string | null {
+  try {
+    const parsed = new URL(detailUrl);
+    const lastSeg = parsed.pathname.split('/').filter(Boolean).pop() || '';
+    const cleanSeg = decodeURIComponent(lastSeg).replace(/\.(?:html?|php|aspx?)$/i, '').trim();
+    const codeMatch = cleanSeg.match(/^([a-z]{2,8}-\d{2,6})\b/i) || cleanSeg.match(/\b([a-z]{2,8}-\d{2,6})\b/i);
+    if (codeMatch?.[1]) {
+      return codeMatch[1].toUpperCase();
+    }
+    if (titleHint) {
+      const titleCode = titleHint.match(/\b([a-z]{2,8}-\d{2,6})\b/i);
+      if (titleCode?.[1]) return titleCode[1].toUpperCase();
+    }
+    if (cleanSeg.length >= 4 && /[a-z]/i.test(cleanSeg)) {
+      return cleanSeg.slice(0, 64);
+    }
+    return null;
+  } catch {
+    return null;
   }
 }
 
@@ -1848,8 +1901,25 @@ export async function verifyPlayableStreamsForDetailPage(
         timeoutMs: 5000,
         headers: { Referer: options?.customReferer || `${site.mainUrl}/` },
       });
-      // Smart 404/410 recovery (e.g. sextb.net `/v/sdmm-248-rm` -> `/sdmm-248-rm`)
+      // Track HTTP redirects (301/302) so relative assets & Referer match the real sharded/locale path
+      if (
+        detRes.status >= 200 &&
+        detRes.status < 400 &&
+        detRes.finalUrl &&
+        detRes.finalUrl !== effectiveDetailUrl
+      ) {
+        effectiveDetailUrl = detRes.finalUrl;
+        try {
+          detailOrigin = new URL(effectiveDetailUrl).origin;
+        } catch {
+          // ignore
+        }
+      }
+      // Smart 404/410 recovery (e.g. sextb.net `/v/sdmm-248-rm` -> `/sdmm-248-rm`,
+      // or missav.ws sharded paths `/en/club-176` -> `/dm43/en/club-176`)
       if (detRes.status === 404 || detRes.status === 410) {
+        const originalStatus = detRes.status;
+        let recovered = false;
         const altUrls = buildAlternateDetailUrls(effectiveDetailUrl);
         for (const altUrl of altUrls) {
           try {
@@ -1858,7 +1928,9 @@ export async function verifyPlayableStreamsForDetailPage(
               headers: { Referer: options?.customReferer || `${site.mainUrl}/` },
             });
             if (altRes.status >= 200 && altRes.status < 400 && (altRes.text || '').length > 500) {
-              logs.push(`原详情页返回 HTTP ${detRes.status}，已自动修正路径 → ${altUrl} (${altRes.status})`);
+              logs.push(
+                `原详情页返回 HTTP ${originalStatus}，已自动修正路径 → ${altRes.finalUrl || altUrl} (${altRes.status})`
+              );
               effectiveDetailUrl = altRes.finalUrl || altUrl;
               try {
                 detailOrigin = new URL(effectiveDetailUrl).origin;
@@ -1866,10 +1938,70 @@ export async function verifyPlayableStreamsForDetailPage(
                 // ignore
               }
               detRes = altRes;
+              recovered = true;
               break;
             }
           } catch {
             // keep trying next alternate path
+          }
+        }
+
+        // Universal search-based recovery for sites with dynamic shard/directory prefixes
+        if (!recovered && site.searchUrlTemplate) {
+          const recoveryQuery = extractRecoveryQueryFromDetailUrl(
+            effectiveDetailUrl,
+            options?.testedTitle || capturedTitle
+          );
+          if (recoveryQuery) {
+            try {
+              const recoverySearchUrl = buildEncodedSearchUrl(
+                site.searchUrlTemplate,
+                recoveryQuery,
+                site.mainUrl
+              );
+              const searchRes = await session.request(recoverySearchUrl, {
+                timeoutMs: 5000,
+                headers: { Referer: `${site.mainUrl}/` },
+              });
+              if (searchRes.status >= 200 && searchRes.status < 400 && (searchRes.text || '').trim().length > 20) {
+                const parsed = parseSearchResponse(
+                  searchRes.text,
+                  searchRes.finalUrl || recoverySearchUrl,
+                  site.mainUrl,
+                  recoveryQuery,
+                  site.selectors,
+                  site.searchConfig?.detailUrlPattern
+                );
+                const candidate = parsed.items.find(
+                  (it) =>
+                    it.url &&
+                    it.url !== effectiveDetailUrl &&
+                    (urlMatchesDetailQuery(it.url, recoveryQuery) ||
+                      matchesSearchQuery(it.title, recoveryQuery))
+                );
+                if (candidate?.url) {
+                  const recRes = await session.request(candidate.url, {
+                    timeoutMs: 5000,
+                    headers: { Referer: recoverySearchUrl },
+                  });
+                  if (recRes.status >= 200 && recRes.status < 400 && (recRes.text || '').length > 200) {
+                    const resolvedUrl = recRes.finalUrl || candidate.url;
+                    logs.push(
+                      `原详情页返回 HTTP ${originalStatus}，已通过站内搜索定位真实路径 → ${resolvedUrl} (${recRes.status})`
+                    );
+                    effectiveDetailUrl = resolvedUrl;
+                    try {
+                      detailOrigin = new URL(effectiveDetailUrl).origin;
+                    } catch {
+                      // ignore
+                    }
+                    detRes = recRes;
+                  }
+                }
+              }
+            } catch {
+              // search recovery is best-effort
+            }
           }
         }
       }

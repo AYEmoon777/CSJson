@@ -2546,6 +2546,114 @@ test('buildPlaylistHeaderVariants tries page-origin Referer with/without Origin 
   assert.match(blockedRoute.statusText, /CDN 防盗链或 Cloudflare 拦截/);
 });
 
+test('verifyPlayableStreamsForDetailPage recovers from 404 /en/club-176 via site search to sharded /dm43/en/club-176', async () => {
+  clearLearnedSitePlayerMemory();
+  const site = createBaseMockSite({
+    name: 'MissAVShardMock',
+    internalName: 'MissAVShardMock',
+    mainUrl: 'https://missav.ws',
+    searchUrlTemplate: '/en/search/{query}',
+    selectors: {
+      listItem: '.thumbnail',
+      title: '.title',
+      link: 'a',
+      poster: 'img',
+      posterAttr: 'src',
+      badge: '',
+      episodeItem: '',
+      playerIframe: 'iframe',
+    },
+    sampleItems: [
+      { title: 'CLUB-176 Mock', url: 'https://missav.ws/dm43/en/club-176', posterUrl: '', badge: '' },
+    ],
+  });
+
+  const m3u8Url = 'https://c.surrit.com/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/playlist.m3u8';
+  const masterPlaylist = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720\n720p/video.m3u8\n';
+  const mediaPlaylist = '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n';
+  const tsBytes = new Uint8Array(200);
+  tsBytes[0] = 0x47;
+  tsBytes[188] = 0x47;
+
+  const requestedUrls: string[] = [];
+  const fetcher: VerifierFetcher = async (url) => {
+    requestedUrls.push(url);
+    if (url === 'https://missav.ws/en/club-176' || url === 'https://missav.ws/club-176' || url === 'https://missav.ws/v/club-176') {
+      return {
+        finalUrl: url,
+        status: 404,
+        contentType: 'text/html',
+        text: '<html><body>404 Not Found</body></html>',
+      };
+    }
+    if (url.startsWith('https://missav.ws/en/search/CLUB-176')) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<html><body><main>
+          <div class="thumbnail"><a href="/dm43/en/club-176"><img src="/club.jpg" /></a><div class="title">CLUB-176 Sharded Real</div></div>
+        </main></body></html>`,
+      };
+    }
+    if (url === 'https://missav.ws/dm43/en/club-176') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<html><head><title>CLUB-176 Sharded Real</title></head><body>
+          <h1>CLUB-176 Sharded Real</h1>
+          <script>var source = "${m3u8Url}";</script>
+          ${'<!-- pad -->'.repeat(80)}
+        </body></html>`,
+      };
+    }
+    if (url === m3u8Url) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: masterPlaylist,
+      };
+    }
+    if (url.endsWith('720p/video.m3u8')) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'application/vnd.apple.mpegurl',
+        text: mediaPlaylist,
+      };
+    }
+    if (url.endsWith('seg0.ts')) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'video/mp2t',
+        text: '',
+        bytes: tsBytes,
+      };
+    }
+    return {
+      finalUrl: url,
+      status: 404,
+      contentType: 'text/plain',
+      text: 'not found',
+    };
+  };
+
+  const result = await verifyPlayableStreamsForDetailPage(
+    site,
+    'https://missav.ws/en/club-176',
+    fetcher,
+    { testedTitle: 'CLUB-176' }
+  );
+
+  assert.equal(result.verification.testedDetailUrl, 'https://missav.ws/dm43/en/club-176');
+  assert.ok(result.logs.some((l) => l.includes('已通过站内搜索定位真实路径') && l.includes('/dm43/en/club-176')));
+  assert.ok(result.verification.playableCount >= 1);
+  assert.equal(result.verification.bestStreamUrl, m3u8Url);
+});
+
 
 
 

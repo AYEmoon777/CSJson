@@ -128,13 +128,32 @@ const ACTION_TITLE_NOISE_RE =
   /^(立即播放|在线播放|马上观看|开始播放|播放|正片|详情|查看详情|影片详情|剧情简介|更多|展开|收起|收藏|下载|分享|watch\s*now|play\s*now|play|watch|details?|view\s*details?|more|download|trailer)$/i;
 
 const AD_OR_NOISE_TITLE_RE =
-  /(?:\badvertise\s+on\b|\byour\s+banner\s+here\b|\bbanner\s+ad\b|\bplace\s+your\s+ad\b|\bbuy\s+ads?\b|\badvertising\b|\bsponsored\b|\bsponsorship\b|\bcontact\s+us\b|\bdmca\b|\bprivacy\s+policy\b|\bterms\s+of\s+(?:service|use)\b|广告投放|联系广告|商务合作|广告位|赞助商)/i;
+  /(?:\badvertise\s+on\b|\byour\s+banner\s+here\b|\bbanner\s+ad\b|\bplace\s+your\s+ad\b|\bbuy\s+ads?\b|\badvertising\b|\bsponsored\b|\bsponsorship\b|\bcontact\s+us\b|\bdmca\b|\bprivacy\s+policy\b|\bterms\s+of\s+(?:service|use)\b|\blog\s*in\b|\blogin\s+to\s+(?:your\s+)?account\b|\bsign\s*in\b|\bsign\s*up\b|\blog\s*out\b|\bsign\s*out\b|\bcreate\s+(?:an\s+)?account\b|\bforgot\s+(?:your\s+)?password\b|\breset\s+password\b|\bmy\s+account\b|\baccount\s+settings?\b|\bremember\s+me\b|\bage\s+verification\b|\bverify\s+your\s+age\b|\bare\s+you\s+(?:over\s+)?18\b|\bcookie\s+(?:settings?|policy|consent|preferences?)\b|\baccept\s+(?:all\s+)?cookies?\b|\benable\s+javascript\b|广告投放|联系广告|商务合作|广告位|赞助商|登录账号|立即登录|免费注册|注册账号|忘记密码|找回密码|退出登录|会员中心|个人中心|年龄验证)/i;
 
 const NON_DETAIL_LINK_RE =
   /\/(vodtype|vodshow|vodsearch|type|show|cat|category|categories|genre|genres|tag|tags|actor|actors|director|directors|star|stars|area|region|year|lang|login|signin|signup|register|logout|user|member|account|history|download|app|about|contact|privacy|terms|feedback|gbook|comment|search|advertise|advertising|banner|sponsor|promo|dmca|faq|support|donate|pricing|vip|upgrade|cdn-cgi|static|assets)(\/|$|\?|[-_.])/i;
 
 /**
- * Returns true if a card/link title looks like an action button or site ad/banner/legal entry.
+ * Matches dynamic locale/shard-prefixed code slug detail URLs universally
+ * (e.g. `/dm43/en/club-176`, `/en/dldss-588-uncensored-leak`, `/s2/ja/abc-123`, `/abw-252-rm`).
+ */
+export function isDynamicCodeSlugHref(rawHref: string): boolean {
+  if (!rawHref) return false;
+  let pathname = rawHref;
+  try {
+    if (/^https?:\/\//i.test(rawHref)) pathname = new URL(rawHref).pathname;
+  } catch {
+    return false;
+  }
+  pathname = pathname.split(/[?#]/)[0] || '';
+  if (!pathname || NON_DETAIL_LINK_RE.test(pathname)) return false;
+  return /^\/(?:[a-z0-9]{1,8}\/){0,3}[a-z]{2,8}-\d{2,6}(?:-[a-z0-9-]+)?(?:\.html?)?\/?$/i.test(
+    pathname
+  );
+}
+
+/**
+ * Returns true if a card/link title looks like an action button or site ad/banner/legal/auth entry.
  */
 export function isAdOrNoiseTitle(title: string): boolean {
   const clean = (title || '').replace(/\s+/g, ' ').trim();
@@ -774,6 +793,7 @@ export function inferDetailUrlPatternFromSamples(
   } catch {
     origin = '';
   }
+  const patterns = new Set<string>();
   for (const item of sampleItems) {
     if (!item.url) continue;
     let pathname = item.url;
@@ -788,19 +808,29 @@ export function inferDetailUrlPatternFromSamples(
     }
     const vodDetailMatch = pathname.match(/^(\/[a-z0-9/_-]*?(?:voddetail|vod\/detail\/id|detail|video|movie|vod|v)\/)(\d+)(\.html?)?$/i);
     if (vodDetailMatch) {
-      return `${vodDetailMatch[1]}{id}${vodDetailMatch[3] || ''}`;
+      patterns.add(`${vodDetailMatch[1]}{id}${vodDetailMatch[3] || ''}`);
+      continue;
     }
     const slugDetailMatch = pathname.match(/^(\/(?:v|video|watch|movie)\/)([a-z0-9][a-z0-9_-]{2,})(\.html?)?$/i);
     if (slugDetailMatch) {
-      return `${slugDetailMatch[1]}{id}${slugDetailMatch[3] || ''}`;
+      patterns.add(`${slugDetailMatch[1]}{id}${slugDetailMatch[3] || ''}`);
+      continue;
+    }
+    // Dynamic shard / locale-prefixed code slugs (e.g. `/dm43/en/club-176` vs `/en/dldss-588`).
+    // If samples have different prefixes, return undefined so per-item real hrefs are always preserved.
+    const shardedCodeMatch = pathname.match(/^(\/(?:[a-z0-9]{1,8}\/){1,3})([a-z]{2,8}-\d{2,6}(?:-[a-z0-9-]+)?)(\.html?)?\/?$/i);
+    if (shardedCodeMatch) {
+      patterns.add(`${shardedCodeMatch[1]}{id}${shardedCodeMatch[3] || ''}`);
+      continue;
     }
     // Root-level code slug URLs (e.g. sextb.net `/abw-252-rm`, `/sdmm-248-rm`)
     const rootCodeMatch = pathname.match(/^\/([a-z]{2,8}-\d{2,6}(?:-[a-z0-9]{1,8})?)(\.html?)?\/?$/i);
     if (rootCodeMatch) {
-      return `/{id}${rootCodeMatch[2] || ''}`;
+      patterns.add(`/{id}${rootCodeMatch[2] || ''}`);
+      continue;
     }
   }
-  return undefined;
+  return patterns.size === 1 ? Array.from(patterns)[0] : undefined;
 }
 
 /**
@@ -1539,7 +1569,7 @@ function resolveDetailUrlFromJsonItem(
   rootUrlPattern?: string
 ): string {
   const origin = new URL(baseUrl).origin;
-  const directFields = ['url', 'link', 'href', 'detailUrl', 'detail_url'];
+  const directFields = ['url', 'link', 'href', 'detailUrl', 'detail_url', 'permalink', 'page_url', 'path'];
   for (const f of directFields) {
     const val = obj[f];
     if (typeof val === 'string' && val.trim()) {
@@ -1886,6 +1916,7 @@ function extractCardFromElement(
     let score = 1;
     if (/\/(voddetail|vod\/detail|detail)\b/i.test(href)) score += 6;
     else if (DETAIL_LINK_HINT_RE.test(href)) score += 3;
+    else if (isDynamicCodeSlugHref(href)) score += 5;
     if (a.attr('title') && !ACTION_TITLE_NOISE_RE.test(a.attr('title')!.trim())) score += 2;
     if (a.find('img').length > 0) score += 1;
     if (score > bestAnchorScore) {
@@ -2170,7 +2201,7 @@ export function parseSearchResponse(
       if (a.closest('header, nav, footer').length > 0) return;
       const rawHref = (a.attr('href') || '').trim();
       if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('javascript:')) return;
-      if (!DETAIL_LINK_HINT_RE.test(rawHref) || NON_DETAIL_LINK_RE.test(rawHref)) return;
+      if ((!DETAIL_LINK_HINT_RE.test(rawHref) && !isDynamicCodeSlugHref(rawHref)) || NON_DETAIL_LINK_RE.test(rawHref)) return;
       const fullUrl = normalizeSafeUrl(rawHref, baseUrl);
       if (!fullUrl || seen.has(fullUrl) || isExternalSocialOrPromoUrl(fullUrl)) return;
       const img = a.find('img').first().length > 0 ? a.find('img').first() : a.parent().find('img').first();
@@ -2362,6 +2393,40 @@ const KEYWORD_EN_STOPWORDS = new Set([
   'clip',
   'rm',
   'vr',
+  'login',
+  'signin',
+  'signup',
+  'logout',
+  'account',
+  'register',
+  'password',
+  'forgot',
+  'remember',
+  'verify',
+  'verification',
+  'cookies',
+  'cookie',
+  'accept',
+  'agree',
+  'subscribe',
+  'member',
+  'members',
+  'profile',
+  'settings',
+  'search',
+  'menu',
+  'home',
+  'welcome',
+  'please',
+  'your',
+  'here',
+  'click',
+  'this',
+  'that',
+  'with',
+  'from',
+  'into',
+  'create',
 ]);
 
 const KEYWORD_CJK_STOPWORDS_RE =
@@ -2431,6 +2496,7 @@ function seededShuffle<T>(items: T[], seed: number): T[] {
 }
 
 function extractSingleKeywordFromSample(item: SampleVideoItem): string | null {
+  if (isAdOrNoiseTitle(item.title || '')) return null;
   const rawTitle = (item.title || '')
     .replace(/\s*(?:\[[^\]]{1,24}\]|【[^】]{1,24}】|\([^)]{1,18}\)|（[^）]{1,18}）)\s*/g, ' ')
     .replace(/\b(?:19|20)\d{2}\b/g, ' ')
@@ -2448,9 +2514,9 @@ function extractSingleKeywordFromSample(item: SampleVideoItem): string | null {
     }
   }
 
-  // 2) Or catalog codes embedded inside detail URL slug (e.g. /jav/hmn-935-reduce-mosaic-ltx/)
+  // 2) Or catalog codes embedded inside detail URL slug (including sharded/locale paths like `/dm43/en/club-176`)
   const urlCode = (item.url || '').match(
-    /\/(?:v|video|watch|movie|jav|film|play)\/([a-z]{2,6}-\d{2,6})(?:-[a-z0-9-]+)?\/?$/i
+    /\/(?:[a-z0-9]{1,10}\/){0,3}([a-z]{2,6}-\d{2,6})(?:-[a-z0-9-]+)?(?:\.html?)?\/?(?:[?#].*)?$/i
   );
   if (urlCode?.[1]) {
     return urlCode[1].toUpperCase();
@@ -2526,6 +2592,7 @@ export function extractSuggestedKeywordPool(
   // Secondary pass: if pool has fewer than 3 distinct items, extract an extra clean token
   if (pool.length < 3) {
     for (const item of profile.sampleItems || []) {
+      if (isAdOrNoiseTitle(item.title || '')) continue;
       const cleaned = (item.title || '')
         .replace(/\[[^\]]{1,24}\]|【[^】]{1,24}】|\([^)]{1,18}\)/g, ' ')
         .replace(KEYWORD_CJK_STOPWORDS_RE, ' ')

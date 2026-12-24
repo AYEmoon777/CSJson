@@ -5,6 +5,8 @@ import {
   buildQuerySlugCandidates,
   extractJsCookieGate,
   extractSuggestedKeywordPool,
+  inferDetailUrlPatternFromSamples,
+  isDynamicCodeSlugHref,
   liveSearchSite,
   matchesSearchQuery,
   parseRssSearchItems,
@@ -1380,6 +1382,57 @@ test('searchTemplateLocked restricts buildSearchCandidates and liveSearchSite st
     { maxCandidates: 2, concurrency: 1, timeoutMs: 200, totalTimeoutMs: 1000 }
   );
   assert.equal(sniffUrls[0], 'https://locked.example.org/cn/');
+});
+
+test('dynamic sharded code slugs work across mixed directory prefixes and reject Login noise keywords', () => {
+  assert.equal(isDynamicCodeSlugHref('/dm43/en/club-176'), true);
+  assert.equal(isDynamicCodeSlugHref('/en/dldss-588-uncensored-leak'), true);
+  assert.equal(isDynamicCodeSlugHref('/en/search/CLUB-176'), false);
+  assert.equal(isDynamicCodeSlugHref('/en/login'), false);
+
+  const mixedSamples = [
+    { title: 'CLUB-176 Sample One', url: 'https://missav.ws/dm43/en/club-176', posterUrl: '', badge: '' },
+    { title: 'DLDSS-588 Sample Two', url: 'https://missav.ws/en/dldss-588', posterUrl: '', badge: '' },
+    { title: 'Login to your account', url: 'https://missav.ws/en/login', posterUrl: '', badge: '' },
+  ];
+  assert.equal(inferDetailUrlPatternFromSamples(mixedSamples, 'https://missav.ws'), undefined);
+
+  const uniformSamples = [
+    { title: 'CLUB-176 One', url: 'https://missav.ws/dm43/en/club-176', posterUrl: '', badge: '' },
+    { title: 'CLUB-177 Two', url: 'https://missav.ws/dm43/en/club-177', posterUrl: '', badge: '' },
+  ];
+  assert.equal(
+    inferDetailUrlPatternFromSamples(uniformSamples, 'https://missav.ws'),
+    '/dm43/en/{id}'
+  );
+
+  const searchHtml = `<!doctype html>
+  <html><body>
+    <main>
+      <a href="/en/login">Login to your account</a>
+      <a href="/dm43/en/club-176">CLUB-176 Real Sharded Page</a>
+      <a href="/en/dldss-588">DLDSS-588 Direct Locale Page</a>
+    </main>
+  </body></html>`;
+  const parsed = parseSearchResponse(
+    searchHtml,
+    'https://missav.ws/en/search/CLUB-176',
+    'https://missav.ws',
+    'CLUB-176'
+  );
+  assert.ok(parsed.items.some((item) => item.url === 'https://missav.ws/dm43/en/club-176'));
+  assert.equal(
+    parsed.items.some((item) => /login/i.test(item.title)),
+    false
+  );
+
+  const keywords = extractSuggestedKeywordPool({ sampleItems: mixedSamples });
+  assert.ok(keywords.includes('CLUB-176'));
+  assert.ok(keywords.includes('DLDSS-588'));
+  assert.equal(
+    keywords.some((kw) => /login|account|your/i.test(kw)),
+    false
+  );
 });
 
 

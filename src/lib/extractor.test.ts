@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   analyzeHtmlDocument,
   classifyTvType,
+  isUiOrAccountNoiseTitle,
   normalizeHomePageUrl,
   parseUrlBatch,
   proofreadCategories,
@@ -328,3 +329,37 @@ test('normalizeHomePageUrl, resolveSiteHomeUrl, and analyzeHtmlDocument preserve
   assert.equal(rootProfile.homePageUrl, undefined);
   assert.equal(resolveSiteHomeUrl(rootProfile), 'https://demo.example.org');
 });
+
+test('analyzeHtmlDocument filters Login/Account UI noise and avoids freezing mixed shard detail prefixes', () => {
+  assert.equal(isUiOrAccountNoiseTitle('Login to your account'), true);
+  assert.equal(isUiOrAccountNoiseTitle('Sign up for free'), true);
+  assert.equal(isUiOrAccountNoiseTitle('Forgot password?'), true);
+  assert.equal(isUiOrAccountNoiseTitle('CLUB-176 Classic Title'), false);
+
+  const html = `<!doctype html>
+  <html lang="en">
+    <head><title>ShardVod</title></head>
+    <body>
+      <div class="thumbnail">
+        <a href="/en/login" title="Login to your account"><img src="/login.jpg" /></a>
+        <div class="title">Login to your account</div>
+      </div>
+      <div class="thumbnail">
+        <a href="/dm43/en/club-176" title="CLUB-176 Sample One"><img src="/club.jpg" /></a>
+        <div class="title">CLUB-176 Sample One</div>
+      </div>
+      <div class="thumbnail">
+        <a href="/en/dldss-588" title="DLDSS-588 Sample Two"><img src="/dldss.jpg" /></a>
+        <div class="title">DLDSS-588 Sample Two</div>
+      </div>
+    </body>
+  </html>`;
+
+  const profile = analyzeHtmlDocument(html, 'https://missav.ws/en/');
+  assert.equal(
+    profile.sampleItems.some((item) => /login/i.test(item.title) || /\/login/i.test(item.url)),
+    false
+  );
+  assert.equal(profile.searchConfig?.detailUrlPattern, undefined);
+});
+

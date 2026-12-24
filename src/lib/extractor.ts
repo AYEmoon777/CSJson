@@ -926,6 +926,22 @@ function extractImageFromNode($: cheerio.CheerioAPI, imgEl: cheerio.Cheerio<any>
 
 const CARD_TITLE_NOISE_RE = /^(?:trailer|play|watch|preview|watch\s*(?:now|the\s*trailer)|more|details?|预告|预告片|播放|观看|详情|查看)$/i;
 
+const UI_OR_ACCOUNT_NOISE_RE =
+  /(?:\blog\s*in\b|\blogin\s+to\s+(?:your\s+)?account\b|\bsign\s*in\b|\bsign\s*up\b|\blog\s*out\b|\bsign\s*out\b|\bcreate\s+(?:an\s+)?account\b|\bregister\s+(?:now|account|for\s+free)\b|^(?:register|login|signin|signup|logout)$|\bforgot\s+(?:your\s+)?password\b|\breset\s+password\b|\bremember\s+me\b|\bmy\s+account\b|\baccount\s+settings?\b|\bmanage\s+account\b|\buser\s+(?:center|profile|panel)\b|\bage\s+verification\b|\bverify\s+your\s+age\b|\bare\s+you\s+(?:over\s+)?18\b|\bcookie\s+(?:settings?|policy|consent|preferences?)\b|\baccept\s+(?:all\s+)?cookies?\b|\benable\s+javascript\b|\bprivacy\s+policy\b|\bterms\s+of\s+(?:service|use)\b|\bcontact\s+us\b|\badvertise\s+on\b|\byour\s+banner\s+here\b|\bdmca\b|登录(?:账号|账户|您的账号)?|立即登录|免费注册|注册账号|忘记密码|找回密码|退出登录|注销账号|会员中心|个人中心|账户设置|年龄验证|未满\s*18\s*岁|隐私政策|服务条款|使用条款|广告投放|商务合作)/i;
+
+const NON_VIDEO_CARD_PATH_RE =
+  /\/(?:login|signin|sign-?in|signup|sign-?up|register|logout|signout|auth|oauth|account|forgot-?password|reset-?password|age-?verify|privacy|terms|dmca|contact|advertise|advertising|banner|sponsor|vip|pricing|donate|faq|support)(\/|$|\?|[-_.]|\.html)/i;
+
+/**
+ * Returns true if a card title is UI chrome, action button, auth prompt, or legal/ad copy
+ * (e.g. "Login to your account", "Sign in", "Privacy Policy") rather than a video title.
+ */
+export function isUiOrAccountNoiseTitle(title: string): boolean {
+  const clean = (title || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return true;
+  return CARD_TITLE_NOISE_RE.test(clean) || UI_OR_ACCOUNT_NOISE_RE.test(clean);
+}
+
 function pickBestCardTitle(
   item: cheerio.Cheerio<any>,
   selectorStr: string,
@@ -933,7 +949,7 @@ function pickBestCardTitle(
   imgEl: cheerio.Cheerio<any>
 ): string {
   const clean = (s?: string) => (s || '').replace(/\s+/g, ' ').trim();
-  const isUsable = (s: string) => s.length >= 2 && !CARD_TITLE_NOISE_RE.test(s);
+  const isUsable = (s: string) => s.length >= 2 && !isUiOrAccountNoiseTitle(s);
 
   // 1. Prefer heading/title class nodes before generic a[title] (avoids matching hover trailer buttons)
   const headingNodes = item.find('.card__title, .module-poster-item-title, .module-card-item-title, .hl-item-title, .title, .name, h1, h2, h3, h4');
@@ -949,7 +965,7 @@ function pickBestCardTitle(
     for (let i = 0; i < matched.length; i++) {
       const el = matched.eq(i);
       const cls = el.attr('class') || '';
-      if (/trailer|share|bookmark|fav|like|vote|play-btn/i.test(cls) || el.attr('data-trailer')) continue;
+      if (/trailer|share|bookmark|fav|like|vote|play-btn|login|auth|modal/i.test(cls) || el.attr('data-trailer')) continue;
       const t = clean(el.attr('title')) || clean(el.text());
       if (isUsable(t)) return t;
     }
@@ -976,7 +992,10 @@ function pickBestCardLink(
 ): { el: cheerio.Cheerio<any>; href: string } {
   if (item.is('a')) {
     const selfHref = normalizeSafeUrl(item.attr('href'), baseUrl);
-    return { el: item, href: isExternalSocialOrPromoUrl(selfHref) ? '' : selfHref };
+    if (isExternalSocialOrPromoUrl(selfHref) || NON_VIDEO_CARD_PATH_RE.test(selfHref)) {
+      return { el: item, href: '' };
+    }
+    return { el: item, href: selfHref };
   }
   const links = item.find(linkSelector);
   for (let i = 0; i < links.length; i++) {
@@ -984,13 +1003,19 @@ function pickBestCardLink(
     const rawHref = (el.attr('href') || '').trim();
     const cls = el.attr('class') || '';
     if (!rawHref || rawHref === '#' || /^javascript:/i.test(rawHref)) continue;
-    if (/trailer|share|bookmark|fav|like|vote/i.test(cls) || el.attr('data-trailer')) continue;
+    if (/trailer|share|bookmark|fav|like|vote|login|auth/i.test(cls) || el.attr('data-trailer')) continue;
+    if (NON_VIDEO_CARD_PATH_RE.test(rawHref)) continue;
     const href = normalizeSafeUrl(rawHref, baseUrl);
-    if (href && !isExternalSocialOrPromoUrl(href)) return { el, href };
+    if (href && !isExternalSocialOrPromoUrl(href) && !NON_VIDEO_CARD_PATH_RE.test(href)) {
+      return { el, href };
+    }
   }
   const first = links.first();
   const fallbackHref = normalizeSafeUrl(first.attr('href'), baseUrl);
-  return { el: first, href: isExternalSocialOrPromoUrl(fallbackHref) ? '' : fallbackHref };
+  if (isExternalSocialOrPromoUrl(fallbackHref) || NON_VIDEO_CARD_PATH_RE.test(fallbackHref)) {
+    return { el: first, href: '' };
+  }
+  return { el: first, href: fallbackHref };
 }
 
 function detectCardsAndSelectors(
@@ -1047,7 +1072,15 @@ function detectCardsAndSelectors(
         detectedAttr = imgInfo.attr;
       }
 
-      if (idx < 24 && samples.length < 8 && rawTitle && href && !isExternalSocialOrPromoUrl(href, rawTitle)) {
+      if (
+        idx < 24 &&
+        samples.length < 8 &&
+        rawTitle &&
+        href &&
+        !isUiOrAccountNoiseTitle(rawTitle) &&
+        !NON_VIDEO_CARD_PATH_RE.test(href) &&
+        !isExternalSocialOrPromoUrl(href, rawTitle)
+      ) {
         samples.push({
           title: rawTitle.slice(0, 80),
           url: href,
@@ -1133,7 +1166,13 @@ function detectCardsAndSelectors(
         const imgInfo = extractImageFromNode($, item.find('img').first(), baseUrl);
         if (imgInfo.url) detectedAttr = imgInfo.attr;
 
-        if (title && href && !isExternalSocialOrPromoUrl(href, title)) {
+        if (
+          title &&
+          href &&
+          !isUiOrAccountNoiseTitle(title) &&
+          !NON_VIDEO_CARD_PATH_RE.test(href) &&
+          !isExternalSocialOrPromoUrl(href, title)
+        ) {
           samples.push({
             title: title.slice(0, 80),
             url: href,
@@ -1564,24 +1603,36 @@ export function analyzeHtmlDocument(
   const apiMatch = html.match(/(\/api\.php\/provide\/vod\/?[^\s"'<>]*)/i);
   const detectedApiEndpoint = apiMatch?.[1] ? apiMatch[1].split('?')[0] : undefined;
 
-  // Infer detail URL pattern from sample items (e.g. /voddetail/{id}.html or /v/{id})
+  // Infer detail URL pattern only when sample items share a consistent prefix.
+  // Sites with dynamic shard/mirror prefixes (e.g. `/dm43/en/club-176` vs `/en/dldss-588`)
+  // MUST keep per-item hrefs instead of freezing a single wrong prefix.
   let detailUrlPattern: string | undefined;
+  const inferredPatterns = new Set<string>();
   for (const sItem of cardResult.sampleItems) {
     try {
       const p = new URL(sItem.url).pathname;
       const dm = p.match(/^(\/[a-z0-9/_-]*?(?:voddetail|vod\/detail\/id|detail|video|movie|vod|v)\/)(\d+)(\.html?)?$/i);
       if (dm) {
-        detailUrlPattern = `${dm[1]}{id}${dm[3] || ''}`;
-        break;
+        inferredPatterns.add(`${dm[1]}{id}${dm[3] || ''}`);
+        continue;
       }
       const slugDm = p.match(/^(\/(?:v|video|watch|movie)\/)([a-z0-9][a-z0-9_-]{2,})(\.html?)?$/i);
       if (slugDm) {
-        detailUrlPattern = `${slugDm[1]}{id}${slugDm[3] || ''}`;
-        break;
+        inferredPatterns.add(`${slugDm[1]}{id}${slugDm[3] || ''}`);
+        continue;
+      }
+      // Sharded / locale-prefixed code slugs (e.g. `/dm43/en/club-176` or `/en/dldss-588`)
+      const shardedCode = p.match(/^(\/(?:[a-z0-9]{1,8}\/){1,3})([a-z]{2,8}-\d{2,6}(?:-[a-z0-9-]+)?)(\.html?)?\/?$/i);
+      if (shardedCode) {
+        inferredPatterns.add(`${shardedCode[1]}{id}${shardedCode[3] || ''}`);
+        continue;
       }
     } catch {
       // ignore
     }
+  }
+  if (inferredPatterns.size === 1) {
+    detailUrlPattern = Array.from(inferredPatterns)[0];
   }
 
   const dynamicPlayer = options?.detailHtml
