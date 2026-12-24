@@ -189,17 +189,17 @@ public class LiveSubtitleEngine {
     private static final int TARGET_SAMPLE_RATE = 16000;
     private static final int BYTES_PER_SEC = TARGET_SAMPLE_RATE * 2;
     private static final int PCM_QUEUE_CAPACITY = 96;
-    private static final double VAD_RMS_THRESHOLD = 210.0;
-    private static final double CHUNK_SPEECH_RMS = 235.0;
+    private static final double VAD_RMS_THRESHOLD = 185.0;
+    private static final double CHUNK_SPEECH_RMS = 195.0;
     private static final long VAD_HANGOVER_MS = 1800L;
     private static final long PARTIAL_TRANSLATE_INTERVAL_MS = 520L;
     private static final int TRANSLATE_CACHE_SIZE = 160;
 
     // VAD speech segmenter thresholds for Sherpa-ONNX & Cloud modes
-    private static final int PRE_ROLL_BYTES = (BYTES_PER_SEC * 200) / 1000; // 200ms pre-roll
+    private static final int PRE_ROLL_BYTES = (BYTES_PER_SEC * 260) / 1000; // 260ms pre-roll
     private static final int MIN_SPEECH_BYTES = (BYTES_PER_SEC * 900) / 1000; // 0.9s minimum
-    private static final int MAX_SPEECH_BYTES = BYTES_PER_SEC * 3; // 3.0s max chunk
-    private static final long PAUSE_FLUSH_MS = 430L;
+    private static final int MAX_SPEECH_BYTES = (BYTES_PER_SEC * 36) / 10; // 3.6s max chunk
+    private static final long PAUSE_FLUSH_MS = 460L;
 
     // 3-tier free public Gradio cloud ASR cascade (zero API key, zero backend needed)
     private static final String[] FREE_CLOUD_HOSTS = new String[]{
@@ -259,6 +259,7 @@ public class LiveSubtitleEngine {
     private volatile String cloudEndpoint = "";
     private volatile String activeEngineId = ENGINE_NONE;
     private volatile boolean onDeviceFallbackUsed = false;
+    private volatile int consecutiveChineseSysResults = 0;
     private volatile long lastSpeechAtMs = 0L;
     private volatile long lastPartialTranslateAtMs = 0L;
     private volatile String lastJaText = "";
@@ -442,6 +443,7 @@ public class LiveSubtitleEngine {
                 }
                 if (changed && enabled) {
                     onDeviceFallbackUsed = false;
+                    consecutiveChineseSysResults = 0;
                     lastJaText = "";
                     lastZhText = "";
                     lastTranslatedJa = "";
@@ -463,6 +465,7 @@ public class LiveSubtitleEngine {
                     audioProcessor.setCaptureEnabled(!lookAheadActive);
                     lookAheadAudioProcessor.setCaptureEnabled(lookAheadActive);
                     onDeviceFallbackUsed = false;
+                    consecutiveChineseSysResults = 0;
                     lastJaText = "";
                     lastZhText = "";
                     lastTranslatedJa = "";
@@ -583,8 +586,8 @@ public class LiveSubtitleEngine {
 
         // PREF_AUTO: automatic OS-version-aware engine selection
         if (isApi33Plus) {
-            if (sysOnDeviceReady) return ENGINE_SYSTEM_LOCAL;
             if (sherpaModelReady) return ENGINE_SHERPA_LOCAL;
+            if (sysOnDeviceReady) return ENGINE_SYSTEM_LOCAL;
             if (cloudReady) return ENGINE_CLOUD;
             if (sysAnyReady) return ENGINE_SYSTEM_LOCAL;
             return ENGINE_SHERPA_LOCAL;
@@ -617,7 +620,7 @@ public class LiveSubtitleEngine {
     private void startSherpaLocalSession() {
         activeEngineId = ENGINE_SHERPA_LOCAL;
         boolean autoMode = PREF_AUTO.equals(enginePreference);
-        currentEngineLabel = autoMode ? ("本地离线 · " + osPrefix()) : "本地离线 SenseVoice";
+        currentEngineLabel = autoMode ? ("本地离线 · " + osPrefix()) : "本地原版 SenseVoice";
 
         if (!SherpaLocalRecognizer.isLibraryAvailable()) {
             currentStatus = "当前安装包未内置本地离线识别库，请更新 APK 或切换「云端」引擎";
@@ -629,9 +632,9 @@ public class LiveSubtitleEngine {
             if (SherpaLocalRecognizer.isDownloading()) {
                 int pct = SherpaLocalRecognizer.getDownloadProgress();
                 String dlMsg = SherpaLocalRecognizer.getDownloadStatus();
-                currentStatus = !dlMsg.isEmpty() ? dlMsg : ("下载离线日语模型中 " + pct + "%");
+                currentStatus = !dlMsg.isEmpty() ? dlMsg : ("下载原版离线日语模型中 " + pct + "%");
             } else {
-                currentStatus = "首次本地离线识别需下载日语模型 (~226MB)，点击下方「下载离线模型」即可";
+                currentStatus = "本地离线需下载原版日语模型 (~228MB，与云端同源)，点下方「下载离线模型」即可";
             }
             dispatchUpdate("", "", true, currentStatus, currentEngineLabel);
             return;
@@ -760,8 +763,8 @@ public class LiveSubtitleEngine {
             long reqStartMs,
             String engineLabel
     ) {
-        String cleanJa = ja != null ? ja.trim() : "";
-        String cleanZh = zh != null ? zh.trim() : "";
+        String cleanJa = SherpaLocalRecognizer.stripSubtitlePunctuation(ja);
+        String cleanZh = SherpaLocalRecognizer.stripSubtitlePunctuation(zh);
         if (cleanJa.isEmpty() && cleanZh.isEmpty()) return;
 
         int chunkDurMs = Math.max(900, (int) (((long) chunk.pcm.length * 1000L) / BYTES_PER_SEC));
@@ -929,7 +932,7 @@ public class LiveSubtitleEngine {
                             && lastVoiceAt > 0L
                             && (now - lastVoiceAt >= PAUSE_FLUSH_MS);
                     boolean reachedMax = buffered >= MAX_SPEECH_BYTES
-                            || (speechStartAt > 0L && buffered >= MIN_SPEECH_BYTES && (now - speechStartAt >= 3200L));
+                            || (speechStartAt > 0L && buffered >= MIN_SPEECH_BYTES && (now - speechStartAt >= 3700L));
                     boolean staleTail = buffered > 0
                             && buffered < MIN_SPEECH_BYTES
                             && lastVoiceAt > 0L
@@ -1465,19 +1468,71 @@ public class LiveSubtitleEngine {
         }
     }
 
+    private static final String SIMPLIFIED_CHINESE_ONLY_CHARS =
+            "这那吗呢吧了的是在我你他们没说会走把被给让就都很也啊哦嗯啥咋咱哪谁别对错还再刚已从向跟和或并却但而只才又更最挺真太";
+
+    private static boolean looksLikeChineseRomFallback(String text) {
+        if (text == null || text.isEmpty()) return false;
+        int kanaCount = 0;
+        int hanCount = 0;
+        int zhHintCount = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if ((c >= '\u3040' && c <= '\u309F') || (c >= '\u30A0' && c <= '\u30FF')) {
+                kanaCount++;
+            } else if (c >= '\u4E00' && c <= '\u9FFF') {
+                hanCount++;
+                if (SIMPLIFIED_CHINESE_ONLY_CHARS.indexOf(c) >= 0) {
+                    zhHintCount++;
+                }
+            }
+        }
+        if (kanaCount > 0) return false;
+        return zhHintCount >= 1 || hanCount >= 3;
+    }
+
     private void handleRecognitionBundle(Bundle bundle, boolean isFinal) {
         if (bundle == null) return;
         ArrayList<String> matches = bundle.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
         if (matches == null || matches.isEmpty()) return;
         String raw = matches.get(0);
         if (raw == null) return;
-        String cleanJa = raw.replace('\r', ' ').replace('\n', ' ').replaceAll("\\s+", " ").trim();
+        String cleanJa = SherpaLocalRecognizer.stripSubtitlePunctuation(raw);
         if (cleanJa.isEmpty()) return;
+
+        // Guard against Chinese Android 13/14+ ROMs whose built-in SpeechRecognizer ignores ja-JP and outputs Chinese
+        if (ENGINE_SYSTEM_LOCAL.equals(activeEngineId)) {
+            if (looksLikeChineseRomFallback(cleanJa)) {
+                if (isFinal) {
+                    consecutiveChineseSysResults++;
+                    if (consecutiveChineseSysResults >= 2) {
+                        onDeviceFallbackUsed = true;
+                        consecutiveChineseSysResults = 0;
+                        if (SherpaLocalRecognizer.isModelDownloaded(appContext)) {
+                            currentStatus = "系统语音引擎忽略日语设置，已自动切换原版离线 SenseVoice";
+                            dispatchUpdate("", "", true, currentStatus, "本地原版 SenseVoice");
+                            scheduleSessionRestart(180L);
+                        } else if (PREF_AUTO.equals(enginePreference) && isCloudReady()) {
+                            currentStatus = "系统语音引擎无日语包，已自动切换免费云端日语识别";
+                            dispatchUpdate("", "", true, currentStatus, FREE_CLOUD_LABELS[0]);
+                            scheduleSessionRestart(180L);
+                        } else {
+                            startSherpaLocalSession();
+                        }
+                    }
+                }
+                return;
+            } else if (isFinal) {
+                consecutiveChineseSysResults = 0;
+            }
+        }
+
         handleRecognizedJapanese(cleanJa, isFinal);
     }
 
-    private void handleRecognizedJapanese(String cleanJa, boolean isFinal) {
-        if (cleanJa == null || cleanJa.isEmpty()) return;
+    private void handleRecognizedJapanese(String rawJa, boolean isFinal) {
+        String cleanJa = SherpaLocalRecognizer.stripSubtitlePunctuation(rawJa);
+        if (cleanJa.isEmpty()) return;
         lastJaText = cleanJa;
         currentStatus = "";
 
@@ -1787,22 +1842,12 @@ public class LiveSubtitleEngine {
     }
 
     private static String cleanCloudAsrJapanese(String raw) {
-        if (raw == null || raw.isEmpty()) return "";
-        String cleaned = SENSEVOICE_TAG_PATTERN.matcher(raw).replaceAll("");
-        StringBuilder sb = new StringBuilder(cleaned.length());
-        for (int i = 0; i < cleaned.length(); i++) {
-            char c = cleaned.charAt(i);
-            if (Character.isSurrogate(c) || (c >= '\u2600' && c <= '\u27BF')) {
-                continue;
-            }
-            sb.append(c);
-        }
-        String text = sb.toString().replace('\r', ' ').replace('\n', ' ').replaceAll("\\s+", " ").trim();
+        String text = SherpaLocalRecognizer.stripSubtitlePunctuation(raw);
         if (text.isEmpty()) return "";
 
         String low = text.toLowerCase(Locale.ROOT);
         if (low.contains("subtitles by")
-                || low.contains("amara.org")
+                || low.contains("amara")
                 || low.contains("thank you for watching")
                 || low.contains("thanks for watching")
                 || text.contains("ご視聴ありがとう")
@@ -1856,7 +1901,7 @@ public class LiveSubtitleEngine {
                 return new CloudResult("", "", err, "");
             }
             String ja = cleanCloudAsrJapanese(obj.optString("ja", ""));
-            String zh = obj.optString("zh", "").replace('\r', ' ').replace('\n', ' ').trim();
+            String zh = SherpaLocalRecognizer.stripSubtitlePunctuation(obj.optString("zh", ""));
             return new CloudResult(ja, zh, "", "");
         } catch (Exception ignored) {
             return null;
@@ -1898,9 +1943,11 @@ public class LiveSubtitleEngine {
     private static String translateJaToZh(String jaText) {
         if (jaText == null || jaText.trim().isEmpty()) return "";
         String gtx = translateViaGoogleGtx(jaText);
-        if (gtx != null && !gtx.isEmpty()) return gtx;
+        if (gtx != null && !gtx.isEmpty()) {
+            return SherpaLocalRecognizer.stripSubtitlePunctuation(gtx);
+        }
         String mm = translateViaMyMemory(jaText);
-        return mm != null ? mm : "";
+        return mm != null ? SherpaLocalRecognizer.stripSubtitlePunctuation(mm) : "";
     }
 
     private static String translateViaGoogleGtx(String jaText) {
@@ -2064,13 +2111,22 @@ public class LiveSubtitleEngine {
 
             double pos = resamplePos;
             while (pos < totalFrames) {
-                int frameIdx = (int) pos;
-                int offset = basePos + frameIdx * bytesPerFrame;
-                int mixed = 0;
-                for (int ch = 0; ch < inChannels; ch++) {
-                    mixed += dup.getShort(offset + ch * 2);
+                // Boxcar anti-aliasing low-pass averaging across [pos, pos + step) prevents
+                // 8kHz-24kHz aliasing from folding into Japanese speech consonants during 48k->16k decimation.
+                int startFrame = (int) pos;
+                int endFrame = Math.min(totalFrames, Math.max(startFrame + 1, (int) Math.floor(pos + step)));
+                long acc = 0L;
+                int count = 0;
+                for (int f = startFrame; f < endFrame; f++) {
+                    int offset = basePos + f * bytesPerFrame;
+                    int mixed = 0;
+                    for (int ch = 0; ch < inChannels; ch++) {
+                        mixed += dup.getShort(offset + ch * 2);
+                    }
+                    acc += (mixed / inChannels);
+                    count++;
                 }
-                int mono = mixed / inChannels;
+                int mono = count > 0 ? (int) (acc / count) : 0;
                 if (mono > 32767) mono = 32767;
                 else if (mono < -32768) mono = -32768;
 

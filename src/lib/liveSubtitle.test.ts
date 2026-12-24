@@ -13,6 +13,7 @@ import {
   normalizeSubtitleLine,
   pickActiveSubtitleCue,
   resolveAutoSubtitlePlan,
+  stripSubtitlePunctuation,
 } from './liveSubtitle.ts';
 
 describe('liveSubtitle utilities', () => {
@@ -75,10 +76,18 @@ describe('liveSubtitle utilities', () => {
     assert.equal(hist[1].zh, '请稍等一下');
   });
 
-  it('cleans SenseVoice emotion tags, emojis, single-char noise, and Whisper hallucinations', () => {
-    assert.equal(cleanCloudSubtitleJapanese('<|ja|><|HAPPY|>😊 こんにちは！'), 'こんにちは！');
+  it('strips all punctuation from JA and ZH subtitles while preserving Katakana prolonged vowel ー', () => {
+    assert.equal(stripSubtitlePunctuation('こんにちは、元気ですか？'), 'こんにちは 元気ですか');
+    assert.equal(stripSubtitlePunctuation('「コーヒーをください！」'), 'コーヒーをください');
+    assert.equal(stripSubtitlePunctuation('你好，你今天还好吗？！（测试）'), '你好 你今天还好吗 测试');
+    assert.equal(stripSubtitlePunctuation('スーパー・マーケット…すごい〜'), 'スーパー マーケット すごい');
+    assert.equal(normalizeSubtitleLine('「大丈夫、ちょっと待って！」'), '大丈夫 ちょっと待って');
+  });
+
+  it('cleans SenseVoice emotion tags, emojis, punctuation, single-char noise, and Whisper hallucinations', () => {
+    assert.equal(cleanCloudSubtitleJapanese('<|ja|><|HAPPY|>😊 こんにちは！'), 'こんにちは');
     assert.equal(cleanCloudSubtitleJapanese('🎼 そ。'), '');
-    assert.equal(cleanCloudSubtitleJapanese('はい。'), 'はい。');
+    assert.equal(cleanCloudSubtitleJapanese('はい。'), 'はい');
     assert.equal(cleanCloudSubtitleJapanese('Subtitles by the Amara.org community'), '');
     assert.equal(cleanCloudSubtitleJapanese('ご視聴ありがとうございました'), '');
   });
@@ -120,7 +129,7 @@ describe('liveSubtitle utilities', () => {
   });
 
   it('auto-routes Android 11/12 vs Android 13+ with free cloud ready out of the box', () => {
-    // Android 13+ Auto prefers system on-device NPU
+    // Android 13+ Auto prefers system on-device NPU when offline model is not downloaded
     const a14Auto = resolveAutoSubtitlePlan({
       isNative: true,
       androidSdk: 34,
@@ -133,6 +142,19 @@ describe('liveSubtitle utilities', () => {
     assert.equal(a14Auto.recommendedEngine, 'system_local');
     assert.equal(a14Auto.needsModelDownload, false);
     assert.equal(a14Auto.osTag, 'Android 14');
+
+    // Android 13+ Auto prefers downloaded official local SenseVoice over ROM NPU
+    const a14AutoWithModel = resolveAutoSubtitlePlan({
+      isNative: true,
+      androidSdk: 34,
+      androidRelease: '14',
+      enginePref: 'auto',
+      cloudProvider: 'free_cloud',
+      hasCloudEndpoint: false,
+      modelDownloaded: true,
+    });
+    assert.equal(a14AutoWithModel.recommendedEngine, 'sherpa_local');
+    assert.equal(a14AutoWithModel.needsModelDownload, false);
 
     // Android 11 Auto with downloaded offline model prefers local Sherpa-ONNX
     const a11LocalReady = resolveAutoSubtitlePlan({

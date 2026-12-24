@@ -39,6 +39,7 @@ import {
 import {
   appendSubtitleHistory,
   loadSubtitlePrefs,
+  normalizeSubtitleLine,
   resolveAutoSubtitlePlan,
   saveSubtitlePrefs,
   startWebVideoSubtitleTap,
@@ -555,8 +556,8 @@ export function PlaybackPreviewPlayer({
         st.subtitleSeq !== lastNativeSubtitleSeqRef.current
       ) {
         lastNativeSubtitleSeqRef.current = st.subtitleSeq;
-        const ja = st.subtitleJa || '';
-        const zh = st.subtitleZh || '';
+        const ja = normalizeSubtitleLine(st.subtitleJa || '');
+        const zh = normalizeSubtitleLine(st.subtitleZh || '');
         setSubtitleJa(ja);
         setSubtitleZh(zh);
         setSubtitleStatus(st.subtitleStatus || '');
@@ -2357,7 +2358,7 @@ export function PlaybackPreviewPlayer({
                       <>
                         {(subtitleMode === 'bilingual' || subtitleMode === 'zh') && (subtitleZh || subtitleJa) && (
                           <div
-                            className={`font-semibold text-white leading-snug drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)] ${
+                            className={`font-semibold text-white leading-snug tracking-[0.02em] drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)] ${
                               subtitleFontSize === 'sm'
                                 ? 'text-xs'
                                 : subtitleFontSize === 'lg'
@@ -2370,7 +2371,7 @@ export function PlaybackPreviewPlayer({
                         )}
                         {subtitleMode === 'bilingual' && subtitleJa && (
                           <div
-                            className={`text-slate-200/90 leading-snug mt-0.5 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)] ${
+                            className={`text-slate-200/90 leading-snug tracking-[0.015em] mt-0.5 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)] ${
                               subtitleFontSize === 'sm'
                                 ? 'text-[10px]'
                                 : subtitleFontSize === 'lg'
@@ -2383,7 +2384,7 @@ export function PlaybackPreviewPlayer({
                         )}
                         {subtitleMode === 'ja' && (subtitleJa || subtitleZh) && (
                           <div
-                            className={`font-semibold text-white leading-snug drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)] ${
+                            className={`font-semibold text-white leading-snug tracking-[0.02em] drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)] ${
                               subtitleFontSize === 'sm'
                                 ? 'text-xs'
                                 : subtitleFontSize === 'lg'
@@ -2588,7 +2589,7 @@ export function PlaybackPreviewPlayer({
             subtitleModelState.sherpaAvailable &&
             (plan.needsModelDownload ||
               subtitleActiveEngine === 'sherpa_local' ||
-              (subtitleEnginePref === 'local' && nativeAndroidSdk > 0 && nativeAndroidSdk < 33));
+              subtitleEnginePref === 'local');
           const showModelReadyStrip =
             isNativeSubtitle &&
             subtitleModelState.downloaded &&
@@ -2607,7 +2608,7 @@ export function PlaybackPreviewPlayer({
           const modelMb =
             subtitleModelState.sizeBytes > 0
               ? Math.round(subtitleModelState.sizeBytes / (1024 * 1024))
-              : 226;
+              : 228;
 
           return (
             <div
@@ -2686,7 +2687,7 @@ export function PlaybackPreviewPlayer({
                   {(
                     [
                       ['auto', '自动', Sparkles, '自动识别 Android 11/12 与 13+ 系统选择最佳低耗方案'],
-                      ['local', '本地', Cpu, '本地离线识别（Android 13+ 优先系统 NPU，Android 11+ 支持 SenseVoice 离线模型）'],
+                      ['local', '本地', Cpu, '本地离线识别（原版 SenseVoice 日语模型，与云端同源高精度，支持音画同步与 KTV）'],
                       ['cloud', '云端', Cloud, '云端低耗识别（默认免费公益云端免配置，手机零算力发热）'],
                     ] as const
                   ).map(([val, label, Icon, tip]) => {
@@ -3016,15 +3017,20 @@ export function PlaybackPreviewPlayer({
                 </div>
               )}
 
-              {/* Contextual Row 3B: 1-tap offline model download card (manual local without NPU) */}
+              {/* Contextual Row 3B: 1-tap offline model download card */}
               {showModelDownloadPrompt && (
                 <div className="rounded-lg bg-slate-950/85 border border-emerald-500/25 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2">
                   <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="text-[10.5px] font-medium text-slate-100">
-                      本地离线日语模型（SenseVoice INT8 · 约 226MB）
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[10.5px] font-medium text-slate-100">
+                        原版离线日语模型（SenseVoice INT8 · 约 228MB）
+                      </span>
+                      <span className="rounded bg-emerald-500/15 border border-emerald-400/25 px-1 py-0.5 text-[8.5px] font-medium text-emerald-300 shrink-0">
+                        与云端同源
+                      </span>
                     </div>
                     <div className="text-[9.5px] text-slate-400 leading-snug">
-                      下载一次即可在 Android 11+ 全离线无限次识别，也可先一键用免费云端免下载体验。
+                      下载一次即可在 Android 11+ 全离线高精度识别日语，支持无标点 KTV 同步字幕，也可先一键用免费云端。
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
@@ -3052,7 +3058,7 @@ export function PlaybackPreviewPlayer({
               {showModelReadyStrip && (
                 <div className="flex items-center justify-between gap-2 rounded-md bg-slate-950/70 border border-white/5 px-2 py-1 text-[10px]">
                   <span className="text-slate-400 truncate">
-                    离线模型已就绪 · SenseVoice INT8 ({modelMb} MB · 双线程低热)
+                    原版离线模型已就绪 · SenseVoice INT8 ({modelMb} MB · 与云端同源 · 低热)
                   </span>
                   <button
                     type="button"

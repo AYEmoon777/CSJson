@@ -176,6 +176,15 @@ export function resolveAutoSubtitlePlan(input: {
 
   // Auto mode: OS-version-aware selection
   if (isApi33Plus) {
+    if (input.modelDownloaded) {
+      return {
+        recommendedEngine: 'sherpa_local',
+        osTag,
+        shortSummary: `${osTag} 自动→本地离线`,
+        needsModelDownload: false,
+        needsCloudConfig: false,
+      };
+    }
     return {
       recommendedEngine: 'system_local',
       osTag,
@@ -217,27 +226,39 @@ export function resolveAutoSubtitlePlan(input: {
   };
 }
 
-export function normalizeSubtitleLine(raw: string): string {
-  return (raw || '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
-}
-
 /**
- * Strips SenseVoice metadata tags, emojis, known silence hallucinations, and
- * single-character noise blips from free cloud ASR outputs.
+ * Removes all punctuation, brackets, quotes, tags, and symbols from Japanese
+ * and Chinese subtitle text while preserving Japanese Katakana prolonged sound
+ * mark 'ー' (U+30FC) and clean single-space phrase boundaries.
  */
-export function cleanCloudSubtitleJapanese(raw: string): string {
+export function stripSubtitlePunctuation(raw: string): string {
   if (!raw) return '';
-  const stripped = raw
-    .replace(/<\|[^|>]*\|>/g, '')
+  return raw
+    .replace(/<\|[^|>]*\|>/g, ' ')
     .replace(/[\uD800-\uDFFF\u2600-\u27BF]/g, '')
+    .replace(/["'`‘’“”«»‹›「」『』（）()【】《》〈〉〔〕［］[\]｛｝{}｢｣]+/g, '')
+    .replace(/[。、，．！？：；…‥・･｡､‧—–―~〜,.!?;:/\\|@#$%^&*_+=<>-]+/g, ' ')
+    .replace(/[\p{P}\p{S}]+/gu, ' ')
     .replace(/[\r\n]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+export function normalizeSubtitleLine(raw: string): string {
+  return stripSubtitlePunctuation(raw || '');
+}
+
+/**
+ * Strips SenseVoice metadata tags, emojis, punctuation, known silence
+ * hallucinations, and single-character noise blips from ASR outputs.
+ */
+export function cleanCloudSubtitleJapanese(raw: string): string {
+  const stripped = stripSubtitlePunctuation(raw);
   if (!stripped) return '';
   const low = stripped.toLowerCase();
   if (
     low.includes('subtitles by') ||
-    low.includes('amara.org') ||
+    low.includes('amara') ||
     low.includes('thank you for watching') ||
     low.includes('thanks for watching') ||
     stripped.includes('ご視聴ありがとう') ||
@@ -245,7 +266,7 @@ export function cleanCloudSubtitleJapanese(raw: string): string {
   ) {
     return '';
   }
-  const meaningful = stripped.replace(/[\p{P}\p{Z}\p{S}。、！？「」『』（）…・〜ー]+/gu, '');
+  const meaningful = stripped.replace(/\s+/g, '');
   if (meaningful.length <= 1) return '';
   return stripped;
 }

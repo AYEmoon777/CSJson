@@ -163,19 +163,30 @@ function extractInteractionText(interaction: unknown): string {
   return parts.join('').replace(/\s+/g, ' ').trim();
 }
 
-function cleanTranscribedJapanese(raw: string): string {
-  const cleaned = raw
-    .replace(/```[\s\S]*?```/g, '')
-    .replace(/^["'「『]+|["'」』]+$/g, '')
-    .replace(/^(?:日语|日本語|字幕|transcript)\s*[:：]\s*/i, '')
+function stripSubtitlePunctuation(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/<\|[^|>]*\|>/g, ' ')
+    .replace(/[\uD800-\uDFFF\u2600-\u27BF]/g, '')
+    .replace(/["'`‘’“”«»‹›「」『』（）()【】《》〈〉〔〕［］[\]｛｝{}｢｣]+/g, '')
+    .replace(/[。、，．！？：；…‥・･｡､‧—–―~〜,.!?;:/\\|@#$%^&*_+=<>-]+/g, ' ')
+    .replace(/[\p{P}\p{S}]+/gu, ' ')
+    .replace(/[\r\n]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  if (!cleaned) return '';
-  // Drop hallucinated silence/sound-only tags
-  if (/^(?:\[.*?\]|\(.*?\)|（.*?）|【.*?】|无语音|無音|音楽|music|silence|applause|♪+|\.+)$/i.test(cleaned)) {
+}
+
+function cleanTranscribedJapanese(raw: string): string {
+  const pre = raw
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/^(?:日语|日本語|字幕|transcript)\s*[:：]\s*/i, '')
+    .trim();
+  if (!pre) return '';
+  // Drop hallucinated silence/sound-only tags before punctuation stripping
+  if (/^(?:\[.*?\]|\(.*?\)|（.*?）|【.*?】|无语音|無音|音楽|music|silence|applause|♪+|\.+)$/i.test(pre)) {
     return '';
   }
-  return cleaned;
+  return stripSubtitlePunctuation(pre);
 }
 
 async function translateJapaneseViaFreeGtx(jaText: string): Promise<string> {
@@ -229,7 +240,7 @@ async function translateJapaneseSubtitleToChinese(
       const interaction = await withServerTimeout(
         geminiAi.interactions.create({
           model: 'gemini-helium',
-          input: `将下面这句日语视频对白翻译成自然、简洁、口语化的简体中文字幕。只输出中文译文，不要加引号、括号或任何解释。\n${ctxHint}日语：${trimmed}`,
+          input: `将下面这句日语视频对白翻译成自然、简洁、口语化的简体中文字幕。只输出中文译文，不要带任何标点符号、引号、括号或解释。\n${ctxHint}日语：${trimmed}`,
           generation_config: {
             thinking_level: 'minimal',
           },
@@ -238,9 +249,7 @@ async function translateJapaneseSubtitleToChinese(
         6000,
         '字幕翻译超时'
       );
-      const zh = extractInteractionText(interaction)
-        .replace(/^["'「『]+|["'」』]+$/g, '')
-        .trim();
+      const zh = stripSubtitlePunctuation(extractInteractionText(interaction));
       if (zh) {
         saveSubtitleZhCache(trimmed, zh);
         return { zh, engine: 'gemini-helium', cached: false };
@@ -250,7 +259,7 @@ async function translateJapaneseSubtitleToChinese(
     }
   }
 
-  const gtx = await translateJapaneseViaFreeGtx(trimmed);
+  const gtx = stripSubtitlePunctuation(await translateJapaneseViaFreeGtx(trimmed));
   if (gtx) {
     saveSubtitleZhCache(trimmed, gtx);
     return { zh: gtx, engine: 'free-translate', cached: false };
@@ -2689,12 +2698,8 @@ async function createServer(): Promise<void> {
             // keep raw payload
           }
         }
-        const stripped = rawText
-          .replace(/<\|[^|>]*\|>/g, '')
-          .replace(/[\uD800-\uDFFF\u2600-\u27BF]/g, '')
-          .trim();
-        const ja = cleanTranscribedJapanese(stripped);
-        const meaningful = ja.replace(/[\p{P}\p{Z}\p{S}。、！？「」『』（）…・〜ー]+/gu, '');
+        const ja = cleanTranscribedJapanese(rawText);
+        const meaningful = ja.replace(/\s+/g, '');
         return meaningful.length <= 1 ? '' : ja;
       }
     }
@@ -2729,7 +2734,7 @@ async function createServer(): Promise<void> {
               input: [
                 {
                   type: 'text',
-                  text: 'Transcribe the Japanese speech in this audio clip accurately with natural punctuation. Output ONLY the spoken Japanese text. If there is only silence, background music, or breathing with no words, output an empty string.',
+                  text: 'Transcribe the Japanese speech in this audio clip accurately without any punctuation marks. Output ONLY the spoken Japanese text with no periods, commas, question marks, or quotes. If there is only silence, background music, or breathing with no words, output an empty string.',
                 },
                 {
                   type: 'audio',

@@ -36,24 +36,33 @@ public final class SherpaLocalRecognizer {
         void onDownloadStateChanged(boolean downloading, int progress, boolean downloaded, String statusMessage);
     }
 
-    private static final String MODEL_SUBDIR = "subtitle-models/sensevoice";
+    // Official FunAudioLLM SenseVoiceSmall (2024-07-17) — exact same model as Cloud SenseVoice.
+    // NOTE: Do NOT use 2025-09-09 (WSYue-ASR), which was fine-tuned on 21,800h Cantonese and degrades Japanese.
+    private static final String MODEL_SUBDIR = "subtitle-models/sensevoice-ja-official-20240717";
+    private static final String LEGACY_MODEL_SUBDIR = "subtitle-models/sensevoice";
     private static final String MODEL_FILE_NAME = "model.int8.onnx";
     private static final String TOKENS_FILE_NAME = "tokens.txt";
-    private static final long MIN_MODEL_BYTES = 100L * 1024L * 1024L;
-    private static final long MIN_TOKENS_BYTES = 10L * 1024L;
-    private static final long ESTIMATED_TOTAL_BYTES = 237_431_441L;
+    private static final long MIN_MODEL_BYTES = 180L * 1024L * 1024L;
+    private static final long MIN_TOKENS_BYTES = 100L * 1024L;
+    private static final long ESTIMATED_TOTAL_BYTES = 239_549_735L;
 
     private static final String[] TOKENS_URLS = new String[]{
-            "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/resolve/main/tokens.txt",
-            "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/resolve/main/tokens.txt"
+            "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/tokens.txt",
+            "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/tokens.txt"
     };
     private static final String[] MODEL_URLS = new String[]{
-            "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/resolve/main/model.int8.onnx",
-            "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/resolve/main/model.int8.onnx"
+            "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx",
+            "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx"
     };
 
-    private static final Pattern SENSEVOICE_TAG_PATTERN = Pattern.compile("<\\|[^|>]+\\|>");
-    private static final Pattern PUNCT_ONLY_PATTERN = Pattern.compile("^[\\s\\p{Punct}。、，．！？・…ー〜~「」『』（）()【】\\[\\]]+$");
+    private static final Pattern SENSEVOICE_TAG_PATTERN = Pattern.compile("<\\|[^|>]*\\|>");
+    private static final Pattern BRACKET_QUOTE_PUNCT_PATTERN = Pattern.compile(
+            "[\"'`‘’“”«»‹›「」『』（）()【】《》〈〉〔〕［］\\[\\]｛｝{}｢｣]+"
+    );
+    private static final Pattern SEPARATOR_PUNCT_PATTERN = Pattern.compile(
+            "[。、，．！？：；…‥・･｡､‧—–―~〜,.!?;:/\\\\|@#$%^&*_+=<>\\-\\p{P}\\p{S}]+"
+    );
+    private static final AtomicBoolean sLegacyCleaned = new AtomicBoolean(false);
 
     private static final AtomicBoolean sDownloading = new AtomicBoolean(false);
     private static final AtomicBoolean sCancelRequested = new AtomicBoolean(false);
@@ -126,8 +135,28 @@ public final class SherpaLocalRecognizer {
         return new File(getModelDir(context), TOKENS_FILE_NAME);
     }
 
+    private static void cleanupLegacyCantoneseModelIfPresent(Context context) {
+        if (context == null || !sLegacyCleaned.compareAndSet(false, true)) return;
+        try {
+            File legacyDir = new File(context.getApplicationContext().getFilesDir(), LEGACY_MODEL_SUBDIR);
+            if (legacyDir.isDirectory()) {
+                File[] files = legacyDir.listFiles();
+                if (files != null) {
+                    for (File f : files) {
+                        //noinspection ResultOfMethodCallIgnored
+                        f.delete();
+                    }
+                }
+                //noinspection ResultOfMethodCallIgnored
+                legacyDir.delete();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     public static boolean isModelDownloaded(Context context) {
         if (context == null) return false;
+        cleanupLegacyCantoneseModelIfPresent(context);
         File model = getModelFile(context);
         File tokens = getTokensFile(context);
         return model.isFile() && model.length() >= MIN_MODEL_BYTES
@@ -168,6 +197,8 @@ public final class SherpaLocalRecognizer {
     public static boolean deleteModel(Context context) {
         if (context == null) return false;
         cancelDownload(context);
+        sLegacyCleaned.set(false);
+        cleanupLegacyCantoneseModelIfPresent(context);
         File dir = getModelDir(context);
         boolean ok = true;
         if (dir.isDirectory()) {
@@ -219,7 +250,7 @@ public final class SherpaLocalRecognizer {
                     }
                     File modelFile = getModelFile(appCtx);
                     if (!modelFile.isFile() || modelFile.length() < MIN_MODEL_BYTES) {
-                        notifyDownloadListeners(appCtx, "正在下载离线日语模型 (~226MB)...");
+                        notifyDownloadListeners(appCtx, "正在下载原版离线日语模型 (~228MB)...");
                         downloadWithMirrors(MODEL_URLS, modelFile, MIN_MODEL_BYTES, 2, 98, appCtx);
                     }
                     if (sCancelRequested.get()) {
@@ -228,7 +259,7 @@ public final class SherpaLocalRecognizer {
                     }
                     sDownloadProgress = 100;
                     sDownloading.set(false);
-                    notifyDownloadListeners(appCtx, "离线日语模型下载完成，正在启动本地识别...");
+                    notifyDownloadListeners(appCtx, "原版离线日语模型已就绪，正在启动本地识别...");
                 } catch (Exception e) {
                     sDownloading.set(false);
                     String msg = sCancelRequested.get()
@@ -451,14 +482,16 @@ public final class SherpaLocalRecognizer {
                 Object svCfg = svCls.getDeclaredConstructor().newInstance();
                 svCls.getMethod("setModel", String.class).invoke(svCfg, modelFile.getAbsolutePath());
                 svCls.getMethod("setLanguage", String.class).invoke(svCfg, "ja");
-                svCls.getMethod("setUseInverseTextNormalization", boolean.class).invoke(svCfg, true);
+                // Disable ITN so SenseVoice neither injects punctuation nor converts spoken numbers to Chinese numerals
+                svCls.getMethod("setUseInverseTextNormalization", boolean.class).invoke(svCfg, false);
 
                 Class<?> modelCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineModelConfig");
                 Object modelCfg = modelCls.getDeclaredConstructor().newInstance();
                 modelCls.getMethod("setSenseVoice", svCls).invoke(modelCfg, svCfg);
                 modelCls.getMethod("setTokens", String.class).invoke(modelCfg, tokensFile.getAbsolutePath());
-                // 2 CPU threads keeps recognition near real-time (<250ms) without heating up the phone
-                modelCls.getMethod("setNumThreads", int.class).invoke(modelCfg, 2);
+                int cores = Runtime.getRuntime().availableProcessors();
+                int threads = Math.max(2, Math.min(3, cores / 2));
+                modelCls.getMethod("setNumThreads", int.class).invoke(modelCfg, threads);
                 modelCls.getMethod("setProvider", String.class).invoke(modelCfg, "cpu");
                 modelCls.getMethod("setDebug", boolean.class).invoke(modelCfg, false);
 
@@ -495,12 +528,42 @@ public final class SherpaLocalRecognizer {
     public String transcribe16kPcm16(byte[] pcm16Le) {
         if (pcm16Le == null || pcm16Le.length < 3200) return "";
         int sampleCount = pcm16Le.length / 2;
-        float[] samples = new float[sampleCount];
+
+        // Prepend 100ms & append 200ms silence so SenseVoice LFR-7 stacking never clips boundary morae
+        final int padHead = 1600;
+        final int padTail = 3200;
+        float[] samples = new float[padHead + sampleCount + padTail];
+
+        // Pass 1: decode PCM16LE and compute DC offset mean
+        double meanSum = 0.0;
         for (int i = 0; i < sampleCount; i++) {
             int lo = pcm16Le[i * 2] & 0xFF;
             int hi = pcm16Le[i * 2 + 1];
             short s = (short) ((hi << 8) | lo);
-            samples[i] = s / 32768.0f;
+            float v = s / 32768.0f;
+            samples[padHead + i] = v;
+            meanSum += v;
+        }
+        float dcOffset = (float) (meanSum / Math.max(1, sampleCount));
+
+        // Pass 2: remove DC offset and measure peak amplitude
+        float peak = 0f;
+        for (int i = 0; i < sampleCount; i++) {
+            float v = samples[padHead + i] - dcOffset;
+            samples[padHead + i] = v;
+            float a = Math.abs(v);
+            if (a > peak) peak = a;
+        }
+
+        // Pass 3: gentle AGC for quiet speech (lift toward 0.72 peak, cap at 3.2x to avoid boosting noise floor)
+        if (peak > 0.015f && peak < 0.65f) {
+            float gain = Math.min(3.2f, 0.72f / peak);
+            for (int i = 0; i < sampleCount; i++) {
+                float v = samples[padHead + i] * gain;
+                if (v > 0.99f) v = 0.99f;
+                else if (v < -0.99f) v = -0.99f;
+                samples[padHead + i] = v;
+            }
         }
 
         synchronized (nativeLock) {
@@ -548,15 +611,41 @@ public final class SherpaLocalRecognizer {
         }
     }
 
-    private static String cleanSenseVoiceText(String raw) {
+    public static String stripSubtitlePunctuation(String raw) {
         if (raw == null || raw.isEmpty()) return "";
-        String cleaned = SENSEVOICE_TAG_PATTERN.matcher(raw)
-                .replaceAll(" ")
+        String noTags = SENSEVOICE_TAG_PATTERN.matcher(raw).replaceAll(" ");
+        StringBuilder sb = new StringBuilder(noTags.length());
+        for (int i = 0; i < noTags.length(); i++) {
+            char c = noTags.charAt(i);
+            if (Character.isSurrogate(c) || (c >= '\u2600' && c <= '\u27BF')) {
+                continue;
+            }
+            sb.append(c);
+        }
+        // Preserve Katakana prolonged sound mark 'ー' (U+30FC) while removing all brackets, quotes, and punctuation
+        String step1 = BRACKET_QUOTE_PUNCT_PATTERN.matcher(sb.toString()).replaceAll("");
+        String step2 = SEPARATOR_PUNCT_PATTERN.matcher(step1).replaceAll(" ");
+        return step2
                 .replace('\r', ' ')
                 .replace('\n', ' ')
                 .replaceAll("\\s+", " ")
                 .trim();
-        if (cleaned.isEmpty() || PUNCT_ONLY_PATTERN.matcher(cleaned).matches()) {
+    }
+
+    private static String cleanSenseVoiceText(String raw) {
+        String cleaned = stripSubtitlePunctuation(raw);
+        if (cleaned.isEmpty()) return "";
+        String low = cleaned.toLowerCase(Locale.ROOT);
+        if (low.contains("subtitles by")
+                || low.contains("amara")
+                || low.contains("thank you for watching")
+                || low.contains("thanks for watching")
+                || cleaned.contains("ご視聴ありがとう")
+                || cleaned.contains("チャンネル登録")) {
+            return "";
+        }
+        String compact = cleaned.replace(" ", "");
+        if (compact.length() <= 1) {
             return "";
         }
         return cleaned;
