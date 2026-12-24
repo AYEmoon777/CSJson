@@ -687,14 +687,14 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-4 left-4 right-4 sm:left-auto sm:right-5 sm:bottom-5 z-40 sm:max-w-md rounded-lg bg-slate-900 text-white text-xs sm:text-sm py-3 px-4 shadow-lg border border-slate-800 flex items-start justify-between gap-3"
+          className="animate-sf-toast-in fixed bottom-4 left-4 right-4 sm:left-auto sm:right-5 sm:bottom-5 z-40 sm:max-w-md rounded-xl bg-slate-900/95 backdrop-blur-sm text-white text-xs sm:text-sm py-3 px-4 shadow-xl border border-slate-800 flex items-start justify-between gap-3"
         >
           <span className="leading-relaxed break-all">{notice}</span>
           <button
             type="button"
             onClick={() => setNotice(null)}
             aria-label="关闭提示"
-            className="text-slate-300 hover:text-white text-xs font-medium shrink-0 px-1.5 py-0.5 rounded"
+            className="text-slate-300 hover:text-white text-xs font-medium shrink-0 px-1.5 py-0.5 rounded transition-colors"
           >
             关闭
           </button>
@@ -707,7 +707,7 @@ export default function App() {
           !updateModalOpen &&
           !updateBannerDismissed &&
           loadSkippedUpdateTag() !== updateCheckResult.latest.tagName && (
-            <div className="mb-4 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-blue-900">
+            <div className="animate-sf-banner-in mb-4 rounded-xl border border-blue-200 bg-blue-50/90 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-blue-900 shadow-xs">
               <span className="font-medium">
                 发现新版本 {updateCheckResult.latest.tagName}
                 {updateCheckResult.latest.buildCode > 0
@@ -719,14 +719,14 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setUpdateModalOpen(true)}
-                  className="px-2.5 py-1 rounded-md bg-blue-600 text-white font-medium hover:bg-blue-700"
+                  className="px-2.5 py-1 rounded-md bg-blue-600 text-white font-medium hover:bg-blue-700 active:scale-[0.98] transition-all"
                 >
                   去更新
                 </button>
                 <button
                   type="button"
                   onClick={() => setUpdateBannerDismissed(true)}
-                  className="px-2 py-1 rounded-md text-blue-700 hover:bg-blue-100"
+                  className="px-2 py-1 rounded-md text-blue-700 hover:bg-blue-100 transition-colors"
                 >
                   忽略
                 </button>
