@@ -48,6 +48,7 @@ import {
 import { apiUrl } from '../lib/api';
 import {
   classifyTvType,
+  isNonVideoCardUrl,
   isUiOrAccountNoiseTitle,
   normalizeHomePageUrl,
   parseUrlBatch,
@@ -268,6 +269,7 @@ export function ExtractorWorkbench({
   const [playbackVerifyError, setPlaybackVerifyError] = useState<string | null>(null);
   const [playbackVerifyLogs, setPlaybackVerifyLogs] = useState<string[]>([]);
   const [showPlaybackLogs, setShowPlaybackLogs] = useState(false);
+  const [showFilteredSamples, setShowFilteredSamples] = useState(false);
   const [mediaProxyToken, setMediaProxyToken] = useState<string | undefined>(undefined);
   const [appliedPlaybackPatch, setAppliedPlaybackPatch] = useState(false);
   const [copiedRouteIdx, setCopiedRouteIdx] = useState<number | null>(null);
@@ -5120,22 +5122,22 @@ export function ExtractorWorkbench({
 
               {/* Sample Extracted Items Verification (Cards on mobile, Table on desktop) */}
               {(() => {
-                const NON_VIDEO_SAMPLE_PATH_RE =
-                  /\/(?:login|signin|sign-in|signup|sign-up|register|logout|account|auth|oauth|forgot|reset-password|privacy|terms|dmca|contact|advertise|about|help|faq|cookie|cookies|policy|settings|profile|notifications?)(?:\/|$|\?|\.)/i;
-                const cleanSampleItems = selectedSite.sampleItems.filter((item) => {
+                const cleanSampleItems: typeof selectedSite.sampleItems = [];
+                const filteredSampleItems: typeof selectedSite.sampleItems = [];
+                for (const item of selectedSite.sampleItems) {
                   const title = (item.title || '').trim();
-                  if (!title || isUiOrAccountNoiseTitle(title) || isAdOrNoiseTitle(title)) {
-                    return false;
+                  const isNoise =
+                    !title ||
+                    isUiOrAccountNoiseTitle(title) ||
+                    isAdOrNoiseTitle(title) ||
+                    isNonVideoCardUrl(item.url || '');
+                  if (isNoise) {
+                    filteredSampleItems.push(item);
+                  } else {
+                    cleanSampleItems.push(item);
                   }
-                  try {
-                    const p = new URL(item.url).pathname;
-                    if (NON_VIDEO_SAMPLE_PATH_RE.test(p)) return false;
-                  } catch {
-                    if (NON_VIDEO_SAMPLE_PATH_RE.test(item.url || '')) return false;
-                  }
-                  return true;
-                });
-                const filteredNoiseCount = selectedSite.sampleItems.length - cleanSampleItems.length;
+                }
+                const filteredNoiseCount = filteredSampleItems.length;
                 const detailPrefixes = new Set<string>();
                 for (const item of cleanSampleItems) {
                   try {
@@ -5159,9 +5161,17 @@ export function ExtractorWorkbench({
                           实时抓取样本校验 ({cleanSampleItems.length} 条)
                         </h3>
                         {filteredNoiseCount > 0 && (
-                          <span className="text-[11px] text-slate-500 bg-slate-100 px-2 py-0.5 rounded-md">
-                            已过滤 {filteredNoiseCount} 条登录/无关噪声
-                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setShowFilteredSamples((v) => !v)}
+                            className="inline-flex items-center gap-1 text-[11px] text-slate-600 bg-slate-100 hover:bg-slate-200/80 border border-slate-200/80 px-2 py-0.5 rounded-md transition-colors"
+                          >
+                            <span>已过滤 {filteredNoiseCount} 条无关项</span>
+                            <ChevronDown
+                              className={`w-3 h-3 transition-transform ${showFilteredSamples ? 'rotate-180' : ''}`}
+                              aria-hidden="true"
+                            />
+                          </button>
                         )}
                       </div>
                       {hasMixedDetailPrefixes && (
@@ -5170,6 +5180,25 @@ export function ExtractorWorkbench({
                         </span>
                       )}
                     </div>
+
+                    {showFilteredSamples && filteredNoiseCount > 0 && (
+                      <div className="rounded-lg border border-slate-200/80 bg-slate-50/80 px-3 py-2 text-[11px] text-slate-600 space-y-1.5">
+                        <div className="font-medium text-slate-500">
+                          以下条目已被自动黑名单过滤（不参与测播与关键词提取）：
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {filteredSampleItems.map((item, idx) => (
+                            <span
+                              key={`filtered-${item.url}-${idx}`}
+                              title={item.url}
+                              className="inline-flex items-center max-w-[220px] truncate rounded bg-white border border-slate-200 px-1.5 py-0.5 text-[11px] text-slate-500 line-through decoration-slate-300"
+                            >
+                              {item.title || item.url}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
                     {cleanSampleItems.length === 0 ? (
                       <p className="text-xs text-slate-500 py-3">

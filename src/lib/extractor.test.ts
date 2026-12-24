@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   analyzeHtmlDocument,
   classifyTvType,
+  isNonVideoCardUrl,
   isUiOrAccountNoiseTitle,
   normalizeHomePageUrl,
   parseUrlBatch,
@@ -362,4 +363,59 @@ test('analyzeHtmlDocument filters Login/Account UI noise and avoids freezing mix
   );
   assert.equal(profile.searchConfig?.detailUrlPattern, undefined);
 });
+
+test('expanded UI, auth, copyright, legal, and non-video path blacklists reject noise without false positives', () => {
+  const noiseSamples = [
+    'Login to your account',
+    'Register',
+    'Registration',
+    'password',
+    'Reset your password',
+    'Copyright',
+    '© 2026 Example Site',
+    'All rights reserved',
+    '18 U.S.C. 2257 Compliance Statement',
+    'Privacy Policy',
+    'Terms of Service',
+    'Cookie Settings',
+    'Enable JavaScript to continue',
+    'DMCA Takedown Notice',
+    'Contact Us',
+    'About Us',
+    'Back to top',
+    'No results found',
+    'Loading...',
+    '版权所有',
+    '隐私政策',
+    '忘记密码',
+    '免费注册',
+    '会员中心',
+    'English',
+    '日本語',
+    'パスワード',
+  ];
+  for (const label of noiseSamples) {
+    assert.equal(isUiOrAccountNoiseTitle(label), true, `Expected noise: ${label}`);
+  }
+
+  const validTitles = [
+    'CLUB-176 Classic Title',
+    'Cancel My Wedding',
+    'Loading Love',
+    '流浪地球2',
+    'DLDSS-588 特别篇',
+  ];
+  for (const title of validTitles) {
+    assert.equal(isUiOrAccountNoiseTitle(title), false, `Unexpected false positive: ${title}`);
+  }
+
+  assert.equal(isNonVideoCardUrl('https://example.com/en/login'), true);
+  assert.equal(isNonVideoCardUrl('https://example.com/copyright'), true);
+  assert.equal(isNonVideoCardUrl('https://example.com/register/new'), true);
+  assert.equal(isNonVideoCardUrl('https://example.com/password/reset'), true);
+  assert.equal(isNonVideoCardUrl('https://example.com/2257'), true);
+  assert.equal(isNonVideoCardUrl('https://example.com/dm43/en/club-176'), false);
+  assert.equal(isNonVideoCardUrl('https://example.com/voddetail/12345.html'), false);
+});
+
 

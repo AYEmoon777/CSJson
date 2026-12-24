@@ -1394,6 +1394,9 @@ test('dynamic sharded code slugs work across mixed directory prefixes and reject
     { title: 'CLUB-176 Sample One', url: 'https://missav.ws/dm43/en/club-176', posterUrl: '', badge: '' },
     { title: 'DLDSS-588 Sample Two', url: 'https://missav.ws/en/dldss-588', posterUrl: '', badge: '' },
     { title: 'Login to your account', url: 'https://missav.ws/en/login', posterUrl: '', badge: '' },
+    { title: 'Copyright 2026 All rights reserved', url: 'https://missav.ws/copyright', posterUrl: '', badge: '' },
+    { title: 'Register password', url: 'https://missav.ws/register', posterUrl: '', badge: '' },
+    { title: '隐私政策 版权所有', url: 'https://missav.ws/privacy', posterUrl: '', badge: '' },
   ];
   assert.equal(inferDetailUrlPatternFromSamples(mixedSamples, 'https://missav.ws'), undefined);
 
@@ -1430,7 +1433,7 @@ test('dynamic sharded code slugs work across mixed directory prefixes and reject
   assert.ok(keywords.includes('CLUB-176'));
   assert.ok(keywords.includes('DLDSS-588'));
   assert.equal(
-    keywords.some((kw) => /login|account|your/i.test(kw)),
+    keywords.some((kw) => /login|account|your|copyright|reserved|register|password|隐私|版权/i.test(kw)),
     false
   );
 });

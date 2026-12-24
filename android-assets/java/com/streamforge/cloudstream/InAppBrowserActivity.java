@@ -6,6 +6,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -14,6 +15,7 @@ import android.net.http.SslError;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Message;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -31,6 +33,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -91,10 +94,15 @@ public class InAppBrowserActivity extends Activity {
     private EditText urlInput;
     private ProgressBar progressBar;
     private TextView uaToggleBtn;
+    private TextView popupBlockBtn;
     private TextView streamBadgeView;
     private Button backBtn;
     private Button forwardBtn;
     private boolean isDesktopMode = false;
+    private boolean blockPopups = true;
+    private boolean allowNextManualNav = false;
+    private int blockedPopupCount = 0;
+    private long lastPopupToastAt = 0L;
     private boolean autoCloseOnPass = false;
     private boolean autoCaptureHtml = false;
     private boolean autoCloseFinished = false;
@@ -237,7 +245,11 @@ public class InAppBrowserActivity extends Activity {
         topBar.addView(navRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // Secondary compact strip: UA switch + External browser
+        // Secondary compact horizontally-scrollable strip so controls never crowd on phones
+        HorizontalScrollView toolScroll = new HorizontalScrollView(this);
+        toolScroll.setHorizontalScrollBarEnabled(false);
+        toolScroll.setFillViewport(true);
+
         LinearLayout toolRow = new LinearLayout(this);
         toolRow.setOrientation(LinearLayout.HORIZONTAL);
         toolRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -248,7 +260,7 @@ public class InAppBrowserActivity extends Activity {
         uaToggleBtn.setTextSize(12f);
         uaToggleBtn.setTextColor(Color.parseColor("#334155"));
         uaToggleBtn.setBackground(roundedBg(Color.parseColor("#F1F5F9"), Color.parseColor("#CBD5E1"), 6));
-        uaToggleBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
+        uaToggleBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
         uaToggleBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -256,14 +268,60 @@ public class InAppBrowserActivity extends Activity {
                 applyUserAgent();
                 updateUaButtonLabel();
                 if (webView != null) {
+                    allowNextManualNav = true;
                     webView.reload();
                 }
             }
         });
         toolRow.addView(uaToggleBtn);
 
+        popupBlockBtn = new TextView(this);
+        updatePopupBlockButton();
+        popupBlockBtn.setTextSize(12f);
+        popupBlockBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
+        popupBlockBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                blockPopups = !blockPopups;
+                updatePopupBlockButton();
+                Toast.makeText(
+                        InAppBrowserActivity.this,
+                        blockPopups
+                                ? "已开启防弹窗广告拦截（原页点击播放不跳转）"
+                                : "已暂停防弹窗拦截，允许新窗口/跨站跳转",
+                        Toast.LENGTH_SHORT
+                ).show();
+                if (blockPopups && webView != null) {
+                    injectPopupShield(webView, true);
+                }
+            }
+        });
+        LinearLayout.LayoutParams popupParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        popupParams.setMargins(dp(6), 0, 0, 0);
+        toolRow.addView(popupBlockBtn, popupParams);
+
+        TextView clearOverlayBtn = new TextView(this);
+        clearOverlayBtn.setText("清遮罩");
+        clearOverlayBtn.setTextSize(12f);
+        clearOverlayBtn.setTextColor(Color.parseColor("#0369A1"));
+        clearOverlayBtn.setBackground(roundedBg(Color.parseColor("#F0F9FF"), Color.parseColor("#BAE6FD"), 6));
+        clearOverlayBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
+        clearOverlayBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (webView != null) {
+                    runOverlayCleaner(webView, true);
+                }
+            }
+        });
+        LinearLayout.LayoutParams overlayParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        overlayParams.setMargins(dp(6), 0, 0, 0);
+        toolRow.addView(clearOverlayBtn, overlayParams);
+
         TextView clearSiteCookieBtn = new TextView(this);
-        clearSiteCookieBtn.setText("清本站Cookie");
+        clearSiteCookieBtn.setText("清Cookie");
         clearSiteCookieBtn.setTextSize(12f);
         clearSiteCookieBtn.setTextColor(Color.parseColor("#B45309"));
         clearSiteCookieBtn.setBackground(roundedBg(Color.parseColor("#FFFBEB"), Color.parseColor("#FCD34D"), 6));
@@ -275,6 +333,7 @@ public class InAppBrowserActivity extends Activity {
                 NativeBrowserPlugin.clearCookiesForHost(current);
                 Toast.makeText(InAppBrowserActivity.this, "已清除本站 Cookie，正在刷新重验", Toast.LENGTH_SHORT).show();
                 if (webView != null) {
+                    allowNextManualNav = true;
                     webView.loadUrl(current);
                 }
             }
@@ -296,13 +355,13 @@ public class InAppBrowserActivity extends Activity {
         toolRow.addView(streamBadgeView, badgeParams);
 
         View spacer = new View(this);
-        toolRow.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+        toolRow.addView(spacer, new LinearLayout.LayoutParams(dp(8), 1, 1f));
 
         TextView externalBtn = new TextView(this);
-        externalBtn.setText("系统浏览器打开 ↗");
+        externalBtn.setText("系统打开 ↗");
         externalBtn.setTextSize(12f);
         externalBtn.setTextColor(Color.parseColor("#2563EB"));
-        externalBtn.setPadding(dp(10), dp(4), dp(6), dp(4));
+        externalBtn.setPadding(dp(8), dp(4), dp(4), dp(4));
         externalBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -317,7 +376,10 @@ public class InAppBrowserActivity extends Activity {
         });
         toolRow.addView(externalBtn);
 
-        topBar.addView(toolRow, new LinearLayout.LayoutParams(
+        toolScroll.addView(toolRow, new HorizontalScrollView.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        topBar.addView(toolScroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         root.addView(topBar, new LinearLayout.LayoutParams(
@@ -355,7 +417,10 @@ public class InAppBrowserActivity extends Activity {
         settings.setBuiltInZoomControls(true);
         settings.setDisplayZoomControls(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-        settings.setJavaScriptCanOpenWindowsAutomatically(false);
+        // Enable multi-window so target="_blank" and window.open() route through onCreateWindow()
+        // where our throwaway sink absorbs ad popups instead of hijacking the main video page.
+        settings.setSupportMultipleWindows(true);
+        settings.setJavaScriptCanOpenWindowsAutomatically(true);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
         applyUserAgent();
@@ -374,10 +439,36 @@ public class InAppBrowserActivity extends Activity {
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
                 String scheme = uri != null ? uri.getScheme() : null;
-                if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
+                if (!("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
+                    return true;
+                }
+                if (allowNextManualNav) {
+                    allowNextManualNav = false;
                     return false;
                 }
-                return true;
+                // Block gesture-triggered cross-domain main-frame ad redirects (popunder fallback)
+                if (blockPopups
+                        && request.isForMainFrame()
+                        && request.hasGesture()) {
+                    String currentUrl = view.getUrl() != null ? view.getUrl() : initialUrl;
+                    String targetHost = uri.getHost();
+                    if (targetHost != null
+                            && !isSafeVerifyHost(targetHost)
+                            && !isSameRootDomain(currentUrl, uri.toString())) {
+                        recordBlockedPopup(targetHost);
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                super.onPageStarted(view, url, favicon);
+                allowNextManualNav = false;
+                if (blockPopups) {
+                    injectPopupShield(view, false);
+                }
             }
 
             @Override
@@ -393,6 +484,17 @@ public class InAppBrowserActivity extends Activity {
                 }
                 updateNavButtons();
                 progressBar.setVisibility(View.GONE);
+                if (blockPopups) {
+                    injectPopupShield(view, false);
+                    challengeHandler.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (webView != null && blockPopups && !isFinishing()) {
+                                runOverlayCleaner(webView, false);
+                            }
+                        }
+                    }, 900L);
+                }
                 if (autoCloseOnPass && !autoCloseFinished) {
                     scheduleAutoCloseCheck();
                 }
@@ -408,6 +510,66 @@ public class InAppBrowserActivity extends Activity {
                     progressBar.setVisibility(View.VISIBLE);
                     progressBar.setProgress(newProgress);
                 }
+            }
+
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
+                if (!blockPopups) {
+                    return false;
+                }
+                if (resultMsg == null || !(resultMsg.obj instanceof WebView.WebViewTransport)) {
+                    recordBlockedPopup(null);
+                    return true;
+                }
+                // Absorb popups/popunders in a zero-JS throwaway sink so the main video page stays put.
+                final WebView sink = new WebView(view.getContext());
+                WebSettings sinkSettings = sink.getSettings();
+                sinkSettings.setJavaScriptEnabled(false);
+                sinkSettings.setAllowFileAccess(false);
+                sinkSettings.setAllowContentAccess(false);
+                final boolean[] destroyed = new boolean[]{false};
+                final boolean[] counted = new boolean[]{false};
+                final Runnable cleanup = new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!destroyed[0]) {
+                            destroyed[0] = true;
+                            try {
+                                sink.stopLoading();
+                                sink.destroy();
+                            } catch (Exception ignored) {
+                                // ignore cleanup error
+                            }
+                        }
+                    }
+                };
+                sink.setWebViewClient(new WebViewClient() {
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                        if (!counted[0]) {
+                            counted[0] = true;
+                            Uri u = req != null ? req.getUrl() : null;
+                            recordBlockedPopup(u != null ? u.getHost() : null);
+                        }
+                        challengeHandler.post(cleanup);
+                        return true;
+                    }
+
+                    @Override
+                    public void onPageStarted(WebView v, String url, Bitmap favicon) {
+                        if (!counted[0]) {
+                            counted[0] = true;
+                            Uri u = url != null ? Uri.parse(url) : null;
+                            recordBlockedPopup(u != null ? u.getHost() : null);
+                        }
+                        challengeHandler.post(cleanup);
+                    }
+                });
+                WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                transport.setWebView(sink);
+                resultMsg.sendToTarget();
+                challengeHandler.postDelayed(cleanup, 1500L);
+                return true;
             }
         });
 
@@ -580,7 +742,164 @@ public class InAppBrowserActivity extends Activity {
     }
 
     private void updateUaButtonLabel() {
-        uaToggleBtn.setText(isDesktopMode ? "当前：桌面版（点此切手机版）" : "当前：手机版（点此切桌面版）");
+        uaToggleBtn.setText(isDesktopMode ? "桌面UA" : "手机UA");
+    }
+
+    private void updatePopupBlockButton() {
+        if (popupBlockBtn == null) return;
+        if (blockPopups) {
+            String label = blockedPopupCount > 0 ? "防弹窗·拦" + blockedPopupCount : "防弹窗:开";
+            popupBlockBtn.setText(label);
+            popupBlockBtn.setTextColor(Color.parseColor("#047857"));
+            popupBlockBtn.setBackground(roundedBg(Color.parseColor("#ECFDF5"), Color.parseColor("#6EE7B7"), 6));
+        } else {
+            popupBlockBtn.setText("防弹窗:关");
+            popupBlockBtn.setTextColor(Color.parseColor("#475569"));
+            popupBlockBtn.setBackground(roundedBg(Color.parseColor("#F1F5F9"), Color.parseColor("#CBD5E1"), 6));
+        }
+    }
+
+    private void recordBlockedPopup(final String host) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                blockedPopupCount += 1;
+                updatePopupBlockButton();
+                long now = System.currentTimeMillis();
+                if (now - lastPopupToastAt > 2500L) {
+                    lastPopupToastAt = now;
+                    String tip = (host != null && !host.isEmpty())
+                            ? "已拦截广告弹窗 (" + host + ")，请继续点击播放"
+                            : "已拦截广告弹窗，请继续点击播放";
+                    Toast.makeText(InAppBrowserActivity.this, tip, Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+    }
+
+    private static boolean isSafeVerifyHost(String host) {
+        if (host == null || host.isEmpty()) return true;
+        String h = host.toLowerCase(Locale.ROOT);
+        return h.contains("cloudflare.com")
+                || h.contains("challenges.cloudflare")
+                || h.contains("hcaptcha.com")
+                || h.contains("recaptcha.net")
+                || h.endsWith("gstatic.com")
+                || h.contains("ddos-guard.net");
+    }
+
+    private static String extractRegistrableDomain(String urlOrHost) {
+        if (urlOrHost == null || urlOrHost.trim().isEmpty()) return "";
+        String host = urlOrHost.trim().toLowerCase(Locale.ROOT);
+        try {
+            if (host.startsWith("http://") || host.startsWith("https://")) {
+                Uri u = Uri.parse(host);
+                host = u.getHost() != null ? u.getHost().toLowerCase(Locale.ROOT) : "";
+            }
+        } catch (Exception ignored) {
+            return "";
+        }
+        if (host.startsWith("www.")) host = host.substring(4);
+        String[] parts = host.split("\\.");
+        if (parts.length <= 2) return host;
+        String lastTwo = parts[parts.length - 2] + "." + parts[parts.length - 1];
+        if (parts.length >= 3 && (lastTwo.equals("co.uk") || lastTwo.equals("com.cn") || lastTwo.equals("co.jp") || lastTwo.equals("com.tw") || lastTwo.equals("com.hk"))) {
+            return parts[parts.length - 3] + "." + lastTwo;
+        }
+        return lastTwo;
+    }
+
+    private static boolean isSameRootDomain(String currentUrl, String targetUrl) {
+        String a = extractRegistrableDomain(currentUrl);
+        String b = extractRegistrableDomain(targetUrl);
+        return !a.isEmpty() && a.equals(b);
+    }
+
+    private void injectPopupShield(final WebView view, boolean alsoCleanOverlays) {
+        if (view == null) return;
+        String js = "(function(){"
+                + "if(!window.__sfPopupShield){"
+                + "window.__sfPopupShield=true;"
+                + "var noop=function(){};"
+                + "var fakeWin=function(u){return{closed:false,close:noop,focus:noop,blur:noop,postMessage:noop,document:{write:noop,writeln:noop,close:noop,open:noop},location:{href:String(u||''),replace:noop,assign:noop}};};"
+                + "try{window.open=function(u){return fakeWin(u);};}catch(e){}"
+                + "try{Object.defineProperty(window,'open',{configurable:true,writable:true,value:function(u){return fakeWin(u);}});}catch(e){}"
+                + "}"
+                + "})();";
+        view.evaluateJavascript(js, null);
+        if (alsoCleanOverlays) {
+            runOverlayCleaner(view, false);
+        }
+    }
+
+    private void runOverlayCleaner(final WebView view, final boolean showToast) {
+        if (view == null) return;
+        String js = "(function(){"
+                + "var count=0;"
+                + "var skipRe=/turnstile|captcha|cf-|challenge|plyr|jwplayer|vjs|video-js|controls|play-btn|poster/i;"
+                + "var media=Array.prototype.slice.call(document.querySelectorAll('video,iframe:not([src*=\"challenges.cloudflare.com\"]):not([src*=\"recaptcha\"]):not([src*=\"hcaptcha\"])'));"
+                + "var els=document.querySelectorAll('a,div,span');"
+                + "for(var i=0;i<els.length;i++){"
+                + "var el=els[i];"
+                + "if(el.dataset&&el.dataset.sfCleaned)continue;"
+                + "var idc=((el.id||'')+' '+(el.className||''));"
+                + "if(skipRe.test(idc))continue;"
+                + "var cs=window.getComputedStyle(el);"
+                + "if(cs.pointerEvents==='none'||cs.display==='none'||cs.visibility==='hidden')continue;"
+                + "var pos=cs.position;"
+                + "var z=parseInt(cs.zIndex||'0',10)||0;"
+                + "if((pos==='fixed'||pos==='absolute')&&z>=1){"
+                + "var r=el.getBoundingClientRect();"
+                + "if(r.width<120||r.height<80)continue;"
+                + "var isTransparent=parseFloat(cs.opacity||'1')<=0.05||cs.backgroundColor==='rgba(0, 0, 0, 0)'||cs.backgroundColor==='transparent';"
+                + "if(!isTransparent)continue;"
+                + "if(el.querySelector('video,iframe,input,button,img,svg,canvas'))continue;"
+                + "var txt=(el.textContent||'').replace(/\\s+/g,'');"
+                + "if(txt.length>0)continue;"
+                + "var coversMedia=false;"
+                + "for(var m=0;m<media.length;m++){"
+                + "var mr=media[m].getBoundingClientRect();"
+                + "if(mr.width>100&&mr.height>60&&r.left<mr.right&&r.right>mr.left&&r.top<mr.bottom&&r.bottom>mr.top){coversMedia=true;break;}"
+                + "}"
+                + "var fullScreen=(r.width>=window.innerWidth*0.7&&r.height>=window.innerHeight*0.5&&z>=100);"
+                + "var isBlankAdLink=(el.tagName==='A'&&el.target==='_blank'&&coversMedia);"
+                + "if(coversMedia||fullScreen||isBlankAdLink){"
+                + "el.style.setProperty('pointer-events','none','important');"
+                + "el.dataset.sfCleaned='1';"
+                + "count++;"
+                + "}"
+                + "}"
+                + "}"
+                + "return count;"
+                + "})();";
+        view.evaluateJavascript(js, new ValueCallback<String>() {
+            @Override
+            public void onReceiveValue(String value) {
+                int removed = 0;
+                try {
+                    if (value != null && !"null".equals(value)) {
+                        removed = Integer.parseInt(value.replace("\"", "").trim());
+                    }
+                } catch (Exception ignored) {
+                    removed = 0;
+                }
+                if (showToast) {
+                    Toast.makeText(
+                            InAppBrowserActivity.this,
+                            removed > 0
+                                    ? "已禁用 " + removed + " 层隐形广告遮罩，请直接点播放"
+                                    : "未发现透明广告遮罩（已开启弹窗拦截）",
+                            Toast.LENGTH_SHORT
+                    ).show();
+                } else if (removed > 0) {
+                    Toast.makeText(
+                            InAppBrowserActivity.this,
+                            "已自动禁用 " + removed + " 层隐形广告遮罩",
+                            Toast.LENGTH_SHORT
+                    ).show();
+                }
+            }
+        });
     }
 
     private void applyUserAgent() {
@@ -611,6 +930,7 @@ public class InAppBrowserActivity extends Activity {
         String target = normalizeUrl(raw);
         hideKeyboard();
         if (webView != null) {
+            allowNextManualNav = true;
             webView.loadUrl(target);
         }
     }

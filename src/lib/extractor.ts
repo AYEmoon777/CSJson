@@ -924,21 +924,41 @@ function extractImageFromNode($: cheerio.CheerioAPI, imgEl: cheerio.Cheerio<any>
   return fallback || { url: '', attr: 'src' };
 }
 
-const CARD_TITLE_NOISE_RE = /^(?:trailer|play|watch|preview|watch\s*(?:now|the\s*trailer)|more|details?|预告|预告片|播放|观看|详情|查看)$/i;
+// Exact single-phrase UI chrome / nav / action labels (anchored so titles like "Cancel My Wedding" stay safe)
+const CARD_TITLE_NOISE_RE =
+  /^(?:trailer|teaser|play|play\s*now|watch|watch\s*(?:now|the\s*trailer|online|free)|preview|more|read\s*more|load\s*more|show\s*more|show\s*less|view\s*all|see\s*all|details?|view\s*details?|download|upload|share|save|delete|edit|apply|reset|filter|sort|submit|cancel|confirm|dismiss|close|ok|okay|yes|no|retry|continue|back|go\s*back|next|prev|previous|next\s*page|previous\s*page|loading\.{0,3}|please\s*wait\.{0,3}|skip(?:\s*ad)?|advertisement|sponsored|promoted|register|registration|login|log\s*in|sign\s*in|sign\s*up|logout|log\s*out|sign\s*out|password|username|email|account|my\s*account|profile|settings|preferences|notifications?|inbox|messages?|bookmarks?|favorites?|favourites?|history|watchlist|subscribe|unsubscribe|premium|vip|upgrade|pricing|billing|checkout|donate|donation|home|menu|search|categories|tags?|actors?|models?|genres?|studios?|labels?|series|rankings?|popular|trending|latest|newest|featured|recommended|random|about|contact|help|faq|support|feedback|report|abuse|legal|privacy|terms|policy|cookies?|disclaimer|copyright|dmca|sitemap|rss|feed|blog|news|press|careers?|partners?|affiliates?|advertise|advertising|webmasters?|developers?|api|language|languages|english|japanese|chinese|korean|thai|vietnamese|indonesian|malay|german|french|spanish|portuguese|russian|español|français|deutsch|日本語|한국어|中文|简体中文|繁體中文|英文|英语|日文|日语|韩文|韩语|字幕|中字|无码|有码|预告|预告片|播放|立即播放|观看|马上观看|详情|查看|查看详情|更多|加载更多|展开|收起|收藏|下载|分享|提交|取消|确定|确认|关闭|返回|重试|继续|上一页|下一页|跳过|跳过广告|广告|推广|登录|登入|登出|退出|注册|密码|账号|账户|设置|关于|联系|帮助|客服|反馈|举报|投诉|版权|声明|隐私|条款|协议|首页|菜单|搜索|分类|标签|排行|最新|热门|推荐|历史|订阅|会员|赞助|友链)$/i;
 
+// Unambiguous auth/account/legal/copyright/footer/age-gate/anti-bot/UI phrases matched anywhere
 const UI_OR_ACCOUNT_NOISE_RE =
-  /(?:\blog\s*in\b|\blogin\s+to\s+(?:your\s+)?account\b|\bsign\s*in\b|\bsign\s*up\b|\blog\s*out\b|\bsign\s*out\b|\bcreate\s+(?:an\s+)?account\b|\bregister\s+(?:now|account|for\s+free)\b|^(?:register|login|signin|signup|logout)$|\bforgot\s+(?:your\s+)?password\b|\breset\s+password\b|\bremember\s+me\b|\bmy\s+account\b|\baccount\s+settings?\b|\bmanage\s+account\b|\buser\s+(?:center|profile|panel)\b|\bage\s+verification\b|\bverify\s+your\s+age\b|\bare\s+you\s+(?:over\s+)?18\b|\bcookie\s+(?:settings?|policy|consent|preferences?)\b|\baccept\s+(?:all\s+)?cookies?\b|\benable\s+javascript\b|\bprivacy\s+policy\b|\bterms\s+of\s+(?:service|use)\b|\bcontact\s+us\b|\badvertise\s+on\b|\byour\s+banner\s+here\b|\bdmca\b|登录(?:账号|账户|您的账号)?|立即登录|免费注册|注册账号|忘记密码|找回密码|退出登录|注销账号|会员中心|个人中心|账户设置|年龄验证|未满\s*18\s*岁|隐私政策|服务条款|使用条款|广告投放|商务合作)/i;
+  /(?:\blogin\s+to\s+(?:your\s+)?account\b|\blog\s*in\s+to\b|\bsign\s*in\s+to\b|\bsign\s*up\s+(?:for|now|free)\b|\bcreate\s+(?:an?\s+)?account\b|\bregister\s+(?:an?\s+account|now|for\s+free)\b|\bforgot\s+(?:your\s+)?password\b|\breset\s+(?:your\s+)?password\b|\bchange\s+(?:your\s+)?password\b|\bconfirm\s+(?:your\s+)?password\b|\benter\s+(?:your\s+)?password\b|\bpassword\s+(?:required|reset|recovery|incorrect|mismatch)\b|\bremember\s+me\b|\bkeep\s+me\s+(?:logged|signed)\s+in\b|\bmy\s+account\b|\baccount\s+(?:settings?|verification|recovery|center|suspended|locked)\b|\bmanage\s+(?:your\s+)?account\b|\buser\s+(?:center|profile|panel|dashboard|agreement)\b|\bmember(?:s)?\s+(?:login|area|center|only|access)\b|\bnot\s+a\s+member\b|\balready\s+have\s+an\s+account\b|\bdon['’]?t\s+have\s+an\s+account\b|\bcontinue\s+with\s+(?:google|apple|facebook|twitter|github)\b|\bverification\s+code\b|\btwo[- ]factor\b|\bemail\s+address\b|\bcopyright\b|©|\ball\s+rights\s+reserved\b|\b18\s*u\.?\s*s\.?\s*c\.?\b|\b2257\s+(?:compliance|statement|record)\b|\bcompliance\s+statement\b|\bprivacy\s+(?:policy|notice|statement|settings?)\b|\bterms\s+(?:of\s+(?:service|use)|and\s+conditions|&\s*conditions)\b|\bend[- ]user\s+license\b|\beula\b|\blegal\s+(?:notice|disclaimer|information)\b|\bdisclaimer\b|\bdmca\b|\btakedown\s+(?:notice|request)\b|\breport\s+(?:abuse|content|violation|issue|bug|error)\b|\bcookie\s+(?:settings?|policy|consent|preferences?|notice|banner)\b|\baccept\s+(?:all\s+)?cookies?\b|\bmanage\s+cookies?\b|\bgdpr\b|\bsite\s*map\b|\brss\s+feed\b|\bcontact\s+us\b|\babout\s+us\b|\bhelp\s+center\b|\bsupport\s+center\b|\bcustomer\s+(?:support|service)\b|\bfrequently\s+asked\s+questions\b|\bsubmit\s+feedback\b|\badvertise\s+(?:on|with\s+us)\b|\byour\s+banner\s+here\b|\bplace\s+your\s+ad\b|\bbuy\s+ads?\b|\bmedia\s+kit\b|\bwork\s+with\s+us\b|\bpartner\s+program\b|\baffiliate\s+program\b|\bfollow\s+us\s+on\b|\bjoin\s+our\s+(?:telegram|discord|group|channel)\b|\bbookmark\s+us\b|\badd\s+to\s+bookmarks\b|\b(?:download|install|get)\s+(?:the|our)\s+app\b|\bmobile\s+app\b|\bage\s+verification\b|\bverify\s+(?:your\s+age|you\s+are\s+(?:human|18))\b|\bare\s+you\s+(?:over\s+|at\s+least\s+)?18\b|\bi\s+am\s+(?:over\s+|at\s+least\s+)?18\b|\b18\+\s*only\b|\badults?\s+only\b|\bparental\s+control\b|\benable\s+(?:javascript|cookies)\b|\bjavascript\s+(?:is\s+)?required\b|\bbrowser\s+(?:is\s+)?not\s+supported\b|\bchecking\s+your\s+browser\b|\bjust\s+a\s+moment\b|\bsecurity\s+(?:check|verification)\b|\bcloudflare\b|\bddos\s+protection\b|\baccess\s+denied\b|\bpage\s+not\s+found\b|\b404\s+not\s+found\b|\b50[023]\s+(?:internal|bad|service)\b|\bno\s+results?\s+found\b|\bnothing\s+found\b|\bsomething\s+went\s+wrong\b|\berror\s+occurred\b|\bplease\s+try\s+again\b|\bback\s+to\s+top\b|\bscroll\s+to\s+top\b|\bskip\s+this\s+ad\b|\bsponsored\s+content\b|\bnewsletter\s+signup\b|\bsubscribe\s+to\s+(?:our|updates|newsletter)\b|\bpassword\b|\bregister\s+account\b|登录(?:账号|账户|您的账号|会员)?|立即登录|会员登录|免费注册|注册账号|用户注册|会员注册|忘记密码|找回密码|重置密码|修改密码|记住我|验证码|退出登录|注销账号|我的账号|会员中心|个人中心|账户设置|账号设置|版权所有|版权声明|保留所有权利|免责声明|隐私政策|隐私条款|隐私声明|服务条款|使用条款|用户协议|法律声明|站点地图|网站地图|联系我们|关于我们|帮助中心|常见问题|意见反馈|侵权投诉|年龄验证|未满\s*18\s*岁|已满\s*18\s*岁|安全验证|人机验证|请开启\s*javascript|访问被拒绝|页面不存在|暂无相关?内容|没有找到|返回顶部|广告投放|广告合作|商务合作|广告位|友情链接|下载\s*app|客户端下载|官方频道|ログイン|ログアウト|新規登録|会員登録|パスワード|プライバシーポリシー|利用規約|著作権)/i;
 
 const NON_VIDEO_CARD_PATH_RE =
-  /\/(?:login|signin|sign-?in|signup|sign-?up|register|logout|signout|auth|oauth|account|forgot-?password|reset-?password|age-?verify|privacy|terms|dmca|contact|advertise|advertising|banner|sponsor|vip|pricing|donate|faq|support)(\/|$|\?|[-_.]|\.html)/i;
+  /\/(?:login|signin|sign-?in|signup|sign-?up|register|registration|logout|signout|sign-?out|auth|oauth|account|accounts|password|forgot-?password|reset-?password|change-?password|verify|verification|otp|2fa|age-?verify|privacy|terms|policy|legal|copyright|2257|dmca|disclaimer|takedown|sitemap|contact|about|help|faq|support|feedback|report|abuse|advertise|advertising|banner|sponsor|sponsored|affiliate|affiliates|partner|partners|careers|press|donate|donation|vip|pricing|subscribe|unsubscribe|upgrade|billing|checkout|cookie|cookies|gdpr|settings|preferences|profile|notifications?|messages?|inbox|bookmarks?|watchlist|history|rss|feed|download-?app|mobile-?app|cdn-cgi)(?:\/|$|\?|[-_.]|\.html?)/i;
 
 /**
- * Returns true if a card title is UI chrome, action button, auth prompt, or legal/ad copy
- * (e.g. "Login to your account", "Sign in", "Privacy Policy") rather than a video title.
+ * Returns true if a URL path clearly belongs to auth, legal, account, footer, or utility pages rather than a video.
+ */
+export function isNonVideoCardUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  try {
+    if (/^https?:\/\//i.test(rawUrl)) {
+      return NON_VIDEO_CARD_PATH_RE.test(new URL(rawUrl).pathname);
+    }
+  } catch {
+    // fall through to raw check
+  }
+  return NON_VIDEO_CARD_PATH_RE.test(rawUrl);
+}
+
+/**
+ * Returns true if a card title is UI chrome, action button, auth prompt, copyright/legal notice,
+ * or ad/footer copy (e.g. "Login to your account", "Copyright", "Password", "Register") rather than a video title.
  */
 export function isUiOrAccountNoiseTitle(title: string): boolean {
   const clean = (title || '').replace(/\s+/g, ' ').trim();
   if (!clean) return true;
+  // Pure symbols, punctuation, copyright year stamps like "© 2026", or bare numbers
+  if (/^[\s©®™℗\d.,:/\\|•·\-–—_()[\]{}!?]+$/i.test(clean)) return true;
   return CARD_TITLE_NOISE_RE.test(clean) || UI_OR_ACCOUNT_NOISE_RE.test(clean);
 }
 

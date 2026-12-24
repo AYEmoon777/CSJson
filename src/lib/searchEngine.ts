@@ -1,6 +1,11 @@
 import * as cheerio from 'cheerio';
 import { pinyin } from 'pinyin-pro';
-import { isExternalSocialOrPromoUrl, normalizeSafeUrl } from './extractor.ts';
+import {
+  isExternalSocialOrPromoUrl,
+  isNonVideoCardUrl,
+  isUiOrAccountNoiseTitle,
+  normalizeSafeUrl,
+} from './extractor.ts';
 import type {
   ExtractedSelectors,
   ExtractedSiteProfile,
@@ -146,19 +151,23 @@ export function isDynamicCodeSlugHref(rawHref: string): boolean {
     return false;
   }
   pathname = pathname.split(/[?#]/)[0] || '';
-  if (!pathname || NON_DETAIL_LINK_RE.test(pathname)) return false;
+  if (!pathname || NON_DETAIL_LINK_RE.test(pathname) || isNonVideoCardUrl(pathname)) return false;
   return /^\/(?:[a-z0-9]{1,8}\/){0,3}[a-z]{2,8}-\d{2,6}(?:-[a-z0-9-]+)?(?:\.html?)?\/?$/i.test(
     pathname
   );
 }
 
 /**
- * Returns true if a card/link title looks like an action button or site ad/banner/legal/auth entry.
+ * Returns true if a card/link title looks like an action button or site ad/banner/legal/copyright/auth entry.
  */
 export function isAdOrNoiseTitle(title: string): boolean {
   const clean = (title || '').replace(/\s+/g, ' ').trim();
   if (!clean) return true;
-  return ACTION_TITLE_NOISE_RE.test(clean) || AD_OR_NOISE_TITLE_RE.test(clean);
+  return (
+    ACTION_TITLE_NOISE_RE.test(clean) ||
+    AD_OR_NOISE_TITLE_RE.test(clean) ||
+    isUiOrAccountNoiseTitle(clean)
+  );
 }
 
 /**
@@ -2427,6 +2436,118 @@ const KEYWORD_EN_STOPWORDS = new Set([
   'from',
   'into',
   'create',
+  'copyright',
+  'reserved',
+  'rights',
+  'privacy',
+  'policy',
+  'terms',
+  'service',
+  'conditions',
+  'disclaimer',
+  'legal',
+  'dmca',
+  'compliance',
+  'contact',
+  'about',
+  'support',
+  'feedback',
+  'report',
+  'abuse',
+  'advertise',
+  'advertising',
+  'banner',
+  'sponsor',
+  'sponsored',
+  'affiliate',
+  'partner',
+  'sitemap',
+  'username',
+  'email',
+  'otp',
+  'captcha',
+  'cloudflare',
+  'javascript',
+  'browser',
+  'loading',
+  'error',
+  'denied',
+  'forbidden',
+  'results',
+  'nothing',
+  'submit',
+  'cancel',
+  'confirm',
+  'dismiss',
+  'close',
+  'continue',
+  'retry',
+  'previous',
+  'next',
+  'back',
+  'scroll',
+  'bookmark',
+  'bookmarks',
+  'favorite',
+  'favorites',
+  'watchlist',
+  'history',
+  'notification',
+  'notifications',
+  'language',
+  'languages',
+  'upgrade',
+  'premium',
+  'billing',
+  'checkout',
+  'donate',
+  'donation',
+  'patreon',
+  'telegram',
+  'discord',
+  'twitter',
+  'reddit',
+  'instagram',
+  'facebook',
+  'youtube',
+  'tiktok',
+  'whatsapp',
+  'unsubscribe',
+  'newsletter',
+  'already',
+  'have',
+  'been',
+  'blocked',
+  'access',
+  'disabled',
+  'required',
+  'adults',
+  'only',
+  'under',
+  'leave',
+  'enter',
+  'exit',
+  'site',
+  'website',
+  'sign',
+  'log',
+  'out',
+  'accounts',
+  'registered',
+  'registration',
+  'reset',
+  'change',
+  'update',
+  'manage',
+  'center',
+  'panel',
+  'dashboard',
+  'faq',
+  'help',
+  'blog',
+  'news',
+  'press',
+  'careers',
 ]);
 
 const KEYWORD_CJK_STOPWORDS_RE =
@@ -2461,6 +2582,65 @@ const KEYWORD_GENERIC_CJK = new Set([
   '连续剧',
   '综艺',
   '纪录片',
+  '版权',
+  '版权所有',
+  '声明',
+  '免责声明',
+  '隐私',
+  '隐私政策',
+  '条款',
+  '服务条款',
+  '使用条款',
+  '协议',
+  '登录',
+  '登入',
+  '登出',
+  '退出',
+  '注册',
+  '账号',
+  '账户',
+  '密码',
+  '忘记密码',
+  '验证码',
+  '会员',
+  '会员中心',
+  '个人中心',
+  '设置',
+  '联系',
+  '联系我们',
+  '关于',
+  '关于我们',
+  '帮助',
+  '帮助中心',
+  '客服',
+  '反馈',
+  '举报',
+  '投诉',
+  '侵权',
+  '广告',
+  '合作',
+  '投放',
+  '赞助',
+  '友链',
+  '站点地图',
+  '搜索',
+  '首页',
+  '菜单',
+  '返回',
+  '关闭',
+  '取消',
+  '确定',
+  '提交',
+  '重试',
+  '加载中',
+  '下一页',
+  '上一页',
+  '跳过',
+  '推广',
+  '下载',
+  '客户端',
+  '历史',
+  '收藏',
 ]);
 
 function normalizeKeywordDedupKey(keyword: string): string {
@@ -2496,7 +2676,7 @@ function seededShuffle<T>(items: T[], seed: number): T[] {
 }
 
 function extractSingleKeywordFromSample(item: SampleVideoItem): string | null {
-  if (isAdOrNoiseTitle(item.title || '')) return null;
+  if (isAdOrNoiseTitle(item.title || '') || isNonVideoCardUrl(item.url || '')) return null;
   const rawTitle = (item.title || '')
     .replace(/\s*(?:\[[^\]]{1,24}\]|【[^】]{1,24}】|\([^)]{1,18}\)|（[^）]{1,18}）)\s*/g, ' ')
     .replace(/\b(?:19|20)\d{2}\b/g, ' ')
@@ -2592,7 +2772,7 @@ export function extractSuggestedKeywordPool(
   // Secondary pass: if pool has fewer than 3 distinct items, extract an extra clean token
   if (pool.length < 3) {
     for (const item of profile.sampleItems || []) {
-      if (isAdOrNoiseTitle(item.title || '')) continue;
+      if (isAdOrNoiseTitle(item.title || '') || isNonVideoCardUrl(item.url || '')) continue;
       const cleaned = (item.title || '')
         .replace(/\[[^\]]{1,24}\]|【[^】]{1,24}】|\([^)]{1,18}\)/g, ' ')
         .replace(KEYWORD_CJK_STOPWORDS_RE, ' ')
