@@ -14,15 +14,19 @@ import {
   ExternalLink,
   Film,
   Globe,
+  Home,
   Info,
   Loader2,
+  Lock,
   MinusCircle,
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   Trash2,
+  Unlock,
   Video,
   Wrench,
   X,
@@ -42,7 +46,13 @@ import {
   type VideoDetailMetadata,
 } from '../types/cloudstream';
 import { apiUrl } from '../lib/api';
-import { classifyTvType, parseUrlBatch, proofreadCategories } from '../lib/extractor';
+import {
+  classifyTvType,
+  normalizeHomePageUrl,
+  parseUrlBatch,
+  proofreadCategories,
+  resolveSiteHomeUrl,
+} from '../lib/extractor';
 import { SAMPLE_SITE_FIXTURES } from '../lib/sampleFixtures';
 import {
   buildMediaProxyUrl,
@@ -89,6 +99,7 @@ import {
   type ExternalPlayerApp,
 } from '../lib/externalPlayer';
 import { AutoPipelinePanel } from './AutoPipelinePanel';
+import { DebugLogConsole } from './DebugLogConsole';
 import { InAppBrowser, type InAppBrowserCapture } from './InAppBrowser';
 import { PlaybackPreviewPlayer } from './PlaybackPreviewPlayer';
 import { SiteCheckBadges } from './SiteCheckBadges';
@@ -283,6 +294,12 @@ export function ExtractorWorkbench({
   const [searchPage, setSearchPage] = useState(1);
   const [resolvedPosters, setResolvedPosters] = useState<Record<string, string>>({});
   const [expandedDescription, setExpandedDescription] = useState(false);
+  const [homeEntryDraft, setHomeEntryDraft] = useState('');
+  const [isReExtractingHome, setIsReExtractingHome] = useState(false);
+  const [reExtractNotice, setReExtractNotice] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
 
   const selectedSite = sites.find((s) => s.id === selectedSiteId) || sites[0] || null;
   const activeSniffResult = sniffResult ?? selectedSite?.savedSniffResult ?? null;
@@ -324,7 +341,13 @@ export function ExtractorWorkbench({
     setExpandedDescription(false);
     setKeywordBatchIndex(0);
     setSearchTestQuery(selectedSite?.savedSniffResult?.query || '');
+    setHomeEntryDraft(selectedSite?.homePageUrl || '');
+    setReExtractNotice(null);
   }, [selectedSite?.id]);
+
+  useEffect(() => {
+    setHomeEntryDraft(selectedSite?.homePageUrl || '');
+  }, [selectedSite?.homePageUrl]);
 
   useEffect(() => {
     setKeywordBatchIndex(0);
@@ -445,8 +468,20 @@ export function ExtractorWorkbench({
     savedSniff?: SniffSearchDirectoriesResult
   ) {
     if (!selectedSite) return;
+    if (selectedSite.searchTemplateLocked) {
+      if (savedSniff) {
+        onUpdateSite(selectedSite.id, (prev) => ({
+          ...prev,
+          savedSniffResult: savedSniff,
+        }));
+      }
+      return;
+    }
     let updatedSnapshot: ExtractedSiteProfile | null = null;
     onUpdateSite(selectedSite.id, (prev) => {
+      if (prev.searchTemplateLocked) {
+        return savedSniff ? { ...prev, savedSniffResult: savedSniff } : prev;
+      }
       const next: ExtractedSiteProfile = {
         ...prev,
         searchUrlTemplate: attempt.template,
@@ -492,6 +527,113 @@ export function ExtractorWorkbench({
     }
   }
 
+  function handleToggleSearchTemplateLock() {
+    if (!selectedSite) return;
+    const nextLocked = !selectedSite.searchTemplateLocked;
+    let snapshot: ExtractedSiteProfile | null = null;
+    onUpdateSite(selectedSite.id, (prev) => {
+      const next: ExtractedSiteProfile = {
+        ...prev,
+        searchTemplateLocked: nextLocked ? true : undefined,
+      };
+      snapshot = next;
+      return next;
+    });
+    setSniffAutoSwitched(null);
+    if (nextLocked && snapshot && (snapshot as ExtractedSiteProfile).searchConfig?.verified) {
+      onSyncSiteMemorySearch?.(snapshot);
+    }
+  }
+
+  async function handleReExtractFromHomeEntry(overrideEntry?: string) {
+    if (!selectedSite) return;
+    const raw = overrideEntry !== undefined ? overrideEntry : homeEntryDraft;
+    const normalized = normalizeHomePageUrl(raw, selectedSite.mainUrl);
+    const targetUrl = normalized || selectedSite.mainUrl;
+
+    setIsReExtractingHome(true);
+    setReExtractNotice(null);
+    try {
+      const data = await withUiTimeout(
+        extractUrlsSmart([targetUrl], includeDetailProbe, {
+          customCookie,
+          customReferer,
+          customUserAgent,
+        }),
+        42000,
+        '按自定义首页入口抓取超时（42秒），请检查网络或改用内置浏览器抓源码'
+      );
+      const fresh = data.sites?.[0];
+      if (!fresh) {
+        const errMsg = data.errors?.[0]?.error || '未抓到有效站点数据，请确认该路径可直接访问';
+        setReExtractNotice({ ok: false, text: errMsg });
+        return;
+      }
+
+      let labelPath = '/';
+      try {
+        const u = new URL(targetUrl);
+        labelPath = `${u.pathname || '/'}${u.search}`;
+      } catch {
+        labelPath = targetUrl;
+      }
+
+      onUpdateSite(selectedSite.id, (prev) => {
+        const keepSearchLocked = Boolean(prev.searchTemplateLocked);
+        return {
+          ...prev,
+          homePageUrl: normalized || undefined,
+          categories: fresh.categories.length > 0 ? fresh.categories : prev.categories,
+          selectors: fresh.matchedCardCount > 0 ? fresh.selectors : prev.selectors,
+          sampleItems: fresh.sampleItems.length > 0 ? fresh.sampleItems : prev.sampleItems,
+          matchedCardCount: fresh.matchedCardCount,
+          streamHints: {
+            hasM3u8: fresh.streamHints.hasM3u8 || prev.streamHints.hasM3u8,
+            hasMp4: fresh.streamHints.hasMp4 || prev.streamHints.hasMp4,
+            iframeHosts: Array.from(
+              new Set([...fresh.streamHints.iframeHosts, ...prev.streamHints.iframeHosts])
+            ).slice(0, 12),
+            playerPattern: fresh.streamHints.playerPattern || prev.streamHints.playerPattern,
+          },
+          cmsType: fresh.cmsType && fresh.cmsType !== 'Custom' ? fresh.cmsType : prev.cmsType,
+          apiEndpoint: fresh.apiEndpoint || prev.apiEndpoint,
+          extractionStrategy: fresh.extractionStrategy || prev.extractionStrategy,
+          warnings: fresh.warnings,
+          extractedAt: fresh.extractedAt,
+          fallbackTrace: [
+            `按自定义首页入口 ${labelPath} 重新抓取完成（命中 ${fresh.matchedCardCount} 条样本、${fresh.categories.length} 个分类）`,
+            ...(fresh.fallbackTrace || []),
+          ],
+          toolSteps: fresh.toolSteps || prev.toolSteps,
+          ...(keepSearchLocked
+            ? {
+                searchUrlTemplate: prev.searchUrlTemplate,
+                searchConfig: prev.searchConfig,
+                searchTemplateLocked: true,
+              }
+            : prev.searchConfig?.verified
+              ? {
+                  searchUrlTemplate: prev.searchUrlTemplate,
+                  searchConfig: prev.searchConfig,
+                }
+              : {}),
+        };
+      });
+      setHomeEntryDraft(normalized);
+      setReExtractNotice({
+        ok: true,
+        text: `已按 ${labelPath} 重新抓取：命中 ${fresh.matchedCardCount} 条样本、${fresh.categories.length} 个分类${selectedSite.searchTemplateLocked ? '（已保留锁定的搜索目录）' : ''}`,
+      });
+    } catch (err) {
+      setReExtractNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : '按自定义首页入口重新抓取失败',
+      });
+    } finally {
+      setIsReExtractingHome(false);
+    }
+  }
+
   async function handleSniffSearchDirectories(overrideQuery?: string) {
     if (!selectedSite) return;
     const query = (overrideQuery ?? searchTestQuery).trim();
@@ -518,8 +660,16 @@ export function ExtractorWorkbench({
         setSearchTestQuery(result.query);
       }
       if (result.bestAttempt && result.bestAttempt.status === 'verified') {
-        applySearchAttemptToSite(result.bestAttempt, result.query, persistedSniff);
-        setSniffAutoSwitched(result.bestAttempt.template);
+        if (selectedSite.searchTemplateLocked) {
+          onUpdateSite(selectedSite.id, (prev) => ({
+            ...prev,
+            savedSniffResult: persistedSniff,
+          }));
+          setSniffAutoSwitched(null);
+        } else {
+          applySearchAttemptToSite(result.bestAttempt, result.query, persistedSniff);
+          setSniffAutoSwitched(result.bestAttempt.template);
+        }
       } else {
         onUpdateSite(selectedSite.id, (prev) => ({
           ...prev,
@@ -567,9 +717,16 @@ export function ExtractorWorkbench({
       setSearchPage(1);
       const effectiveMatched = result.directMatchCount > 0 || result.items.length > 0;
       if (effectiveMatched) {
-        const usedTpl = result.usedTemplate || selectedSite.searchUrlTemplate;
-        const usedMethod = result.usedMethod || selectedSite.searchConfig?.method || 'GET';
-        const respType = result.responseType || selectedSite.searchConfig?.responseType || 'html';
+        const isLocked = Boolean(selectedSite.searchTemplateLocked);
+        const usedTpl = isLocked
+          ? selectedSite.searchUrlTemplate
+          : result.usedTemplate || selectedSite.searchUrlTemplate;
+        const usedMethod = isLocked
+          ? selectedSite.searchConfig?.method || 'GET'
+          : result.usedMethod || selectedSite.searchConfig?.method || 'GET';
+        const respType = isLocked
+          ? selectedSite.searchConfig?.responseType || result.responseType || 'html'
+          : result.responseType || selectedSite.searchConfig?.responseType || 'html';
         const hitCount = Math.max(result.directMatchCount, result.items.length);
         const verifiedAttempt: SearchDirectoryProbeAttempt = {
           template: usedTpl,
@@ -577,7 +734,7 @@ export function ExtractorWorkbench({
           paramName: result.discoveredConfig?.paramName || selectedSite.searchConfig?.paramName,
           kind: respType,
           source: 'current',
-          label: '当前目录实测通过',
+          label: isLocked ? '已锁定目录实测通过' : '当前目录实测通过',
           status: result.directMatchCount > 0 ? 'verified' : 'partial',
           directMatchCount: result.directMatchCount,
           totalCount: result.items.length,
@@ -617,26 +774,27 @@ export function ExtractorWorkbench({
           ...selectedSite,
           searchUrlTemplate: usedTpl,
           searchConfig: nextSearchConfig,
-          ...(syncedSniff ? { savedSniffResult: syncedSniff } : {}),
+          ...(isLocked ? { searchTemplateLocked: true } : {}),
+          ...(syncedSniff && !isLocked ? { savedSniffResult: syncedSniff } : {}),
         };
-        if (syncedSniff) {
+        if (syncedSniff && !isLocked) {
           setSniffResult(syncedSniff);
           setSniffAutoSwitched(usedTpl);
         }
         onUpdateSite(selectedSite.id, (prev) => ({
           ...prev,
-          searchUrlTemplate: usedTpl,
+          searchUrlTemplate: prev.searchTemplateLocked ? prev.searchUrlTemplate : usedTpl,
           searchConfig: {
             ...(prev.searchConfig || {}),
             ...(result.discoveredConfig || {}),
-            method: usedMethod,
+            method: prev.searchTemplateLocked ? prev.searchConfig?.method || usedMethod : usedMethod,
             responseType: respType,
             verified: true,
             verifiedQuery: query,
             verifiedCount: hitCount,
             ...(result.detailUrlPattern ? { detailUrlPattern: result.detailUrlPattern } : {}),
           },
-          ...(syncedSniff ? { savedSniffResult: syncedSniff } : {}),
+          ...(syncedSniff && !prev.searchTemplateLocked ? { savedSniffResult: syncedSniff } : {}),
           toolSteps: upsertSearchToolStep(
             prev.toolSteps,
             'success',
@@ -815,7 +973,7 @@ export function ExtractorWorkbench({
 
   async function handleReverifyChallenge(detailUrlOverride?: string) {
     if (!selectedSite) return;
-    const targetUrl = selectedSite.mainUrl;
+    const targetUrl = resolveSiteHomeUrl(selectedSite);
     if (!isNativeBrowserAvailable()) {
       setBrowserUrl(targetUrl);
       return;
@@ -2734,11 +2892,21 @@ export function ExtractorWorkbench({
                         })}
 
                         {showTrace && selectedSite.fallbackTrace && selectedSite.fallbackTrace.length > 0 && (
-                          <ol className="list-decimal list-inside space-y-0.5 text-[11px] text-slate-500 pt-1.5 border-t border-slate-200/80">
-                            {selectedSite.fallbackTrace.map((step, idx) => (
-                              <li key={idx}>{step}</li>
-                            ))}
-                          </ol>
+                          <div className="pt-1.5 border-t border-slate-200/80">
+                            <DebugLogConsole
+                              logs={selectedSite.fallbackTrace}
+                              title="提取与修复轨迹日志"
+                              compactMaxHeightClass="max-h-52"
+                              exportMeta={{
+                                siteName: selectedSite.name,
+                                siteUrl: selectedSite.homePageUrl || selectedSite.mainUrl,
+                                extraNotes: [
+                                  `CMS 类型: ${selectedSite.cmsType || '未知'}`,
+                                  `搜索模板: ${selectedSite.searchUrlTemplate || '未配置'}${selectedSite.searchTemplateLocked ? ' (已锁定)' : ''}`,
+                                ],
+                              }}
+                            />
+                          </div>
                         )}
                       </div>
                     )}
@@ -2870,6 +3038,110 @@ export function ExtractorWorkbench({
                           <option value={0}>0 - 维护中 (Down)</option>
                         </select>
                       </div>
+
+                      <div className="col-span-2 rounded-lg border border-slate-200/80 bg-slate-50/70 p-2.5 sm:p-3 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <label
+                            htmlFor="site-home-entry-input"
+                            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-800"
+                          >
+                            <Home className="h-3.5 w-3.5 text-blue-600 shrink-0" aria-hidden="true" />
+                            <span>自定义首页入口（非根目录）</span>
+                          </label>
+                          {selectedSite.homePageUrl && (
+                            <span className="rounded bg-blue-50 border border-blue-200 px-1.5 py-0.5 text-[10px] font-medium text-blue-700">
+                              已启用非根目录
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            id="site-home-entry-input"
+                            type="text"
+                            data-testid="site-home-entry-input"
+                            value={homeEntryDraft}
+                            onChange={(e) => setHomeEntryDraft(e.target.value)}
+                            onBlur={() => {
+                              const normalized = normalizeHomePageUrl(
+                                homeEntryDraft,
+                                selectedSite.mainUrl
+                              );
+                              if ((normalized || '') !== (selectedSite.homePageUrl || '')) {
+                                onUpdateSite(selectedSite.id, (prev) => ({
+                                  ...prev,
+                                  homePageUrl: normalized || undefined,
+                                }));
+                              }
+                            }}
+                            placeholder="留空默认根目录 /，可填 /cn/、/vod/ 或完整网址"
+                            className="flex-1 min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-2 sm:py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                          />
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              data-testid="reextract-home-entry-btn"
+                              disabled={isReExtractingHome}
+                              onClick={() => void handleReExtractFromHomeEntry()}
+                              className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-md bg-slate-900 px-3 py-2 sm:py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+                            >
+                              {isReExtractingHome ? (
+                                <>
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  <span>抓取中...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <RefreshCw className="h-3.5 w-3.5" />
+                                  <span>按此入口抓取</span>
+                                </>
+                              )}
+                            </button>
+                            {(homeEntryDraft.trim() || selectedSite.homePageUrl) && (
+                              <button
+                                type="button"
+                                disabled={isReExtractingHome}
+                                onClick={() => {
+                                  setHomeEntryDraft('');
+                                  setReExtractNotice(null);
+                                  onUpdateSite(selectedSite.id, (prev) => ({
+                                    ...prev,
+                                    homePageUrl: undefined,
+                                  }));
+                                }}
+                                title="恢复为站点根目录"
+                                className="inline-flex items-center justify-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-2 sm:py-1.5 text-xs text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 whitespace-nowrap"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" />
+                                <span>根目录</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        <p className="text-[11px] text-slate-500 break-all">
+                          当前抓取入口：
+                          <code className="font-mono text-slate-700 ml-1">
+                            {normalizeHomePageUrl(homeEntryDraft, selectedSite.mainUrl) ||
+                              selectedSite.mainUrl}
+                          </code>
+                          （仅影响主页抓取、分类提取与 CloudStream 首页列表，不改变站点主域名）
+                        </p>
+                        {reExtractNotice && (
+                          <div
+                            className={`rounded-md border px-2.5 py-1.5 text-[11px] flex items-start gap-1.5 ${
+                              reExtractNotice.ok
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                : 'bg-red-50 border-red-200 text-red-700'
+                            }`}
+                          >
+                            {reExtractNotice.ok ? (
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                            ) : (
+                              <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                            )}
+                            <span>{reExtractNotice.text}</span>
+                          </div>
+                        )}
+                      </div>
                     </div>
 
                     {/* TvTypes Interactive Selector */}
@@ -2969,38 +3241,93 @@ export function ExtractorWorkbench({
                     >
                       搜索接口路径模板 (使用 {'{query}'} 作为关键词占位符)
                     </label>
-                    {selectedSite.searchConfig?.verified ? (
-                      <span className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
-                        <Check className="h-3 w-3" />
-                        已实测并写入 JSON · {selectedSite.searchConfig.method} ·{' '}
-                        {selectedSite.searchConfig.responseType.toUpperCase()}
-                        {selectedSite.searchConfig.listItemSelector
-                          ? ` · ${selectedSite.searchConfig.listItemSelector}`
-                          : ''}
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 rounded bg-amber-50 border border-amber-200 px-2 py-0.5 text-[11px] text-amber-700">
-                        待搜索实测（下方可输入中英文片名验证）
-                      </span>
-                    )}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {selectedSite.searchTemplateLocked && (
+                        <span
+                          data-testid="search-template-locked-badge"
+                          className="inline-flex items-center gap-1 rounded bg-amber-50 border border-amber-300 px-2 py-0.5 text-[11px] font-medium text-amber-800"
+                        >
+                          <Lock className="h-3 w-3" />
+                          已锁定 · 换词不跳转
+                        </span>
+                      )}
+                      {selectedSite.searchConfig?.verified ? (
+                        <span className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+                          <Check className="h-3 w-3" />
+                          已实测并写入 JSON · {selectedSite.searchConfig.method} ·{' '}
+                          {selectedSite.searchConfig.responseType.toUpperCase()}
+                          {selectedSite.searchConfig.listItemSelector
+                            ? ` · ${selectedSite.searchConfig.listItemSelector}`
+                            : ''}
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 rounded bg-amber-50 border border-amber-200 px-2 py-0.5 text-[11px] text-amber-700">
+                          待搜索实测（下方可输入中英文片名验证）
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  <input
-                    id="site-search-template"
-                    type="text"
-                    value={selectedSite.searchUrlTemplate}
-                    onChange={(e) =>
-                      onUpdateSite(selectedSite.id, (prev) => ({
-                        ...prev,
-                        searchUrlTemplate: e.target.value,
-                        searchConfig: prev.searchConfig
-                          ? { ...prev.searchConfig, verified: false }
-                          : undefined,
-                      }))
-                    }
-                    className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
-                  />
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      id="site-search-template"
+                      type="text"
+                      readOnly={Boolean(selectedSite.searchTemplateLocked)}
+                      value={selectedSite.searchUrlTemplate}
+                      onChange={(e) => {
+                        if (selectedSite.searchTemplateLocked) return;
+                        onUpdateSite(selectedSite.id, (prev) => ({
+                          ...prev,
+                          searchUrlTemplate: e.target.value,
+                          searchConfig: prev.searchConfig
+                            ? { ...prev.searchConfig, verified: false }
+                            : undefined,
+                        }));
+                      }}
+                      className={`flex-1 min-w-0 rounded-md border px-2.5 py-2 sm:py-1.5 text-xs font-mono text-slate-900 focus:outline-none transition-colors ${
+                        selectedSite.searchTemplateLocked
+                          ? 'border-amber-300 bg-amber-50/40 text-slate-800 cursor-not-allowed'
+                          : 'border-slate-300 bg-white focus:border-blue-600'
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      data-testid="toggle-search-lock-btn"
+                      aria-pressed={Boolean(selectedSite.searchTemplateLocked)}
+                      onClick={handleToggleSearchTemplateLock}
+                      title={
+                        selectedSite.searchTemplateLocked
+                          ? '已锁定当前搜索目录，点击手动解除锁定'
+                          : '锁定当前搜索目录，防止换关键词搜索或自动嗅探时跳回默认目录'
+                      }
+                      className={`inline-flex items-center justify-center gap-1.5 rounded-md border px-3 py-2 sm:py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                        selectedSite.searchTemplateLocked
+                          ? 'border-amber-400 bg-amber-100 text-amber-900 hover:bg-amber-200/80'
+                          : 'border-slate-300 bg-white text-slate-700 hover:border-slate-400 hover:bg-slate-50'
+                      }`}
+                    >
+                      {selectedSite.searchTemplateLocked ? (
+                        <>
+                          <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>已锁定 · 解锁</span>
+                        </>
+                      ) : (
+                        <>
+                          <Unlock className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>锁定当前目录</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
                   <p className="text-[11px] text-slate-500">
-                    改法说明：把目标站搜索页网址中的片名换成 <code className="font-mono text-slate-700">{'{query}'}</code>（如 <code className="font-mono text-slate-700">/vodsearch/{'{query}'}-------------.html</code>），或直接点击下方「自动嗅探目录」逐个更换验证。
+                    {selectedSite.searchTemplateLocked ? (
+                      <>
+                        当前已锁定此搜索目录：更换关键词实测、自动嗅探、重新抓取主页或重启软件均不会改回默认目录，直至你手动点击「已锁定 · 解锁」。
+                      </>
+                    ) : (
+                      <>
+                        改法说明：把目标站搜索页网址中的片名换成 <code className="font-mono text-slate-700">{'{query}'}</code>（如 <code className="font-mono text-slate-700">/vodsearch/{'{query}'}-------------.html</code>）；填入可用目录后可点右侧「锁定当前目录」固定使用。
+                      </>
+                    )}
                   </p>
 
                   {/* Live Chinese / English Search Verification & Auto-Sniff Tool */}
@@ -3212,8 +3539,18 @@ export function ExtractorWorkbench({
                           </div>
                         )}
 
-                        {(sniffAutoSwitched ||
-                          (selectedSite.searchConfig?.verified && activeSniffResult.verifiedCount > 0)) && (
+                        {selectedSite.searchTemplateLocked && (
+                          <div className="rounded bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[11px] text-amber-900 flex items-center gap-1.5">
+                            <Lock className="h-3.5 w-3.5 shrink-0" />
+                            <span>
+                              当前搜索目录 <code className="font-mono font-semibold">{selectedSite.searchUrlTemplate}</code> 已锁定，嗅探结果仅供对比参考，不会自动覆盖；如需切换请先点击上方「已锁定 · 解锁」。
+                            </span>
+                          </div>
+                        )}
+
+                        {!selectedSite.searchTemplateLocked &&
+                          (sniffAutoSwitched ||
+                            (selectedSite.searchConfig?.verified && activeSniffResult.verifiedCount > 0)) && (
                           <div className="rounded bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-[11px] text-emerald-800 flex items-center gap-1.5">
                             <Check className="h-3.5 w-3.5 shrink-0" />
                             <span>
@@ -3274,18 +3611,34 @@ export function ExtractorWorkbench({
                                       <button
                                         type="button"
                                         onClick={() => {
+                                          if (selectedSite.searchTemplateLocked) return;
                                           applySearchAttemptToSite(attempt, activeSniffResult.query);
                                           setSniffAutoSwitched(attempt.template);
                                         }}
-                                        disabled={isActive}
+                                        disabled={isActive || Boolean(selectedSite.searchTemplateLocked)}
+                                        title={
+                                          !isActive && selectedSite.searchTemplateLocked
+                                            ? '当前搜索目录已锁定，请先解锁后再切换'
+                                            : undefined
+                                        }
                                         className={`shrink-0 inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors ${
                                           isActive
                                             ? 'bg-emerald-50 border border-emerald-200 text-emerald-700 cursor-default'
-                                            : 'bg-slate-900 text-white hover:bg-slate-800'
+                                            : selectedSite.searchTemplateLocked
+                                              ? 'bg-slate-100 border border-slate-200 text-slate-400 cursor-not-allowed'
+                                              : 'bg-slate-900 text-white hover:bg-slate-800'
                                         }`}
                                       >
-                                        <Check className="h-3 w-3" />
-                                        {isActive ? '当前使用（已保存）' : '切换并保存'}
+                                        {selectedSite.searchTemplateLocked && !isActive ? (
+                                          <Lock className="h-3 w-3" />
+                                        ) : (
+                                          <Check className="h-3 w-3" />
+                                        )}
+                                        {isActive
+                                          ? '当前使用（已保存）'
+                                          : selectedSite.searchTemplateLocked
+                                            ? '需先解锁'
+                                            : '切换并保存'}
                                       </button>
                                     )}
                                   </div>
@@ -4419,24 +4772,41 @@ export function ExtractorWorkbench({
                           ) : null}
 
                           {playbackVerifyLogs.length > 0 && (
-                            <div className="pt-1 border-t border-slate-100">
+                            <div className="pt-2 border-t border-slate-100 space-y-2">
                               <button
                                 type="button"
                                 onClick={() => setShowPlaybackLogs((v) => !v)}
-                                className="text-[11px] text-slate-500 hover:text-slate-800 underline"
+                                className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 transition-colors"
                               >
-                                {showPlaybackLogs
-                                  ? '收起实测解密日志'
-                                  : `查看实测解密与抓流日志 (${playbackVerifyLogs.length})`}
+                                {showPlaybackLogs ? (
+                                  <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                                ) : (
+                                  <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                                )}
+                                <span>
+                                  {showPlaybackLogs
+                                    ? '收起实测解密与抓流日志'
+                                    : `查看实测解密与抓流日志 (${playbackVerifyLogs.length})`}
+                                </span>
                               </button>
                               {showPlaybackLogs && (
-                                <ol className="mt-1.5 list-decimal list-inside space-y-0.5 text-[11px] text-slate-500 max-h-36 overflow-y-auto">
-                                  {playbackVerifyLogs.map((l, idx) => (
-                                    <li key={idx} className="break-all">
-                                      {l}
-                                    </li>
-                                  ))}
-                                </ol>
+                                <DebugLogConsole
+                                  logs={playbackVerifyLogs}
+                                  title="实测解密与抓流日志"
+                                  compactMaxHeightClass="max-h-56"
+                                  autoScroll
+                                  exportMeta={{
+                                    siteName: selectedSite.name,
+                                    siteUrl:
+                                      selectedSite.playbackVerification?.testedDetailUrl ||
+                                      selectedSite.homePageUrl ||
+                                      selectedSite.mainUrl,
+                                    extraNotes: [
+                                      `实测状态: ${selectedSite.playbackVerification?.status || 'unknown'}`,
+                                      `可播线路: ${selectedSite.playbackVerification?.playableCount ?? 0} / ${selectedSite.playbackVerification?.totalRoutesTested ?? 0}`,
+                                    ],
+                                  }}
+                                />
                               )}
                             </div>
                           )}

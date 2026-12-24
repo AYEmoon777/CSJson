@@ -443,6 +443,10 @@ export function sanitizeImportedSite(raw: unknown, index: number): ExtractedSite
     ...(playbackVerification ? { playbackVerification } : {}),
     ...(obj.requiresWebView ? { requiresWebView: true } : {}),
     ...(searchConfig ? { searchConfig } : {}),
+    ...(typeof obj.homePageUrl === 'string' && safeHttpUrl(obj.homePageUrl, '')
+      ? { homePageUrl: safeHttpUrl(obj.homePageUrl, '').slice(0, 500) }
+      : {}),
+    ...(obj.searchTemplateLocked === true ? { searchTemplateLocked: true } : {}),
     ...(dynamicPlayer ? { dynamicPlayer } : {}),
   };
 }

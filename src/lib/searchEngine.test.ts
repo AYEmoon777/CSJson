@@ -1299,6 +1299,89 @@ test('liveSearchSite keeps fallback results on /?s= query URL instead of discard
   assert.equal(res.items[0].title, 'Demo Feature 001');
 });
 
+test('searchTemplateLocked restricts buildSearchCandidates and liveSearchSite strictly to the locked directory', async () => {
+  const { buildSearchCandidates } = await import('./searchEngine.ts');
+  const lockedProfile: ExtractedSiteProfile = {
+    id: 'locked-site',
+    enabled: true,
+    sourceMode: 'live',
+    name: 'Locked Site',
+    internalName: 'LockedSite',
+    mainUrl: 'https://locked.example.org',
+    homePageUrl: 'https://locked.example.org/cn/',
+    description: '',
+    language: 'zh',
+    iconUrl: '',
+    tvTypes: ['Movie'],
+    cmsType: 'MacCMS / 苹果CMS',
+    searchUrlTemplate: '/alt-search/find?kw={query}',
+    searchTemplateLocked: true,
+    selectors: {
+      listItem: '.module-item',
+      title: 'h3',
+      link: 'a',
+      poster: 'img',
+      posterAttr: 'src',
+      badge: '',
+      episodeItem: '',
+      playerIframe: 'iframe',
+    },
+    categories: [],
+    streamHints: { hasM3u8: true, hasMp4: false, iframeHosts: [], playerPattern: '' },
+    sampleItems: [],
+    matchedCardCount: 0,
+    version: 1,
+    status: 1,
+    warnings: [],
+    extractedAt: '2026-12-24T00:00:00.000Z',
+    searchConfig: {
+      method: 'GET',
+      responseType: 'html',
+      verified: true,
+    },
+  };
+
+  const candidates = buildSearchCandidates(lockedProfile, '流浪地球');
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0].template, '/alt-search/find?kw={query}');
+
+  const requestedUrls: string[] = [];
+  const res = await liveSearchSite(
+    lockedProfile,
+    '流浪地球',
+    async (url) => {
+      requestedUrls.push(url);
+      return {
+        finalUrl: url,
+        status: 200,
+        body: '<html><body><p>没有找到相关影片</p></body></html>',
+      };
+    },
+    { maxCandidates: 9, timeoutMs: 300, totalTimeoutMs: 2000 }
+  );
+
+  assert.equal(requestedUrls.length, 1);
+  assert.ok(requestedUrls[0].includes('/alt-search/find?kw='));
+  assert.equal(res.usedTemplate, '/alt-search/find?kw={query}');
+  assert.equal(res.items.length, 0);
+
+  const sniffUrls: string[] = [];
+  await sniffAndVerifySearchDirectories(
+    { ...lockedProfile, searchTemplateLocked: false },
+    '流浪地球',
+    async (url) => {
+      sniffUrls.push(url);
+      return {
+        finalUrl: url,
+        status: 200,
+        body: '<html><body><form action="/cn/so" method="get"><input name="q" /></form></body></html>',
+      };
+    },
+    { maxCandidates: 2, concurrency: 1, timeoutMs: 200, totalTimeoutMs: 1000 }
+  );
+  assert.equal(sniffUrls[0], 'https://locked.example.org/cn/');
+});
+
 
 
 

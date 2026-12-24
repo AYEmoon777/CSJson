@@ -351,6 +351,10 @@ export function buildMemoryRecordFromSite(
     apiEndpoint: site.apiEndpoint || existing?.apiEndpoint,
     searchUrlTemplate,
     searchConfig: mergedSearchConfig,
+    ...(site.homePageUrl || existing?.homePageUrl
+      ? { homePageUrl: site.homePageUrl || existing?.homePageUrl }
+      : {}),
+    ...(site.searchTemplateLocked ? { searchTemplateLocked: true } : {}),
     selectors: { ...site.selectors },
     categories: (site.categories && site.categories.length > 0
       ? site.categories
@@ -448,6 +452,8 @@ export function syncSiteSearchStatusToMemory(
     ...existing,
     searchUrlTemplate,
     searchConfig: finalSearchConfig,
+    ...(site.homePageUrl ? { homePageUrl: site.homePageUrl } : {}),
+    searchTemplateLocked: Boolean(site.searchTemplateLocked),
     searchVerified: true,
     solutionSummary,
   };
@@ -486,6 +492,7 @@ export function applyMemoryRecipeToSite(
 ): ExtractedSiteProfile {
   const cleanSearchConfig = sanitizeSearchConfigForMemory(memory.searchConfig);
   const preferMemorySearch =
+    !site.searchTemplateLocked &&
     Boolean(memory.searchUrlTemplate) &&
     (Boolean(cleanSearchConfig?.verified) || !site.searchConfig?.verified);
 
@@ -506,6 +513,9 @@ export function applyMemoryRecipeToSite(
 
   return {
     ...site,
+    ...(site.homePageUrl || memory.homePageUrl
+      ? { homePageUrl: site.homePageUrl || memory.homePageUrl }
+      : {}),
     cmsType: site.cmsType && site.cmsType !== 'Custom' ? site.cmsType : memory.cmsType || site.cmsType,
     searchUrlTemplate: preferMemorySearch
       ? memory.searchUrlTemplate
@@ -513,6 +523,9 @@ export function applyMemoryRecipeToSite(
     searchConfig: preferMemorySearch
       ? cleanSearchConfig || site.searchConfig
       : site.searchConfig || cleanSearchConfig,
+    ...(site.searchTemplateLocked || (preferMemorySearch && memory.searchTemplateLocked)
+      ? { searchTemplateLocked: true }
+      : {}),
     apiEndpoint: site.apiEndpoint || memory.apiEndpoint,
     selectors: nextSelectors,
     categories: site.categories.length > 0 ? site.categories : memory.categories,
@@ -540,6 +553,8 @@ export function hydrateSiteProfileFromMemory(memory: SiteMemoryRecord): Extracte
     name: memory.name,
     internalName: memory.internalName,
     mainUrl: memory.mainUrl,
+    ...(memory.homePageUrl ? { homePageUrl: memory.homePageUrl } : {}),
+    ...(memory.searchTemplateLocked ? { searchTemplateLocked: true } : {}),
     description: memory.description,
     language: memory.language || 'zh',
     iconUrl: memory.iconUrl || '',
@@ -788,6 +803,10 @@ export function sanitizeImportedRecord(raw: unknown): SiteMemoryRecord | null {
       : {}),
     searchUrlTemplate,
     ...(searchConfig ? { searchConfig } : {}),
+    ...(typeof obj.homePageUrl === 'string' && /^https?:\/\//i.test(obj.homePageUrl.trim())
+      ? { homePageUrl: obj.homePageUrl.trim().slice(0, 500) }
+      : {}),
+    ...(obj.searchTemplateLocked === true ? { searchTemplateLocked: true } : {}),
     selectors: sanitizeSelectors(obj.selectors),
     categories: sanitizeCategories(obj.categories),
     streamHints,

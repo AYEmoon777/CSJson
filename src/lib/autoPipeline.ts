@@ -646,6 +646,7 @@ export async function runFullSiteAutoPipeline(
 
     const tryWebViewSearchRescue = async (): Promise<boolean> => {
       if (!deps.fetchNativeHtml || !effectiveQuery || !site) return false;
+      if (site.searchTemplateLocked) return false;
       const candidates = buildWebViewSearchCandidates(site, effectiveQuery);
       for (const cand of candidates) {
         if (isAbortError(params.signal)) return false;
@@ -731,18 +732,25 @@ export async function runFullSiteAutoPipeline(
           const cleanAutoCookie = stripEphemeralAntiBotCookies(
             sniff.autoCookie || best.discoveredConfig?.autoCookie
           );
-          site = {
-            ...site,
-            searchUrlTemplate: best.template || site.searchUrlTemplate,
-            apiEndpoint: best.discoveredApiEndpoint || site.apiEndpoint,
-            searchConfig: best.discoveredConfig
-              ? {
-                  ...best.discoveredConfig,
-                  ...(cleanAutoCookie ? { autoCookie: cleanAutoCookie } : {}),
-                }
-              : site.searchConfig,
-            savedSniffResult: sniff,
-          };
+          if (site.searchTemplateLocked) {
+            site = {
+              ...site,
+              savedSniffResult: sniff,
+            };
+          } else {
+            site = {
+              ...site,
+              searchUrlTemplate: best.template || site.searchUrlTemplate,
+              apiEndpoint: best.discoveredApiEndpoint || site.apiEndpoint,
+              searchConfig: best.discoveredConfig
+                ? {
+                    ...best.discoveredConfig,
+                    ...(cleanAutoCookie ? { autoCookie: cleanAutoCookie } : {}),
+                  }
+                : site.searchConfig,
+              savedSniffResult: sniff,
+            };
+          }
           snapshot.site = site;
           params.onSiteReady?.(site);
 

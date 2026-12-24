@@ -299,6 +299,10 @@ export interface ExtractedSiteProfile {
   playbackVerification?: PlaybackVerificationSummary;
   requiresWebView?: boolean;
   searchConfig?: SearchRuleConfig;
+  /** Optional non-root homepage URL used for home extraction & CloudStream mainPage (e.g. https://site.com/cn/) */
+  homePageUrl?: string;
+  /** When true, locks searchUrlTemplate so keyword changes, re-sniffing, and memory/auto-pipeline never overwrite it */
+  searchTemplateLocked?: boolean;
   dynamicPlayer?: DynamicPlayerConfig;
 }
 
@@ -350,6 +354,8 @@ export interface CloudStreamSourceRule {
   requiresWebView?: boolean;
   extractionStrategy?: string;
   searchConfig?: SearchRuleConfig;
+  homePageUrl?: string;
+  searchTemplateLocked?: boolean;
   dynamicPlayer?: DynamicPlayerConfig;
   verifiedPlayable?: boolean;
   playbackSummary?: string;
@@ -488,6 +494,8 @@ export interface SiteMemoryRecord {
   apiEndpoint?: string;
   searchUrlTemplate: string;
   searchConfig?: SearchRuleConfig;
+  homePageUrl?: string;
+  searchTemplateLocked?: boolean;
   selectors: ExtractedSelectors;
   categories: CategoryEntry[];
   streamHints: StreamHints;

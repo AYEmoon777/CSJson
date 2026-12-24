@@ -1386,6 +1386,47 @@ export function detectDynamicPlayerConfig(
  * Parses HTML from a video website (and optional detail page HTML) to infer
  * CloudStream provider metadata, CSS selectors, categories, search URL, and sample items.
  */
+/**
+ * Normalizes a custom non-root homepage entry URL or sub-path (e.g. `/cn/`, `vod/home.html`,
+ * or `https://example.com/cn/`) against `mainUrl`. Returns `''` if empty, unsafe, or equivalent to root `/`.
+ */
+export function normalizeHomePageUrl(raw: string | undefined | null, mainUrl: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  if (/^(?:javascript|data|vbscript|file):/i.test(trimmed)) return '';
+  const baseSafe = SAFE_HTTP_RE.test(mainUrl) ? mainUrl : `https://${mainUrl}`;
+  let baseParsed: URL;
+  try {
+    baseParsed = new URL(baseSafe);
+  } catch {
+    return '';
+  }
+  const candidate = SAFE_HTTP_RE.test(trimmed)
+    ? trimmed
+    : trimmed.startsWith('//')
+      ? `${baseParsed.protocol}${trimmed}`
+      : trimmed.startsWith('/')
+        ? `${baseParsed.origin}${trimmed}`
+        : `${baseParsed.origin}/${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    const isSameOrigin = parsed.origin === baseParsed.origin;
+    const isRoot = (parsed.pathname === '/' || parsed.pathname === '') && !parsed.search;
+    if (isSameOrigin && isRoot) return '';
+    return `${parsed.origin}${parsed.pathname || '/'}${parsed.search}`;
+  } catch {
+    return '';
+  }
+}
+
+export function resolveSiteHomeUrl(
+  site: Pick<ExtractedSiteProfile, 'mainUrl' | 'homePageUrl'>
+): string {
+  const custom = normalizeHomePageUrl(site.homePageUrl, site.mainUrl);
+  return custom || site.mainUrl;
+}
+
 export function analyzeHtmlDocument(
   html: string,
   sourceUrl: string,
@@ -1398,6 +1439,10 @@ export function analyzeHtmlDocument(
   const safeBase = SAFE_HTTP_RE.test(sourceUrl) ? sourceUrl : `https://${sourceUrl}`;
   const parsedUrl = new URL(safeBase);
   const mainUrl = parsedUrl.origin;
+  const homePageUrl = normalizeHomePageUrl(
+    `${parsedUrl.origin}${parsedUrl.pathname || '/'}${parsedUrl.search}`,
+    mainUrl
+  );
 
   const $ = cheerio.load(html);
 
@@ -1550,6 +1595,7 @@ export function analyzeHtmlDocument(
     name: displayName,
     internalName: internalBase.endsWith('Provider') ? internalBase : `${internalBase}Provider`,
     mainUrl,
+    ...(homePageUrl ? { homePageUrl } : {}),
     description,
     language,
     iconUrl,

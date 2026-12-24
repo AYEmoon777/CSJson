@@ -30,6 +30,7 @@ import {
 } from '../lib/nativeBrowser';
 import type { OptionalExtractHeaders } from '../lib/clientExtract';
 import { parseUrlBatch } from '../lib/extractor';
+import { DebugLogConsole } from './DebugLogConsole';
 
 interface AutoPipelinePanelProps {
   memoryRecords: SiteMemoryRecord[];
@@ -855,13 +856,13 @@ export function AutoPipelinePanel({
                 ))}
               </ol>
 
-              {/* Collapsible detailed log */}
+              {/* Collapsible detailed live debug log console */}
               {snapshot.logs.length > 0 && (
-                <div className="border-t border-slate-200 bg-slate-50 px-4 py-2">
+                <div className="border-t border-slate-200 bg-slate-50 px-3 sm:px-4 py-2.5 space-y-2">
                   <button
                     type="button"
                     onClick={() => setShowLogs((prev) => !prev)}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 transition-colors"
                   >
                     {showLogs ? (
                       <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
@@ -869,17 +870,24 @@ export function AutoPipelinePanel({
                       <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
                     )}
                     <span>
-                      {showLogs ? '收起全流程日志' : `查看全流程日志 (${snapshot.logs.length} 条)`}
+                      {showLogs ? '收起全流程日志' : `查看全流程实时日志 (${snapshot.logs.length} 条)`}
                     </span>
                   </button>
                   {showLogs && (
-                    <ul className="mt-2 space-y-1 text-xs font-mono text-slate-600 max-h-48 overflow-y-auto">
-                      {snapshot.logs.map((line, i) => (
-                        <li key={i} className="leading-relaxed break-all">
-                          {i + 1}. {line}
-                        </li>
-                      ))}
-                    </ul>
+                    <DebugLogConsole
+                      logs={snapshot.logs}
+                      title="全流程实时抓取日志"
+                      compactMaxHeightClass="max-h-60"
+                      autoScroll
+                      exportMeta={{
+                        siteName: snapshot.site?.name,
+                        siteUrl: snapshot.targetUrl,
+                        extraNotes: [
+                          `流水线状态: ${snapshot.status}`,
+                          snapshot.query ? `验证关键词: ${snapshot.query}` : '',
+                        ].filter(Boolean),
+                      }}
+                    />
                   )}
                 </div>
               )}

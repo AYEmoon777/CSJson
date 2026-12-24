@@ -134,6 +134,8 @@ export function buildSourcesJson(
         selectors: site.selectors,
         streamHints: site.streamHints,
         ...(site.apiEndpoint ? { apiEndpoint: site.apiEndpoint } : {}),
+        ...(site.homePageUrl ? { homePageUrl: site.homePageUrl } : {}),
+        ...(site.searchTemplateLocked ? { searchTemplateLocked: true } : {}),
         ...(site.requiresWebView ? { requiresWebView: true } : {}),
         ...(site.extractionStrategy ? { extractionStrategy: site.extractionStrategy } : {}),
         ...(site.searchConfig ? { searchConfig: site.searchConfig } : {}),
@@ -185,8 +187,31 @@ export function generateKotlinProvider(site: ExtractedSiteProfile, config: RepoC
     const p = (cat.path || '').split('?')[0].trim();
     return p && !nonVideoIndexPathRe.test(p);
   });
+  const homeEntryPath = (() => {
+    const raw = (site.homePageUrl || '').trim();
+    if (!raw) return '/';
+    try {
+      const base = new URL(site.mainUrl);
+      const parsed = new URL(raw, base.origin);
+      if (parsed.origin === base.origin) {
+        return `${parsed.pathname || '/'}${parsed.search}` || '/';
+      }
+      return `${parsed.origin}${parsed.pathname || '/'}${parsed.search}`;
+    } catch {
+      return raw.startsWith('/') ? raw : '/';
+    }
+  })();
   const effectiveCategories = [...filteredCats];
   if (
+    homeEntryPath !== '/' &&
+    !effectiveCategories.some((c) => c.path.trim() === homeEntryPath)
+  ) {
+    effectiveCategories.unshift({
+      name: effectiveCategories.length > 0 ? '首页精选' : '最新推荐',
+      path: homeEntryPath,
+      tvType: 'Movie' as const,
+    });
+  } else if (
     !effectiveCategories.some((c) => c.path.trim() === '/' || c.path.trim() === '') &&
     (site.sampleItems.length >= 4 || effectiveCategories.length === 0)
   ) {

@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import {
   analyzeHtmlDocument,
   classifyTvType,
+  normalizeHomePageUrl,
   parseUrlBatch,
   proofreadCategories,
+  resolveSiteHomeUrl,
 } from './extractor';
 import { SAMPLE_SITE_FIXTURES } from './sampleFixtures';
 
@@ -291,4 +293,38 @@ test('category cleanup removes slug suffixes like 电影fenlei1 and detects SeaC
       ['科幻片', 'Movie'],
     ]
   );
+});
+
+test('normalizeHomePageUrl, resolveSiteHomeUrl, and analyzeHtmlDocument preserve non-root homepage entries', () => {
+  assert.equal(normalizeHomePageUrl('', 'https://demo.example.org'), '');
+  assert.equal(normalizeHomePageUrl('/', 'https://demo.example.org'), '');
+  assert.equal(normalizeHomePageUrl('https://demo.example.org/', 'https://demo.example.org'), '');
+  assert.equal(normalizeHomePageUrl('cn/', 'https://demo.example.org'), 'https://demo.example.org/cn/');
+  assert.equal(
+    normalizeHomePageUrl('/vod/home.html?tab=hot', 'https://demo.example.org'),
+    'https://demo.example.org/vod/home.html?tab=hot'
+  );
+  assert.equal(
+    normalizeHomePageUrl('https://sub.example.org/index/', 'https://demo.example.org'),
+    'https://sub.example.org/index/'
+  );
+  assert.equal(normalizeHomePageUrl('javascript:alert(1)', 'https://demo.example.org'), '');
+
+  const html = `<!doctype html>
+  <html lang="zh-CN">
+    <head><title>分区影院</title></head>
+    <body>
+      <div class="module-item"><a href="/voddetail/1.html" title="测试片一"><img src="/1.jpg" /></a></div>
+      <div class="module-item"><a href="/voddetail/2.html" title="测试片二"><img src="/2.jpg" /></a></div>
+    </body>
+  </html>`;
+
+  const subProfile = analyzeHtmlDocument(html, 'https://demo.example.org/cn/index.html');
+  assert.equal(subProfile.mainUrl, 'https://demo.example.org');
+  assert.equal(subProfile.homePageUrl, 'https://demo.example.org/cn/index.html');
+  assert.equal(resolveSiteHomeUrl(subProfile), 'https://demo.example.org/cn/index.html');
+
+  const rootProfile = analyzeHtmlDocument(html, 'https://demo.example.org/');
+  assert.equal(rootProfile.homePageUrl, undefined);
+  assert.equal(resolveSiteHomeUrl(rootProfile), 'https://demo.example.org');
 });

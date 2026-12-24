@@ -1226,7 +1226,7 @@ export function sniffSearchCandidatesFromHtml(
 export function buildSearchCandidates(
   profile: Pick<
     ExtractedSiteProfile,
-    'cmsType' | 'searchUrlTemplate' | 'apiEndpoint' | 'searchConfig' | 'language'
+    'cmsType' | 'searchUrlTemplate' | 'apiEndpoint' | 'searchConfig' | 'language' | 'searchTemplateLocked'
   > & { mainUrl?: string },
   html?: string,
   extraCandidates?: SearchCandidate[]
@@ -1240,6 +1240,21 @@ export function buildSearchCandidates(
     seen.add(key);
     candidates.push(c);
   };
+
+  // Strict lock mode: never append CMS presets, dash-rewrites, or sniffed fallbacks
+  if (profile.searchTemplateLocked && profile.searchUrlTemplate?.trim()) {
+    const lockedTpl = profile.searchUrlTemplate.trim();
+    const isJsonTpl = /api\.php\/provide\/vod|ajax\/suggest|wp-json|proxy\.php/i.test(lockedTpl);
+    push({
+      template: lockedTpl,
+      method: profile.searchConfig?.method || 'GET',
+      paramName: profile.searchConfig?.paramName,
+      kind: profile.searchConfig?.responseType || (isJsonTpl ? 'json' : 'html'),
+      label: '已锁定的搜索目录',
+      source: 'current',
+    });
+    return candidates;
+  }
 
   const isMacCms =
     /maccms|苹果/i.test(profile.cmsType || '') ||
@@ -2967,7 +2982,8 @@ export async function liveSearchSite(
     };
   }
 
-  const candidates = buildSearchCandidates(profile).slice(0, options?.maxCandidates ?? 9);
+  const isLocked = Boolean(profile.searchTemplateLocked && profile.searchUrlTemplate?.trim());
+  const candidates = buildSearchCandidates(profile).slice(0, isLocked ? 1 : (options?.maxCandidates ?? 9));
   const samplePattern =
     profile.searchConfig?.detailUrlPattern ||
     inferDetailUrlPatternFromSamples(profile.sampleItems, profile.mainUrl);
@@ -2990,6 +3006,7 @@ export async function liveSearchSite(
   // Priority path: if site is already configured for direct pinyin/slug detail search, run it immediately
   if (
     slugDetailPattern &&
+    (!isLocked || profile.searchUrlTemplate.includes('{slug}')) &&
     (profile.searchConfig?.mode === 'slug-direct' || profile.searchUrlTemplate.includes('{slug}'))
   ) {
     const slugItems = await probeDirectSlugSearch(
@@ -3229,11 +3246,11 @@ export async function liveSearchSite(
       trace.length === 1
   );
 
-  // Zero-CAPTCHA fallback: Direct Pinyin / Slug Detail URL + RSS Feed (only while budget remains)
+  // Zero-CAPTCHA fallback: Direct Pinyin / Slug Detail URL + RSS Feed (skipped when search directory is locked)
   const effectiveSlugPattern = slugDetailPattern || '/video/{slug}.html';
   const remainingForBypass = deadline - Date.now();
   const slugItems =
-    !timedOut && !primaryVerifiedCaptchaBlocked && remainingForBypass > 1500
+    !isLocked && !timedOut && !primaryVerifiedCaptchaBlocked && remainingForBypass > 1500
       ? await Promise.race([
           probeDirectSlugSearch(
             effectiveSlugPattern,
@@ -3249,7 +3266,7 @@ export async function liveSearchSite(
       : [];
   const remainingForRss = deadline - Date.now();
   const rssRes =
-    !timedOut && !primaryVerifiedCaptchaBlocked && remainingForRss > 1200
+    !isLocked && !timedOut && !primaryVerifiedCaptchaBlocked && remainingForRss > 1200
       ? await Promise.race([
           probeRssFeedSearch(query, profile.mainUrl, fetcher, Math.min(timeoutMs, 4500, remainingForRss)),
           new Promise<{ items: SampleVideoItem[]; feedPath: string }>((resolve) =>
@@ -3371,12 +3388,16 @@ export async function sniffAndVerifySearchDirectories(
   const hasKnownTemplate =
     Boolean(profile.searchUrlTemplate?.includes('{query}')) &&
     !profile.searchUrlTemplate.includes('{slug}');
+  const homeFetchUrl =
+    profile.homePageUrl && /^https?:\/\//i.test(profile.homePageUrl.trim())
+      ? profile.homePageUrl.trim()
+      : profile.mainUrl;
   if (!liveHtml && Date.now() < deadline) {
     try {
       const homeCap = hasKnownTemplate ? 3500 : 5500;
       const homeTimeout = Math.min(options?.timeoutMs ?? homeCap, homeCap, Math.max(1500, deadline - Date.now()));
       const homeRes = await Promise.race([
-        fetcher(profile.mainUrl, {
+        fetcher(homeFetchUrl, {
           method: 'GET',
           timeoutMs: homeTimeout,
           referer: `${profile.mainUrl}/`,
@@ -3391,7 +3412,7 @@ export async function sniffAndVerifySearchDirectories(
         if (discoveredCookie) {
           autoCookie = discoveredCookie;
           trace.push(`检测到网页前端访问门禁，已自动获取免密 Cookie (${discoveredCookie}) 并重试`);
-          const unlocked = await fetcher(profile.mainUrl, {
+          const unlocked = await fetcher(homeFetchUrl, {
             method: 'GET',
             timeoutMs: Math.min(options?.timeoutMs ?? 5500, 5500),
             referer: `${profile.mainUrl}/`,
@@ -3401,7 +3422,7 @@ export async function sniffAndVerifySearchDirectories(
         } else {
           liveHtml = homeRes.body;
         }
-        trace.push('已抓取首页源码用于嗅探搜索表单、链接和脚本目录');
+        trace.push(`已抓取首页源码 (${homeFetchUrl}) 用于嗅探搜索表单、链接和脚本目录`);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '首页抓取失败';

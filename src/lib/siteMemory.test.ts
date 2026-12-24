@@ -332,3 +332,45 @@ test('dual check helpers reject trailer-only captures and persist searchVerified
   assert.equal(imported.records[0].playbackVerified, true);
 });
 
+test('siteMemory preserves homePageUrl and never overwrites a searchTemplateLocked site', () => {
+  const siteWithHomeAndLock = createMockSite({
+    homePageUrl: 'https://www.javgg.net/jp/',
+    searchUrlTemplate: '/manual-dir/?k={query}',
+    searchTemplateLocked: true,
+    searchConfig: {
+      method: 'GET',
+      paramName: 'k',
+      responseType: 'html',
+      verified: true,
+      verifiedQuery: 'MILD-963',
+    },
+  });
+
+  const rec = buildMemoryRecordFromSite(siteWithHomeAndLock)!;
+  assert.equal(rec.homePageUrl, 'https://www.javgg.net/jp/');
+  assert.equal(rec.searchTemplateLocked, true);
+
+  // Export/import roundtrip preserves both fields
+  const parsed = parseAndValidateMemoryImport(exportSiteMemoryBundle([rec]));
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.records[0].homePageUrl, 'https://www.javgg.net/jp/');
+  assert.equal(parsed.records[0].searchTemplateLocked, true);
+
+  // Applying a different memory record onto a locked site must keep the locked template
+  const otherMem = buildMemoryRecordFromSite(
+    createMockSite({
+      searchUrlTemplate: '/?s={query}',
+      searchTemplateLocked: false,
+    })
+  )!;
+  const localLockedSite = createMockSite({
+    homePageUrl: 'https://www.javgg.net/custom-home/',
+    searchUrlTemplate: '/locked-only/?wd={query}',
+    searchTemplateLocked: true,
+    searchConfig: { method: 'GET', paramName: 'wd', responseType: 'html', verified: false },
+  });
+  const applied = applyMemoryRecipeToSite(localLockedSite, otherMem);
+  assert.equal(applied.searchUrlTemplate, '/locked-only/?wd={query}');
+  assert.equal(applied.searchTemplateLocked, true);
+  assert.equal(applied.homePageUrl, 'https://www.javgg.net/custom-home/');
+});
