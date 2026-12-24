@@ -16,6 +16,33 @@ export interface SubtitlePrefs {
   fontSize: SubtitleFontSize;
   enginePref: SubtitleEnginePref;
   cloudProvider: SubtitleCloudProvider;
+  syncEnabled: boolean;
+  karaokeEnabled: boolean;
+}
+
+export interface SubtitleSyncCue {
+  id: string;
+  startMs: number;
+  endMs: number;
+  ja: string;
+  zh: string;
+  /** Normalized cumulative vocal-activity curve [0..1] across [startMs, endMs] */
+  energyCurve?: number[];
+  engine?: string;
+  asrLatencyMs?: number;
+}
+
+export interface KaraokeProgressState {
+  /** Continuous character position in [0, ja.length] */
+  charProgress: number;
+  /** Count of fully spoken characters [0, ja.length] */
+  litCount: number;
+  /** Index of the currently active syllable/character (-1 when not inside text) */
+  activeIndex: number;
+  /** Sub-character sweep fraction [0, 1] for the active character */
+  activeFraction: number;
+  /** Overall normalized vocal fill ratio [0, 1] */
+  fillRatio: number;
 }
 
 const SUBTITLE_PREFS_KEY = 'sf_live_subtitle_prefs_v1';
@@ -26,6 +53,8 @@ export function loadSubtitlePrefs(): SubtitlePrefs {
     fontSize: 'md',
     enginePref: 'auto',
     cloudProvider: 'free_cloud',
+    syncEnabled: true,
+    karaokeEnabled: true,
   };
   try {
     const raw = window.localStorage.getItem(SUBTITLE_PREFS_KEY);
@@ -47,7 +76,9 @@ export function loadSubtitlePrefs(): SubtitlePrefs {
       parsed.cloudProvider === 'custom_backend' || parsed.cloudProvider === 'free_cloud'
         ? parsed.cloudProvider
         : 'free_cloud';
-    return { mode, fontSize, enginePref, cloudProvider };
+    const syncEnabled = typeof parsed.syncEnabled === 'boolean' ? parsed.syncEnabled : true;
+    const karaokeEnabled = typeof parsed.karaokeEnabled === 'boolean' ? parsed.karaokeEnabled : true;
+    return { mode, fontSize, enginePref, cloudProvider, syncEnabled, karaokeEnabled };
   } catch {
     return defaults;
   }
@@ -219,6 +250,183 @@ export function cleanCloudSubtitleJapanese(raw: string): string {
   return stripped;
 }
 
+/**
+ * Computes the optimal look-ahead lead window (ms) from measured ASR+translation
+ * RTT and typical speech chunk duration so subtitles arrive BEFORE the main video
+ * playhead reaches each spoken phrase.
+ */
+export function computeOptimalSyncLeadMs(
+  measuredAsrRttMs: number,
+  chunkDurationMs = 2100,
+  prevLeadMs?: number
+): number {
+  const safeRtt = Number.isFinite(measuredAsrRttMs) ? Math.max(250, Math.min(6000, measuredAsrRttMs)) : 1200;
+  const safeChunk = Number.isFinite(chunkDurationMs) ? Math.max(900, Math.min(3400, chunkDurationMs)) : 2100;
+  // Lead must cover: chunk capture + pause flush (~430ms) + cloud RTT + safety margin (~550ms)
+  const rawTarget = Math.round(safeChunk + 430 + safeRtt + 550);
+  const clamped = Math.max(3000, Math.min(8200, rawTarget));
+  if (typeof prevLeadMs === 'number' && Number.isFinite(prevLeadMs) && prevLeadMs > 0) {
+    // Smooth EMA so occasional network spikes don't jerk the look-ahead window
+    return Math.round(Math.max(3000, Math.min(8200, prevLeadMs * 0.65 + clamped * 0.35)));
+  }
+  return clamped;
+}
+
+/**
+ * Converts a sequence of frame RMS values into a monotonic cumulative vocal
+ * activity curve [0..1] of length `bins` so karaoke sweeps naturally pause on
+ * breaths/commas and accelerate during dense spoken syllables.
+ */
+export function buildNormalizedEnergyCurve(sliceRms: number[], bins = 32): number[] {
+  const safeBins = Math.max(4, Math.min(64, Math.round(bins)));
+  if (!sliceRms || sliceRms.length === 0) {
+    return Array.from({ length: safeBins }, (_, i) => (i + 1) / safeBins);
+  }
+  const maxRms = Math.max(0.0001, ...sliceRms.map((v) => (Number.isFinite(v) && v > 0 ? v : 0)));
+  const threshold = maxRms * 0.14;
+  const binWeights = new Array<number>(safeBins).fill(0);
+
+  for (let i = 0; i < safeBins; i++) {
+    const start = Math.floor((i * sliceRms.length) / safeBins);
+    const end = Math.max(start + 1, Math.floor(((i + 1) * sliceRms.length) / safeBins));
+    let sum = 0;
+    for (let j = start; j < end && j < sliceRms.length; j++) {
+      const r = Number.isFinite(sliceRms[j]) && sliceRms[j] > 0 ? sliceRms[j] : 0;
+      sum += r;
+    }
+    const avg = sum / Math.max(1, end - start);
+    if (avg < threshold) {
+      binWeights[i] = 0.08;
+    } else {
+      const norm = Math.min(1, avg / maxRms);
+      binWeights[i] = 0.25 + 0.75 * Math.sqrt(norm);
+    }
+  }
+
+  const total = binWeights.reduce((acc, w) => acc + w, 0) || 1;
+  const curve = new Array<number>(safeBins);
+  let acc = 0;
+  for (let i = 0; i < safeBins; i++) {
+    acc += binWeights[i];
+    curve[i] = Math.min(1, acc / total);
+  }
+  curve[safeBins - 1] = 1;
+  return curve;
+}
+
+/**
+ * Samples a normalized cumulative vocal activity curve at time ratio `t` in [0, 1].
+ */
+export function sampleEnergyCurve(curve: number[] | undefined, normalizedTime: number): number {
+  const t = Math.max(0, Math.min(1, Number.isFinite(normalizedTime) ? normalizedTime : 0));
+  if (!curve || curve.length < 2) return t;
+  const scaled = t * (curve.length - 1);
+  const idx = Math.floor(scaled);
+  const frac = scaled - idx;
+  if (idx >= curve.length - 1) return curve[curve.length - 1];
+  return curve[idx] + (curve[idx + 1] - curve[idx]) * frac;
+}
+
+const SMALL_KANA_RE = /[っゃゅょぁぃぅぇぉッャュョァィゥェォゎヮ]/;
+const COMMA_PAUSE_RE = /[、,，…・]/;
+const END_PUNCT_RE = /[。．.！!？?「」『』（）()~〜]/;
+const KANJI_RE = /[\u4E00-\u9FFF\u3400-\u4DBF]/;
+
+/**
+ * Assigns Japanese mora duration weights per character so karaoke progression
+ * matches natural spoken rhythm (kanji ~1.65 morae, small kana glides fast,
+ * commas hold a brief natural breath).
+ */
+export function computeJapaneseCharWeights(ja: string): number[] {
+  const chars = Array.from(ja || '');
+  return chars.map((ch) => {
+    if (/\s/.test(ch)) return 0.25;
+    if (END_PUNCT_RE.test(ch)) return 0.3;
+    if (COMMA_PAUSE_RE.test(ch)) return 0.72;
+    if (SMALL_KANA_RE.test(ch)) return 0.45;
+    if (KANJI_RE.test(ch)) return 1.65;
+    if (/[a-zA-Z0-9]/.test(ch)) return 0.65;
+    return 1.0;
+  });
+}
+
+/**
+ * Computes exact sub-character Japanese karaoke highlight progress for a given
+ * normalized playback time [0..1] inside a cue, modulated by its vocal energy curve.
+ */
+export function computeJapaneseKaraokeState(
+  ja: string,
+  normalizedTime: number,
+  energyCurve?: number[]
+): KaraokeProgressState {
+  const chars = Array.from(ja || '');
+  const len = chars.length;
+  if (len === 0) {
+    return { charProgress: 0, litCount: 0, activeIndex: -1, activeFraction: 0, fillRatio: 0 };
+  }
+  const t = Math.max(0, Math.min(1, Number.isFinite(normalizedTime) ? normalizedTime : 0));
+  const vocalProgress = sampleEnergyCurve(energyCurve, t);
+  if (vocalProgress <= 0) {
+    return { charProgress: 0, litCount: 0, activeIndex: 0, activeFraction: 0, fillRatio: 0 };
+  }
+  if (vocalProgress >= 1) {
+    return { charProgress: len, litCount: len, activeIndex: len - 1, activeFraction: 1, fillRatio: 1 };
+  }
+
+  const weights = computeJapaneseCharWeights(ja);
+  const totalWeight = weights.reduce((a, b) => a + b, 0) || len;
+  const targetWeight = vocalProgress * totalWeight;
+
+  let acc = 0;
+  for (let i = 0; i < len; i++) {
+    const w = weights[i] || 1;
+    if (acc + w >= targetWeight) {
+      const frac = Math.max(0, Math.min(1, (targetWeight - acc) / w));
+      return {
+        charProgress: i + frac,
+        litCount: i,
+        activeIndex: i,
+        activeFraction: frac,
+        fillRatio: vocalProgress,
+      };
+    }
+    acc += w;
+  }
+
+  return { charProgress: len, litCount: len, activeIndex: len - 1, activeFraction: 1, fillRatio: 1 };
+}
+
+/**
+ * Picks the exact timestamped subtitle cue for the current video playback position (ms).
+ * Holds a finished cue gently for `holdAfterMs` (default 480ms) if the next cue has not begun.
+ */
+export function pickActiveSubtitleCue(
+  cues: SubtitleSyncCue[],
+  playPosMs: number,
+  holdAfterMs = 480
+): SubtitleSyncCue | null {
+  if (!cues || cues.length === 0 || !Number.isFinite(playPosMs)) return null;
+  let active: SubtitleSyncCue | null = null;
+  for (let i = 0; i < cues.length; i++) {
+    const c = cues[i];
+    if (playPosMs >= c.startMs - 80 && playPosMs <= c.endMs) {
+      active = c;
+    }
+  }
+  if (active) return active;
+
+  // Check for a recently completed cue still within natural hold tail (as long as next cue hasn't started)
+  let recent: SubtitleSyncCue | null = null;
+  for (let i = cues.length - 1; i >= 0; i--) {
+    const c = cues[i];
+    if (playPosMs > c.endMs && playPosMs <= c.endMs + holdAfterMs) {
+      recent = c;
+      break;
+    }
+  }
+  return recent;
+}
+
 export function computeFloatRms(samples: Float32Array): number {
   if (!samples || samples.length === 0) return 0;
   let sumSq = 0;
@@ -364,52 +572,174 @@ interface AttachedAudioGraph {
 
 const videoAudioGraphCache = new WeakMap<HTMLVideoElement, AttachedAudioGraph>();
 
+export interface WebSubtitleSyncStatus {
+  buffering: boolean;
+  leadMs: number;
+  measuredLatencyMs: number;
+  lookAheadActive: boolean;
+}
+
 export interface WebSubtitleTapCallbacks {
-  onCaption: (caption: { ja: string; zh: string; engine: string; latencyMs?: number }) => void;
+  onCaption: (caption: {
+    ja: string;
+    zh: string;
+    engine: string;
+    latencyMs?: number;
+    karaoke?: KaraokeProgressState;
+    cueStartMs?: number;
+    cueEndMs?: number;
+  }) => void;
+  onKaraokeTick?: (frame: {
+    ja: string;
+    zh: string;
+    karaoke: KaraokeProgressState;
+    visible: boolean;
+  }) => void;
+  onSyncState?: (state: WebSubtitleSyncStatus) => void;
   onStatus: (status: string, engine?: string) => void;
+}
+
+export interface WebSubtitleTapOptions {
+  endpointUrl?: string;
+  syncEnabled?: boolean;
+  /** Optional media loader to attach HLS/MP4 stream onto the hidden silent look-ahead <video> */
+  attachShadowMedia?: (shadowVideo: HTMLVideoElement) => (() => void) | void;
 }
 
 export interface WebSubtitleTapController {
   stop: () => void;
   reset: () => void;
+  skipSyncWait: () => void;
 }
 
 /**
- * Low-overhead Web Audio PCM capture with RMS VAD for browser `<video>` playback.
- * Only sends active speech segments (1.1s–3.2s) to `/api/subtitle/transcribe-ja`
- * with concurrency = 1 so silence never wastes CPU or API calls.
+ * Low-overhead Web Audio PCM capture with RMS VAD + optional VOD Look-Ahead Sync
+ * & 60fps Energy-Aligned Japanese Karaoke highlighting.
+ *
+ * When `syncEnabled` is true on a VOD stream (`duration > 15s`), spins up a silent
+ * hidden shadow `<video>` running `leadMs` ahead of the visible `<video>`, briefly
+ * pre-buffers the first speech cue (auto-calibrating latency), and renders every
+ * cue at the exact millisecond matching `video.currentTime` with KTV karaoke sync.
  */
 export function startWebVideoSubtitleTap(
   video: HTMLVideoElement,
   callbacks: WebSubtitleTapCallbacks,
-  endpointUrl = '/api/subtitle/transcribe-ja'
+  endpointOrOptions: string | WebSubtitleTapOptions = '/api/subtitle/transcribe-ja'
 ): WebSubtitleTapController {
+  const opts: WebSubtitleTapOptions =
+    typeof endpointOrOptions === 'string'
+      ? { endpointUrl: endpointOrOptions }
+      : endpointOrOptions;
+  const endpointUrl = opts.endpointUrl || '/api/subtitle/transcribe-ja';
+  const wantSync = opts.syncEnabled !== false;
+
   let stopped = false;
   let processor: ScriptProcessorNode | null = null;
   let muteSink: GainNode | null = null;
+  let shadowVideo: HTMLVideoElement | null = null;
+  let shadowCleanup: (() => void) | null = null;
+  let shadowAudioCtx: AudioContext | null = null;
+  let lookAheadActive = false;
+  let syncBuffering = false;
+  let pausedMainForSync = false;
+  let prebufferDeadlineTimer: number | null = null;
+  let shadowSyncInterval: number | null = null;
+  let rafId: number | null = null;
+
+  let targetLeadMs = 4200;
+  let measuredLatencyMs = 0;
+  let cueQueue: SubtitleSyncCue[] = [];
+  let lastDispatchedCueId = '';
+  let directCue: { ja: string; zh: string; startedAt: number; durationMs: number; energyCurve?: number[] } | null = null;
+
   let speechChunks: Int16Array[] = [];
+  let speechRmsFrames: number[] = [];
   let speechSamples = 0;
-  let speechStartedAt = 0;
-  let lastVoiceAt = 0;
+  let speechStartMediaMs = 0;
+  let speechEndMediaMs = 0;
+  let speechStartedAtWall = 0;
+  let lastVoiceAtWall = 0;
   let inFlight = false;
   let lastContextJa = '';
   let nonZeroSeen = false;
   let playingSilentFrames = 0;
+  let seekGeneration = 0;
 
   const TARGET_RATE = 16000;
   const VAD_THRESHOLD = 0.008;
-  const MIN_SPEECH_SAMPLES = Math.round(TARGET_RATE * 1.1);
-  const MAX_SPEECH_SAMPLES = Math.round(TARGET_RATE * 3.1);
-  const PAUSE_FLUSH_MS = 480;
+  const MIN_SPEECH_SAMPLES = Math.round(TARGET_RATE * 0.95);
+  const MAX_SPEECH_SAMPLES = Math.round(TARGET_RATE * 2.9);
+  const PAUSE_FLUSH_MS = 430;
+
+  const emitSyncState = () => {
+    callbacks.onSyncState?.({
+      buffering: syncBuffering,
+      leadMs: targetLeadMs,
+      measuredLatencyMs,
+      lookAheadActive,
+    });
+  };
 
   const clearBuffers = () => {
     speechChunks = [];
+    speechRmsFrames = [];
     speechSamples = 0;
-    speechStartedAt = 0;
-    lastVoiceAt = 0;
+    speechStartMediaMs = 0;
+    speechEndMediaMs = 0;
+    speechStartedAtWall = 0;
+    lastVoiceAtWall = 0;
   };
 
-  const flushToServer = async () => {
+  const finishSyncPrebuffer = () => {
+    if (!syncBuffering) return;
+    syncBuffering = false;
+    if (prebufferDeadlineTimer !== null) {
+      window.clearTimeout(prebufferDeadlineTimer);
+      prebufferDeadlineTimer = null;
+    }
+    emitSyncState();
+    if (pausedMainForSync && !stopped) {
+      pausedMainForSync = false;
+      void video.play().catch(() => {});
+    }
+  };
+
+  const beginSyncPrebuffer = (fromSec: number) => {
+    if (!lookAheadActive || !shadowVideo || stopped) return;
+    seekGeneration++;
+    cueQueue = [];
+    lastDispatchedCueId = '';
+    clearBuffers();
+    const safeSec = Math.max(0, fromSec);
+    try {
+      shadowVideo.currentTime = safeSec;
+      void shadowVideo.play().catch(() => {});
+    } catch {
+      // ignore seek before ready
+    }
+    if (!video.paused && !video.ended) {
+      pausedMainForSync = true;
+      video.pause();
+    }
+    syncBuffering = true;
+    emitSyncState();
+    callbacks.onStatus('正在校准云端音画同步（预缓冲即将播放的语音）...', '智能同步云端');
+    if (prebufferDeadlineTimer !== null) {
+      window.clearTimeout(prebufferDeadlineTimer);
+    }
+    // Never stall long during silent intros: resume automatically after max 3.8s
+    prebufferDeadlineTimer = window.setTimeout(() => {
+      prebufferDeadlineTimer = null;
+      finishSyncPrebuffer();
+    }, 3800);
+  };
+
+  const flushToServer = async (
+    tapSource: HTMLVideoElement,
+    capturedStartMs: number,
+    capturedEndMs: number,
+    capturedRms: number[]
+  ) => {
     if (stopped || inFlight || speechSamples < Math.round(TARGET_RATE * 0.6)) {
       clearBuffers();
       return;
@@ -420,13 +750,16 @@ export function startWebVideoSubtitleTap(
       merged.set(chunk, offset);
       offset += chunk.length;
     }
+    const chunkDurationMs = Math.max(700, Math.round((merged.length * 1000) / TARGET_RATE));
+    const genAtSend = seekGeneration;
     clearBuffers();
 
     inFlight = true;
+    const reqStartedAt = Date.now();
     try {
       const wavBytes = encodePcm16ToWavBytes(merged, TARGET_RATE);
       const audioBase64 = bytesToBase64(wavBytes);
-      const resp = await fetch(endpointUrl || '/api/subtitle/transcribe-ja', {
+      const resp = await fetch(endpointUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -435,7 +768,7 @@ export function startWebVideoSubtitleTap(
           prevContext: lastContextJa,
         }),
       });
-      if (stopped) return;
+      if (stopped || genAtSend !== seekGeneration) return;
       const data = (await resp.json().catch(() => ({}))) as {
         ja?: string;
         zh?: string;
@@ -449,24 +782,216 @@ export function startWebVideoSubtitleTap(
         }
         return;
       }
+      const rttMs = Date.now() - reqStartedAt;
+      measuredLatencyMs = measuredLatencyMs > 0 ? Math.round(measuredLatencyMs * 0.6 + rttMs * 0.4) : rttMs;
+      targetLeadMs = computeOptimalSyncLeadMs(measuredLatencyMs, chunkDurationMs, targetLeadMs);
+      emitSyncState();
+
       const ja = normalizeSubtitleLine(data.ja || '');
       const zh = normalizeSubtitleLine(data.zh || '');
-      if (ja || zh) {
-        if (ja) lastContextJa = ja;
+      if (!ja && !zh) return;
+      if (ja) lastContextJa = ja;
+
+      const energyCurve = buildNormalizedEnergyCurve(capturedRms, 32);
+      const effectiveStartMs = Math.max(0, capturedStartMs - 60);
+      const effectiveEndMs = Math.max(effectiveStartMs + chunkDurationMs, capturedEndMs + 160);
+
+      if (lookAheadActive) {
+        const cue: SubtitleSyncCue = {
+          id: `${effectiveStartMs}_${Date.now()}`,
+          startMs: effectiveStartMs,
+          endMs: effectiveEndMs,
+          ja,
+          zh,
+          energyCurve,
+          engine: data.engine || '免费云端同步字幕',
+          asrLatencyMs: rttMs,
+        };
+        cueQueue = [...cueQueue.filter((c) => c.endMs > video.currentTime * 1000 - 4000), cue]
+          .sort((a, b) => a.startMs - b.startMs)
+          .slice(-40);
+
+        // First speech cue arrived during pre-buffer -> immediately resume main playback in sync!
+        if (syncBuffering) {
+          finishSyncPrebuffer();
+        }
+        // If cue already covers current playhead, emit immediately
+        const playMs = tapSource === shadowVideo ? video.currentTime * 1000 : capturedEndMs;
+        if (playMs >= cue.startMs - 200 && playMs <= cue.endMs + 480) {
+          lastDispatchedCueId = cue.id;
+          const normT = Math.max(0, Math.min(1, (playMs - cue.startMs) / Math.max(300, cue.endMs - cue.startMs)));
+          callbacks.onCaption({
+            ja,
+            zh,
+            engine: cue.engine || '云端同步字幕',
+            latencyMs: rttMs,
+            cueStartMs: cue.startMs,
+            cueEndMs: cue.endMs,
+            karaoke: computeJapaneseKaraokeState(ja, normT, energyCurve),
+          });
+        }
+      } else {
+        directCue = {
+          ja,
+          zh,
+          startedAt: Date.now(),
+          durationMs: chunkDurationMs,
+          energyCurve,
+        };
         callbacks.onCaption({
           ja,
           zh,
           engine: data.engine || '云端日语字幕',
-          latencyMs: data.latencyMs,
+          latencyMs: rttMs,
+          karaoke: computeJapaneseKaraokeState(ja, 0.25, energyCurve),
         });
       }
     } catch {
       if (!stopped) {
-        callbacks.onStatus('字幕接口暂不可达（请在网络畅通环境或 Android 13+ 客户端使用）');
+        callbacks.onStatus('字幕接口暂不可达（请在网络畅通环境或 Android 客户端使用）');
       }
     } finally {
       inFlight = false;
     }
+  };
+
+  const attachProcessorToSource = (
+    ctx: AudioContext,
+    source: MediaElementAudioSourceNode,
+    tapVideo: HTMLVideoElement
+  ) => {
+    processor = ctx.createScriptProcessor(4096, 1, 1);
+    muteSink = ctx.createGain();
+    muteSink.gain.value = 0;
+
+    const inputRate = ctx.sampleRate || 48000;
+    const frameDurMs = (4096 * 1000) / inputRate;
+
+    processor.onaudioprocess = (ev) => {
+      if (stopped || tapVideo.paused || tapVideo.ended) return;
+      const input = ev.inputBuffer.getChannelData(0);
+      const rms = computeFloatRms(input);
+      if (rms > 0.0001) {
+        nonZeroSeen = true;
+        playingSilentFrames = 0;
+      } else if (!tapVideo.muted && tapVideo.volume > 0 && !nonZeroSeen) {
+        playingSilentFrames++;
+        if (playingSilentFrames === 42) {
+          callbacks.onStatus('该跨域视频轨受浏览器安全限制无法抓取音频，Android 端原生播放器可无限制识别');
+        }
+      }
+
+      const now = Date.now();
+      const mediaNowMs = Math.max(0, Math.round(tapVideo.currentTime * 1000));
+      if (rms >= VAD_THRESHOLD) {
+        if (speechSamples === 0) {
+          speechStartedAtWall = now;
+          speechStartMediaMs = Math.max(0, Math.round(mediaNowMs - frameDurMs));
+        }
+        lastVoiceAtWall = now;
+        speechEndMediaMs = mediaNowMs;
+        speechRmsFrames.push(rms);
+        const pcm16 = downsampleFloat32ToInt16(input, inputRate, TARGET_RATE);
+        speechChunks.push(pcm16);
+        speechSamples += pcm16.length;
+      } else if (speechSamples > 0) {
+        if (now - lastVoiceAtWall < PAUSE_FLUSH_MS) {
+          speechRmsFrames.push(rms);
+          const pcm16 = downsampleFloat32ToInt16(input, inputRate, TARGET_RATE);
+          speechChunks.push(pcm16);
+          speechSamples += pcm16.length;
+        }
+      }
+
+      const enoughSpeechAndPaused =
+        speechSamples >= MIN_SPEECH_SAMPLES && lastVoiceAtWall > 0 && now - lastVoiceAtWall >= PAUSE_FLUSH_MS;
+      const reachedMaxChunk =
+        speechSamples >= MAX_SPEECH_SAMPLES || (speechStartedAtWall > 0 && now - speechStartedAtWall >= 3100);
+
+      if ((enoughSpeechAndPaused || reachedMaxChunk) && !inFlight) {
+        const sMs = speechStartMediaMs;
+        const eMs = Math.max(sMs + 700, speechEndMediaMs);
+        const rmsCopy = speechRmsFrames.slice();
+        void flushToServer(tapVideo, sMs, eMs, rmsCopy);
+      }
+    };
+
+    source.connect(processor);
+    processor.connect(muteSink);
+    muteSink.connect(ctx.destination);
+  };
+
+  // 60fps KTV karaoke & millisecond cue renderer
+  const runKaraokeLoop = () => {
+    if (stopped) return;
+    if (lookAheadActive) {
+      const playMs = Math.round(video.currentTime * 1000);
+      const cue = pickActiveSubtitleCue(cueQueue, playMs, 480);
+      if (cue) {
+        const dur = Math.max(300, cue.endMs - cue.startMs);
+        const normT = Math.max(0, Math.min(1, (playMs - cue.startMs) / dur));
+        const karaoke = computeJapaneseKaraokeState(cue.ja, normT, cue.energyCurve);
+        if (cue.id !== lastDispatchedCueId) {
+          lastDispatchedCueId = cue.id;
+          callbacks.onCaption({
+            ja: cue.ja,
+            zh: cue.zh,
+            engine: cue.engine || '云端同步字幕',
+            latencyMs: cue.asrLatencyMs,
+            cueStartMs: cue.startMs,
+            cueEndMs: cue.endMs,
+            karaoke,
+          });
+        } else {
+          callbacks.onKaraokeTick?.({
+            ja: cue.ja,
+            zh: cue.zh,
+            karaoke,
+            visible: true,
+          });
+        }
+      } else if (lastDispatchedCueId) {
+        lastDispatchedCueId = '';
+        callbacks.onKaraokeTick?.({
+          ja: '',
+          zh: '',
+          karaoke: { charProgress: 0, litCount: 0, activeIndex: -1, activeFraction: 0, fillRatio: 0 },
+          visible: false,
+        });
+      }
+    } else if (directCue) {
+      const elapsed = Date.now() - directCue.startedAt;
+      const normT = Math.max(0, Math.min(1, elapsed / Math.max(600, directCue.durationMs)));
+      const karaoke = computeJapaneseKaraokeState(directCue.ja, normT, directCue.energyCurve);
+      callbacks.onKaraokeTick?.({
+        ja: directCue.ja,
+        zh: directCue.zh,
+        karaoke,
+        visible: elapsed < Math.max(4500, directCue.durationMs + 2200),
+      });
+    }
+    rafId = window.requestAnimationFrame(runKaraokeLoop);
+  };
+
+  const onMainPause = () => {
+    if (!lookAheadActive || !shadowVideo || pausedMainForSync) return;
+    // Allow shadow video to finish filling targetLeadMs ahead, then pause to save quota
+    const leadSec = (targetLeadMs + 1200) / 1000;
+    if (shadowVideo.currentTime >= video.currentTime + leadSec) {
+      shadowVideo.pause();
+    }
+  };
+
+  const onMainPlay = () => {
+    if (!lookAheadActive || !shadowVideo) return;
+    if (shadowVideo.paused && !shadowVideo.ended) {
+      void shadowVideo.play().catch(() => {});
+    }
+  };
+
+  const onMainSeeked = () => {
+    if (!lookAheadActive || !shadowVideo) return;
+    beginSyncPrebuffer(video.currentTime);
   };
 
   try {
@@ -475,84 +1000,129 @@ export function startWebVideoSubtitleTap(
       (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) {
       callbacks.onStatus('当前浏览器不支持实时音频轨捕获');
-      return { stop: () => {}, reset: () => {} };
+      return { stop: () => {}, reset: () => {}, skipSyncWait: () => {} };
     }
 
-    let graph = videoAudioGraphCache.get(video);
-    if (!graph) {
-      const ctx = new AudioCtx();
-      const source = ctx.createMediaElementSource(video);
-      source.connect(ctx.destination);
-      graph = { ctx, source };
-      videoAudioGraphCache.set(video, graph);
-    }
+    const isVod = Number.isFinite(video.duration) && video.duration > 15;
+    if (wantSync && isVod && typeof opts.attachShadowMedia === 'function') {
+      try {
+        const sv = document.createElement('video');
+        sv.playsInline = true;
+        sv.muted = false; // Silent via GainNode(0) so Web Audio captures full PCM
+        sv.crossOrigin = video.crossOrigin || 'anonymous';
+        sv.preload = 'auto';
+        const cleanupFn = opts.attachShadowMedia(sv);
+        shadowCleanup = typeof cleanupFn === 'function' ? cleanupFn : null;
+        shadowVideo = sv;
 
-    if (graph.ctx.state === 'suspended') {
-      void graph.ctx.resume().catch(() => {});
-    }
-
-    processor = graph.ctx.createScriptProcessor(4096, 1, 1);
-    muteSink = graph.ctx.createGain();
-    muteSink.gain.value = 0;
-
-    const inputRate = graph.ctx.sampleRate || 48000;
-    callbacks.onStatus('监听日语语音中...', '云端日语字幕');
-
-    processor.onaudioprocess = (ev) => {
-      if (stopped || video.paused || video.ended) return;
-      const input = ev.inputBuffer.getChannelData(0);
-      const rms = computeFloatRms(input);
-      if (rms > 0.0001) {
-        nonZeroSeen = true;
-        playingSilentFrames = 0;
-      } else if (!video.muted && video.volume > 0 && !nonZeroSeen) {
-        playingSilentFrames++;
-        if (playingSilentFrames === 42) {
-          callbacks.onStatus('该跨域视频轨受浏览器安全限制无法抓取音频，Android 端原生播放器可无限制识别');
+        const sCtx = new AudioCtx();
+        shadowAudioCtx = sCtx;
+        if (sCtx.state === 'suspended') {
+          void sCtx.resume().catch(() => {});
         }
+        const sSource = sCtx.createMediaElementSource(sv);
+        // NOTE: Do NOT connect shadow source to sCtx.destination directly -> 100% silent!
+        attachProcessorToSource(sCtx, sSource, sv);
+        lookAheadActive = true;
+
+        video.addEventListener('pause', onMainPause);
+        video.addEventListener('play', onMainPlay);
+        video.addEventListener('seeked', onMainSeeked);
+
+        // Drift-lock controller keeps shadow video steadily `targetLeadMs` ahead of visible video
+        shadowSyncInterval = window.setInterval(() => {
+          if (stopped || !shadowVideo || !lookAheadActive) return;
+          const mainMs = video.currentTime * 1000;
+          const shadowMs = shadowVideo.currentTime * 1000;
+          const lead = shadowMs - mainMs;
+
+          if (syncBuffering && lead >= targetLeadMs) {
+            finishSyncPrebuffer();
+            return;
+          }
+          if (video.paused && !pausedMainForSync) {
+            if (lead >= targetLeadMs + 1400 && !shadowVideo.paused) {
+              shadowVideo.pause();
+            }
+            return;
+          }
+          if (lead > targetLeadMs + 1600) {
+            if (!shadowVideo.paused) shadowVideo.pause();
+          } else if (lead < targetLeadMs - 400) {
+            if (lead < -500) {
+              try {
+                shadowVideo.currentTime = Math.max(0, (mainMs + 400) / 1000);
+              } catch {
+                // ignore
+              }
+            }
+            if (shadowVideo.paused && !shadowVideo.ended) {
+              void shadowVideo.play().catch(() => {});
+            }
+          }
+        }, 350);
+
+        beginSyncPrebuffer(video.currentTime);
+      } catch {
+        lookAheadActive = false;
       }
+    }
 
-      const now = Date.now();
-      if (rms >= VAD_THRESHOLD) {
-        if (speechSamples === 0) speechStartedAt = now;
-        lastVoiceAt = now;
-        const pcm16 = downsampleFloat32ToInt16(input, inputRate, TARGET_RATE);
-        speechChunks.push(pcm16);
-        speechSamples += pcm16.length;
-      } else if (speechSamples > 0) {
-        // Append tiny trailing silence so word endings stay natural
-        if (now - lastVoiceAt < PAUSE_FLUSH_MS) {
-          const pcm16 = downsampleFloat32ToInt16(input, inputRate, TARGET_RATE);
-          speechChunks.push(pcm16);
-          speechSamples += pcm16.length;
-        }
+    if (!lookAheadActive) {
+      let graph = videoAudioGraphCache.get(video);
+      if (!graph) {
+        const ctx = new AudioCtx();
+        const source = ctx.createMediaElementSource(video);
+        source.connect(ctx.destination);
+        graph = { ctx, source };
+        videoAudioGraphCache.set(video, graph);
       }
-
-      const enoughSpeechAndPaused =
-        speechSamples >= MIN_SPEECH_SAMPLES && lastVoiceAt > 0 && now - lastVoiceAt >= PAUSE_FLUSH_MS;
-      const reachedMaxChunk =
-        speechSamples >= MAX_SPEECH_SAMPLES || (speechStartedAt > 0 && now - speechStartedAt >= 3300);
-
-      if ((enoughSpeechAndPaused || reachedMaxChunk) && !inFlight) {
-        void flushToServer();
+      if (graph.ctx.state === 'suspended') {
+        void graph.ctx.resume().catch(() => {});
       }
-    };
+      attachProcessorToSource(graph.ctx, graph.source, video);
+      callbacks.onStatus('监听日语语音中...', '云端日语字幕');
+      emitSyncState();
+    }
 
-    graph.source.connect(processor);
-    processor.connect(muteSink);
-    muteSink.connect(graph.ctx.destination);
+    rafId = window.requestAnimationFrame(runKaraokeLoop);
   } catch {
     callbacks.onStatus('无法接入视频音轨（跨域视频请使用 Android 客户端原生播放器）');
   }
 
   return {
+    skipSyncWait: () => {
+      finishSyncPrebuffer();
+    },
     reset: () => {
+      seekGeneration++;
       clearBuffers();
+      cueQueue = [];
+      directCue = null;
+      lastDispatchedCueId = '';
       lastContextJa = '';
     },
     stop: () => {
       stopped = true;
+      finishSyncPrebuffer();
+      if (prebufferDeadlineTimer !== null) {
+        window.clearTimeout(prebufferDeadlineTimer);
+        prebufferDeadlineTimer = null;
+      }
+      if (shadowSyncInterval !== null) {
+        window.clearInterval(shadowSyncInterval);
+        shadowSyncInterval = null;
+      }
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      video.removeEventListener('pause', onMainPause);
+      video.removeEventListener('play', onMainPlay);
+      video.removeEventListener('seeked', onMainSeeked);
       clearBuffers();
+      cueQueue = [];
+      directCue = null;
       try {
         if (processor) {
           processor.onaudioprocess = null;
@@ -568,6 +1138,30 @@ export function startWebVideoSubtitleTap(
       }
       processor = null;
       muteSink = null;
+      try {
+        shadowCleanup?.();
+      } catch {
+        // ignore
+      }
+      shadowCleanup = null;
+      if (shadowVideo) {
+        try {
+          shadowVideo.pause();
+          shadowVideo.removeAttribute('src');
+          shadowVideo.load();
+        } catch {
+          // ignore
+        }
+        shadowVideo = null;
+      }
+      if (shadowAudioCtx) {
+        try {
+          void shadowAudioCtx.close().catch(() => {});
+        } catch {
+          // ignore
+        }
+        shadowAudioCtx = null;
+      }
     },
   };
 }

@@ -2480,6 +2480,12 @@ public class NativeBrowserPlugin extends Plugin {
         ret.put("subtitleStatus", FloatingPipService.getSubtitleStatus());
         ret.put("subtitleEngine", FloatingPipService.getSubtitleEngine());
         ret.put("subtitleSeq", FloatingPipService.getSubtitleSeq());
+        ret.put("subtitleSyncEnabled", FloatingPipService.isSubtitleSyncEnabled());
+        ret.put("subtitleKaraokeEnabled", FloatingPipService.isSubtitleKaraokeEnabled());
+        ret.put("subtitleSyncBuffering", FloatingPipService.isSubtitleSyncBuffering());
+        ret.put("subtitleSyncLeadMs", FloatingPipService.getSubtitleSyncLeadMs());
+        ret.put("subtitleMeasuredLatencyMs", FloatingPipService.getSubtitleMeasuredLatencyMs());
+        ret.put("subtitleKaraokeProgress", FloatingPipService.getSubtitleKaraokeProgress());
         ret.put("subtitleSherpaAvailable", SherpaLocalRecognizer.isLibraryAvailable());
         ret.put("subtitleModelDownloaded", ctx != null && SherpaLocalRecognizer.isModelDownloaded(ctx));
         ret.put("subtitleModelDownloading", SherpaLocalRecognizer.isDownloading());
@@ -2499,13 +2505,21 @@ public class NativeBrowserPlugin extends Plugin {
         String cloudEndpoint = call.hasOption("cloudEndpoint")
                 ? call.getString("cloudEndpoint", "")
                 : FloatingPipService.getSubtitleCloudEndpoint();
+        boolean syncEnabled = call.hasOption("syncEnabled")
+                ? call.getBoolean("syncEnabled", true)
+                : FloatingPipService.isSubtitleSyncEnabled();
+        boolean karaokeEnabled = call.hasOption("karaokeEnabled")
+                ? call.getBoolean("karaokeEnabled", true)
+                : FloatingPipService.isSubtitleKaraokeEnabled();
         boolean ok = FloatingPipService.setSubtitleConfigStatic(
                 enabled,
                 mode,
                 fontSize,
                 enginePref,
                 cloudProvider,
-                cloudEndpoint
+                cloudEndpoint,
+                syncEnabled,
+                karaokeEnabled
         );
         JSObject ret = new JSObject();
         ret.put("ok", ok);
@@ -2514,6 +2528,16 @@ public class NativeBrowserPlugin extends Plugin {
         ret.put("fontSize", FloatingPipService.getSubtitleFontSize());
         ret.put("enginePref", FloatingPipService.getSubtitleEnginePref());
         ret.put("cloudProvider", FloatingPipService.getSubtitleCloudProvider());
+        ret.put("syncEnabled", FloatingPipService.isSubtitleSyncEnabled());
+        ret.put("karaokeEnabled", FloatingPipService.isSubtitleKaraokeEnabled());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void skipSubtitleSyncWait(PluginCall call) {
+        FloatingPipService.skipSubtitleSyncWaitStatic();
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
         call.resolve(ret);
     }
 

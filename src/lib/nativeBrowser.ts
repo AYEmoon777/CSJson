@@ -185,6 +185,12 @@ interface NativeBrowserPluginInterface {
     subtitleStatus?: string;
     subtitleEngine?: string;
     subtitleSeq?: number;
+    subtitleSyncEnabled?: boolean;
+    subtitleKaraokeEnabled?: boolean;
+    subtitleSyncBuffering?: boolean;
+    subtitleSyncLeadMs?: number;
+    subtitleMeasuredLatencyMs?: number;
+    subtitleKaraokeProgress?: number;
     subtitleSherpaAvailable?: boolean;
     subtitleModelDownloaded?: boolean;
     subtitleModelDownloading?: boolean;
@@ -199,6 +205,8 @@ interface NativeBrowserPluginInterface {
     enginePref?: 'auto' | 'local' | 'cloud';
     cloudProvider?: 'free_cloud' | 'custom_backend';
     cloudEndpoint?: string;
+    syncEnabled?: boolean;
+    karaokeEnabled?: boolean;
   }) => Promise<{
     ok?: boolean;
     enabled?: boolean;
@@ -206,7 +214,10 @@ interface NativeBrowserPluginInterface {
     fontSize?: 'sm' | 'md' | 'lg';
     enginePref?: 'auto' | 'local' | 'cloud';
     cloudProvider?: 'free_cloud' | 'custom_backend';
+    syncEnabled?: boolean;
+    karaokeEnabled?: boolean;
   } | null>;
+  skipSubtitleSyncWait?: () => Promise<{ ok?: boolean } | null>;
   manageSubtitleModel?: (options: {
     action: 'status' | 'download' | 'cancel' | 'delete';
   }) => Promise<{
@@ -1217,6 +1228,12 @@ export interface NativeOverlayStatus {
   subtitleStatus?: string;
   subtitleEngine?: string;
   subtitleSeq?: number;
+  subtitleSyncEnabled?: boolean;
+  subtitleKaraokeEnabled?: boolean;
+  subtitleSyncBuffering?: boolean;
+  subtitleSyncLeadMs?: number;
+  subtitleMeasuredLatencyMs?: number;
+  subtitleKaraokeProgress?: number;
   subtitleSherpaAvailable?: boolean;
   subtitleModelDownloaded?: boolean;
   subtitleModelDownloading?: boolean;
@@ -1340,6 +1357,24 @@ export async function getNativeOverlayStatus(): Promise<NativeOverlayStatus> {
       ...(typeof res?.subtitleSeq === 'number' && Number.isFinite(res.subtitleSeq)
         ? { subtitleSeq: res.subtitleSeq }
         : {}),
+      ...(typeof res?.subtitleSyncEnabled === 'boolean'
+        ? { subtitleSyncEnabled: res.subtitleSyncEnabled }
+        : {}),
+      ...(typeof res?.subtitleKaraokeEnabled === 'boolean'
+        ? { subtitleKaraokeEnabled: res.subtitleKaraokeEnabled }
+        : {}),
+      ...(typeof res?.subtitleSyncBuffering === 'boolean'
+        ? { subtitleSyncBuffering: res.subtitleSyncBuffering }
+        : {}),
+      ...(typeof res?.subtitleSyncLeadMs === 'number' && Number.isFinite(res.subtitleSyncLeadMs)
+        ? { subtitleSyncLeadMs: Math.max(0, Math.round(res.subtitleSyncLeadMs)) }
+        : {}),
+      ...(typeof res?.subtitleMeasuredLatencyMs === 'number' && Number.isFinite(res.subtitleMeasuredLatencyMs)
+        ? { subtitleMeasuredLatencyMs: Math.max(0, Math.round(res.subtitleMeasuredLatencyMs)) }
+        : {}),
+      ...(typeof res?.subtitleKaraokeProgress === 'number' && Number.isFinite(res.subtitleKaraokeProgress)
+        ? { subtitleKaraokeProgress: Math.max(0, Math.min(1, res.subtitleKaraokeProgress)) }
+        : {}),
       ...(typeof res?.subtitleSherpaAvailable === 'boolean'
         ? { subtitleSherpaAvailable: res.subtitleSherpaAvailable }
         : {}),
@@ -1371,6 +1406,8 @@ export async function setNativeFloatingPipSubtitle(options: {
   enginePref?: 'auto' | 'local' | 'cloud';
   cloudProvider?: 'free_cloud' | 'custom_backend';
   cloudEndpoint?: string;
+  syncEnabled?: boolean;
+  karaokeEnabled?: boolean;
 }): Promise<boolean> {
   const plugin = getNativeBrowserPlugin();
   if (!plugin || typeof plugin.setFloatingPipSubtitle !== 'function') return false;
@@ -1382,7 +1419,20 @@ export async function setNativeFloatingPipSubtitle(options: {
       ...(options.enginePref ? { enginePref: options.enginePref } : {}),
       ...(options.cloudProvider ? { cloudProvider: options.cloudProvider } : {}),
       ...(typeof options.cloudEndpoint === 'string' ? { cloudEndpoint: options.cloudEndpoint } : {}),
+      ...(typeof options.syncEnabled === 'boolean' ? { syncEnabled: options.syncEnabled } : {}),
+      ...(typeof options.karaokeEnabled === 'boolean' ? { karaokeEnabled: options.karaokeEnabled } : {}),
     });
+    return Boolean(res?.ok ?? true);
+  } catch {
+    return false;
+  }
+}
+
+export async function skipNativeSubtitleSyncWait(): Promise<boolean> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.skipSubtitleSyncWait !== 'function') return false;
+  try {
+    const res = await plugin.skipSubtitleSyncWait();
     return Boolean(res?.ok ?? true);
   } catch {
     return false;

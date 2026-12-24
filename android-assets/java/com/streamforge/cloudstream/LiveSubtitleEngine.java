@@ -43,7 +43,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
 /**
@@ -94,15 +93,96 @@ public class LiveSubtitleEngine {
         );
     }
 
+    public interface SyncListener {
+        void onSyncCueReady(long cueStartMs, long cueEndMs, int measuredLatencyMs, int targetLeadMs);
+    }
+
+    public static final class ActiveSubtitleFrame {
+        public final String ja;
+        public final String zh;
+        public final long cueStartMs;
+        public final long cueEndMs;
+        public final int litCount;
+        public final int activeCharIndex;
+        public final float activeCharFraction;
+        public final float progress;
+        public final boolean hasCue;
+        public final boolean isLookAheadCue;
+        public final String statusText;
+        public final String engineLabel;
+
+        ActiveSubtitleFrame(
+                String ja,
+                String zh,
+                long cueStartMs,
+                long cueEndMs,
+                int litCount,
+                int activeCharIndex,
+                float activeCharFraction,
+                float progress,
+                boolean hasCue,
+                boolean isLookAheadCue,
+                String statusText,
+                String engineLabel
+        ) {
+            this.ja = ja != null ? ja : "";
+            this.zh = zh != null ? zh : "";
+            this.cueStartMs = cueStartMs;
+            this.cueEndMs = cueEndMs;
+            this.litCount = litCount;
+            this.activeCharIndex = activeCharIndex;
+            this.activeCharFraction = activeCharFraction;
+            this.progress = progress;
+            this.hasCue = hasCue;
+            this.isLookAheadCue = isLookAheadCue;
+            this.statusText = statusText != null ? statusText : "";
+            this.engineLabel = engineLabel != null ? engineLabel : "";
+        }
+    }
+
     private static final class PcmFrame {
         final byte[] pcm;
         final double rms;
         final long tsMs;
+        final long mediaPosMs;
 
-        PcmFrame(byte[] pcm, double rms, long tsMs) {
+        PcmFrame(byte[] pcm, double rms, long tsMs, long mediaPosMs) {
             this.pcm = pcm;
             this.rms = rms;
             this.tsMs = tsMs;
+            this.mediaPosMs = mediaPosMs;
+        }
+    }
+
+    private static final class SpeechChunk {
+        final byte[] pcm;
+        final long startMediaMs;
+        final long endMediaMs;
+        final float[] energyCurve;
+
+        SpeechChunk(byte[] pcm, long startMediaMs, long endMediaMs, float[] energyCurve) {
+            this.pcm = pcm;
+            this.startMediaMs = startMediaMs;
+            this.endMediaMs = endMediaMs;
+            this.energyCurve = energyCurve;
+        }
+    }
+
+    private static final class SubtitleCue {
+        final long startMs;
+        final long endMs;
+        final String ja;
+        volatile String zh;
+        final float[] energyCurve;
+        final String engineLabel;
+
+        SubtitleCue(long startMs, long endMs, String ja, String zh, float[] energyCurve, String engineLabel) {
+            this.startMs = startMs;
+            this.endMs = endMs;
+            this.ja = ja != null ? ja : "";
+            this.zh = zh != null ? zh : "";
+            this.energyCurve = energyCurve;
+            this.engineLabel = engineLabel != null ? engineLabel : "";
         }
     }
 
@@ -145,13 +225,15 @@ public class LiveSubtitleEngine {
 
     private final Context appContext;
     private final Listener listener;
+    private volatile SyncListener syncListener;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final TapAudioProcessor audioProcessor = new TapAudioProcessor();
+    private final TapAudioProcessor lookAheadAudioProcessor = new TapAudioProcessor();
     private final ArrayBlockingQueue<PcmFrame> pcmQueue = new ArrayBlockingQueue<>(PCM_QUEUE_CAPACITY);
+    private final ArrayBlockingQueue<SpeechChunk> speechChunkQueue = new ArrayBlockingQueue<>(4);
+    private final ArrayList<SubtitleCue> cueQueue = new ArrayList<>(48);
     private final AtomicInteger translateSeq = new AtomicInteger(0);
     private final AtomicInteger chunkGen = new AtomicInteger(0);
-    private final AtomicReference<byte[]> latestSpeechChunk = new AtomicReference<>(null);
-    private final Object chunkSignal = new Object();
     private final SherpaLocalRecognizer sherpaRecognizer = new SherpaLocalRecognizer();
     private final long[] freeTierCooldownUntilMs = new long[]{0L, 0L, 0L};
 
@@ -166,6 +248,12 @@ public class LiveSubtitleEngine {
 
     private volatile boolean enabled = false;
     private volatile boolean released = false;
+    private volatile boolean lookAheadActive = false;
+    private volatile int measuredLatencyMs = 0;
+    private volatile int targetLeadMs = 4200;
+    private volatile long directCueStartWallMs = 0L;
+    private volatile long directCueDurationMs = 2000L;
+    private volatile float[] directCueEnergyCurve = null;
     private volatile String enginePreference = PREF_AUTO;
     private volatile String cloudProvider = CLOUD_PROVIDER_FREE;
     private volatile String cloudEndpoint = "";
@@ -232,6 +320,63 @@ public class LiveSubtitleEngine {
 
     public TapAudioProcessor getAudioProcessor() {
         return audioProcessor;
+    }
+
+    public TapAudioProcessor getLookAheadAudioProcessor() {
+        return lookAheadAudioProcessor;
+    }
+
+    public void setSyncListener(SyncListener l) {
+        this.syncListener = l;
+    }
+
+    public boolean isLookAheadActive() {
+        return lookAheadActive;
+    }
+
+    public boolean isChunkedEngineActive() {
+        return ENGINE_CLOUD.equals(activeEngineId) || ENGINE_SHERPA_LOCAL.equals(activeEngineId);
+    }
+
+    public int getTargetLeadMs() {
+        return targetLeadMs;
+    }
+
+    public int getMeasuredLatencyMs() {
+        return measuredLatencyMs;
+    }
+
+    public void setLookAheadActive(boolean active) {
+        if (this.lookAheadActive == active) {
+            audioProcessor.setCaptureEnabled(enabled && !active);
+            lookAheadAudioProcessor.setCaptureEnabled(enabled && active);
+            return;
+        }
+        this.lookAheadActive = active;
+        audioProcessor.setCaptureEnabled(enabled && !active);
+        lookAheadAudioProcessor.setCaptureEnabled(enabled && active);
+        pcmQueue.clear();
+        speechChunkQueue.clear();
+        chunkGen.incrementAndGet();
+        clearCueQueue();
+    }
+
+    public boolean hasQueuedCueNear(long mainPosMs, long maxAheadMs) {
+        synchronized (cueQueue) {
+            for (int i = 0; i < cueQueue.size(); i++) {
+                SubtitleCue c = cueQueue.get(i);
+                if (c.endMs >= mainPosMs - 250L && c.startMs <= mainPosMs + maxAheadMs) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    private void clearCueQueue() {
+        synchronized (cueQueue) {
+            cueQueue.clear();
+        }
     }
 
     public boolean isEnabled() {
@@ -314,22 +459,32 @@ public class LiveSubtitleEngine {
                 if (released) return;
                 if (enabled == enable) return;
                 enabled = enable;
-                audioProcessor.setCaptureEnabled(enable);
                 if (enable) {
+                    audioProcessor.setCaptureEnabled(!lookAheadActive);
+                    lookAheadAudioProcessor.setCaptureEnabled(lookAheadActive);
                     onDeviceFallbackUsed = false;
                     lastJaText = "";
                     lastZhText = "";
                     lastTranslatedJa = "";
+                    directCueStartWallMs = 0L;
+                    directCueEnergyCurve = null;
+                    clearCueQueue();
                     ensureTranslateExecutor();
                     startRecognitionSession();
                 } else {
+                    lookAheadActive = false;
+                    audioProcessor.setCaptureEnabled(false);
+                    lookAheadAudioProcessor.setCaptureEnabled(false);
                     stopRecognitionSession(true);
+                    clearCueQueue();
                     activeEngineId = ENGINE_NONE;
                     currentStatus = "";
                     currentEngineLabel = "";
                     lastJaText = "";
                     lastZhText = "";
                     lastTranslatedJa = "";
+                    directCueStartWallMs = 0L;
+                    directCueEnergyCurve = null;
                     dispatchUpdate("", "", true, "", "");
                 }
             }
@@ -338,13 +493,16 @@ public class LiveSubtitleEngine {
 
     public void onSeek() {
         pcmQueue.clear();
-        latestSpeechChunk.set(null);
+        speechChunkQueue.clear();
         chunkGen.incrementAndGet();
+        clearCueQueue();
         if (!enabled || released) return;
         translateSeq.incrementAndGet();
         lastJaText = "";
         lastZhText = "";
         lastTranslatedJa = "";
+        directCueStartWallMs = 0L;
+        directCueEnergyCurve = null;
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
@@ -357,7 +515,10 @@ public class LiveSubtitleEngine {
     public void release() {
         released = true;
         enabled = false;
+        lookAheadActive = false;
         audioProcessor.setCaptureEnabled(false);
+        lookAheadAudioProcessor.setCaptureEnabled(false);
+        clearCueQueue();
         SherpaLocalRecognizer.removeDownloadListener(modelDownloadListener);
         mainHandler.post(new Runnable() {
             @Override
@@ -478,7 +639,7 @@ public class LiveSubtitleEngine {
 
         final long gen = ++sessionGeneration;
         chunkGen.incrementAndGet();
-        latestSpeechChunk.set(null);
+        speechChunkQueue.clear();
         currentStatus = sherpaRecognizer.isInitialized() ? "本地离线监听日语中..." : "正在加载离线日语模型...";
         dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
 
@@ -501,15 +662,16 @@ public class LiveSubtitleEngine {
                 }
 
                 while (enabled && !released && gen == sessionGeneration) {
-                    byte[] pcmChunk = takeLatestSpeechChunk(gen);
-                    if (pcmChunk == null || gen != sessionGeneration || !enabled || released) continue;
+                    SpeechChunk chunk = takeNextSpeechChunk(gen);
+                    if (chunk == null || gen != sessionGeneration || !enabled || released) continue;
                     int activeChunkGen = chunkGen.get();
-                    String ja = sherpaRecognizer.transcribe16kPcm16(pcmChunk);
+                    long reqStartMs = System.currentTimeMillis();
+                    String ja = sherpaRecognizer.transcribe16kPcm16(chunk.pcm);
                     if (gen != sessionGeneration || !enabled || released || activeChunkGen != chunkGen.get()) {
                         continue;
                     }
                     if (ja != null && !ja.isEmpty()) {
-                        handleRecognizedJapanese(ja, true);
+                        processRecognizedChunk(chunk, ja, "", reqStartMs, currentEngineLabel);
                     }
                 }
             }
@@ -542,7 +704,7 @@ public class LiveSubtitleEngine {
 
         final long gen = ++sessionGeneration;
         chunkGen.incrementAndGet();
-        latestSpeechChunk.set(null);
+        speechChunkQueue.clear();
         dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
 
         startVadCollectorThread(gen);
@@ -552,12 +714,13 @@ public class LiveSubtitleEngine {
             @Override
             public void run() {
                 while (enabled && !released && gen == sessionGeneration) {
-                    byte[] pcmChunk = takeLatestSpeechChunk(gen);
-                    if (pcmChunk == null || gen != sessionGeneration || !enabled || released) continue;
+                    SpeechChunk chunk = takeNextSpeechChunk(gen);
+                    if (chunk == null || gen != sessionGeneration || !enabled || released) continue;
                     int activeChunkGen = chunkGen.get();
+                    long reqStartMs = System.currentTimeMillis();
                     CloudResult res = useFreeCloud
-                            ? transcribeViaFreeCloudCascade(pcmChunk)
-                            : postCloudTranscribe(endpoint, pcmChunk, lastJaText);
+                            ? transcribeViaFreeCloudCascade(chunk.pcm)
+                            : postCloudTranscribe(endpoint, chunk.pcm, lastJaText);
                     if (gen != sessionGeneration || !enabled || released || activeChunkGen != chunkGen.get()) {
                         continue;
                     }
@@ -579,19 +742,7 @@ public class LiveSubtitleEngine {
                         currentEngineLabel = res.tierLabel;
                     }
                     if (!res.ja.isEmpty() || !res.zh.isEmpty()) {
-                        currentStatus = "";
-                        if (!res.ja.isEmpty()) lastJaText = res.ja;
-                        if (!res.zh.isEmpty()) {
-                            lastZhText = res.zh;
-                            if (!res.ja.isEmpty()) {
-                                translationCache.put(res.ja, res.zh);
-                            }
-                        }
-                        if (res.zh.isEmpty() && !res.ja.isEmpty()) {
-                            handleRecognizedJapanese(res.ja, true);
-                        } else {
-                            dispatchUpdate(lastJaText, lastZhText, true, "", currentEngineLabel);
-                        }
+                        processRecognizedChunk(chunk, res.ja, res.zh, reqStartMs, currentEngineLabel);
                     }
                 }
             }
@@ -602,14 +753,109 @@ public class LiveSubtitleEngine {
         worker.start();
     }
 
+    private void processRecognizedChunk(
+            SpeechChunk chunk,
+            String ja,
+            String zh,
+            long reqStartMs,
+            String engineLabel
+    ) {
+        String cleanJa = ja != null ? ja.trim() : "";
+        String cleanZh = zh != null ? zh.trim() : "";
+        if (cleanJa.isEmpty() && cleanZh.isEmpty()) return;
+
+        int chunkDurMs = Math.max(900, (int) (((long) chunk.pcm.length * 1000L) / BYTES_PER_SEC));
+
+        if (lookAheadActive && chunk.startMediaMs >= 0L) {
+            if (cleanZh.isEmpty() && !cleanJa.isEmpty()) {
+                String cached = translationCache.get(cleanJa);
+                if (cached != null) {
+                    cleanZh = cached;
+                } else {
+                    String translated = translateJaToZh(cleanJa);
+                    if (translated != null && !translated.isEmpty()) {
+                        cleanZh = translated;
+                        translationCache.put(cleanJa, cleanZh);
+                    }
+                }
+            } else if (!cleanJa.isEmpty() && !cleanZh.isEmpty()) {
+                translationCache.put(cleanJa, cleanZh);
+            }
+
+            int totalRttMs = (int) Math.max(180L, Math.min(12000L, System.currentTimeMillis() - reqStartMs));
+            int prevLat = measuredLatencyMs;
+            int nextLat = prevLat > 0 ? Math.round(prevLat * 0.6f + totalRttMs * 0.4f) : totalRttMs;
+            measuredLatencyMs = nextLat;
+            int nextLead = computeOptimalLeadMs(nextLat, chunkDurMs, targetLeadMs);
+            targetLeadMs = nextLead;
+
+            long startMs = chunk.startMediaMs;
+            long endMs = Math.max(startMs + 750L, chunk.endMediaMs > startMs ? chunk.endMediaMs : (startMs + chunkDurMs));
+            SubtitleCue cue = new SubtitleCue(startMs, endMs, cleanJa, cleanZh, chunk.energyCurve, engineLabel);
+            enqueueSubtitleCue(cue);
+            currentStatus = "";
+            if (!cleanJa.isEmpty()) lastJaText = cleanJa;
+            if (!cleanZh.isEmpty()) lastZhText = cleanZh;
+
+            SyncListener sl = syncListener;
+            if (sl != null) {
+                sl.onSyncCueReady(startMs, endMs, nextLat, nextLead);
+            }
+            return;
+        }
+
+        // Direct live / non-lookahead mode
+        int directRttMs = (int) Math.max(180L, Math.min(12000L, System.currentTimeMillis() - reqStartMs));
+        measuredLatencyMs = measuredLatencyMs > 0
+                ? Math.round(measuredLatencyMs * 0.6f + directRttMs * 0.4f)
+                : directRttMs;
+        directCueStartWallMs = System.currentTimeMillis();
+        directCueDurationMs = Math.max(1200L, chunkDurMs);
+        directCueEnergyCurve = chunk.energyCurve;
+
+        currentStatus = "";
+        if (!cleanJa.isEmpty()) lastJaText = cleanJa;
+        if (!cleanZh.isEmpty()) {
+            lastZhText = cleanZh;
+            if (!cleanJa.isEmpty()) {
+                translationCache.put(cleanJa, cleanZh);
+            }
+        }
+        if (cleanZh.isEmpty() && !cleanJa.isEmpty()) {
+            handleRecognizedJapanese(cleanJa, true);
+        } else {
+            dispatchUpdate(lastJaText, lastZhText, true, "", engineLabel);
+        }
+    }
+
+    private void enqueueSubtitleCue(SubtitleCue cue) {
+        synchronized (cueQueue) {
+            int insertAt = cueQueue.size();
+            for (int i = cueQueue.size() - 1; i >= 0; i--) {
+                if (cueQueue.get(i).startMs <= cue.startMs) {
+                    insertAt = i + 1;
+                    break;
+                }
+                insertAt = i;
+            }
+            cueQueue.add(insertAt, cue);
+            while (cueQueue.size() > 48) {
+                cueQueue.remove(0);
+            }
+        }
+    }
+
     private void startVadCollectorThread(final long gen) {
         Thread collector = new Thread(new Runnable() {
             @Override
             public void run() {
                 ByteArrayOutputStream preRoll = new ByteArrayOutputStream(PRE_ROLL_BYTES + 4096);
                 ByteArrayOutputStream speechBuf = new ByteArrayOutputStream(MAX_SPEECH_BYTES + 4096);
+                ArrayList<Double> speechRmsList = new ArrayList<>(128);
                 long lastVoiceAt = 0L;
                 long speechStartAt = 0L;
+                long speechStartMediaMs = -1L;
+                long speechEndMediaMs = -1L;
                 int seenChunkGen = chunkGen.get();
 
                 while (enabled && !released && gen == sessionGeneration) {
@@ -618,8 +864,11 @@ public class LiveSubtitleEngine {
                         seenChunkGen = curGen;
                         preRoll.reset();
                         speechBuf.reset();
+                        speechRmsList.clear();
                         lastVoiceAt = 0L;
                         speechStartAt = 0L;
+                        speechStartMediaMs = -1L;
+                        speechEndMediaMs = -1L;
                     }
                     PcmFrame frame;
                     try {
@@ -629,22 +878,41 @@ public class LiveSubtitleEngine {
                     }
                     long now = System.currentTimeMillis();
                     if (frame != null && frame.pcm != null && frame.pcm.length > 0) {
+                        long frameDurMs = Math.max(1L, ((long) frame.pcm.length * 1000L) / BYTES_PER_SEC);
                         boolean isVoice = frame.rms >= CHUNK_SPEECH_RMS;
                         if (isVoice) {
                             if (speechBuf.size() == 0) {
                                 byte[] pre = preRoll.toByteArray();
+                                long preDurMs = 0L;
                                 if (pre.length > 0) {
                                     int start = Math.max(0, pre.length - PRE_ROLL_BYTES);
-                                    speechBuf.write(pre, start, pre.length - start);
+                                    int preLen = pre.length - start;
+                                    speechBuf.write(pre, start, preLen);
+                                    preDurMs = ((long) preLen * 1000L) / BYTES_PER_SEC;
+                                    int preBins = Math.max(1, Math.min(8, (int) (preDurMs / 35L)));
+                                    for (int b = 0; b < preBins; b++) {
+                                        speechRmsList.add(70.0);
+                                    }
                                 }
                                 preRoll.reset();
                                 speechStartAt = now;
+                                speechStartMediaMs = frame.mediaPosMs >= 0L
+                                        ? Math.max(0L, frame.mediaPosMs - preDurMs)
+                                        : -1L;
                             }
                             speechBuf.write(frame.pcm, 0, frame.pcm.length);
+                            speechRmsList.add(frame.rms);
+                            if (frame.mediaPosMs >= 0L) {
+                                speechEndMediaMs = frame.mediaPosMs + frameDurMs;
+                            }
                             lastVoiceAt = now;
                         } else if (speechBuf.size() > 0) {
                             if (now - lastVoiceAt < PAUSE_FLUSH_MS) {
                                 speechBuf.write(frame.pcm, 0, frame.pcm.length);
+                                speechRmsList.add(frame.rms);
+                                if (frame.mediaPosMs >= 0L) {
+                                    speechEndMediaMs = frame.mediaPosMs + frameDurMs;
+                                }
                             }
                         } else {
                             preRoll.write(frame.pcm, 0, frame.pcm.length);
@@ -669,15 +937,27 @@ public class LiveSubtitleEngine {
 
                     if (enoughAndPaused || reachedMax) {
                         byte[] readyChunk = speechBuf.toByteArray();
+                        long durMs = Math.max(500L, ((long) readyChunk.length * 1000L) / BYTES_PER_SEC);
+                        long chunkStart = speechStartMediaMs;
+                        long chunkEnd = (chunkStart >= 0L)
+                                ? (speechEndMediaMs > chunkStart + 350L ? speechEndMediaMs : (chunkStart + durMs))
+                                : -1L;
+                        float[] curve = buildNormalizedEnergyCurve(speechRmsList, 32);
                         speechBuf.reset();
+                        speechRmsList.clear();
                         lastVoiceAt = 0L;
                         speechStartAt = 0L;
-                        publishLatestSpeechChunk(readyChunk);
+                        speechStartMediaMs = -1L;
+                        speechEndMediaMs = -1L;
+                        publishSpeechChunk(new SpeechChunk(readyChunk, chunkStart, chunkEnd, curve));
                     } else if (staleTail) {
                         // Discard very short noise spikes (<0.9s) so we never burn CPU/API on clicks or sighs
                         speechBuf.reset();
+                        speechRmsList.clear();
                         lastVoiceAt = 0L;
                         speechStartAt = 0L;
+                        speechStartMediaMs = -1L;
+                        speechEndMediaMs = -1L;
                     }
                 }
             }
@@ -688,28 +968,234 @@ public class LiveSubtitleEngine {
         collector.start();
     }
 
-    private void publishLatestSpeechChunk(byte[] chunk) {
-        if (chunk == null || chunk.length < MIN_SPEECH_BYTES) return;
-        latestSpeechChunk.set(chunk);
-        synchronized (chunkSignal) {
-            chunkSignal.notifyAll();
+    private void publishSpeechChunk(SpeechChunk chunk) {
+        if (chunk == null || chunk.pcm == null || chunk.pcm.length < MIN_SPEECH_BYTES) return;
+        if (!lookAheadActive) {
+            speechChunkQueue.clear();
+        }
+        if (!speechChunkQueue.offer(chunk)) {
+            speechChunkQueue.poll();
+            speechChunkQueue.offer(chunk);
         }
     }
 
-    private byte[] takeLatestSpeechChunk(long gen) {
+    private SpeechChunk takeNextSpeechChunk(long gen) {
         while (enabled && !released && gen == sessionGeneration) {
-            byte[] got = latestSpeechChunk.getAndSet(null);
-            if (got != null) return got;
-            synchronized (chunkSignal) {
-                if (latestSpeechChunk.get() != null) continue;
-                try {
-                    chunkSignal.wait(250L);
-                } catch (InterruptedException ignored) {
-                    return null;
-                }
+            try {
+                SpeechChunk got = speechChunkQueue.poll(250L, TimeUnit.MILLISECONDS);
+                if (got != null) return got;
+            } catch (InterruptedException ignored) {
+                return null;
             }
         }
         return null;
+    }
+
+    public static int computeOptimalLeadMs(int measuredRttMs, int chunkDurationMs, int prevLeadMs) {
+        int safeRtt = Math.max(200, Math.min(12000, measuredRttMs));
+        int safeChunk = Math.max(900, Math.min(3500, chunkDurationMs));
+        int rawTarget = safeChunk + safeRtt + 650;
+        int clamped = Math.max(3000, Math.min(8200, rawTarget));
+        if (prevLeadMs > 0) {
+            return Math.max(3000, Math.min(8200, Math.round(prevLeadMs * 0.65f + clamped * 0.35f)));
+        }
+        return clamped;
+    }
+
+    private static float[] buildNormalizedEnergyCurve(ArrayList<Double> rmsList, int bins) {
+        int safeBins = Math.max(4, Math.min(64, bins));
+        float[] curve = new float[safeBins];
+        if (rmsList == null || rmsList.isEmpty()) {
+            for (int i = 0; i < safeBins; i++) {
+                curve[i] = (float) (i + 1) / (float) safeBins;
+            }
+            return curve;
+        }
+        int n = rmsList.size();
+        double[] binEnergy = new double[safeBins];
+        double total = 0.0;
+        for (int b = 0; b < safeBins; b++) {
+            int start = (int) Math.floor((b * (double) n) / safeBins);
+            int end = Math.max(start + 1, (int) Math.floor(((b + 1) * (double) n) / safeBins));
+            double sum = 0.0;
+            int cnt = 0;
+            for (int i = start; i < Math.min(n, end); i++) {
+                double r = Math.max(0.0, rmsList.get(i));
+                // Subtract low noise floor (~180 on 16-bit PCM scale) so breaths/pauses hold karaoke still
+                double vocal = Math.max(0.0, r - 180.0);
+                sum += vocal;
+                cnt++;
+            }
+            double avg = cnt > 0 ? (sum / cnt) : 0.0;
+            double weighted = 0.06 + Math.pow(avg, 0.85);
+            binEnergy[b] = weighted;
+            total += weighted;
+        }
+        if (total <= 1e-6) {
+            for (int i = 0; i < safeBins; i++) {
+                curve[i] = (float) (i + 1) / (float) safeBins;
+            }
+            return curve;
+        }
+        double acc = 0.0;
+        for (int b = 0; b < safeBins; b++) {
+            acc += binEnergy[b];
+            curve[b] = (float) Math.max(0.0, Math.min(1.0, acc / total));
+        }
+        curve[safeBins - 1] = 1.0f;
+        return curve;
+    }
+
+    private static float sampleEnergyCurve(float[] curve, float normalizedTime) {
+        float t = Math.max(0f, Math.min(1f, normalizedTime));
+        if (curve == null || curve.length < 2) return t;
+        int n = curve.length;
+        float pos = t * n;
+        int idx = (int) Math.floor(pos);
+        if (idx <= 0) return curve[0] * pos;
+        if (idx >= n) return 1.0f;
+        float prev = curve[idx - 1];
+        float next = curve[idx];
+        float frac = pos - idx;
+        return Math.max(0f, Math.min(1f, prev + (next - prev) * frac));
+    }
+
+    private static float japaneseCharWeight(char ch) {
+        if (Character.isWhitespace(ch)) return 0.25f;
+        if (ch == '、' || ch == '，' || ch == ',' || ch == '…' || ch == '・') return 0.72f;
+        if (ch == '。' || ch == '！' || ch == '？' || ch == '!' || ch == '?' || ch == '「' || ch == '」'
+                || ch == '『' || ch == '』' || ch == '（' || ch == '）' || ch == '(' || ch == ')') {
+            return 0.30f;
+        }
+        // Small kana (sokuon / yoon)
+        if ("ぁぃぅぇぉゃゅょっゎァィゥェォャュョッヮ".indexOf(ch) >= 0) return 0.45f;
+        // Long vowel mark
+        if (ch == 'ー' || ch == '〜' || ch == '~') return 0.85f;
+        // CJK Kanji (typically 1.5–2 morae)
+        if (ch >= '\u4E00' && ch <= '\u9FFF') return 1.65f;
+        // Hiragana / Katakana
+        if ((ch >= '\u3040' && ch <= '\u309F') || (ch >= '\u30A0' && ch <= '\u30FF')) return 1.0f;
+        return 0.9f;
+    }
+
+    public ActiveSubtitleFrame sampleActiveCue(long mainPlayPosMs) {
+        if (!enabled || released) {
+            return new ActiveSubtitleFrame("", "", 0L, 0L, 0, -1, 0f, 0f, false, false, "", "");
+        }
+
+        if (lookAheadActive) {
+            SubtitleCue chosen = null;
+            long holdAfterMs = 520L;
+            synchronized (cueQueue) {
+                // Prune cues far behind current playhead
+                while (!cueQueue.isEmpty() && cueQueue.get(0).endMs < mainPlayPosMs - 15000L) {
+                    cueQueue.remove(0);
+                }
+                for (int i = 0; i < cueQueue.size(); i++) {
+                    SubtitleCue c = cueQueue.get(i);
+                    if (mainPlayPosMs >= c.startMs - 80L && mainPlayPosMs <= c.endMs) {
+                        chosen = c;
+                        break;
+                    }
+                }
+                if (chosen == null) {
+                    for (int i = cueQueue.size() - 1; i >= 0; i--) {
+                        SubtitleCue c = cueQueue.get(i);
+                        if (mainPlayPosMs > c.endMs && mainPlayPosMs - c.endMs <= holdAfterMs) {
+                            chosen = c;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (chosen == null) {
+                return new ActiveSubtitleFrame(
+                        "", "", 0L, 0L, 0, -1, 0f, 0f, false, true, currentStatus, currentEngineLabel
+                );
+            }
+            float dur = (float) Math.max(500L, chosen.endMs - chosen.startMs);
+            float normT = Math.max(0f, Math.min(1f, (float) (mainPlayPosMs - chosen.startMs) / dur));
+            return buildKaraokeFrame(
+                    chosen.ja,
+                    chosen.zh,
+                    chosen.startMs,
+                    chosen.endMs,
+                    normT,
+                    chosen.energyCurve,
+                    true,
+                    "",
+                    !chosen.engineLabel.isEmpty() ? chosen.engineLabel : currentEngineLabel
+            );
+        }
+
+        // Direct mode (live stream or System NPU streaming)
+        String ja = lastJaText != null ? lastJaText : "";
+        String zh = lastZhText != null ? lastZhText : "";
+        if (ja.isEmpty() && zh.isEmpty()) {
+            return new ActiveSubtitleFrame(
+                    "", "", 0L, 0L, 0, -1, 0f, 0f, false, false, currentStatus, currentEngineLabel
+            );
+        }
+        float normT = 1.0f;
+        long startWall = directCueStartWallMs;
+        if (startWall > 0L) {
+            long durMs = Math.max(900L, directCueDurationMs);
+            normT = Math.max(0f, Math.min(1f, (float) (System.currentTimeMillis() - startWall) / (float) durMs));
+        }
+        return buildKaraokeFrame(
+                ja, zh, 0L, 0L, normT, directCueEnergyCurve, false, currentStatus, currentEngineLabel
+        );
+    }
+
+    private static ActiveSubtitleFrame buildKaraokeFrame(
+            String ja,
+            String zh,
+            long startMs,
+            long endMs,
+            float normT,
+            float[] energyCurve,
+            boolean isLookAhead,
+            String statusText,
+            String engineLabel
+    ) {
+        int len = ja != null ? ja.length() : 0;
+        if (len == 0) {
+            return new ActiveSubtitleFrame(
+                    ja, zh, startMs, endMs, 0, -1, 0f, 0f, true, isLookAhead, statusText, engineLabel
+            );
+        }
+        float progress = sampleEnergyCurve(energyCurve, normT);
+        float totalW = 0f;
+        float[] weights = new float[len];
+        for (int i = 0; i < len; i++) {
+            float w = japaneseCharWeight(ja.charAt(i));
+            weights[i] = w;
+            totalW += w;
+        }
+        if (totalW <= 1e-4f) {
+            return new ActiveSubtitleFrame(
+                    ja, zh, startMs, endMs, len, -1, 0f, 1f, true, isLookAhead, statusText, engineLabel
+            );
+        }
+        float targetW = progress * totalW;
+        float acc = 0f;
+        int litCount = 0;
+        int activeIdx = -1;
+        float activeFrac = 0f;
+        for (int i = 0; i < len; i++) {
+            float w = weights[i];
+            if (targetW >= acc + w - 1e-4f) {
+                litCount = i + 1;
+            } else {
+                activeIdx = i;
+                activeFrac = Math.max(0f, Math.min(1f, (targetW - acc) / Math.max(0.01f, w)));
+                break;
+            }
+            acc += w;
+        }
+        return new ActiveSubtitleFrame(
+                ja, zh, startMs, endMs, litCount, activeIdx, activeFrac, progress, true, isLookAhead, statusText, engineLabel
+        );
     }
 
     private void startSystemSpeechSession() {
@@ -929,10 +1415,7 @@ public class LiveSubtitleEngine {
     private void stopRecognitionSession(boolean clearQueue) {
         sessionGeneration++;
         chunkGen.incrementAndGet();
-        latestSpeechChunk.set(null);
-        synchronized (chunkSignal) {
-            chunkSignal.notifyAll();
-        }
+        speechChunkQueue.clear();
         if (restartRunnable != null) {
             mainHandler.removeCallbacks(restartRunnable);
             restartRunnable = null;
@@ -1501,6 +1984,10 @@ public class LiveSubtitleEngine {
     @UnstableApi
     public final class TapAudioProcessor extends BaseAudioProcessor {
         private volatile boolean captureEnabled = false;
+        private volatile long anchorMediaPosMs = -1L;
+        private volatile long anchorWallMs = 0L;
+        private volatile boolean anchorPlaying = false;
+        private double cursorMediaPosMs = -1.0;
         private int inSampleRate = 48000;
         private int inChannels = 2;
         private double resamplePos = 0.0;
@@ -1509,6 +1996,15 @@ public class LiveSubtitleEngine {
             this.captureEnabled = on;
             if (!on) {
                 pcmQueue.clear();
+                cursorMediaPosMs = -1.0;
+            }
+        }
+
+        public void updateMediaClockAnchor(long posMs, boolean playing) {
+            if (posMs >= 0L) {
+                this.anchorMediaPosMs = posMs;
+                this.anchorWallMs = System.currentTimeMillis();
+                this.anchorPlaying = playing;
             }
         }
 
@@ -1520,6 +2016,7 @@ public class LiveSubtitleEngine {
             inSampleRate = inputAudioFormat.sampleRate > 0 ? inputAudioFormat.sampleRate : 48000;
             inChannels = Math.max(1, inputAudioFormat.channelCount);
             resamplePos = 0.0;
+            cursorMediaPosMs = -1.0;
             return inputAudioFormat;
         }
 
@@ -1540,11 +2037,13 @@ public class LiveSubtitleEngine {
         @Override
         protected void onFlush() {
             resamplePos = 0.0;
+            cursorMediaPosMs = -1.0;
         }
 
         @Override
         protected void onReset() {
             resamplePos = 0.0;
+            cursorMediaPosMs = -1.0;
         }
 
         private void tapDownsample16kMono(ByteBuffer dup) {
@@ -1594,6 +2093,25 @@ public class LiveSubtitleEngine {
                 lastSpeechAtMs = now;
             }
 
+            long anchorPos = this.anchorMediaPosMs;
+            long estAnchorPos = anchorPos;
+            if (anchorPos >= 0L && this.anchorPlaying) {
+                long elapsed = Math.max(0L, now - this.anchorWallMs);
+                if (elapsed < 1200L) {
+                    estAnchorPos = anchorPos + elapsed;
+                }
+            }
+            if (cursorMediaPosMs < 0.0 && estAnchorPos >= 0L) {
+                cursorMediaPosMs = estAnchorPos;
+            } else if (estAnchorPos >= 0L && Math.abs(cursorMediaPosMs - estAnchorPos) > 420.0) {
+                cursorMediaPosMs = estAnchorPos;
+            }
+            long frameMediaPosMs = cursorMediaPosMs >= 0.0 ? Math.round(cursorMediaPosMs) : -1L;
+            double frameDurMs = ((double) totalFrames * 1000.0) / (double) Math.max(8000, inSampleRate);
+            if (cursorMediaPosMs >= 0.0) {
+                cursorMediaPosMs += frameDurMs;
+            }
+
             byte[] exact = (outByteIdx == outBytes.length) ? outBytes : new byte[outByteIdx];
             if (exact != outBytes) {
                 System.arraycopy(outBytes, 0, exact, 0, outByteIdx);
@@ -1603,7 +2121,7 @@ public class LiveSubtitleEngine {
                 Arrays.fill(exact, (byte) 0);
             }
 
-            PcmFrame frame = new PcmFrame(exact, rms, now);
+            PcmFrame frame = new PcmFrame(exact, rms, now, frameMediaPosMs);
             // Never block ExoPlayer audio thread: drop oldest stale frame if queue fills
             if (!pcmQueue.offer(frame)) {
                 pcmQueue.poll();

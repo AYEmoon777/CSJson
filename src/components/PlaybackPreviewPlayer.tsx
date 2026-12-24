@@ -14,6 +14,7 @@ import {
   Layers,
   Loader2,
   Maximize2,
+  Music2,
   Pause,
   PictureInPicture2,
   Play,
@@ -22,6 +23,7 @@ import {
   Settings2,
   Sparkles,
   Square,
+  Timer,
   Trash2,
   Volume2,
   VolumeX,
@@ -40,6 +42,7 @@ import {
   resolveAutoSubtitlePlan,
   saveSubtitlePrefs,
   startWebVideoSubtitleTap,
+  type KaraokeProgressState,
   type SubtitleActiveEngine,
   type SubtitleCloudProvider,
   type SubtitleDisplayMode,
@@ -58,6 +61,7 @@ import {
   setNativeFloatingPipMode,
   setNativeFloatingPipMuted,
   setNativeFloatingPipSubtitle,
+  skipNativeSubtitleSyncWait,
   startNativeFloatingPip,
   stopNativeFloatingPip,
   updateNativeFloatingPipBounds,
@@ -174,6 +178,16 @@ export function PlaybackPreviewPlayer({
   const [subtitleCloudProvider, setSubtitleCloudProvider] = useState<SubtitleCloudProvider>(
     () => loadSubtitlePrefs().cloudProvider
   );
+  const [subtitleSyncEnabled, setSubtitleSyncEnabled] = useState<boolean>(
+    () => loadSubtitlePrefs().syncEnabled
+  );
+  const [subtitleKaraokeEnabled, setSubtitleKaraokeEnabled] = useState<boolean>(
+    () => loadSubtitlePrefs().karaokeEnabled
+  );
+  const [subtitleSyncBuffering, setSubtitleSyncBuffering] = useState(false);
+  const [subtitleSyncLeadMs, setSubtitleSyncLeadMs] = useState(4200);
+  const [subtitleMeasuredLatencyMs, setSubtitleMeasuredLatencyMs] = useState(0);
+  const [webKaraokeState, setWebKaraokeState] = useState<KaraokeProgressState | null>(null);
   const [subtitleActiveEngine, setSubtitleActiveEngine] = useState<SubtitleActiveEngine>('none');
   const [showCloudSettings, setShowCloudSettings] = useState(false);
   const [cloudBackendInput, setCloudBackendInput] = useState(() => getApiBaseUrl());
@@ -222,6 +236,8 @@ export function PlaybackPreviewPlayer({
   const subtitleFontSizeRef = useRef<SubtitleFontSize>(subtitleFontSize);
   const subtitleEnginePrefRef = useRef<SubtitleEnginePref>(subtitleEnginePref);
   const subtitleCloudProviderRef = useRef<SubtitleCloudProvider>(subtitleCloudProvider);
+  const subtitleSyncEnabledRef = useRef<boolean>(subtitleSyncEnabled);
+  const subtitleKaraokeEnabledRef = useRef<boolean>(subtitleKaraokeEnabled);
   const dragStateRef = useRef<{
     pointerId: number;
     startX: number;
@@ -449,6 +465,8 @@ export function PlaybackPreviewPlayer({
           enginePref: subtitleEnginePrefRef.current,
           cloudProvider: subtitleCloudProviderRef.current,
           cloudEndpoint: cloudBase ? apiUrl('/api/subtitle/transcribe-ja') : '',
+          syncEnabled: subtitleSyncEnabledRef.current,
+          karaokeEnabled: subtitleKaraokeEnabledRef.current,
         });
       }
       // Push crisp post-layout rect right after service attaches
@@ -515,6 +533,21 @@ export function PlaybackPreviewPlayer({
           }
           return next;
         });
+      }
+      if (typeof st.subtitleSyncBuffering === 'boolean') {
+        setSubtitleSyncBuffering((prev) =>
+          prev === st.subtitleSyncBuffering ? prev : st.subtitleSyncBuffering!
+        );
+      }
+      if (typeof st.subtitleSyncLeadMs === 'number' && st.subtitleSyncLeadMs > 0) {
+        setSubtitleSyncLeadMs((prev) =>
+          prev === st.subtitleSyncLeadMs ? prev : st.subtitleSyncLeadMs!
+        );
+      }
+      if (typeof st.subtitleMeasuredLatencyMs === 'number' && st.subtitleMeasuredLatencyMs >= 0) {
+        setSubtitleMeasuredLatencyMs((prev) =>
+          prev === st.subtitleMeasuredLatencyMs ? prev : st.subtitleMeasuredLatencyMs!
+        );
       }
       if (
         subtitleEnabledRef.current &&
@@ -974,13 +1007,25 @@ export function PlaybackPreviewPlayer({
     subtitleFontSizeRef.current = subtitleFontSize;
     subtitleEnginePrefRef.current = subtitleEnginePref;
     subtitleCloudProviderRef.current = subtitleCloudProvider;
+    subtitleSyncEnabledRef.current = subtitleSyncEnabled;
+    subtitleKaraokeEnabledRef.current = subtitleKaraokeEnabled;
     saveSubtitlePrefs({
       mode: subtitleMode,
       fontSize: subtitleFontSize,
       enginePref: subtitleEnginePref,
       cloudProvider: subtitleCloudProvider,
+      syncEnabled: subtitleSyncEnabled,
+      karaokeEnabled: subtitleKaraokeEnabled,
     });
-  }, [subtitleEnabled, subtitleMode, subtitleFontSize, subtitleEnginePref, subtitleCloudProvider]);
+  }, [
+    subtitleEnabled,
+    subtitleMode,
+    subtitleFontSize,
+    subtitleEnginePref,
+    subtitleCloudProvider,
+    subtitleSyncEnabled,
+    subtitleKaraokeEnabled,
+  ]);
 
   // Query native Android SDK version & offline Japanese model status when subtitles are enabled
   useEffect(() => {
@@ -1012,7 +1057,7 @@ export function PlaybackPreviewPlayer({
     };
   }, [nativeFloatingPipAvailable, subtitleEnabled, subtitleModelState.downloading]);
 
-  // Push subtitle configuration (mode, font size, engine preference & cloud provider/endpoint) to native ExoPlayer engine
+  // Push subtitle configuration (mode, font size, engine, cloud provider, sync & karaoke) to native ExoPlayer engine
   useEffect(() => {
     if (!useSingleNativeEngine && !isPhoneOverlayActive) return;
     lastNativeSubtitleSeqRef.current = -1;
@@ -1024,6 +1069,8 @@ export function PlaybackPreviewPlayer({
       enginePref: subtitleEnginePref,
       cloudProvider: subtitleCloudProvider,
       cloudEndpoint: cloudBase ? apiUrl('/api/subtitle/transcribe-ja') : '',
+      syncEnabled: subtitleSyncEnabled,
+      karaokeEnabled: subtitleKaraokeEnabled,
     });
     if (!subtitleEnabled) {
       setSubtitleJa('');
@@ -1031,6 +1078,8 @@ export function PlaybackPreviewPlayer({
       setSubtitleStatus('');
       setSubtitleEngine('');
       setSubtitleActiveEngine('none');
+      setSubtitleSyncBuffering(false);
+      setWebKaraokeState(null);
       setSubtitleVisible(false);
     }
   }, [
@@ -1041,14 +1090,18 @@ export function PlaybackPreviewPlayer({
     subtitleFontSize,
     subtitleEnginePref,
     subtitleCloudProvider,
+    subtitleSyncEnabled,
+    subtitleKaraokeEnabled,
     cloudBackendVersion,
   ]);
 
-  // Web <video> real-time Japanese -> Chinese subtitle audio tap (VAD -> /api/subtitle/transcribe-ja)
+  // Web <video> real-time Japanese -> Chinese subtitle audio tap with VOD Look-Ahead Sync & 60fps Karaoke
   useEffect(() => {
     if (useSingleNativeEngine || isPhoneOverlayActive || !subtitleEnabled) {
       webSubtitleTapRef.current?.stop();
       webSubtitleTapRef.current = null;
+      setSubtitleSyncBuffering(false);
+      setWebKaraokeState(null);
       return;
     }
     const video = videoRef.current;
@@ -1074,15 +1127,61 @@ export function PlaybackPreviewPlayer({
           setSubtitleStatus('');
           if (engine) setSubtitleEngine(engine);
           setSubtitleActiveEngine('cloud');
-          setSubtitleHistory((prev) => appendSubtitleHistory(prev, ja, zh));
-          bumpAutoFade();
+          if (ja || zh) {
+            setSubtitleHistory((prev) => appendSubtitleHistory(prev, ja, zh));
+            bumpAutoFade();
+          } else {
+            setSubtitleVisible(false);
+            setWebKaraokeState(null);
+          }
         },
         onStatus: (nextStatus, engine) => {
           setSubtitleStatus(nextStatus);
           if (engine) setSubtitleEngine(engine);
         },
+        onKaraokeTick: (tick) => {
+          if (tick.visible && (tick.ja || tick.zh)) {
+            setWebKaraokeState(tick.karaoke);
+          } else {
+            setWebKaraokeState(null);
+          }
+        },
+        onSyncState: (st) => {
+          setSubtitleSyncBuffering(st.buffering);
+          if (st.leadMs > 0) setSubtitleSyncLeadMs(st.leadMs);
+          if (st.measuredLatencyMs >= 0) setSubtitleMeasuredLatencyMs(st.measuredLatencyMs);
+        },
       },
-      apiUrl('/api/subtitle/transcribe-ja')
+      {
+        endpointUrl: apiUrl('/api/subtitle/transcribe-ja'),
+        syncEnabled: subtitleSyncEnabled,
+        attachShadowMedia: (shadowVideo) => {
+          if (streamType === 'hls' && Hls.isSupported()) {
+            const CustomLoader = useCapacitorLoader
+              ? createCapacitorHlsLoaderClass(requestHeaders)
+              : undefined;
+            const shadowHls = new Hls({
+              enableWorker: false,
+              lowLatencyMode: false,
+              ...(CustomLoader
+                ? { loader: CustomLoader as unknown as typeof Hls.DefaultConfig.loader }
+                : {}),
+            });
+            shadowHls.loadSource(src);
+            shadowHls.attachMedia(shadowVideo);
+            return () => {
+              shadowHls.destroy();
+              shadowVideo.removeAttribute('src');
+              shadowVideo.load();
+            };
+          }
+          shadowVideo.src = src;
+          return () => {
+            shadowVideo.removeAttribute('src');
+            shadowVideo.load();
+          };
+        },
+      }
     );
     webSubtitleTapRef.current = controller;
 
@@ -1090,6 +1189,7 @@ export function PlaybackPreviewPlayer({
       controller.reset();
       setSubtitleJa('');
       setSubtitleZh('');
+      setWebKaraokeState(null);
       setSubtitleVisible(false);
     };
     video.addEventListener('seeking', onSeeking);
@@ -1098,8 +1198,19 @@ export function PlaybackPreviewPlayer({
       video.removeEventListener('seeking', onSeeking);
       controller.stop();
       webSubtitleTapRef.current = null;
+      setSubtitleSyncBuffering(false);
+      setWebKaraokeState(null);
     };
-  }, [useSingleNativeEngine, isPhoneOverlayActive, subtitleEnabled, src]);
+  }, [
+    useSingleNativeEngine,
+    isPhoneOverlayActive,
+    subtitleEnabled,
+    subtitleSyncEnabled,
+    src,
+    streamType,
+    useCapacitorLoader,
+    requestHeaders,
+  ]);
 
   // Cancel any in-flight warm-up and exit system PiP cleanly on unmount
   useEffect(() => {
@@ -1133,9 +1244,61 @@ export function PlaybackPreviewPlayer({
         setSubtitleJa('');
         setSubtitleZh('');
         setSubtitleStatus('');
+        setSubtitleSyncBuffering(false);
+        setWebKaraokeState(null);
         setSubtitleVisible(false);
       }
       return next;
+    });
+  }
+
+  function handleSkipSyncWait() {
+    setSubtitleSyncBuffering(false);
+    if (useSingleNativeEngine || isPhoneOverlayActive) {
+      void skipNativeSubtitleSyncWait();
+    } else {
+      webSubtitleTapRef.current?.skipSyncWait();
+    }
+  }
+
+  function renderKaraokeJapanese(text: string, jaOnly: boolean) {
+    if (!subtitleKaraokeEnabled || !webKaraokeState || !text) {
+      return text;
+    }
+    const chars = Array.from(text);
+    if (chars.length === 0) {
+      return text;
+    }
+    const { litCount, activeIndex } = webKaraokeState;
+    return chars.map((ch, idx) => {
+      if (idx < litCount) {
+        return (
+          <span
+            key={idx}
+            className="text-amber-300 font-semibold drop-shadow-[0_0_6px_rgba(251,191,36,0.55)] transition-colors duration-75"
+          >
+            {ch}
+          </span>
+        );
+      }
+      if (idx === activeIndex) {
+        return (
+          <span
+            key={idx}
+            className="text-amber-100 font-bold drop-shadow-[0_0_10px_rgba(253,224,71,0.9)] transition-colors duration-75"
+          >
+            {ch}
+          </span>
+        );
+      }
+      return (
+        <span
+          key={idx}
+          className={jaOnly ? 'text-slate-200/75' : 'text-slate-300/70'}
+        >
+          {ch}
+        </span>
+      );
     });
   }
 
@@ -2163,20 +2326,34 @@ export function PlaybackPreviewPlayer({
               </div>
             )}
 
-            {/* Web <video> real-time Japanese -> Chinese dual subtitle overlay */}
+            {/* Web <video> real-time Japanese -> Chinese dual subtitle overlay with 60fps KTV karaoke highlight */}
             {!useSingleNativeEngine &&
               subtitleEnabled &&
               !isPhoneOverlayActive &&
               !isSystemPip &&
-              ((subtitleVisible && (subtitleZh || subtitleJa)) || (!subtitleZh && !subtitleJa && subtitleStatus)) && (
+              (subtitleSyncBuffering ||
+                (subtitleVisible && (subtitleZh || subtitleJa)) ||
+                (!subtitleZh && !subtitleJa && subtitleStatus)) && (
                 <div
                   data-testid="web-live-subtitle-overlay"
                   className={`pointer-events-none absolute inset-x-2.5 flex justify-center z-10 transition-opacity duration-200 ${
                     isFloating ? 'bottom-3' : 'bottom-11'
                   }`}
                 >
-                  <div className="max-w-[94%] rounded-lg bg-slate-950/80 backdrop-blur-md border border-white/15 px-3 py-1.5 text-center shadow-xl">
-                    {subtitleZh || subtitleJa ? (
+                  <div className="max-w-[94%] rounded-lg bg-slate-950/82 backdrop-blur-md border border-white/15 px-3 py-1.5 text-center shadow-xl">
+                    {subtitleSyncBuffering ? (
+                      <div className="pointer-events-auto inline-flex items-center gap-2 text-[11px] text-amber-200 leading-snug">
+                        <Loader2 className="h-3 w-3 animate-spin text-amber-300 shrink-0" />
+                        <span>正在校准音画同步 · 即将零延迟跟读</span>
+                        <button
+                          type="button"
+                          onClick={handleSkipSyncWait}
+                          className="rounded bg-white/10 hover:bg-white/20 border border-white/15 px-1.5 py-0.5 text-[10px] font-medium text-white transition-colors"
+                        >
+                          跳过
+                        </button>
+                      </div>
+                    ) : subtitleZh || subtitleJa ? (
                       <>
                         {(subtitleMode === 'bilingual' || subtitleMode === 'zh') && (subtitleZh || subtitleJa) && (
                           <div
@@ -2201,7 +2378,7 @@ export function PlaybackPreviewPlayer({
                                   : 'text-[11px]'
                             }`}
                           >
-                            {subtitleJa}
+                            {renderKaraokeJapanese(subtitleJa, false)}
                           </div>
                         )}
                         {subtitleMode === 'ja' && (subtitleJa || subtitleZh) && (
@@ -2214,7 +2391,7 @@ export function PlaybackPreviewPlayer({
                                   : 'text-sm'
                             }`}
                           >
-                            {subtitleJa || subtitleZh}
+                            {subtitleJa ? renderKaraokeJapanese(subtitleJa, true) : subtitleZh}
                           </div>
                         )}
                       </>
@@ -2547,6 +2724,58 @@ export function PlaybackPreviewPlayer({
                 </div>
 
                 <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    data-testid="subtitle-sync-toggle-btn"
+                    onClick={() => setSubtitleSyncEnabled((v) => !v)}
+                    title={
+                      subtitleSyncEnabled
+                        ? `智能音画同步已开启（自动超前预读 ${(subtitleSyncLeadMs / 1000).toFixed(1)}s${subtitleMeasuredLatencyMs > 0 ? ` · 实测延迟 ${subtitleMeasuredLatencyMs}ms` : ''}）`
+                        : '开启智能音画同步（预读校准延迟，让云端/本地字幕与语音毫秒对齐）'
+                    }
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-medium transition-colors ${
+                      subtitleSyncEnabled
+                        ? subtitleSyncBuffering
+                          ? 'bg-amber-500/25 border-amber-400/45 text-amber-100'
+                          : 'bg-amber-500/15 border-amber-400/35 text-amber-200 hover:bg-amber-500/25'
+                        : 'bg-slate-800/90 border-white/10 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {subtitleSyncBuffering ? (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin shrink-0" />
+                    ) : (
+                      <Timer className="h-2.5 w-2.5 shrink-0" />
+                    )}
+                    <span>
+                      {subtitleSyncEnabled
+                        ? subtitleSyncBuffering
+                          ? '校准中'
+                          : subtitleMeasuredLatencyMs > 0
+                            ? `同步 ${(subtitleSyncLeadMs / 1000).toFixed(1)}s`
+                            : '音画同步'
+                        : '原速直出'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="subtitle-karaoke-toggle-btn"
+                    onClick={() => setSubtitleKaraokeEnabled((v) => !v)}
+                    title={
+                      subtitleKaraokeEnabled
+                        ? 'KTV 逐字跟读高亮已开启（日语原字幕随语音节拍同步变色）'
+                        : '开启日语原字幕 KTV 卡拉OK逐字跟读特效'
+                    }
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-medium transition-colors ${
+                      subtitleKaraokeEnabled
+                        ? 'bg-yellow-500/20 border-yellow-400/40 text-yellow-200 hover:bg-yellow-500/30'
+                        : 'bg-slate-800/90 border-white/10 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Music2 className="h-2.5 w-2.5 shrink-0" />
+                    <span>KTV</span>
+                  </button>
+
                   <div
                     className="inline-flex items-center rounded-md bg-slate-800/90 border border-white/10 p-0.5"
                     role="group"
@@ -2584,6 +2813,28 @@ export function PlaybackPreviewPlayer({
                   </button>
                 </div>
               </div>
+
+              {/* Active Sync Pre-Buffer Calibration Strip (visible & tappable on both Android docked & Web) */}
+              {subtitleSyncBuffering && (
+                <div
+                  data-testid="subtitle-sync-buffering-strip"
+                  className="flex items-center justify-between gap-2 rounded-lg bg-amber-950/70 border border-amber-400/30 px-2.5 py-1.5 text-[10.5px] text-amber-100"
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <Loader2 className="h-3 w-3 animate-spin text-amber-300 shrink-0" />
+                    <span className="truncate">
+                      正在超前预读音频并测算云端延迟，校准完成后自动续播（零延迟同步）
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleSkipSyncWait}
+                    className="rounded-md bg-amber-500/25 hover:bg-amber-500/35 border border-amber-300/40 px-2 py-0.5 text-[10px] font-medium text-amber-50 transition-colors shrink-0"
+                  >
+                    跳过等待
+                  </button>
+                </div>
+              )}
 
               {/* Collapsible 1-Tap Cloud Settings Panel (works on Android 11/12, Android 13+, and Web) */}
               {showCloudSettings && (

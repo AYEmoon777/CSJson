@@ -2,12 +2,16 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   appendSubtitleHistory,
+  buildNormalizedEnergyCurve,
   bytesToBase64,
   cleanCloudSubtitleJapanese,
   computeFloatRms,
+  computeJapaneseKaraokeState,
+  computeOptimalSyncLeadMs,
   downsampleFloat32ToInt16,
   encodePcm16ToWavBytes,
   normalizeSubtitleLine,
+  pickActiveSubtitleCue,
   resolveAutoSubtitlePlan,
 } from './liveSubtitle.ts';
 
@@ -77,6 +81,42 @@ describe('liveSubtitle utilities', () => {
     assert.equal(cleanCloudSubtitleJapanese('はい。'), 'はい。');
     assert.equal(cleanCloudSubtitleJapanese('Subtitles by the Amara.org community'), '');
     assert.equal(cleanCloudSubtitleJapanese('ご視聴ありがとうございました'), '');
+  });
+
+  it('calibrates VOD look-ahead sync lead window and aligns Japanese karaoke to speech energy', () => {
+    // Fast SenseVoice CPU (~500ms RTT + 2000ms chunk) -> ~3480ms lead
+    const fastLead = computeOptimalSyncLeadMs(500, 2000);
+    assert.ok(fastLead >= 3000 && fastLead <= 4200, `Unexpected fast lead: ${fastLead}`);
+
+    // Slow GPU spike (~3500ms RTT) gets smoothly damped when EMA previous lead exists
+    const smoothedLead = computeOptimalSyncLeadMs(3500, 2400, fastLead);
+    assert.ok(smoothedLead > fastLead && smoothedLead < 6500);
+
+    // Speech energy curve slows down during silent mid-sentence pause
+    const rmsFrames = [
+      0.4, 0.45, 0.5, 0.4, // first phrase
+      0.01, 0.01, 0.01, 0.01, // mid-sentence breath pause
+      0.45, 0.5, 0.4, 0.35, // second phrase
+    ];
+    const curve = buildNormalizedEnergyCurve(rmsFrames, 12);
+    assert.equal(curve.length, 12);
+    assert.equal(curve[11], 1);
+    const beforePause = computeJapaneseKaraokeState('大丈夫、ちょっと待って', 0.33, curve);
+    const afterPause = computeJapaneseKaraokeState('大丈夫、ちょっと待って', 0.6, curve);
+    const atEnd = computeJapaneseKaraokeState('大丈夫、ちょっと待って', 1.0, curve);
+    assert.ok(afterPause.charProgress - beforePause.charProgress < 1.5, 'Karaoke should hold during silence');
+    assert.equal(atEnd.litCount, Array.from('大丈夫、ちょっと待って').length);
+
+    // Timestamped cue picker selects exact active cue and respects natural hold tail
+    const cues = [
+      { id: 'c1', startMs: 10000, endMs: 12200, ja: 'おはよう', zh: '早上好' },
+      { id: 'c2', startMs: 13500, endMs: 15800, ja: '元気ですか', zh: '你好吗' },
+    ];
+    assert.equal(pickActiveSubtitleCue(cues, 9500), null);
+    assert.equal(pickActiveSubtitleCue(cues, 10000)?.id, 'c1');
+    assert.equal(pickActiveSubtitleCue(cues, 12500)?.id, 'c1'); // within 480ms tail hold
+    assert.equal(pickActiveSubtitleCue(cues, 13000), null); // cleared cleanly before c2
+    assert.equal(pickActiveSubtitleCue(cues, 14000)?.id, 'c2');
   });
 
   it('auto-routes Android 11/12 vs Android 13+ with free cloud ready out of the box', () => {
