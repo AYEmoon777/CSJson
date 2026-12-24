@@ -13,6 +13,7 @@ import {
   Pause,
   PictureInPicture2,
   Play,
+  RotateCw,
   Square,
   Volume2,
   VolumeX,
@@ -53,6 +54,7 @@ interface PlaybackPreviewPlayerProps {
   title: string;
   requestHeaders?: CapturedStreamHeaders;
   embedUrl?: string;
+  pageUrl?: string;
   onOpenEmbed?: () => void;
   onClose: () => void;
 }
@@ -101,6 +103,7 @@ export function PlaybackPreviewPlayer({
   title,
   requestHeaders,
   embedUrl,
+  pageUrl,
   onOpenEmbed,
   onClose,
 }: PlaybackPreviewPlayerProps) {
@@ -113,6 +116,7 @@ export function PlaybackPreviewPlayer({
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedInfo, setCopiedInfo] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
 
   const [isMuted, setIsMuted] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -323,6 +327,7 @@ export function PlaybackPreviewPlayer({
         title: title || '悬浮试播',
         referer: requestHeaders?.referer,
         origin: requestHeaders?.origin,
+        pageUrl: pageUrl || embedUrl,
         userAgent: requestHeaders?.userAgent,
         cookie: requestHeaders?.cookie,
         muted: isMuted,
@@ -409,7 +414,7 @@ export function PlaybackPreviewPlayer({
       void stopNativeFloatingPip();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [useSingleNativeEngine, displayStreamUrl, streamType]);
+  }, [useSingleNativeEngine, displayStreamUrl, streamType, retryNonce]);
 
   // Keep docked native ExoPlayer glued pixel-perfectly on scroll / resize / layout changes
   useEffect(() => {
@@ -537,7 +542,7 @@ export function PlaybackPreviewPlayer({
         video.load();
       }
     };
-  }, [src, streamType, useCapacitorLoader, requestHeaders, nativeSeamlessDockAvailable, nativeOverlayPerm]);
+  }, [src, streamType, useCapacitorLoader, requestHeaders, nativeSeamlessDockAvailable, nativeOverlayPerm, retryNonce]);
 
   // Sync mute, play/pause, intrinsic aspect ratio, and system PiP state from <video>
   useEffect(() => {
@@ -1580,6 +1585,11 @@ export function PlaybackPreviewPlayer({
             <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
             <div className="space-y-2 min-w-0 flex-1">
               <div className="font-medium leading-snug">{errorMsg}</div>
+              {/403|cloudflare/i.test(errorMsg) && (
+                <div className="text-[11px] text-amber-200/80 leading-snug">
+                  提示：部分 CDN 会校验浏览器内核或 TLS 指纹，若重试仍被拦截，请点「用内置浏览器直开播放页」在真实内核观看。
+                </div>
+              )}
               {!isFloating && (
                 <>
                   <div className="text-[11px] text-slate-400 break-all">{displayStreamUrl}</div>
@@ -1588,10 +1598,28 @@ export function PlaybackPreviewPlayer({
                       Referer: {requestHeaders.referer}
                     </div>
                   )}
+                  {requestHeaders?.origin &&
+                    (!requestHeaders.referer || !requestHeaders.referer.startsWith(requestHeaders.origin)) && (
+                      <div className="text-[11px] text-slate-400 break-all">
+                        Origin: {requestHeaders.origin}
+                      </div>
+                    )}
                 </>
               )}
               <div className="flex flex-wrap items-center gap-2 pt-1">
-                {onOpenEmbed && (embedUrl || displayStreamUrl) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMsg(null);
+                    setStatus('loading');
+                    setRetryNonce((n) => n + 1);
+                  }}
+                  className="inline-flex items-center gap-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-100"
+                >
+                  <RotateCw className="h-3 w-3" />
+                  重试播放
+                </button>
+                {onOpenEmbed && (embedUrl || pageUrl || displayStreamUrl) && (
                   <button
                     type="button"
                     onClick={onOpenEmbed}

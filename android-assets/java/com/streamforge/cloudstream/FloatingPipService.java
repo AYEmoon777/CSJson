@@ -118,6 +118,7 @@ public class FloatingPipService extends Service {
     public static final String EXTRA_TITLE = "extra_title";
     public static final String EXTRA_REFERER = "extra_referer";
     public static final String EXTRA_ORIGIN = "extra_origin";
+    public static final String EXTRA_PAGE_URL = "extra_page_url";
     public static final String EXTRA_USER_AGENT = "extra_user_agent";
     public static final String EXTRA_COOKIE = "extra_cookie";
     public static final String EXTRA_MUTED = "extra_muted";
@@ -342,7 +343,9 @@ public class FloatingPipService extends Service {
     private String currentUrl = "";
     private String currentStreamType = "";
     private String currentTitle = "悬浮试播";
+    private volatile String currentPageUrl = "";
     private volatile Map<String, String> currentHeaders = new HashMap<>();
+    private volatile boolean liveWindowRetried = false;
     private volatile boolean isMuted = false;
     private boolean isDockedMode = false;
     private boolean isAppVisible = true;
@@ -509,8 +512,10 @@ public class FloatingPipService extends Service {
         Map<String, String> headers = new HashMap<>();
         String referer = intent.getStringExtra(EXTRA_REFERER);
         String origin = intent.getStringExtra(EXTRA_ORIGIN);
+        String pageUrlExtra = intent.getStringExtra(EXTRA_PAGE_URL);
         String ua = intent.getStringExtra(EXTRA_USER_AGENT);
         String cookie = intent.getStringExtra(EXTRA_COOKIE);
+        currentPageUrl = (pageUrlExtra != null) ? pageUrlExtra.trim() : "";
         if (referer != null && !referer.trim().isEmpty()) headers.put("Referer", referer.trim());
         if (origin != null && !origin.trim().isEmpty()) {
             headers.put("Origin", origin.trim());
@@ -561,6 +566,7 @@ public class FloatingPipService extends Service {
             sLastError = "";
             lastProxyError = "";
             lastProxyTrace = "";
+            liveWindowRetried = false;
             proxyHitCount.set(0);
             proxyIdToUrl.clear();
             proxyUrlToId.clear();
@@ -1095,7 +1101,7 @@ public class FloatingPipService extends Service {
         } catch (Exception ignored) {
         }
         Integer learnedMode = !hostKey.isEmpty() ? winningHeaderModeByHost.get(hostKey) : null;
-        int startMode = (learnedMode != null && learnedMode >= 0 && learnedMode <= 5) ? learnedMode : 0;
+        int startMode = (learnedMode != null && learnedMode >= 0 && learnedMode <= 6) ? learnedMode : 0;
 
         HttpResult res = openUpstreamWithMode(initialUrl, rangeHeader, startMode);
         if (res == null || res.conn == null) {
@@ -1105,18 +1111,20 @@ public class FloatingPipService extends Service {
             return;
         }
 
+        boolean triedAllModes = false;
         if (res.status == 400 || res.status == 403) {
-            for (int mode = 0; mode <= 5; mode++) {
+            triedAllModes = true;
+            for (int mode = 0; mode <= 6; mode++) {
                 if (mode == startMode) continue;
                 HttpResult retry = openUpstreamWithMode(initialUrl, rangeHeader, mode);
                 if (retry != null && retry.conn != null) {
                     if (retry.status >= 200 && retry.status < 400) {
-                        res.conn.disconnect();
+                        drainAndDisconnect(res.conn);
                         res = retry;
                         if (!hostKey.isEmpty()) winningHeaderModeByHost.put(hostKey, mode);
                         break;
                     }
-                    retry.conn.disconnect();
+                    drainAndDisconnect(retry.conn);
                 }
             }
         } else if (res.status >= 200 && res.status < 400 && !hostKey.isEmpty()) {
@@ -1133,8 +1141,11 @@ public class FloatingPipService extends Service {
             String lowerName = fileName != null ? fileName.toLowerCase(Locale.US) : "";
 
             if (status < 200 || status >= 400) {
-                lastProxyError = "CDN HTTP " + status;
-                lastProxyTrace = status + "@" + fileName;
+                boolean isCfBlock = (status == 403 || status == 503) && looksLikeCloudflareBlock(conn);
+                lastProxyError = isCfBlock
+                        ? "CDN/Cloudflare 拦截直连 (HTTP " + status + ")"
+                        : "CDN HTTP " + status;
+                lastProxyTrace = (triedAllModes ? status + "(m0-6)@" : status + "@") + fileName;
                 writeSimpleError(out, status >= 400 ? status : 502, "Upstream HTTP " + status);
                 return;
             }
@@ -1259,6 +1270,61 @@ public class FloatingPipService extends Service {
         String finalUrl;
     }
 
+    private static void drainAndDisconnect(HttpURLConnection conn) {
+        if (conn == null) return;
+        try {
+            InputStream es = conn.getErrorStream();
+            if (es != null) {
+                byte[] buf = new byte[512];
+                int total = 0;
+                int n;
+                while (total < 2048 && (n = es.read(buf)) != -1) {
+                    total += n;
+                }
+                safeClose(es);
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            conn.disconnect();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static boolean looksLikeCloudflareBlock(HttpURLConnection conn) {
+        if (conn == null) return false;
+        String cfMitigated = conn.getHeaderField("cf-mitigated");
+        if (cfMitigated != null && !cfMitigated.isEmpty()) return true;
+        String server = conn.getHeaderField("Server");
+        boolean cfServer = server != null && server.toLowerCase(Locale.US).contains("cloudflare");
+        String cfRay = conn.getHeaderField("CF-Ray");
+        boolean hasCfRay = cfRay != null && !cfRay.isEmpty();
+        InputStream es = null;
+        try {
+            es = conn.getErrorStream();
+            if (es != null) {
+                byte[] buf = new byte[2048];
+                int len = readUpTo(es, buf);
+                if (len > 0) {
+                    String snippet = new String(buf, 0, len, StandardCharsets.UTF_8).toLowerCase(Locale.US);
+                    if (snippet.contains("just a moment")
+                            || snippet.contains("attention required")
+                            || snippet.contains("cf-browser-verification")
+                            || snippet.contains("enable javascript")
+                            || snippet.contains("error 1020")
+                            || snippet.contains("error 1010")
+                            || snippet.contains("cloudflare")) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            safeClose(es);
+        }
+        return cfServer && hasCfRay;
+    }
+
     private HttpResult openUpstreamWithMode(String urlStr, String rangeHeader, int mode) {
         String current = urlStr;
         for (int hops = 0; hops < 6; hops++) {
@@ -1279,6 +1345,24 @@ public class FloatingPipService extends Service {
                     } catch (Exception ignored) {
                     }
                 }
+
+                // Guard against stale CDN self-referers (e.g. c.surrit.com referring to itself)
+                // when we know the actual site page URL (e.g. https://missav.ws/en/...).
+                if ((rawRef == null || rawRef.isEmpty() || (!streamHost.isEmpty() && streamHost.equals(refHost)))
+                        && currentPageUrl != null && !currentPageUrl.isEmpty()) {
+                    try {
+                        URL pu = new URL(currentPageUrl);
+                        String pageHost = pu.getHost() != null ? pu.getHost().toLowerCase(Locale.US) : "";
+                        if (!pageHost.isEmpty() && !pageHost.equals(streamHost)) {
+                            rawRef = currentPageUrl;
+                            refHost = pageHost;
+                            refOrigin = pu.getProtocol() + "://" + pu.getAuthority();
+                            rawOrigin = refOrigin;
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+
                 boolean isCrossOrigin = !streamHost.isEmpty() && !refHost.isEmpty() && !streamHost.equals(refHost);
 
                 conn = (HttpURLConnection) url.openConnection();
@@ -1288,6 +1372,7 @@ public class FloatingPipService extends Service {
                 conn.setRequestMethod("GET");
                 conn.setRequestProperty("Accept", "*/*");
                 conn.setRequestProperty("Accept-Encoding", "identity");
+                conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9,zh-CN;q=0.8");
                 String ua = currentHeaders.get("User-Agent");
                 conn.setRequestProperty("User-Agent", (ua != null && !ua.isEmpty())
                         ? ua
@@ -1296,10 +1381,11 @@ public class FloatingPipService extends Service {
                 // Mode ladder:
                 // 0: origin-root Referer + Origin (no foreign cookie) when cross-origin, else initial
                 // 1: exact Referer + Origin + Cookie
-                // 2: origin-root Referer only (no Origin, no foreign cookie)
-                // 3: exact full Referer only (no Origin, no foreign cookie)
-                // 4: stream-origin Referer + Origin
-                // 5: no Referer / no Origin / no foreign cookie
+                // 2: origin-root Referer only (no Origin, no foreign cookie, no CORS Sec-Fetch)
+                // 3: exact full Referer only (no Origin, no foreign cookie, no CORS Sec-Fetch)
+                // 4: stream-origin Referer + Origin (same-origin Sec-Fetch)
+                // 5: bare request (no Referer, no Origin, no Cookie, no Sec-Fetch)
+                // 6: exact full Referer + Origin (no foreign cookie)
                 String sendRef = null;
                 String sendOrigin = null;
                 boolean sendCookie = false;
@@ -1315,7 +1401,7 @@ public class FloatingPipService extends Service {
                     }
                 } else if (mode == 1) {
                     sendRef = rawRef;
-                    sendOrigin = rawOrigin;
+                    sendOrigin = !refOrigin.isEmpty() ? refOrigin : rawOrigin;
                     sendCookie = true;
                 } else if (mode == 2) {
                     sendRef = !refOrigin.isEmpty() ? (refOrigin + "/") : rawRef;
@@ -1329,6 +1415,10 @@ public class FloatingPipService extends Service {
                     sendRef = streamOrigin + "/";
                     sendOrigin = streamOrigin;
                     sendCookie = false;
+                } else if (mode == 6) {
+                    sendRef = rawRef;
+                    sendOrigin = !refOrigin.isEmpty() ? refOrigin : rawOrigin;
+                    sendCookie = false;
                 } else {
                     sendRef = null;
                     sendOrigin = null;
@@ -1336,11 +1426,20 @@ public class FloatingPipService extends Service {
                 }
 
                 if (sendRef != null && !sendRef.isEmpty()) conn.setRequestProperty("Referer", sendRef);
-                if (sendOrigin != null && !sendOrigin.isEmpty()) conn.setRequestProperty("Origin", sendOrigin);
-                if (isCrossOrigin) {
-                    conn.setRequestProperty("Sec-Fetch-Dest", "empty");
-                    conn.setRequestProperty("Sec-Fetch-Mode", "cors");
-                    conn.setRequestProperty("Sec-Fetch-Site", "cross-site");
+                if (sendOrigin != null && !sendOrigin.isEmpty()) {
+                    conn.setRequestProperty("Origin", sendOrigin);
+                    String sendOriginHost = "";
+                    try {
+                        URL sou = new URL(sendOrigin);
+                        sendOriginHost = sou.getHost() != null ? sou.getHost().toLowerCase(Locale.US) : "";
+                    } catch (Exception ignored) {
+                    }
+                    // Only emit CORS Sec-Fetch-* headers when Origin is actually sent, matching the real site relation.
+                    if (!sendOriginHost.isEmpty() && !streamHost.isEmpty()) {
+                        conn.setRequestProperty("Sec-Fetch-Dest", "empty");
+                        conn.setRequestProperty("Sec-Fetch-Mode", "cors");
+                        conn.setRequestProperty("Sec-Fetch-Site", sendOriginHost.equals(streamHost) ? "same-origin" : "cross-site");
+                    }
                 }
                 if (sendCookie) {
                     String cookie = currentHeaders.get("Cookie");
@@ -2336,6 +2435,22 @@ public class FloatingPipService extends Service {
 
                 @Override
                 public void onPlayerError(PlaybackException error) {
+                    if (error != null
+                            && error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW
+                            && !liveWindowRetried) {
+                        liveWindowRetried = true;
+                        mainHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (exoPlayer == player) {
+                                    player.seekToDefaultPosition();
+                                    player.prepare();
+                                    player.setPlayWhenReady(true);
+                                }
+                            }
+                        });
+                        return;
+                    }
                     String trace = "hits=" + proxyHitCount.get()
                             + (lastProxyTrace != null && !lastProxyTrace.isEmpty() ? "," + lastProxyTrace : "");
                     String codeName = error != null ? error.getErrorCodeName() : "UNKNOWN";

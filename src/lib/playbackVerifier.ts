@@ -4,8 +4,12 @@ import {
   decodeBase64Xor,
   isLikelyAdOrPreviewStreamUrl,
   rankAndFilterExtractedStreams,
+  resolveBestBrowserStreamHeaders,
 } from './autoDecrypt.ts';
-import { rankRoutesBySpeedAndQuality } from './verifyQueue.ts';
+import {
+  mergeProbedRouteResult,
+  rankRoutesBySpeedAndQuality,
+} from './verifyQueue.ts';
 import {
   detectDynamicPlayerConfig,
   isExternalSocialOrPromoUrl,
@@ -3519,6 +3523,8 @@ export async function verifyPlayableStreamsForDetailPage(
     (r) => r.playable && !r.isAdSuspect && !r.isShortClip
   );
   let usedBrowserSniff = false;
+  let browserSniffChallengeDetected = false;
+  let browserSniffHadCleanStream = false;
   let browserCookies: string | undefined;
 
   // Step 2: Headless Chromium "Foolproof" Network Sniff Fallback
@@ -3529,19 +3535,20 @@ export async function verifyPlayableStreamsForDetailPage(
   ) {
     logs.push(
       playableCount > 0 && !hasFullLengthPlayable
-        ? '仅命中疑似短片/广告流，正在启动无头浏览器抓流兜底以寻找正片...'
-        : '正在启动无头浏览器真机渲染抓流兜底 (Playwright Network/Cookie Sniff)...'
+        ? '仅命中疑似短片/广告流，正在启动后台静默 WebView 抓流兜底以寻找正片...'
+        : '正在启动后台静默 WebView 渲染抓流模板...'
     );
     const sniff =
       (await withSoftTimeout(options.onBrowserSniffFallback(detailUrl), 18000)) ?? {
         used: true,
         available: true,
-        error: '无头浏览器抓流超时（18秒），已自动结束',
+        error: '后台静默抓流超时（18秒），已自动结束',
         capturedApis: [],
         streams: [],
-        logs: ['Playwright 真机抓流超时已跳过'],
+        logs: ['后台静默抓流超时已跳过'],
       };
     usedBrowserSniff = sniff.used;
+    browserSniffChallengeDetected = Boolean(sniff.challengeDetected);
     browserCookies = sniff.cookies;
     if (sniff.logs.length > 0) logs.push(...sniff.logs);
     if (sniff.error) logs.push(`浏览器抓流提示：${sniff.error}`);
@@ -3552,25 +3559,55 @@ export async function verifyPlayableStreamsForDetailPage(
     if (sniffToVerify.length > 0) {
       discoveredMethods.add('browser-network-sniff');
       const sniffResults = await Promise.all(
-        sniffToVerify.map((s) =>
-          verifyStreamPlayability(
+        sniffToVerify.map(async (s) => {
+          const baseHeaders = resolveBestBrowserStreamHeaders(
             {
-              serverLabel: s.serverLabel || '浏览器捕获流',
+              url: s.streamUrl,
+              referer: s.referer || s.embedUrl,
+              origin: s.origin,
+            },
+            detailUrl,
+            s.userAgent || sniff.userAgent || session.ua
+          );
+          const cookie = s.cookie || sniff.cookies || undefined;
+          const adSuspect = isLikelyAdOrPreviewStreamUrl(s.streamUrl);
+          if (!adSuspect) browserSniffHadCleanStream = true;
+          const baseRoute: VerifiedStreamRoute = {
+            serverLabel: s.serverLabel || '浏览器后台捕获流',
+            ...(s.embedUrl ? { embedUrl: s.embedUrl } : {}),
+            streamUrl: s.streamUrl,
+            streamType: s.streamType,
+            decryptionChain: ['后台静音 WebView 通用模板', s.embedUrl ? 'Iframe 自动下钻' : '直连捕获'],
+            capturedHeaders: {
+              ...baseHeaders,
+              ...(cookie ? { cookie } : {}),
+            },
+            playable: !adSuspect,
+            ...(adSuspect ? { isAdSuspect: true } : {}),
+            statusText: adSuspect ? '疑似广告/直播窗流（已自动过滤）' : '后台静默已捕流（正在校验...）',
+            source: 'browser-sniff',
+          };
+          const probed = await verifyStreamPlayability(
+            {
+              serverLabel: baseRoute.serverLabel,
               embedUrl: s.embedUrl,
               streamUrl: s.streamUrl,
               streamType: s.streamType,
-              decryptionChain: ['Playwright 真机抓流', s.embedUrl ? 'Iframe 拦截' : '直连捕获'],
-              headers: {
-                referer: s.referer || s.embedUrl || detailUrl,
-                origin: s.origin,
-                userAgent: s.userAgent || sniff.userAgent || session.ua,
-                cookie: s.cookie || sniff.cookies,
-              },
+              decryptionChain: baseRoute.decryptionChain,
+              headers: baseRoute.capturedHeaders,
               source: 'browser-sniff',
             },
             session.request
-          ).catch(() => null)
-        )
+          ).catch(() => null);
+          if (!probed) return baseRoute;
+          // Protect clean WebView-captured streams from probe-side 403/CORS/TLS downgrades
+          const merged = mergeProbedRouteResult(baseRoute, {
+            ...probed,
+            capturedHeaders: baseRoute.capturedHeaders,
+            source: 'browser-sniff' as const,
+          });
+          return merged;
+        })
       );
       for (const verifySniff of sniffResults) {
         if (!verifySniff) continue;
@@ -3579,7 +3616,7 @@ export async function verifyPlayableStreamsForDetailPage(
         }
         verifiedRoutes.push(verifySniff);
         logs.push(
-          `[真机抓流实测] ${verifySniff.serverLabel}: ${verifySniff.playable ? 'PASS' : 'FAIL'} (${verifySniff.statusText})`
+          `[静默抓流实测] ${verifySniff.serverLabel}: ${verifySniff.playable ? 'PASS' : 'FAIL'} (${verifySniff.statusText})`
         );
       }
     }
@@ -3639,6 +3676,7 @@ export async function verifyPlayableStreamsForDetailPage(
   ).length;
   const hasWafBlockedFullRoute =
     fullLengthPlayableCount === 0 &&
+    !browserSniffHadCleanStream &&
     sortedRoutes.some(
       (r) =>
         !r.playable &&
@@ -3647,11 +3685,19 @@ export async function verifyPlayableStreamsForDetailPage(
         r.playlistStatus === 403 &&
         /cloudflare|防盗链|blocked|challenge|拦截/i.test(`${r.statusText} ${r.errorReason || ''}`)
     );
-  if (hasWafBlockedFullRoute) {
+  if (browserSniffChallengeDetected && fullLengthPlayableCount === 0) {
+    challengeExpired = true;
+    logs.push(
+      '后台静默抓流检测到交互式人机验证，需打开内置浏览器手动过一次勾选验证后即可恢复静默捕获'
+    );
+  } else if (hasWafBlockedFullRoute) {
     challengeExpired = true;
     logs.push(
       '检测到正片播放列表被 Cloudflare / CDN 拦截 (HTTP 403)，当前站点 Cookie 无法解锁该流，需在内置浏览器打开视频详情页过人机验证或直接播测抓流'
     );
+  } else if (browserSniffHadCleanStream && fullLengthPlayableCount > 0) {
+    // Silent WebView successfully captured a clean stream — do not pop open the manual browser
+    challengeExpired = false;
   }
   const capturedCookies = mergeCookieStrings(
     session.getAllCapturedCookies(detailOrigin) || '',

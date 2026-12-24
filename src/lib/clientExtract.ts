@@ -21,6 +21,10 @@ import {
   type VerifierFetcher,
   type VerifyPlaybackResult,
 } from './playbackVerifier';
+import {
+  shouldPreferDirectSilentSniff,
+  SILENT_SNIFF_TEMPLATE_DEFAULTS,
+} from './silentSniffTemplate';
 import { SAMPLE_SITE_FIXTURES } from './sampleFixtures';
 import { isAntiBotChallengeHtml } from './fallbackExtract';
 import {
@@ -1181,21 +1185,23 @@ export async function verifySitePlaybackSmart(
       dedupeCookieHeader(requestHeaders?.customCookie, siteHostSession?.cookies) || undefined;
     const effectivePlayUa =
       requestHeaders?.customUserAgent?.trim() || siteHostSession?.userAgent || undefined;
+    const canSilentSniff = isNativePlaybackSniffAvailable() && params.enableBrowserSniff !== false;
+    const autoSilentDirect = canSilentSniff && shouldPreferDirectSilentSniff(site);
     return verifySitePlaybackWorkflow(site, onDeviceFetcher, {
       query,
       detailUrl,
       customCookie: mergedPlayCookie,
       customReferer: requestHeaders?.customReferer,
       customUserAgent: effectivePlayUa,
-      forceBrowserSniff: Boolean(params.forceBrowserSniff),
-      ...(isNativePlaybackSniffAvailable() && params.enableBrowserSniff !== false
+      forceBrowserSniff: Boolean(params.forceBrowserSniff || autoSilentDirect),
+      ...(canSilentSniff
         ? {
             onBrowserSniffFallback: (sniffUrl: string) =>
               sniffNativePlayback(sniffUrl, {
                 ua: effectivePlayUa?.includes('Windows NT') ? 'desktop' : 'mobile',
                 cookie: mergedPlayCookie,
                 referer: requestHeaders?.customReferer || `${site.mainUrl}/`,
-                timeoutMs: 11000,
+                timeoutMs: SILENT_SNIFF_TEMPLATE_DEFAULTS.timeoutMs,
               }),
           }
         : {}),

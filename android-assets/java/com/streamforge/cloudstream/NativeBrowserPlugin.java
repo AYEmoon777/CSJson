@@ -1307,8 +1307,8 @@ public class NativeBrowserPlugin extends Plugin {
         final String chosenUa = "desktop".equalsIgnoreCase(uaMode) ? DESKTOP_UA : MOBILE_UA;
         final String cookieHeader = call.getString("cookie", "");
         final String referer = sanitizeHeaderValue(call.getString("referer", ""));
-        final int requestedTimeout = call.getInt("timeoutMs", 10500);
-        final int timeoutMs = Math.max(5000, Math.min(18000, requestedTimeout));
+        final int requestedTimeout = call.getInt("timeoutMs", 12500);
+        final int timeoutMs = Math.max(5000, Math.min(20000, requestedTimeout));
 
         final Activity activity = getActivity();
         if (activity == null || activity.isFinishing()) {
@@ -1444,7 +1444,17 @@ public class NativeBrowserPlugin extends Plugin {
                 + "    }"
                 + "  }catch(e){}"
                 + "}"
+                + "try{"
+                + "  if(!window.__sfHlsPatched&&window.Hls&&window.Hls.prototype&&typeof window.Hls.prototype.loadSource==='function'){"
+                + "    window.__sfHlsPatched=true;"
+                + "    var origHlsLoad=window.Hls.prototype.loadSource;"
+                + "    window.Hls.prototype.loadSource=function(u){try{if(typeof u==='string')addStream(new URL(u,location.href).href,'hls','WebView Hls.js 劫持');}catch(e){}return origHlsLoad.apply(this,arguments);};"
+                + "  }"
+                + "}catch(e){}"
                 + "try{if(window.player_aaaa)scanObj(window.player_aaaa,0);}catch(e){}"
+                + "try{if(window.dp&&window.dp.video&&window.dp.video.src&&!/^blob:/i.test(window.dp.video.src))addStream(window.dp.video.src,'','WebView DPlayer 运行时');if(window.dp&&window.dp.options)scanObj(window.dp.options,0);}catch(e){}"
+                + "try{if(window.art&&window.art.url&&!/^blob:/i.test(window.art.url))addStream(window.art.url,'','WebView ArtPlayer 运行时');}catch(e){}"
+                + "try{if(window.player&&typeof window.player==='object'){if(typeof window.player.src==='string')addStream(window.player.src,'','WebView Player 运行时');if(window.player.options)scanObj(window.player.options,0);}}catch(e){}"
                 + "try{if(typeof window.jwplayer==='function'){var jp=window.jwplayer();if(jp&&typeof jp.getPlaylist==='function')scanObj(jp.getPlaylist(),0);}}catch(e){}"
                 + "try{if(window.videojs&&typeof window.videojs.getPlayers==='function'){var vps=window.videojs.getPlayers();Object.keys(vps||{}).forEach(function(k){var p=vps[k];if(p&&typeof p.currentSrc==='function')addStream(p.currentSrc(),'','WebView Video.js 运行时');});}}catch(e){}"
                 + "try{if(window.performance&&typeof performance.getEntriesByType==='function'){var rs=performance.getEntriesByType('resource')||[];for(var ri=0;ri<rs.length&&ri<120;ri++){if(rs[ri]&&rs[ri].name&&pat.test(rs[ri].name))addStream(rs[ri].name,'','WebView Resource 监控');}}}catch(e){}"
@@ -1466,9 +1476,9 @@ public class NativeBrowserPlugin extends Plugin {
                 + "  if(ds&&ds.indexOf('{')>=0){try{scanObj(JSON.parse(ds),0);}catch(e){}}"
                 + "}"
                 + "if(!cfDetected){"
-                + "  var playEls=document.querySelectorAll('[data-plyr=\"play\"],.plyr__control--overlaid,.plyr__poster,.dooplay_player_option,ul#playeroptionsul li,[id^=\"option-\"],[data-post][data-nume],ul.tabs li a,.tab-btn,.vjs-big-play-button,.jw-display-icon-container,.play-btn,.switch-source,.server-item,.mirror-btn,.btn-server,[data-player],[data-embed],[data-server],[data-mirror],button[aria-label*=\"Play\"],button[aria-label*=\"play\"]');"
+                + "  var playEls=document.querySelectorAll('[data-plyr=\"play\"],.plyr__control--overlaid,.plyr__poster,.dplayer-play-icon,.art-icon-state,.clappr-play-button,.fp-play,.dooplay_player_option,ul#playeroptionsul li,[id^=\"option-\"],[data-post][data-nume],ul.tabs li a,.tab-btn,.vjs-big-play-button,.jw-display-icon-container,.play-btn,[class*=\"play-icon\"],button[class*=\"play\"],.switch-source,.server-item,.mirror-btn,.btn-server,[data-player],[data-embed],[data-server],[data-mirror],button[aria-label*=\"Play\"],button[aria-label*=\"play\"],button[aria-label*=\"播放\"]');"
                 + "  var clickedThisTick=0;"
-                + "  for(var i=0;i<playEls.length&&i<14&&clickedThisTick<3;i++){"
+                + "  for(var i=0;i<playEls.length&&i<16&&clickedThisTick<3;i++){"
                 + "    var pe=playEls[i];"
                 + "    var pNume=(pe.getAttribute&&pe.getAttribute('data-nume'))||'';"
                 + "    var pTxt=((pe.textContent||'')+' '+(pe.getAttribute&&pe.getAttribute('aria-label')||'')).toLowerCase();"
@@ -1476,6 +1486,10 @@ public class NativeBrowserPlugin extends Plugin {
                 + "    if(!pe.__sfClicked){pe.__sfClicked=true;clickedThisTick++;try{pe.click();}catch(e){}}"
                 + "  }"
                 + "  try{var vids=document.querySelectorAll('video');for(var vi=0;vi<vids.length&&vi<4;vi++){var vd=vids[vi];vd.muted=true;vd.volume=0;if(vd.paused&&typeof vd.play==='function'){var pr=vd.play();if(pr&&typeof pr.catch==='function')pr.catch(function(){});}if(!vd.__sfClicked&&clickedThisTick<3){vd.__sfClicked=true;clickedThisTick++;try{vd.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,view:window}));}catch(e){}}}}catch(e){}"
+                + "  if(clickedThisTick===0&&!window.__sfCenterTapped){"
+                + "    var bestBox=document.querySelector('.plyr,.video-js,.dplayer,.artplayer-app,.jwplayer,[class*=\"player-wrap\"],[class*=\"video-box\"],[id*=\"player\"]');"
+                + "    if(bestBox){window.__sfCenterTapped=true;try{var br=bestBox.getBoundingClientRect();if(br.width>120&&br.height>80){bestBox.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,clientX:br.left+br.width/2,clientY:br.top+br.height/2}));}}catch(e){}}"
+                + "  }"
                 + "}"
                 + "}catch(e){}"
                 + "})()";
@@ -1490,6 +1504,8 @@ public class NativeBrowserPlugin extends Plugin {
                 final long[] firstCleanStreamAt = new long[]{0L};
                 final long[] firstChallengeAt = new long[]{0L};
                 final boolean[] challengeDetectedRef = new boolean[]{false};
+                final boolean[] embedAutoLoaded = new boolean[]{false};
+                final String[] activeEmbedUrlRef = new String[]{""};
 
                 final Map<String, JSONObject> capturedStreams = Collections.synchronizedMap(new LinkedHashMap<String, JSONObject>());
                 final List<JSONObject> capturedApis = Collections.synchronizedList(new ArrayList<JSONObject>());
@@ -1544,8 +1560,11 @@ public class NativeBrowserPlugin extends Plugin {
                     public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                         String u = request.getUrl() != null ? request.getUrl().toString() : "";
                         if (!isAllowedHttpUrl(u)) return true;
-                        // Keep hidden WebView locked on the video site; block cross-domain ad jumps
-                        if (!isSameRootDomainForSniff(targetUrl, u) && !isSafeChallengeHostForSniff(u)) {
+                        // Keep hidden WebView locked on the video site (or active auto-drilled embed host); block cross-domain ad jumps
+                        String allowedEmbed = activeEmbedUrlRef[0];
+                        boolean sameSite = isSameRootDomainForSniff(targetUrl, u);
+                        boolean sameEmbed = !allowedEmbed.isEmpty() && isSameRootDomainForSniff(allowedEmbed, u);
+                        if (!sameSite && !sameEmbed && !isSafeChallengeHostForSniff(u)) {
                             return true;
                         }
                         return false;
@@ -1750,6 +1769,38 @@ public class NativeBrowserPlugin extends Plugin {
                                                         if (!isAllowedHttpUrl(u) || SKIP_STREAM_PATTERN.matcher(u).find()) continue;
                                                         if (capturedStreams.size() >= MAX_CAPTURED_STREAMS) break;
                                                         if (!it.has("userAgent")) it.put("userAgent", chosenUa);
+                                                        if (!activeEmbedUrlRef[0].isEmpty() && !it.has("embedUrl")) {
+                                                            it.put("embedUrl", activeEmbedUrlRef[0]);
+                                                        }
+                                                        // Normalize CDN self-referer on JS-side captures too (e.g. c.surrit.com -> https://missav.ws/)
+                                                        try {
+                                                            Uri su = Uri.parse(u);
+                                                            Uri pu = Uri.parse(targetUrl);
+                                                            String sh = su.getHost() != null ? su.getHost().toLowerCase(Locale.ROOT) : "";
+                                                            String ph = pu.getHost() != null ? pu.getHost().toLowerCase(Locale.ROOT) : "";
+                                                            String pageOrigin = toOriginHomepage(targetUrl).replaceAll("/+$", "");
+                                                            if (!sh.isEmpty() && !ph.isEmpty() && !sh.equals(ph) && !pageOrigin.isEmpty()) {
+                                                                String rr = it.optString("referer", "");
+                                                                String rh = "";
+                                                                if (!rr.isEmpty()) {
+                                                                    Uri ru = Uri.parse(rr);
+                                                                    rh = ru.getHost() != null ? ru.getHost().toLowerCase(Locale.ROOT) : "";
+                                                                }
+                                                                if (rr.isEmpty() || rh.equals(sh)) {
+                                                                    it.put("referer", pageOrigin + "/");
+                                                                }
+                                                                String ro = it.optString("origin", "");
+                                                                String oh = "";
+                                                                if (!ro.isEmpty()) {
+                                                                    Uri ou = Uri.parse(ro);
+                                                                    oh = ou.getHost() != null ? ou.getHost().toLowerCase(Locale.ROOT) : "";
+                                                                }
+                                                                if (ro.isEmpty() || oh.equals(sh)) {
+                                                                    it.put("origin", pageOrigin);
+                                                                }
+                                                            }
+                                                        } catch (Exception ignored) {
+                                                        }
                                                         String sType = it.optString("streamType", normalizeCapturedStreamType(u));
                                                         capturedStreams.put(u, it);
                                                         boolean isTxt = Pattern.compile("\\.txt(?:[?#]|$)").matcher(u.toLowerCase(Locale.ROOT)).find();
@@ -1782,6 +1833,39 @@ public class NativeBrowserPlugin extends Plugin {
                                         if (firstCleanStreamAt[0] > 0L && (now - firstCleanStreamAt[0]) >= 900L) {
                                             finishSniff.run();
                                             return;
+                                        }
+                                        // One-shot universal iframe embed drill-in when page only wraps a lazy/third-party player iframe
+                                        if (capturedStreams.isEmpty()
+                                                && !embedAutoLoaded[0]
+                                                && firstChallengeAt[0] == 0L
+                                                && (now - startedAt) >= 3500L
+                                                && !capturedEmbeds.isEmpty()) {
+                                            String chosenEmbed = "";
+                                            synchronized (capturedEmbeds) {
+                                                for (String em : capturedEmbeds) {
+                                                    if (isAllowedHttpUrl(em)
+                                                            && Pattern.compile("(?:embed|player|/e/|/v/|/play|stream|video)", Pattern.CASE_INSENSITIVE).matcher(em).find()) {
+                                                        chosenEmbed = em;
+                                                        break;
+                                                    }
+                                                }
+                                                if (chosenEmbed.isEmpty()) {
+                                                    for (String em : capturedEmbeds) {
+                                                        if (isAllowedHttpUrl(em)) {
+                                                            chosenEmbed = em;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (!chosenEmbed.isEmpty()) {
+                                                embedAutoLoaded[0] = true;
+                                                activeEmbedUrlRef[0] = chosenEmbed;
+                                                logs.add("主页面未直出流，后台静默模板已自动下钻嵌入播放器：" + chosenEmbed);
+                                                Map<String, String> embedHdrs = new HashMap<>();
+                                                embedHdrs.put("Referer", targetUrl);
+                                                wv.loadUrl(chosenEmbed, embedHdrs);
+                                            }
                                         }
                                         // Early exit if interactive CF challenge persists past 2.8s with no streams
                                         if (capturedStreams.isEmpty()
@@ -2571,6 +2655,7 @@ public class NativeBrowserPlugin extends Plugin {
                 svc.putExtra(FloatingPipService.EXTRA_TITLE, call.getString("title", "悬浮试播"));
                 svc.putExtra(FloatingPipService.EXTRA_REFERER, call.getString("referer", ""));
                 svc.putExtra(FloatingPipService.EXTRA_ORIGIN, call.getString("origin", ""));
+                svc.putExtra(FloatingPipService.EXTRA_PAGE_URL, call.getString("pageUrl", ""));
                 svc.putExtra(FloatingPipService.EXTRA_USER_AGENT, call.getString("userAgent", MOBILE_UA));
                 svc.putExtra(FloatingPipService.EXTRA_COOKIE, call.getString("cookie", ""));
                 svc.putExtra(FloatingPipService.EXTRA_MUTED, call.getBoolean("muted", false));

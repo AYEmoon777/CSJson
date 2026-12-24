@@ -226,6 +226,7 @@ interface NativeBrowserPluginInterface {
     title?: string;
     referer?: string;
     origin?: string;
+    pageUrl?: string;
     userAgent?: string;
     cookie?: string;
     muted?: boolean;
@@ -1311,6 +1312,7 @@ export async function startNativeFloatingPip(options: {
   title?: string;
   referer?: string;
   origin?: string;
+  pageUrl?: string;
   userAgent?: string;
   cookie?: string;
   muted?: boolean;
@@ -1357,6 +1359,7 @@ export async function startNativeFloatingPip(options: {
       title: options.title || '悬浮试播',
       ...(options.referer ? { referer: options.referer } : {}),
       ...(options.origin ? { origin: options.origin } : {}),
+      ...(options.pageUrl ? { pageUrl: options.pageUrl } : {}),
       ...(options.userAgent ? { userAgent: options.userAgent } : {}),
       ...(options.cookie ? { cookie: options.cookie } : {}),
       muted: Boolean(options.muted),

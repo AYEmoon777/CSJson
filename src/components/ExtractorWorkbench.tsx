@@ -142,6 +142,14 @@ import {
   runSilentBatchSniff,
   type VerifyQueueSnapshot,
 } from '../lib/verifyQueue';
+import {
+  buildSilentSniffRoutes,
+  mergeSilentSniffProbeRoute,
+  shouldPreferDirectSilentSniff,
+  shouldPromptVisibleChallengeBrowser,
+  SILENT_SNIFF_TEMPLATE_DEFAULTS,
+  summarizeSilentSniffVerification,
+} from '../lib/silentSniffTemplate';
 import heroPrismArtwork from '../assets/images/studio_optical_prism_1797802232618.jpg';
 
 const COPY_SOURCE_BOOKMARKLET = `javascript:(function(){var h=document.documentElement.outerHTML;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(h).then(function(){alert('已复制当前网页完整源码，请切回云流源工坊粘贴');}).catch(function(){prompt('请全选复制网页源码：',h);});}else{prompt('请全选复制网页源码：',h);}})();`;
@@ -351,6 +359,7 @@ export function ExtractorWorkbench({
     title: string;
     requestHeaders?: CapturedStreamHeaders;
     embedUrl?: string;
+    pageUrl?: string;
   } | null>(null);
 
   // Ephemeral session cache: remembers clicked videos' posters and verified routes until app exit
@@ -1243,52 +1252,13 @@ export function ExtractorWorkbench({
                 ua: sniffUaMode,
                 cookie: sniffCookie,
                 referer: resolveSiteHomeUrl(siteSnapshot),
-                timeoutMs: 11000,
+                timeoutMs: SILENT_SNIFF_TEMPLATE_DEFAULTS.timeoutMs,
               });
-              if (sniffRes.streams.length === 0) {
-                return {
-                  challengeDetected: Boolean(sniffRes.challengeDetected),
-                  captured: false,
-                };
-              }
-              const byUrl = new Map<string, (typeof sniffRes.streams)[number]>();
-              for (const s of sniffRes.streams) {
-                if (s?.streamUrl && /^https?:\/\//i.test(s.streamUrl) && !byUrl.has(s.streamUrl)) {
-                  byUrl.set(s.streamUrl, s);
-                }
-              }
-              const orderedUrls = rankAndFilterExtractedStreams(
-                Array.from(byUrl.keys()),
-                item.url
-              );
-              const hasNonAd = orderedUrls.some((u) => !isLikelyAdOrPreviewStreamUrl(u));
-              const rawRoutes: VerifiedStreamRoute[] = orderedUrls
-                .filter((u) => !hasNonAd || !isLikelyAdOrPreviewStreamUrl(u))
-                .slice(0, 6)
-                .map((u, idx) => {
-                  const s = byUrl.get(u)!;
-                  const adSuspect = isLikelyAdOrPreviewStreamUrl(u);
-                  const headers = resolveBestBrowserStreamHeaders(
-                    { url: s.streamUrl, referer: s.referer, origin: s.origin },
-                    item.url,
-                    s.userAgent || sniffRes.userAgent || customUserAgent.trim() || undefined
-                  );
-                  return {
-                    serverLabel: `后台抓流 ${idx + 1}`,
-                    streamUrl: s.streamUrl,
-                    streamType: s.streamType || 'hls',
-                    decryptionChain: ['后台静音 WebView 自动抓流'],
-                    capturedHeaders: headers,
-                    playable: !adSuspect,
-                    ...(adSuspect ? { isAdSuspect: true } : {}),
-                    decryptLatencyMs: Math.max(1, Date.now() - sniffStartedAt),
-                    statusText: adSuspect
-                      ? '疑似广告/直播窗流（已自动过滤）'
-                      : '后台抓流完成（正在校验可播性与延迟...）',
-                    source: 'browser-sniff' as const,
-                  };
-                });
-
+              const rawRoutes = buildSilentSniffRoutes(sniffRes, item.url, {
+                fallbackUserAgent: customUserAgent.trim() || undefined,
+                sniffElapsedMs: Math.max(1, Date.now() - sniffStartedAt),
+                labelPrefix: '后台抓流',
+              });
               if (rawRoutes.length === 0) {
                 return {
                   challengeDetected: Boolean(sniffRes.challengeDetected),
@@ -1299,45 +1269,27 @@ export function ExtractorWorkbench({
               const probedRoutes = await Promise.all(
                 rawRoutes.map(async (route) => {
                   const probed = await probeStreamLatencySmart(route);
-                  return mergeProbedRouteResult(route, probed);
+                  return mergeSilentSniffProbeRoute(route, probed);
                 })
               );
-              const rankedRoutes = rankRoutesBySpeedAndQuality(probedRoutes, {
-                preferSpeed: true,
+              const nextPv = summarizeSilentSniffVerification({
+                detailUrl: item.url,
+                title: item.title,
+                routes: probedRoutes,
+                sniffElapsedMs: Math.max(1, Date.now() - sniffStartedAt),
+                capturedCookies: sniffRes.cookies,
+                challengeDetected: sniffRes.challengeDetected,
                 isDisguised: isDisguisedStreamRoute,
+                formatLatency: formatLatencyLabel,
               });
-              const nonAdRoutes = rankedRoutes.filter(
+              const fullPlayableCount = nextPv.routes.filter(
                 (r) =>
+                  r.playable &&
                   !r.isAdSuspect &&
                   !r.isLiveStream &&
                   !r.isShortClip &&
                   !isLikelyAdOrPreviewStreamUrl(r.streamUrl)
-              );
-              const fullPlayable = nonAdRoutes.filter((r) => r.playable);
-              const best = fullPlayable[0] || nonAdRoutes[0] || rankedRoutes[0];
-              const nextPv: PlaybackVerificationSummary = {
-                verifiedAt: new Date().toISOString(),
-                status: fullPlayable.length > 0 ? 'playable' : 'partial',
-                testedTitle: item.title,
-                testedDetailUrl: item.url,
-                playableCount: rankedRoutes.filter((r) => r.playable).length,
-                totalRoutesTested: rankedRoutes.length,
-                bestStreamUrl: best?.streamUrl,
-                bestStreamType: best?.streamType,
-                bestHeaders: best?.capturedHeaders,
-                decryptionMethods: ['browser-network-sniff'],
-                usedBrowserSniff: true,
-                totalDecryptMs: Math.max(1, Date.now() - sniffStartedAt),
-                summaryText:
-                  fullPlayable.length > 0
-                    ? `后台静默抓流成功：${fullPlayable.length} 条可用正片${
-                        typeof fullPlayable[0].responseLatencyMs === 'number'
-                          ? ` · 直链 ${formatLatencyLabel(fullPlayable[0].responseLatencyMs)}`
-                          : ''
-                      }`
-                    : '后台抓流仅检测到疑似广告/直播短窗/短片',
-                routes: rankedRoutes,
-              };
+              ).length;
 
               const key = cacheKeyFor(siteId, item.url);
               const prevEntry = videoPlaybackCacheRef.current[key];
@@ -1360,18 +1312,31 @@ export function ExtractorWorkbench({
                 ...prev,
                 [key]: entry,
               }));
+              if (fullPlayableCount > 0) {
+                onUpdateSite(siteId, (prev) => ({
+                  ...prev,
+                  requiresWebView: true,
+                  ...(focusedVideoUrlRef.current === item.url
+                    ? {
+                        playbackVerification: nextPv,
+                        toolSteps: upsertPlaybackToolStep(prev.toolSteps, nextPv),
+                      }
+                    : {}),
+                }));
+                onMemorizeSite?.({
+                  ...siteSnapshot,
+                  requiresWebView: true,
+                  playbackVerification: nextPv,
+                  toolSteps: upsertPlaybackToolStep(siteSnapshot.toolSteps, nextPv),
+                });
+              }
               if (focusedVideoUrlRef.current === item.url) {
                 setSelectedRouteTabIdx(0);
                 setPlaybackVerifyLogs(entry.logs);
-                onUpdateSite(siteId, (prev) => ({
-                  ...prev,
-                  playbackVerification: nextPv,
-                  toolSteps: upsertPlaybackToolStep(prev.toolSteps, nextPv),
-                }));
               }
               return {
-                challengeDetected: false,
-                captured: fullPlayable.length > 0,
+                challengeDetected: Boolean(sniffRes.challengeDetected && fullPlayableCount === 0),
+                captured: fullPlayableCount > 0,
               };
             },
             {
@@ -1605,15 +1570,21 @@ export function ExtractorWorkbench({
           onMemorizeSite?.(updatedSiteSnapshot);
         }
 
-        // Only auto-open built-in browser for Cloudflare/CDN 403 if this video is still the user's focused video
+        // Only auto-open built-in browser for interactive Cloudflare/captcha when silent capture found no full-length stream
         const fullLengthCount = result.verification.routes.filter(
           (r) => r.playable && !r.isAdSuspect && !r.isShortClip
         ).length;
+        if (focusedNow && result.verification.usedBrowserSniff && fullLengthCount > 0) {
+          setPlaybackVerifyLogs((prev) => [
+            ...prev,
+            '已通过后台静默模板捕获直链，无需手动弹出播放页。',
+          ]);
+        }
         if (
           focusedNow &&
-          !opts?.skipAutoBrowserPrompt &&
-          result.verification.challengeExpired &&
-          fullLengthCount === 0
+          shouldPromptVisibleChallengeBrowser(result.verification, {
+            skipAutoBrowserPrompt: opts?.skipAutoBrowserPrompt,
+          })
         ) {
           const challengeTarget =
             resolvedDetailUrl && !isMediaResourceUrl(resolvedDetailUrl)
@@ -1622,7 +1593,7 @@ export function ExtractorWorkbench({
           if (challengeTarget && !isMediaResourceUrl(challengeTarget)) {
             setPlaybackVerifyLogs((prev) => [
               ...prev,
-              `检测到 Cloudflare / CDN 人机拦截，正在自动跳转内置浏览器打开视频页过验证：${challengeTarget}`,
+              `检测到交互式人机验证，正在打开内置浏览器（仅需过一次勾选，后续继续后台静默捕流）：${challengeTarget}`,
             ]);
             void handleOpenInAppBrowser(challengeTarget, {
               verifyOnly: true,
@@ -1740,13 +1711,29 @@ export function ExtractorWorkbench({
         }
       }
     }
+    const pageUrl = pv.testedDetailUrl || route.embedUrl || selectedSite?.mainUrl || undefined;
+    const normalizedHeaders: CapturedStreamHeaders | undefined = pageUrl
+      ? {
+          ...(route.capturedHeaders || {}),
+          ...resolveBestBrowserStreamHeaders(
+            {
+              url: route.streamUrl,
+              referer: route.capturedHeaders?.referer,
+              origin: route.capturedHeaders?.origin,
+            },
+            pageUrl,
+            route.capturedHeaders?.userAgent
+          ),
+        }
+      : route.capturedHeaders;
     setPreviewRoute({
       src: buildMediaProxyUrl(route.streamUrl, activeToken, originalRouteIdx),
       rawUrl: route.streamUrl,
       streamType: route.streamType,
       title: `${pv.testedTitle || selectedSite?.name || '影片'} · ${route.serverLabel}`,
-      requestHeaders: route.capturedHeaders,
+      requestHeaders: normalizedHeaders,
       embedUrl: route.embedUrl,
+      pageUrl,
     });
   }
 
@@ -5079,7 +5066,12 @@ export function ExtractorWorkbench({
                           onChange={(e) => setEnableBrowserSniff(e.target.checked)}
                           className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
                         />
-                        <span>静态/API 解密失败时启用无头浏览器真机抓流兜底 (Playwright)</span>
+                        <span>静态/API 解密失败时启用后台静默抓流模板（免手动开播放页）</span>
+                        {shouldPreferDirectSilentSniff(selectedSite) && (
+                          <span className="ml-1 rounded bg-blue-50 border border-blue-200 px-1.5 py-0.5 text-[10px] font-medium text-blue-700">
+                            已记忆静默模板
+                          </span>
+                        )}
                       </label>
 
                       {(() => {
@@ -5646,17 +5638,27 @@ export function ExtractorWorkbench({
                                   <span>{pv.decryptionMethods.join(' + ')}</span>
                                   {pv.usedBrowserSniff && (
                                     <span className="ml-1.5 rounded bg-blue-100 px-1.5 py-0.5 text-[10px] text-blue-800">
-                                      含真机抓流捕获
+                                      后台静默抓流模板
                                     </span>
                                   )}
                                 </div>
                               )}
-                              {pv.bestHeaders?.referer && (
-                                <div className="min-w-0 max-w-full truncate">
-                                  <span className="font-medium text-slate-800">所需 Referer：</span>
-                                  <span className="font-mono">{pv.bestHeaders.referer}</span>
-                                </div>
-                              )}
+                              {pv.bestHeaders?.referer && (() => {
+                                const firstStreamUrl = visibleRoutesWithIdx[0]?.route.streamUrl || pv.routes[0]?.streamUrl || '';
+                                const displayRef =
+                                  firstStreamUrl && (pv.testedDetailUrl || selectedSite?.mainUrl)
+                                    ? resolveBestBrowserStreamHeaders(
+                                        { url: firstStreamUrl, referer: pv.bestHeaders.referer, origin: pv.bestHeaders.origin },
+                                        pv.testedDetailUrl || selectedSite?.mainUrl || ''
+                                      ).referer || pv.bestHeaders.referer
+                                    : pv.bestHeaders.referer;
+                                return (
+                                  <div className="min-w-0 max-w-full truncate">
+                                    <span className="font-medium text-slate-800">所需 Referer：</span>
+                                    <span className="font-mono">{displayRef}</span>
+                                  </div>
+                                );
+                              })()}
                               {pv.capturedCookies && (
                                 <div className="min-w-0 max-w-full truncate">
                                   <span className="font-medium text-slate-800">捕获 Cookie：</span>
@@ -6167,12 +6169,18 @@ export function ExtractorWorkbench({
                         title={previewRoute.title}
                         requestHeaders={previewRoute.requestHeaders}
                         embedUrl={previewRoute.embedUrl}
-                        onOpenEmbed={() =>
-                          void handleOpenInAppBrowser(
-                            previewRoute.embedUrl || previewRoute.rawUrl,
-                            { verifyOnly: true, autoCloseOnStream: true }
-                          )
-                        }
+                        pageUrl={previewRoute.pageUrl}
+                        onOpenEmbed={() => {
+                          const targetPage =
+                            previewRoute.embedUrl &&
+                            !/\.(?:m3u8|mp4|mpd)(?:[?#]|$)/i.test(previewRoute.embedUrl)
+                              ? previewRoute.embedUrl
+                              : previewRoute.pageUrl || previewRoute.rawUrl;
+                          void handleOpenInAppBrowser(targetPage, {
+                            verifyOnly: true,
+                            autoCloseOnStream: false,
+                          });
+                        }}
                         onClose={() => setPreviewRoute(null)}
                       />
                     )}
