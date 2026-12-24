@@ -665,7 +665,7 @@ function sanitizeCategories(raw: unknown): CategoryEntry[] {
   return list;
 }
 
-function sanitizeImportedRecord(raw: unknown): SiteMemoryRecord | null {
+export function sanitizeImportedRecord(raw: unknown): SiteMemoryRecord | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
   const rawUrl =

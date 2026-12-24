@@ -1,15 +1,18 @@
-import { Download } from 'lucide-react';
+import { Download, Upload } from 'lucide-react';
 
 export type WorkspaceTab = 'extractor' | 'memory' | 'repo' | 'android';
 
 interface TopBarProps {
   activeTab: WorkspaceTab;
   onSelectTab: (tab: WorkspaceTab) => void;
-  enabledSiteCount: number;
+  nonEmptyRepoCount: number;
+  totalSiteCount: number;
   memoryCount?: number;
   hasAppUpdate?: boolean;
-  onExportZip: () => void;
+  onExportBackup: () => void;
+  onOpenRestore: () => void;
   isExporting: boolean;
+  isRestoring?: boolean;
 }
 
 const NAV_ITEMS: { id: WorkspaceTab; label: string }[] = [
@@ -22,15 +25,23 @@ const NAV_ITEMS: { id: WorkspaceTab; label: string }[] = [
 export function TopBar({
   activeTab,
   onSelectTab,
-  enabledSiteCount,
+  nonEmptyRepoCount,
+  totalSiteCount,
   memoryCount = 0,
   hasAppUpdate = false,
-  onExportZip,
+  onExportBackup,
+  onOpenRestore,
   isExporting,
+  isRestoring = false,
 }: TopBarProps) {
+  const canBackup = nonEmptyRepoCount > 0 || memoryCount > 0;
+  const backupTitle = canBackup
+    ? `一键备份：${nonEmptyRepoCount} 个非空仓库（共 ${totalSiteCount} 站）及 ${memoryCount} 条记忆`
+    : '暂无非空仓库或历史记忆可备份';
+
   return (
     <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
-      <div className="max-w-7xl mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-3 sm:gap-6">
+      <div className="max-w-7xl mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-6">
         {/* Zone 1: Single-line brand wordmark */}
         <button
           type="button"
@@ -87,16 +98,28 @@ export function TopBar({
           })}
         </nav>
 
-        {/* Zone 3: Single primary action */}
-        <div className="shrink-0">
+        {/* Zone 3: Unified one-click backup & restore */}
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             type="button"
-            onClick={onExportZip}
-            disabled={isExporting || enabledSiteCount === 0}
-            className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 text-xs sm:text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
+            onClick={onOpenRestore}
+            disabled={isRestoring}
+            title="从统一备份恢复仓库与记忆库（支持 .json 与旧版 .zip）"
+            className="inline-flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs sm:text-sm font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1"
           >
-            <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>{isExporting ? '打包中...' : '导出仓库包'}</span>
+            <Upload className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" aria-hidden="true" />
+            <span>{isRestoring ? '读取中' : '恢复'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onExportBackup}
+            disabled={isExporting || !canBackup}
+            title={backupTitle}
+            className="inline-flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-1.5 sm:py-2 text-xs sm:text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
+          >
+            <Download className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" aria-hidden="true" />
+            <span>{isExporting ? '备份中...' : '一键备份'}</span>
           </button>
         </div>
       </div>

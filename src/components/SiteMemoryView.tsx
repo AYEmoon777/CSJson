@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { useMemo, useState } from 'react';
 import {
   ArrowUpRight,
   Database,
@@ -11,22 +11,21 @@ import {
   X,
 } from 'lucide-react';
 import type { SiteMemoryRecord } from '../types/cloudstream';
-import {
-  exportSiteMemoryBundle,
-  parseAndValidateMemoryImport,
-  searchSiteMemoryRecords,
-} from '../lib/siteMemory';
-import { downloadTextFile } from '../lib/exporter';
+import { searchSiteMemoryRecords } from '../lib/siteMemory';
 import { SiteCheckBadges } from './SiteCheckBadges';
 
 interface SiteMemoryViewProps {
   records: SiteMemoryRecord[];
+  nonEmptyRepoCount: number;
+  totalSiteCount: number;
+  isExportingBackup: boolean;
+  isRestoringBackup?: boolean;
+  onExportBackup: () => void;
+  onOpenRestore: () => void;
   onApplyToWorkspace: (record: SiteMemoryRecord) => void;
   onRunAutoVerify: (record: SiteMemoryRecord) => void;
   onDeleteRecord: (id: string) => void;
-  onImportRecords: (incoming: SiteMemoryRecord[], mode: 'merge' | 'replace') => void;
   onGoToExtractor: () => void;
-  onNotify: (message: string) => void;
 }
 
 function formatShortTime(iso: string): string {
@@ -41,19 +40,20 @@ function formatShortTime(iso: string): string {
 
 export function SiteMemoryView({
   records,
+  nonEmptyRepoCount,
+  totalSiteCount,
+  isExportingBackup,
+  isRestoringBackup = false,
+  onExportBackup,
+  onOpenRestore,
   onApplyToWorkspace,
   onRunAutoVerify,
   onDeleteRecord,
-  onImportRecords,
   onGoToExtractor,
-  onNotify,
 }: SiteMemoryViewProps) {
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'both' | 'playback_only'>('all');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
-  const [isExporting, setIsExporting] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const dualVerifiedCount = useMemo(
     () => records.filter((r) => Boolean(r.searchVerified || r.searchConfig?.verified) && r.playbackVerified !== false).length,
@@ -73,52 +73,7 @@ export function SiteMemoryView({
     return byQuery;
   }, [records, query, statusFilter]);
 
-  async function handleExportJson() {
-    if (records.length === 0) {
-      onNotify('当前历史记忆库为空，暂无可导出的站点方案');
-      return;
-    }
-    setIsExporting(true);
-    try {
-      const jsonText = exportSiteMemoryBundle(records);
-      const stamp = new Date().toISOString().slice(0, 10);
-      const res = await downloadTextFile(
-        `cloudstream-site-memory-${stamp}.json`,
-        jsonText,
-        'application/json'
-      );
-      onNotify(res.message);
-    } catch (err) {
-      onNotify(err instanceof Error ? `导出记忆库失败：${err.message}` : '导出记忆库失败');
-    } finally {
-      setIsExporting(false);
-    }
-  }
-
-  async function handleImportFileChange(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      const text = await file.text();
-      const parsed = parseAndValidateMemoryImport(text);
-      if (!parsed.ok) {
-        onNotify(`导入失败：${parsed.error || '文件格式无效'}`);
-        return;
-      }
-      if (parsed.records.length === 0) {
-        onNotify('导入文件中没有找到有效的站点记忆记录');
-        return;
-      }
-      onImportRecords(parsed.records, importMode);
-      const skippedHint = parsed.skippedCount > 0 ? `（跳过 ${parsed.skippedCount} 条无效条目）` : '';
-      onNotify(
-        `已${importMode === 'replace' ? '覆盖' : '合并'}导入 ${parsed.records.length} 个历史站点方案${skippedHint}`
-      );
-    } catch (err) {
-      onNotify(err instanceof Error ? `读取文件失败：${err.message}` : '读取导入文件失败');
-    }
-  }
+  const canBackup = nonEmptyRepoCount > 0 || records.length > 0;
 
   return (
     <section aria-label="历史网站记忆库" className="space-y-3.5">
@@ -134,46 +89,31 @@ export function SiteMemoryView({
               </span>
             </div>
             <p className="mt-0.5 text-xs text-slate-500">
-              自动保存成功解密的抓取策略与播放方案，供后续秒级复用。
+              自动保存成功解密的抓取策略与播放方案；一键备份将包含全部 {nonEmptyRepoCount} 个非空仓库（{totalSiteCount} 站）与记忆库。
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-            <select
-              aria-label="导入方式"
-              value={importMode}
-              onChange={(e) => setImportMode(e.target.value === 'replace' ? 'replace' : 'merge')}
-              className="h-9 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-medium text-slate-700 focus:border-blue-600 focus:outline-none"
-            >
-              <option value="merge">合并去重</option>
-              <option value="replace">覆盖现有</option>
-            </select>
-
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".json,application/json"
-              onChange={(e) => void handleImportFileChange(e)}
-              className="hidden"
-            />
-
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+              onClick={onOpenRestore}
+              disabled={isRestoringBackup}
+              title="从统一备份恢复仓库与记忆库（支持 .json 与旧版 .zip）"
+              className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
             >
               <Upload className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span>导入</span>
+              <span>{isRestoringBackup ? '读取中...' : '恢复备份'}</span>
             </button>
 
             <button
               type="button"
-              onClick={() => void handleExportJson()}
-              disabled={isExporting || records.length === 0}
+              onClick={onExportBackup}
+              disabled={isExportingBackup || !canBackup}
+              title={`一键备份：${nonEmptyRepoCount} 个非空仓库（共 ${totalSiteCount} 站）及 ${records.length} 条记忆`}
               className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap shrink-0"
             >
               <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span>{isExporting ? '导出中...' : '导出 JSON'}</span>
+              <span>{isExportingBackup ? '备份中...' : '一键备份'}</span>
             </button>
           </div>
         </div>
@@ -267,11 +207,11 @@ export function SiteMemoryView({
             </button>
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
+              onClick={onOpenRestore}
               className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition-colors"
             >
               <Upload className="w-4 h-4" aria-hidden="true" />
-              <span>导入已有记忆库文件</span>
+              <span>从备份文件恢复</span>
             </button>
           </div>
         </div>
@@ -287,18 +227,23 @@ export function SiteMemoryView({
           </button>
         </div>
       ) : (
-        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden divide-y divide-slate-200">
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden divide-y divide-slate-200 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
           {filteredRecords.map((rec) => {
             const isConfirming = confirmDeleteId === rec.id;
+            const isDualOk =
+              Boolean(rec.searchVerified || rec.searchConfig?.verified) &&
+              rec.playbackVerified !== false;
             return (
               <article
                 key={rec.id}
-                className="p-4 sm:p-5 hover:bg-slate-50/70 transition-colors"
+                className={`p-3.5 sm:p-5 border-l-2 hover:bg-slate-50/70 transition-colors ${
+                  isDualOk ? 'border-l-emerald-500' : 'border-l-sky-400'
+                }`}
               >
                 <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-3">
                   <div className="min-w-0 flex-1 space-y-2">
                     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
-                      <h2 className="text-base font-semibold text-slate-900 break-words">
+                      <h2 className="text-[15px] sm:text-base font-semibold text-slate-900 break-words">
                         {rec.name}
                       </h2>
                       <SiteCheckBadges
@@ -313,13 +258,13 @@ export function SiteMemoryView({
                         }
                       />
                     </div>
-                    <div className="font-mono text-xs text-slate-500 break-all">
+                    <div className="font-mono text-[11px] sm:text-xs text-slate-500 break-all">
                       {rec.mainUrl}
                     </div>
 
-                    <p className="text-xs text-slate-500 tabular-nums">
-                      {rec.cmsType} · 可播 {rec.playableCount}/{rec.totalRoutesTested} 条 · 累计成功{' '}
-                      {rec.successCount} 次 · 最近验证 {formatShortTime(rec.lastVerifiedAt)}
+                    <p className="text-[11px] sm:text-xs text-slate-500 tabular-nums">
+                      {rec.cmsType} · 可播 {rec.playableCount}/{rec.totalRoutesTested} 条 · 成功{' '}
+                      {rec.successCount} 次 · {formatShortTime(rec.lastVerifiedAt)}
                     </p>
 
                     <div className="text-xs sm:text-sm text-slate-800 leading-relaxed">
@@ -327,43 +272,48 @@ export function SiteMemoryView({
                       <span>{rec.solutionSummary}</span>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1 text-xs text-slate-600 pt-0.5">
-                      {rec.searchUrlTemplate && (
-                        <div className="truncate">
-                          <span className="text-slate-400">搜索目录：</span>
-                          <span className="font-mono text-slate-700">
-                            {rec.searchConfig?.method || 'GET'} {rec.searchUrlTemplate}
-                          </span>
-                        </div>
-                      )}
-                      {rec.dynamicPlayer?.endpoint && (
-                        <div className="truncate">
-                          <span className="text-slate-400">动态接口：</span>
-                          <span className="font-mono text-slate-700">
-                            {rec.dynamicPlayer.method} {rec.dynamicPlayer.endpoint} ({rec.dynamicPlayer.encryption})
-                          </span>
-                        </div>
-                      )}
-                      {rec.decryptionMethods.length > 0 && (
-                        <div className="truncate">
-                          <span className="text-slate-400">解密链路：</span>
-                          <span className="text-slate-700">{rec.decryptionMethods.join(' → ')}</span>
-                        </div>
-                      )}
-                      {rec.testedTitle && (
-                        <div className="truncate">
-                          <span className="text-slate-400">最近实测：</span>
-                          <span className="text-slate-700">{rec.testedTitle}</span>
-                        </div>
-                      )}
-                    </div>
+                    {(rec.searchUrlTemplate ||
+                      rec.dynamicPlayer?.endpoint ||
+                      rec.decryptionMethods.length > 0 ||
+                      rec.testedTitle) && (
+                      <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-2.5 sm:p-3 grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1.5 text-[11px] sm:text-xs text-slate-600">
+                        {rec.searchUrlTemplate && (
+                          <div className="truncate">
+                            <span className="text-slate-400">搜索目录：</span>
+                            <span className="font-mono text-slate-700">
+                              {rec.searchConfig?.method || 'GET'} {rec.searchUrlTemplate}
+                            </span>
+                          </div>
+                        )}
+                        {rec.dynamicPlayer?.endpoint && (
+                          <div className="truncate">
+                            <span className="text-slate-400">动态接口：</span>
+                            <span className="font-mono text-slate-700">
+                              {rec.dynamicPlayer.method} {rec.dynamicPlayer.endpoint} ({rec.dynamicPlayer.encryption})
+                            </span>
+                          </div>
+                        )}
+                        {rec.decryptionMethods.length > 0 && (
+                          <div className="truncate">
+                            <span className="text-slate-400">解密链路：</span>
+                            <span className="text-slate-700">{rec.decryptionMethods.join(' → ')}</span>
+                          </div>
+                        )}
+                        {rec.testedTitle && (
+                          <div className="truncate">
+                            <span className="text-slate-400">最近实测：</span>
+                            <span className="text-slate-700">{rec.testedTitle}</span>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 shrink-0 pt-1 lg:pt-0">
+                  <div className="flex items-center gap-2 shrink-0 pt-1 lg:pt-0">
                     <button
                       type="button"
                       onClick={() => onApplyToWorkspace(rec)}
-                      className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0"
+                      className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 h-9 sm:h-8 px-3 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0"
                     >
                       <ArrowUpRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                       <span>一键调用</span>
@@ -372,28 +322,28 @@ export function SiteMemoryView({
                     <button
                       type="button"
                       onClick={() => onRunAutoVerify(rec)}
-                      className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+                      className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 h-9 sm:h-8 px-3 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
                     >
                       <RotateCcw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                       <span>一键复测</span>
                     </button>
 
                     {isConfirming ? (
-                      <div className="inline-flex items-center gap-1">
+                      <div className="inline-flex items-center gap-1 shrink-0">
                         <button
                           type="button"
                           onClick={() => {
                             onDeleteRecord(rec.id);
                             setConfirmDeleteId(null);
                           }}
-                          className="h-8 px-2.5 text-xs font-medium rounded-lg bg-red-600 text-white hover:bg-red-700 transition-colors whitespace-nowrap"
+                          className="h-9 sm:h-8 px-2.5 text-xs font-medium rounded-lg bg-red-600 text-white hover:bg-red-700 transition-colors whitespace-nowrap"
                         >
-                          确认删除
+                          确认
                         </button>
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteId(null)}
-                          className="h-8 px-2 text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
+                          className="h-9 sm:h-8 px-2 text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
                         >
                           取消
                         </button>
@@ -403,10 +353,10 @@ export function SiteMemoryView({
                         type="button"
                         onClick={() => setConfirmDeleteId(rec.id)}
                         aria-label={`删除 ${rec.name}`}
-                        className="inline-flex items-center gap-1 h-8 px-2.5 text-xs font-medium rounded-lg border border-slate-200 text-slate-500 hover:text-red-600 hover:border-red-200 hover:bg-red-50/50 transition-colors whitespace-nowrap shrink-0"
+                        className="inline-flex items-center justify-center gap-1 h-9 sm:h-8 px-2.5 text-xs font-medium rounded-lg border border-slate-200 text-slate-500 hover:text-red-600 hover:border-red-200 hover:bg-red-50/50 transition-colors whitespace-nowrap shrink-0"
                       >
                         <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                        <span>删除</span>
+                        <span className="hidden sm:inline">删除</span>
                       </button>
                     )}
                   </div>

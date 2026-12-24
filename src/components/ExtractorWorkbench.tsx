@@ -215,8 +215,19 @@ export function ExtractorWorkbench({
     return () => clearInterval(timer);
   }, []);
 
-  const [showTrace, setShowTrace] = useState(true);
+  const [showTrace, setShowTrace] = useState(false);
   const [showExtractGuide, setShowExtractGuide] = useState(false);
+  const [showSiteListMobile, setShowSiteListMobile] = useState(true);
+  const [showToolSteps, setShowToolSteps] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
+  const [showBasicMeta, setShowBasicMeta] = useState(true);
+  const [showSelectors, setShowSelectors] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
+  const [showCategories, setShowCategories] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
   const [heroImageError, setHeroImageError] = useState(false);
   const [isExtracting, setIsExtracting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -1816,13 +1827,13 @@ export function ExtractorWorkbench({
       {/* Extraction Input Panel */}
       <section
         aria-label="站点输入与提取"
-        className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6"
+        className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-6 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 pb-4 border-b border-slate-100">
+        <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-2.5 sm:gap-3 pb-3.5 sm:pb-4 border-b border-slate-100">
           <div
             role="tablist"
             aria-label="提取方式"
-            className="w-full sm:w-auto max-w-full flex flex-wrap sm:inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg"
+            className="w-full sm:w-auto grid grid-cols-3 sm:inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg"
           >
             <button
               type="button"
@@ -1832,14 +1843,15 @@ export function ExtractorWorkbench({
                 setInputMode('url');
                 setFormError(null);
               }}
-              className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-2 sm:px-3 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
+              className={`inline-flex items-center justify-center gap-1.5 px-1.5 sm:px-3 py-1.5 text-[11px] sm:text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
                 inputMode === 'url'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <Globe className="hidden sm:block w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>网址批量提取</span>
+              <span className="sm:hidden">网址提取</span>
+              <span className="hidden sm:inline">网址批量提取</span>
             </button>
             <button
               type="button"
@@ -1849,14 +1861,15 @@ export function ExtractorWorkbench({
                 setInputMode('auto');
                 setFormError(null);
               }}
-              className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-2 sm:px-3 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
+              className={`inline-flex items-center justify-center gap-1.5 px-1.5 sm:px-3 py-1.5 text-[11px] sm:text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
                 inputMode === 'auto'
                   ? 'bg-white text-blue-700 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <Zap className="hidden sm:block w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>全自动一键解析</span>
+              <span className="sm:hidden">全自动</span>
+              <span className="hidden sm:inline">全自动一键解析</span>
             </button>
             <button
               type="button"
@@ -1866,23 +1879,24 @@ export function ExtractorWorkbench({
                 setInputMode('html');
                 setFormError(null);
               }}
-              className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-2 sm:px-3 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
+              className={`inline-flex items-center justify-center gap-1.5 px-1.5 sm:px-3 py-1.5 text-[11px] sm:text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
                 inputMode === 'html'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <Code2 className="hidden sm:block w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>源码粘贴提取</span>
+              <span className="sm:hidden">源码粘贴</span>
+              <span className="hidden sm:inline">源码粘贴提取</span>
             </button>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center justify-end gap-2">
             {inputMode === 'url' ? (
               <button
                 type="button"
                 onClick={handleLoadSampleUrls}
-                className="px-3 py-1.5 text-sm font-medium text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                className="px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm font-medium text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 载入示例网站
               </button>
@@ -1890,7 +1904,7 @@ export function ExtractorWorkbench({
               <button
                 type="button"
                 onClick={handleLoadSampleHtml}
-                className="px-3 py-1.5 text-sm font-medium text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                className="px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm font-medium text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 载入示例源码
               </button>
@@ -1898,7 +1912,7 @@ export function ExtractorWorkbench({
               <button
                 type="button"
                 onClick={onGoToMemory}
-                className="px-3 py-1.5 text-sm font-medium text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                className="px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm font-medium text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 历史记忆库 ({memoryRecords.length})
               </button>
@@ -2099,33 +2113,35 @@ export function ExtractorWorkbench({
                     placeholder="https://example-video.com"
                     className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-mono text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
                   />
-                  <button
-                    type="button"
-                    onClick={handleFetchRawHtmlToEditor}
-                    disabled={isFetchingHtml}
-                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
-                  >
-                    {isFetchingHtml ? (
-                      <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                        <span>拉取中...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Globe className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>拉取源码到下方</span>
-                      </>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleOpenInAppBrowser(htmlSiteUrl)}
-                    data-testid="open-inapp-browser-html-tab"
-                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
-                  >
-                    <Compass className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>内置浏览器打开</span>
-                  </button>
+                  <div className="grid grid-cols-2 sm:flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleFetchRawHtmlToEditor}
+                      disabled={isFetchingHtml}
+                      className="inline-flex items-center justify-center gap-1.5 px-3 sm:px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {isFetchingHtml ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                          <span>拉取中...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Globe className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>拉取源码</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenInAppBrowser(htmlSiteUrl)}
+                      data-testid="open-inapp-browser-html-tab"
+                      className="inline-flex items-center justify-center gap-1.5 px-3 sm:px-3.5 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 whitespace-nowrap"
+                    >
+                      <Compass className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>内置浏览器打开</span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -2356,11 +2372,11 @@ export function ExtractorWorkbench({
           </div>
         </section>
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-6 items-start">
           {/* Left Queue Column */}
           <section
             aria-label="已提取站点列表"
-            className="lg:col-span-5 min-w-0 w-full bg-white border border-slate-200 rounded-xl overflow-hidden"
+            className="lg:col-span-5 min-w-0 w-full bg-white border border-slate-200 rounded-xl overflow-hidden shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
           >
             {(() => {
               const siteCheckMap = new Map<
@@ -2394,20 +2410,39 @@ export function ExtractorWorkbench({
 
               return (
                 <>
-                  <div className="px-4 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="text-sm font-semibold text-slate-900 tabular-nums">
-                        已提取站点 ({sites.filter((s) => s.enabled).length}/{sites.length} 已启用)
-                      </div>
-                      {(searchOkTotal > 0 || playbackOkTotal > 0) && (
-                        <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] tabular-nums">
-                          <span className="text-sky-700 font-medium">目录✓ {searchOkTotal}</span>
-                          <span className="text-slate-300" aria-hidden="true">·</span>
-                          <span className="text-emerald-700 font-medium">播放✓ {playbackOkTotal}</span>
+                  <div className="px-3.5 py-3 sm:px-4 sm:py-3.5 border-b border-slate-200 bg-slate-50/50 space-y-2.5 lg:space-y-0 lg:flex lg:items-center lg:justify-between lg:gap-3">
+                    <div className="flex items-center justify-between gap-2 min-w-0">
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-slate-900 tabular-nums">
+                          已提取站点 ({sites.filter((s) => s.enabled).length}/{sites.length})
                         </div>
-                      )}
+                        {(searchOkTotal > 0 || playbackOkTotal > 0) && (
+                          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums">
+                            <span className="text-sky-700 font-medium">目录✓ {searchOkTotal}</span>
+                            <span className="text-slate-300" aria-hidden="true">·</span>
+                            <span className="text-emerald-700 font-medium">播放✓ {playbackOkTotal}</span>
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowSiteListMobile((v) => !v)}
+                        aria-expanded={showSiteListMobile}
+                        className="lg:hidden inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-slate-200 bg-white text-slate-600 hover:text-slate-900 whitespace-nowrap shrink-0"
+                      >
+                        <span>{showSiteListMobile ? '收起列表' : '展开列表'}</span>
+                        {showSiteListMobile ? (
+                          <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                      </button>
                     </div>
-                    <div className="relative w-36 sm:w-44 shrink-0">
+                    <div
+                      className={`relative w-full lg:w-44 shrink-0 ${
+                        showSiteListMobile ? 'block' : 'hidden lg:block'
+                      }`}
+                    >
                       <Search
                         className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
                         aria-hidden="true"
@@ -2417,13 +2452,18 @@ export function ExtractorWorkbench({
                         value={searchFilter}
                         onChange={(e) => setSearchFilter(e.target.value)}
                         aria-label="筛选已提取站点"
-                        placeholder="筛选站点..."
-                        className="w-full pl-8 pr-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:border-blue-600 focus:outline-none"
+                        placeholder="筛选站名、域名或 CMS..."
+                        className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md focus:border-blue-600 focus:outline-none"
                       />
                     </div>
                   </div>
 
-                  <ul className="divide-y divide-slate-100" data-testid="extracted-site-list">
+                  <ul
+                    className={`divide-y divide-slate-100 ${
+                      showSiteListMobile ? 'block' : 'hidden lg:block'
+                    }`}
+                    data-testid="extracted-site-list"
+                  >
                     {filteredSites.map((site) => {
                       const isSelected = selectedSite?.id === site.id;
                       const checks = siteCheckMap.get(site.id) || {
@@ -2435,8 +2475,10 @@ export function ExtractorWorkbench({
                       return (
                         <li
                           key={site.id}
-                          className={`px-4 py-3 flex items-center gap-3 transition-colors ${
-                            isSelected ? 'bg-blue-50/60' : 'hover:bg-slate-50'
+                          className={`px-3.5 py-2.5 sm:px-4 sm:py-3 flex items-center gap-2.5 sm:gap-3 border-l-2 transition-colors ${
+                            isSelected
+                              ? 'bg-blue-50/60 border-l-blue-600'
+                              : 'border-l-transparent hover:bg-slate-50/80'
                           }`}
                         >
                           <input
@@ -2454,14 +2496,18 @@ export function ExtractorWorkbench({
                             className="flex-1 min-w-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
                           >
                             <div className="flex items-center justify-between gap-2">
-                              <span className="text-sm font-semibold text-slate-900 truncate">
+                              <span
+                                className={`text-sm font-semibold truncate ${
+                                  isSelected ? 'text-blue-950' : 'text-slate-900'
+                                }`}
+                              >
                                 {site.name}
                               </span>
-                              <span className="text-xs font-mono text-slate-500 tabular-nums shrink-0">
+                              <span className="text-[11px] font-mono text-slate-500 tabular-nums shrink-0 px-1.5 py-0.5 rounded bg-slate-100/80">
                                 {site.matchedCardCount} 项
                               </span>
                             </div>
-                            <div className="mt-0.5 text-xs text-slate-500 truncate">
+                            <div className="mt-0.5 text-[11px] sm:text-xs text-slate-500 truncate">
                               <span>{site.cmsType}</span>
                               <span aria-hidden="true"> · </span>
                               <span className="font-mono">{site.language}</span>
@@ -2510,7 +2556,7 @@ export function ExtractorWorkbench({
                               onDeleteSite(site.id);
                             }}
                             aria-label={`删除 ${site.name}`}
-                            className="p-2 text-slate-400 hover:text-red-600 rounded-md transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                            className="p-2 -mr-1 text-slate-400 hover:text-red-600 hover:bg-red-50/70 rounded-md transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
                           >
                             <Trash2 className="w-4 h-4" aria-hidden="true" />
                           </button>
@@ -2527,11 +2573,13 @@ export function ExtractorWorkbench({
           {selectedSite && (
             <section
               aria-label="站点规则编辑器"
-              className="lg:col-span-7 min-w-0 w-full bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-6 overflow-x-hidden"
+              className="lg:col-span-7 min-w-0 w-full bg-white border border-slate-200 rounded-xl overflow-hidden shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
             >
-              <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-slate-100">
-                <div className="min-w-0 space-y-1.5">
-                  <h2 className="text-lg font-bold text-slate-900 truncate">{selectedSite.name}</h2>
+              <div className="px-3.5 py-3.5 sm:px-6 sm:py-4 bg-slate-50/70 border-b border-slate-200 flex flex-col sm:flex-row sm:flex-wrap sm:items-start justify-between gap-2.5 sm:gap-3">
+                <div className="min-w-0 space-y-1">
+                  <h2 className="text-base sm:text-lg font-bold text-slate-900 truncate">
+                    {selectedSite.name}
+                  </h2>
                   <p className="text-xs font-mono text-slate-500 truncate">
                     {selectedSite.mainUrl}
                   </p>
@@ -2560,10 +2608,12 @@ export function ExtractorWorkbench({
                     );
                   })()}
                 </div>
-                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 tabular-nums">
-                  <span>{selectedSite.cmsType}</span>
-                  <span aria-hidden="true"> · </span>
-                  <span>{selectedSite.streamHints.playerPattern}</span>
+                <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 text-xs text-slate-600 tabular-nums">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span>{selectedSite.cmsType}</span>
+                    <span aria-hidden="true" className="text-slate-300">·</span>
+                    <span className="truncate max-w-[200px] sm:max-w-none">{selectedSite.streamHints.playerPattern}</span>
+                  </div>
                   {onTransferSite && otherWorkspaces.length > 0 && (
                     <select
                       aria-label={`将 ${selectedSite.name} 移动到其他分类仓库`}
@@ -2574,7 +2624,7 @@ export function ExtractorWorkbench({
                         onTransferSite(selectedSite.id, targetId, 'move');
                         e.target.value = '';
                       }}
-                      className="ml-1 px-2 py-1 text-xs rounded-md border border-slate-200 bg-slate-50 text-slate-700 hover:border-blue-300 focus:outline-none focus:border-blue-600"
+                      className="w-full sm:w-auto sm:ml-1 px-2.5 py-1.5 sm:py-1 text-xs rounded-md border border-slate-200 bg-white text-slate-700 hover:border-blue-300 focus:outline-none focus:border-blue-600"
                     >
                       <option value="">移动到其他仓库...</option>
                       {otherWorkspaces.map((ws) => (
@@ -2587,97 +2637,110 @@ export function ExtractorWorkbench({
                 </div>
               </div>
 
-              {/* Always-Visible Multi-Tool Extraction & Decryption Execution Report */}
+              <div className="p-3.5 sm:p-6 space-y-4 sm:space-y-5 overflow-x-hidden">
+              {/* Collapsible Multi-Tool Extraction & Decryption Execution Report */}
               {(() => {
                 const steps = buildDisplayToolSteps(selectedSite);
                 const okCount = steps.filter((s) => s.status === 'success').length;
                 const failCount = steps.filter((s) => s.status === 'failed').length;
                 return (
-                  <div className="rounded-lg border border-slate-200 bg-slate-50/90 px-3.5 py-3 space-y-2.5 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2 text-slate-800">
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/80 overflow-hidden text-xs">
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowToolSteps((v) => !v)}
+                        aria-expanded={showToolSteps}
+                        className="flex-1 min-w-0 flex flex-wrap items-center gap-1.5 sm:gap-2 text-left text-slate-800"
+                      >
+                        {showToolSteps ? (
+                          <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
+                        )}
                         <Wrench className="w-3.5 h-3.5 text-blue-600 shrink-0" aria-hidden="true" />
-                        <span className="font-semibold text-slate-900">提取过程与多路解密工具状态</span>
-                        <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-medium text-[11px]">
-                          {okCount} 项成功
+                        <span className="font-semibold text-slate-900">解密工具状态</span>
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-medium text-[11px] tabular-nums">
+                          {okCount} 成功
                         </span>
                         {failCount > 0 && (
-                          <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 font-medium text-[11px]">
-                            {failCount} 项待处理
+                          <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 font-medium text-[11px] tabular-nums">
+                            {failCount} 待处理
                           </span>
                         )}
-                      </div>
-                      {selectedSite.fallbackTrace && selectedSite.fallbackTrace.length > 0 && (
+                      </button>
+                      {showToolSteps && selectedSite.fallbackTrace && selectedSite.fallbackTrace.length > 0 && (
                         <button
                           type="button"
                           onClick={() => setShowTrace((v) => !v)}
-                          className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 whitespace-nowrap shrink-0"
+                          className="inline-flex items-center gap-1 text-[11px] text-slate-600 hover:text-slate-900 whitespace-nowrap shrink-0"
                         >
                           {showTrace ? (
-                            <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                            <ChevronDown className="w-3 h-3" aria-hidden="true" />
                           ) : (
-                            <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                            <ChevronRight className="w-3 h-3" aria-hidden="true" />
                           )}
-                          <span>原始日志 ({selectedSite.fallbackTrace.length})</span>
+                          <span>日志 ({selectedSite.fallbackTrace.length})</span>
                         </button>
                       )}
                     </div>
 
-                    <div className="space-y-1.5">
-                      {steps.map((step) => {
-                        const isOk = step.status === 'success';
-                        const isFail = step.status === 'failed';
-                        const isPartial = step.status === 'partial';
-                        return (
-                          <div
-                            key={step.id}
-                            className={`flex items-start gap-2 rounded-md border px-2.5 py-1.5 ${
-                              isOk
-                                ? 'border-emerald-200/80 bg-white'
-                                : isFail
-                                  ? 'border-red-200 bg-red-50/70'
-                                  : isPartial
-                                    ? 'border-amber-200 bg-amber-50/60'
-                                    : 'border-slate-200/80 bg-white/70'
-                            }`}
-                          >
-                            {isOk ? (
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" aria-hidden="true" />
-                            ) : isFail ? (
-                              <XCircle className="w-3.5 h-3.5 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
-                            ) : isPartial ? (
-                              <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
-                            ) : (
-                              <MinusCircle className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" aria-hidden="true" />
-                            )}
-                            <div className="min-w-0 flex-1 leading-relaxed">
-                              <span className="font-medium text-slate-900 mr-1.5">{step.tool}</span>
-                              <span
-                                className={`inline-block px-1 py-0 rounded text-[10px] font-medium mr-1.5 ${
-                                  isOk
-                                    ? 'bg-emerald-50 text-emerald-700'
-                                    : isFail
-                                      ? 'bg-red-100 text-red-700'
-                                      : isPartial
-                                        ? 'bg-amber-100 text-amber-800'
-                                        : 'bg-slate-100 text-slate-600'
-                                }`}
-                              >
-                                {isOk ? '成功' : isFail ? '失败' : isPartial ? '部分' : '跳过'}
-                              </span>
-                              <span className="text-slate-600 break-words">{step.detail}</span>
+                    {showToolSteps && (
+                      <div className="px-3 pb-3 pt-1 border-t border-slate-200/70 space-y-1.5">
+                        {steps.map((step) => {
+                          const isOk = step.status === 'success';
+                          const isFail = step.status === 'failed';
+                          const isPartial = step.status === 'partial';
+                          return (
+                            <div
+                              key={step.id}
+                              className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 ${
+                                isOk
+                                  ? 'border-emerald-200/80 bg-white'
+                                  : isFail
+                                    ? 'border-red-200 bg-red-50/70'
+                                    : isPartial
+                                      ? 'border-amber-200 bg-amber-50/60'
+                                      : 'border-slate-200/80 bg-white/70'
+                              }`}
+                            >
+                              {isOk ? (
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" aria-hidden="true" />
+                              ) : isFail ? (
+                                <XCircle className="w-3.5 h-3.5 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+                              ) : isPartial ? (
+                                <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
+                              ) : (
+                                <MinusCircle className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" aria-hidden="true" />
+                              )}
+                              <div className="min-w-0 flex-1 leading-relaxed">
+                                <span className="font-medium text-slate-900 mr-1.5">{step.tool}</span>
+                                <span
+                                  className={`inline-block px-1 py-0 rounded text-[10px] font-medium mr-1.5 ${
+                                    isOk
+                                      ? 'bg-emerald-50 text-emerald-700'
+                                      : isFail
+                                        ? 'bg-red-100 text-red-700'
+                                        : isPartial
+                                          ? 'bg-amber-100 text-amber-800'
+                                          : 'bg-slate-100 text-slate-600'
+                                  }`}
+                                >
+                                  {isOk ? '成功' : isFail ? '失败' : isPartial ? '部分' : '跳过'}
+                                </span>
+                                <span className="text-slate-600 break-words">{step.detail}</span>
+                              </div>
                             </div>
-                          </div>
-                        );
-                      })}
-                    </div>
+                          );
+                        })}
 
-                    {showTrace && selectedSite.fallbackTrace && selectedSite.fallbackTrace.length > 0 && (
-                      <ol className="list-decimal list-inside space-y-0.5 text-[11px] text-slate-500 pt-1.5 border-t border-slate-200/80">
-                        {selectedSite.fallbackTrace.map((step, idx) => (
-                          <li key={idx}>{step}</li>
-                        ))}
-                      </ol>
+                        {showTrace && selectedSite.fallbackTrace && selectedSite.fallbackTrace.length > 0 && (
+                          <ol className="list-decimal list-inside space-y-0.5 text-[11px] text-slate-500 pt-1.5 border-t border-slate-200/80">
+                            {selectedSite.fallbackTrace.map((step, idx) => (
+                              <li key={idx}>{step}</li>
+                            ))}
+                          </ol>
+                        )}
+                      </div>
                     )}
                   </div>
                 );
@@ -2697,159 +2760,206 @@ export function ExtractorWorkbench({
                 </div>
               )}
 
-              {/* Basic Plugin Metadata */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label
-                    htmlFor="site-name-input"
-                    className="block text-xs font-medium text-slate-700 mb-1"
-                  >
-                    扩展显示名称 (name)
-                  </label>
-                  <input
-                    id="site-name-input"
-                    type="text"
-                    value={selectedSite.name}
-                    onChange={(e) =>
-                      onUpdateSite(selectedSite.id, (prev) => ({ ...prev, name: e.target.value }))
-                    }
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor="site-internal-input"
-                    className="block text-xs font-medium text-slate-700 mb-1"
-                  >
-                    插件内部标识 (internalName)
-                  </label>
-                  <input
-                    id="site-internal-input"
-                    type="text"
-                    value={selectedSite.internalName}
-                    onChange={(e) =>
-                      onUpdateSite(selectedSite.id, (prev) => ({
-                        ...prev,
-                        internalName: e.target.value,
-                      }))
-                    }
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor="site-lang-input"
-                    className="block text-xs font-medium text-slate-700 mb-1"
-                  >
-                    语言代码 (language)
-                  </label>
-                  <select
-                    id="site-lang-input"
-                    value={selectedSite.language}
-                    onChange={(e) =>
-                      onUpdateSite(selectedSite.id, (prev) => ({
-                        ...prev,
-                        language: e.target.value,
-                      }))
-                    }
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                  >
-                    <option value="zh">zh (中文)</option>
-                    <option value="en">en (English)</option>
-                    <option value="ja">ja (日本語)</option>
-                    <option value="ko">ko (한국어)</option>
-                    <option value="multi">multi (多语言)</option>
-                  </select>
-                </div>
-                <div>
-                  <label
-                    htmlFor="site-status-input"
-                    className="block text-xs font-medium text-slate-700 mb-1"
-                  >
-                    扩展状态 (CloudStream status)
-                  </label>
-                  <select
-                    id="site-status-input"
-                    value={selectedSite.status}
-                    onChange={(e) =>
-                      onUpdateSite(selectedSite.id, (prev) => ({
-                        ...prev,
-                        status: Number(e.target.value) as 0 | 1 | 2 | 3,
-                      }))
-                    }
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                  >
-                    <option value={1}>1 - 正常可用 (Ok)</option>
-                    <option value={3}>3 - 测试版 (Beta)</option>
-                    <option value={2}>2 - 较慢 (Slow)</option>
-                    <option value={0}>0 - 维护中 (Down)</option>
-                  </select>
-                </div>
-              </div>
+              {/* Collapsible Basic Plugin Metadata & TvTypes */}
+              <div className="rounded-xl border border-slate-200/90 bg-white overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowBasicMeta((v) => !v)}
+                  aria-expanded={showBasicMeta}
+                  className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-slate-50/70 transition-colors"
+                >
+                  <span className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+                    {showBasicMeta ? (
+                      <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" aria-hidden="true" />
+                    )}
+                    <span>基础信息与内容分类</span>
+                  </span>
+                  <span className="text-[11px] text-slate-500 font-mono truncate">
+                    {selectedSite.language} · {selectedSite.tvTypes.length} 类
+                  </span>
+                </button>
 
-              {/* TvTypes Interactive Selector */}
-              <div>
-                <span className="block text-xs font-medium text-slate-700 mb-2">
-                  内容分类 (tvTypes)
-                </span>
-                <div className="flex flex-wrap gap-2">
-                  {ALL_TV_TYPES.map((typeItem) => {
-                    const active = selectedSite.tvTypes.includes(typeItem.value);
-                    return (
-                      <button
-                        key={typeItem.value}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => toggleTvType(selectedSite, typeItem.value)}
-                        className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                          active
-                            ? 'bg-blue-600 text-white border-blue-600'
-                            : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
-                        }`}
-                      >
-                        {typeItem.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* CSS Selector Rules */}
-              <div className="pt-4 border-t border-slate-100 space-y-3">
-                <h3 className="text-sm font-semibold text-slate-900">自动识别的页面提取规则</h3>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {(
-                    [
-                      ['listItem', '片单卡片容器 (listItem)'],
-                      ['title', '标题选择器 (title)'],
-                      ['link', '详情页链接 (link)'],
-                      ['poster', '封面图节点 (poster)'],
-                      ['posterAttr', '封面图属性 (posterAttr)'],
-                      ['episodeItem', '选集列表节点 (episodeItem)'],
-                    ] as const
-                  ).map(([key, label]) => (
-                    <div key={key}>
-                      <label
-                        htmlFor={`sel-${key}`}
-                        className="block text-xs text-slate-600 mb-1"
-                      >
-                        {label}
-                      </label>
-                      <input
-                        id={`sel-${key}`}
-                        type="text"
-                        value={selectedSite.selectors[key]}
-                        onChange={(e) =>
-                          onUpdateSite(selectedSite.id, (prev) => ({
-                            ...prev,
-                            selectors: { ...prev.selectors, [key]: e.target.value },
-                          }))
-                        }
-                        className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
-                      />
+                {showBasicMeta && (
+                  <div className="px-3.5 pb-3.5 pt-2.5 border-t border-slate-100 space-y-3.5">
+                    <div className="grid grid-cols-2 gap-3 sm:gap-4">
+                      <div className="col-span-2 sm:col-span-1">
+                        <label
+                          htmlFor="site-name-input"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          扩展显示名称 (name)
+                        </label>
+                        <input
+                          id="site-name-input"
+                          type="text"
+                          value={selectedSite.name}
+                          onChange={(e) =>
+                            onUpdateSite(selectedSite.id, (prev) => ({ ...prev, name: e.target.value }))
+                          }
+                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                        />
+                      </div>
+                      <div className="col-span-2 sm:col-span-1">
+                        <label
+                          htmlFor="site-internal-input"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          插件内部标识 (internalName)
+                        </label>
+                        <input
+                          id="site-internal-input"
+                          type="text"
+                          value={selectedSite.internalName}
+                          onChange={(e) =>
+                            onUpdateSite(selectedSite.id, (prev) => ({
+                              ...prev,
+                              internalName: e.target.value,
+                            }))
+                          }
+                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="site-lang-input"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          语言代码
+                        </label>
+                        <select
+                          id="site-lang-input"
+                          value={selectedSite.language}
+                          onChange={(e) =>
+                            onUpdateSite(selectedSite.id, (prev) => ({
+                              ...prev,
+                              language: e.target.value,
+                            }))
+                          }
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 sm:px-3 py-2 text-xs sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                        >
+                          <option value="zh">zh (中文)</option>
+                          <option value="en">en (English)</option>
+                          <option value="ja">ja (日本語)</option>
+                          <option value="ko">ko (한국어)</option>
+                          <option value="multi">multi (多语言)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="site-status-input"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          扩展状态
+                        </label>
+                        <select
+                          id="site-status-input"
+                          value={selectedSite.status}
+                          onChange={(e) =>
+                            onUpdateSite(selectedSite.id, (prev) => ({
+                              ...prev,
+                              status: Number(e.target.value) as 0 | 1 | 2 | 3,
+                            }))
+                          }
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 sm:px-3 py-2 text-xs sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                        >
+                          <option value={1}>1 - 正常可用 (Ok)</option>
+                          <option value={3}>3 - 测试版 (Beta)</option>
+                          <option value={2}>2 - 较慢 (Slow)</option>
+                          <option value={0}>0 - 维护中 (Down)</option>
+                        </select>
+                      </div>
                     </div>
-                  ))}
-                </div>
+
+                    {/* TvTypes Interactive Selector */}
+                    <div>
+                      <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                        内容分类 (tvTypes)
+                      </span>
+                      <div className="flex flex-wrap gap-1.5 sm:gap-2">
+                        {ALL_TV_TYPES.map((typeItem) => {
+                          const active = selectedSite.tvTypes.includes(typeItem.value);
+                          return (
+                            <button
+                              key={typeItem.value}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => toggleTvType(selectedSite, typeItem.value)}
+                              className={`px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                                active
+                                  ? 'bg-blue-600 text-white border-blue-600'
+                                  : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
+                              }`}
+                            >
+                              {typeItem.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* CSS Selector Rules (Collapsible, auto-collapsed on mobile) */}
+              <div className="rounded-xl border border-slate-200/90 bg-white overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowSelectors((v) => !v)}
+                  aria-expanded={showSelectors}
+                  className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-slate-50/70 transition-colors"
+                >
+                  <span className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+                    {showSelectors ? (
+                      <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" aria-hidden="true" />
+                    )}
+                    <span>页面提取规则 (CSS 选择器)</span>
+                  </span>
+                  <span className="text-[11px] text-slate-500">6 项规则</span>
+                </button>
+                {showSelectors && (
+                  <div className="px-3.5 pb-3.5 pt-2.5 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3">
+                    {(
+                      [
+                        ['listItem', '片单卡片容器 (listItem)'],
+                        ['title', '标题选择器 (title)'],
+                        ['link', '详情页链接 (link)'],
+                        ['poster', '封面图节点 (poster)'],
+                        ['posterAttr', '封面图属性 (posterAttr)'],
+                        ['episodeItem', '选集列表节点 (episodeItem)'],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <div key={key}>
+                        <label
+                          htmlFor={`sel-${key}`}
+                          className="block text-xs text-slate-600 mb-1"
+                        >
+                          {label}
+                        </label>
+                        <input
+                          id={`sel-${key}`}
+                          type="text"
+                          value={selectedSite.selectors[key]}
+                          onChange={(e) =>
+                            onUpdateSite(selectedSite.id, (prev) => ({
+                              ...prev,
+                              selectors: { ...prev.selectors, [key]: e.target.value },
+                            }))
+                          }
+                          className="w-full rounded-md border border-slate-300 px-2.5 py-2 sm:py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Search Directory & Live Verification */}
+              <div className="pt-1 space-y-3">
+                <h3 className="text-sm font-semibold text-slate-900">搜索目录与播前实测</h3>
 
                 <div className="space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -4354,133 +4464,151 @@ export function ExtractorWorkbench({
                 </div>
               </div>
 
-              {/* Auto-detected Categories Section */}
-              <div className="pt-4 border-t border-slate-100 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2.5">
-                    <h3 className="text-sm font-semibold text-slate-900">
-                      自动识别的分类栏目 ({selectedSite.categories.length} 个)
-                    </h3>
-                    <button
-                      type="button"
-                      data-testid="proofread-categories-btn"
-                      onClick={() => {
-                        const result = proofreadCategories(selectedSite.categories, {
-                          name: selectedSite.name,
-                          mainUrl: selectedSite.mainUrl,
-                        });
-                        const nextTvTypes = Array.from(
-                          new Set(
-                            result.categories
-                              .map((c) => c.tvType)
-                              .filter((t) => t !== 'Others')
-                          )
-                        );
-                        onUpdateSite(selectedSite.id, (s) => ({
-                          ...s,
-                          categories: result.categories,
-                          tvTypes: nextTvTypes.length > 0 ? nextTvTypes : s.tvTypes,
-                        }));
-                        setProofreadNote(
-                          result.removedCount > 0
-                            ? `已除错校对：自动剔除 ${result.removedCount} 个非分类/重复项（如观看历史、下载、网站名等），保留 ${result.categories.length} 个有效分类。`
-                            : `校对完成：当前 ${result.categories.length} 个分类均为有效栏目，未发现明显干扰项。`
-                        );
-                      }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>一键除错校对</span>
-                    </button>
-                  </div>
-                  <span className="text-xs text-slate-500">
-                    五层扫描主导航、子菜单、分区标题与内嵌 JSON（最多 40 个），自动过滤干扰词与站名
-                  </span>
-                </div>
-                {proofreadNote && (
-                  <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md px-2.5 py-1.5">
-                    {proofreadNote}
-                  </p>
-                )}
-
-                <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 overflow-hidden bg-white max-h-60 overflow-y-auto">
-                  {selectedSite.categories.map((cat, idx) => (
-                    <div
-                      key={`${cat.path}-${idx}`}
-                      className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs hover:bg-slate-50/70"
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="font-medium text-slate-900 shrink-0">{cat.name}</span>
-                        <span className="text-slate-400 shrink-0">·</span>
-                        <span className="text-slate-600 shrink-0">{cat.tvType}</span>
-                        <span className="font-mono text-slate-400 truncate hidden sm:inline">
-                          {cat.path}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        aria-label={`移除分类 ${cat.name}`}
-                        onClick={() =>
-                          onUpdateSite(selectedSite.id, (s) => ({
-                            ...s,
-                            categories: s.categories.filter((_, i) => i !== idx),
-                          }))
-                        }
-                        className="text-slate-400 hover:text-red-600 p-0.5 rounded shrink-0"
-                      >
-                        <X className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <input
-                    type="text"
-                    value={newCatName}
-                    onChange={(e) => setNewCatName(e.target.value)}
-                    placeholder="添加分类名称（如 国产剧、美剧、韩剧）"
-                    aria-label="新增分类名称"
-                    className="sm:w-52 rounded-md border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
-                  />
-                  <input
-                    type="text"
-                    value={newCatPath}
-                    onChange={(e) => setNewCatPath(e.target.value)}
-                    placeholder="路径（如 /vodtype/13.html）"
-                    aria-label="新增分类路径"
-                    className="flex-1 min-w-0 rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
-                  />
+              {/* Auto-detected Categories Section (Collapsible on mobile) */}
+              <div className="rounded-xl border border-slate-200/90 bg-white overflow-hidden">
+                <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
                   <button
                     type="button"
-                    disabled={!newCatName.trim() || !newCatPath.trim()}
+                    onClick={() => setShowCategories((v) => !v)}
+                    aria-expanded={showCategories}
+                    className="flex-1 min-w-0 flex items-center gap-1.5 text-left"
+                  >
+                    {showCategories ? (
+                      <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" aria-hidden="true" />
+                    )}
+                    <h3 className="text-sm font-semibold text-slate-900 truncate">
+                      分类栏目 ({selectedSite.categories.length})
+                    </h3>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="proofread-categories-btn"
                     onClick={() => {
-                      const name = newCatName.trim();
-                      const rawPath = newCatPath.trim();
-                      if (!name || !rawPath) return;
-                      const path = rawPath.startsWith('http') || rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
-                      const tvType = classifyTvType(name, path);
+                      const result = proofreadCategories(selectedSite.categories, {
+                        name: selectedSite.name,
+                        mainUrl: selectedSite.mainUrl,
+                      });
+                      const nextTvTypes = Array.from(
+                        new Set(
+                          result.categories
+                            .map((c) => c.tvType)
+                            .filter((t) => t !== 'Others')
+                        )
+                      );
                       onUpdateSite(selectedSite.id, (s) => ({
                         ...s,
-                        categories: [...s.categories, { name, path, tvType }],
-                        tvTypes:
-                          tvType !== 'Others' && !s.tvTypes.includes(tvType)
-                            ? [...s.tvTypes, tvType]
-                            : s.tvTypes,
+                        categories: result.categories,
+                        tvTypes: nextTvTypes.length > 0 ? nextTvTypes : s.tvTypes,
                       }));
-                      setNewCatName('');
-                      setNewCatPath('');
+                      setShowCategories(true);
+                      setProofreadNote(
+                        result.removedCount > 0
+                          ? `已除错校对：自动剔除 ${result.removedCount} 个非分类/重复项（如观看历史、下载、网站名等），保留 ${result.categories.length} 个有效分类。`
+                          : `校对完成：当前 ${result.categories.length} 个分类均为有效栏目，未发现明显干扰项。`
+                      );
                     }}
-                    className="inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-md border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md transition-colors whitespace-nowrap shrink-0"
                   >
-                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>添加分类</span>
+                    <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>除错校对</span>
                   </button>
                 </div>
+
+                {showCategories && (
+                  <div className="px-3.5 pb-3.5 pt-2.5 border-t border-slate-100 space-y-2.5">
+                    <p className="text-[11px] text-slate-500 leading-relaxed">
+                      五层扫描主导航、子菜单、分区标题与内嵌 JSON（最多 40 个），自动过滤干扰词与站名
+                    </p>
+                    {proofreadNote && (
+                      <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md px-2.5 py-1.5">
+                        {proofreadNote}
+                      </p>
+                    )}
+
+                    <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 overflow-hidden bg-white max-h-60 overflow-y-auto">
+                      {selectedSite.categories.map((cat, idx) => (
+                        <div
+                          key={`${cat.path}-${idx}`}
+                          className="flex items-center justify-between gap-2 px-3 py-2 text-xs hover:bg-slate-50/70"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-medium text-slate-900 truncate">{cat.name}</span>
+                              <span className="text-slate-300 shrink-0">·</span>
+                              <span className="text-slate-500 shrink-0 text-[11px]">{cat.tvType}</span>
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-400 truncate mt-0.5">
+                              {cat.path}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            aria-label={`移除分类 ${cat.name}`}
+                            onClick={() =>
+                              onUpdateSite(selectedSite.id, (s) => ({
+                                ...s,
+                                categories: s.categories.filter((_, i) => i !== idx),
+                              }))
+                            }
+                            className="text-slate-400 hover:text-red-600 p-1 rounded shrink-0"
+                          >
+                            <X className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        value={newCatName}
+                        onChange={(e) => setNewCatName(e.target.value)}
+                        placeholder="分类名（如 国产剧、美剧）"
+                        aria-label="新增分类名称"
+                        className="sm:w-48 rounded-md border border-slate-300 px-2.5 py-2 sm:py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        value={newCatPath}
+                        onChange={(e) => setNewCatPath(e.target.value)}
+                        placeholder="路径（如 /vodtype/13.html）"
+                        aria-label="新增分类路径"
+                        className="flex-1 min-w-0 rounded-md border border-slate-300 px-2.5 py-2 sm:py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={!newCatName.trim() || !newCatPath.trim()}
+                        onClick={() => {
+                          const name = newCatName.trim();
+                          const rawPath = newCatPath.trim();
+                          if (!name || !rawPath) return;
+                          const path = rawPath.startsWith('http') || rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+                          const tvType = classifyTvType(name, path);
+                          onUpdateSite(selectedSite.id, (s) => ({
+                            ...s,
+                            categories: [...s.categories, { name, path, tvType }],
+                            tvTypes:
+                              tvType !== 'Others' && !s.tvTypes.includes(tvType)
+                                ? [...s.tvTypes, tvType]
+                                : s.tvTypes,
+                          }));
+                          setNewCatName('');
+                          setNewCatPath('');
+                        }}
+                        className="inline-flex items-center justify-center gap-1 px-3 py-2 sm:py-1.5 rounded-md border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap shrink-0"
+                      >
+                        <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>添加分类</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
-              {/* Sample Extracted Items Verification Table */}
-              <div className="pt-4 border-t border-slate-100 space-y-3">
+              {/* Sample Extracted Items Verification (Cards on mobile, Table on desktop) */}
+              <div className="pt-2 border-t border-slate-100 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <h3 className="text-sm font-semibold text-slate-900">
                     实时抓取样本校验 ({selectedSite.sampleItems.length} 条)
@@ -4492,55 +4620,104 @@ export function ExtractorWorkbench({
                     暂无样本条目，建议检查站点是否需要手动调整 listItem 选择器。
                   </p>
                 ) : (
-                  <div className="border border-slate-200 rounded-lg overflow-hidden">
-                    <table className="w-full text-left border-collapse">
-                      <thead>
-                        <tr className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600">
-                          <th className="py-2 px-3 font-medium">片名</th>
-                          <th className="py-2 px-3 font-medium">标注</th>
-                          <th className="py-2 px-3 font-medium text-right">详情路径</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100 text-xs">
-                        {selectedSite.sampleItems.map((item, idx) => (
-                          <tr key={`${item.url}-${idx}`} className="hover:bg-slate-50/70">
-                            <td className="py-2 px-3 font-medium text-slate-900">{item.title}</td>
-                            <td className="py-2 px-3 text-slate-500">{item.badge || '—'}</td>
-                            <td className="py-2 px-3 text-right font-mono text-slate-500">
-                              <div className="inline-flex items-center justify-end gap-2">
-                                <button
-                                  type="button"
-                                  disabled={isVerifyingPlayback}
-                                  onClick={() =>
-                                    void handleVerifyPlayback({
-                                      detailUrl: item.url,
-                                      query: item.title,
-                                    })
-                                  }
-                                  className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 font-sans text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
-                                >
-                                  <Play className="w-2.5 h-2.5" aria-hidden="true" />
-                                  测播
-                                </button>
-                                <a
-                                  href={item.url}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 hover:text-blue-600 max-w-[160px] truncate align-bottom"
-                                >
-                                  <span className="truncate">
-                                    {item.url.replace(selectedSite.mainUrl, '') || '/'}
-                                  </span>
-                                  <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
-                                </a>
-                              </div>
-                            </td>
+                  <>
+                    {/* Mobile stacked cards */}
+                    <div className="sm:hidden border border-slate-200 rounded-xl divide-y divide-slate-100 bg-white overflow-hidden">
+                      {selectedSite.sampleItems.map((item, idx) => (
+                        <div key={`${item.url}-${idx}`} className="p-3 flex items-center justify-between gap-2.5">
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs font-semibold text-slate-900 line-clamp-2 leading-snug">
+                              {item.title}
+                            </div>
+                            <div className="mt-1 flex items-center gap-1.5 text-[11px] text-slate-500 min-w-0">
+                              {item.badge && (
+                                <span className="shrink-0 px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                                  {item.badge}
+                                </span>
+                              )}
+                              <a
+                                href={item.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-0.5 font-mono truncate hover:text-blue-600"
+                              >
+                                <span className="truncate">
+                                  {item.url.replace(selectedSite.mainUrl, '') || '/'}
+                                </span>
+                                <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
+                              </a>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={isVerifyingPlayback}
+                            onClick={() =>
+                              void handleVerifyPlayback({
+                                detailUrl: item.url,
+                                query: item.title,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 shrink-0"
+                          >
+                            <Play className="w-3 h-3" aria-hidden="true" />
+                            <span>测播</span>
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Desktop table */}
+                    <div className="hidden sm:block border border-slate-200 rounded-lg overflow-hidden">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600">
+                            <th className="py-2 px-3 font-medium">片名</th>
+                            <th className="py-2 px-3 font-medium">标注</th>
+                            <th className="py-2 px-3 font-medium text-right">详情路径</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 text-xs">
+                          {selectedSite.sampleItems.map((item, idx) => (
+                            <tr key={`${item.url}-${idx}`} className="hover:bg-slate-50/70">
+                              <td className="py-2 px-3 font-medium text-slate-900">{item.title}</td>
+                              <td className="py-2 px-3 text-slate-500">{item.badge || '—'}</td>
+                              <td className="py-2 px-3 text-right font-mono text-slate-500">
+                                <div className="inline-flex items-center justify-end gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={isVerifyingPlayback}
+                                    onClick={() =>
+                                      void handleVerifyPlayback({
+                                        detailUrl: item.url,
+                                        query: item.title,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 font-sans text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+                                  >
+                                    <Play className="w-2.5 h-2.5" aria-hidden="true" />
+                                    测播
+                                  </button>
+                                  <a
+                                    href={item.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 hover:text-blue-600 max-w-[160px] truncate align-bottom"
+                                  >
+                                    <span className="truncate">
+                                      {item.url.replace(selectedSite.mainUrl, '') || '/'}
+                                    </span>
+                                    <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                  </a>
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
                 )}
+              </div>
               </div>
             </section>
           )}

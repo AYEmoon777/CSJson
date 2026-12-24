@@ -223,20 +223,20 @@ export function RepoSwitcherBar({
               <input
                 ref={importInputRef}
                 type="file"
-                accept=".zip,application/zip"
+                accept=".json,.zip,application/json,application/zip"
                 onChange={handleImportInputChange}
                 className="hidden"
-                aria-label="选择导出的仓库 ZIP 包"
+                aria-label="选择统一备份或旧版仓库包"
               />
               <button
                 type="button"
                 onClick={() => importInputRef.current?.click()}
                 disabled={isImportingRepo}
-                title="导入之前导出的仓库 .zip 包"
+                title="从统一备份恢复仓库与记忆库（支持 .json 与旧版 .zip）"
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap"
               >
                 <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>{isImportingRepo ? '解析中...' : '导入'}</span>
+                <span>{isImportingRepo ? '读取中...' : '恢复'}</span>
               </button>
             </>
           )}

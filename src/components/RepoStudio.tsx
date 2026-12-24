@@ -157,19 +157,20 @@ export function RepoStudio({
               <input
                 ref={importInputRef}
                 type="file"
-                accept=".zip,application/zip"
+                accept=".json,.zip,application/json,application/zip"
                 onChange={handleImportChange}
                 className="hidden"
-                aria-label="选择仓库 ZIP 包"
+                aria-label="选择统一备份或旧版仓库包"
               />
               <button
                 type="button"
                 onClick={() => importInputRef.current?.click()}
                 disabled={isImportingRepo}
+                title="从统一备份恢复仓库与记忆库（支持 .json 与旧版 .zip）"
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>{isImportingRepo ? '解析中...' : '导入仓库包'}</span>
+                <span>{isImportingRepo ? '读取中...' : '恢复备份'}</span>
               </button>
             </>
           )}
@@ -234,35 +235,35 @@ export function RepoStudio({
       {/* Repository Metadata Config */}
       <section
         aria-label="仓库基础信息设置"
-        className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-3"
+        className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-5 space-y-3 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
       >
         <h2 className="text-sm font-semibold text-slate-900">基础配置 (repo.json)</h2>
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
           <div>
             <label htmlFor="repo-name" className="block text-xs font-medium text-slate-700 mb-1">
-              仓库名称 (name)
+              仓库名称
             </label>
             <input
               id="repo-name"
               type="text"
               value={config.name}
               onChange={(e) => onChangeConfig({ ...config, name: e.target.value })}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+              className="w-full rounded-lg border border-slate-300 px-2.5 sm:px-3 py-2 text-xs sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
             />
           </div>
           <div>
             <label htmlFor="repo-author" className="block text-xs font-medium text-slate-700 mb-1">
-              维护者 / 作者 (authors)
+              维护者 / 作者
             </label>
             <input
               id="repo-author"
               type="text"
               value={config.author}
               onChange={(e) => onChangeConfig({ ...config, author: e.target.value })}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+              className="w-full rounded-lg border border-slate-300 px-2.5 sm:px-3 py-2 text-xs sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
             />
           </div>
-          <div className="md:col-span-2">
+          <div className="col-span-2">
             <label htmlFor="repo-desc" className="block text-xs font-medium text-slate-700 mb-1">
               仓库说明 (description)
             </label>
@@ -271,10 +272,10 @@ export function RepoStudio({
               type="text"
               value={config.description}
               onChange={(e) => onChangeConfig({ ...config, description: e.target.value })}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
             />
           </div>
-          <div className="md:col-span-2">
+          <div className="col-span-2">
             <label
               htmlFor="repo-base-raw"
               className="block text-xs font-medium text-slate-700 mb-1"
@@ -289,7 +290,7 @@ export function RepoStudio({
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
             />
           </div>
-          <div className="md:col-span-2">
+          <div className="col-span-2">
             <label
               htmlFor="repo-git-url"
               className="block text-xs font-medium text-slate-700 mb-1"
@@ -335,10 +336,11 @@ export function RepoStudio({
             type="button"
             onClick={onExportZip}
             disabled={isExporting || enabledSites.length === 0}
+            title="仅导出当前仓库的 CloudStream 源码与构建工作流 ZIP"
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <Package className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>导出 ZIP</span>
+            <span>{isExporting ? '打包中...' : '单库构建 ZIP'}</span>
           </button>
         </div>
 
@@ -366,8 +368,12 @@ export function RepoStudio({
         aria-label="JSON 与代码预览"
         className="bg-white border border-slate-200 rounded-xl overflow-hidden"
       >
-        <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-          <div role="tablist" aria-label="生成文件切换" className="flex flex-wrap items-center gap-1">
+        <div className="px-3 py-2.5 sm:px-4 sm:py-3 border-b border-slate-200 flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-2.5 sm:gap-3">
+          <div
+            role="tablist"
+            aria-label="生成文件切换"
+            className="flex flex-nowrap overflow-x-auto sm:flex-wrap items-center gap-1 -mx-1 px-1 pb-0.5 sm:mx-0 sm:px-0 sm:pb-0"
+          >
             {(
               [
                 ['repo', 'repo.json'],

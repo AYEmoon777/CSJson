@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { TopBar, type WorkspaceTab } from './components/TopBar';
 import { RepoSwitcherBar } from './components/RepoSwitcherBar';
 import { ExtractorWorkbench } from './components/ExtractorWorkbench';
@@ -6,7 +6,7 @@ import { SiteMemoryView } from './components/SiteMemoryView';
 import { RepoStudio } from './components/RepoStudio';
 import { AndroidImportGuide } from './components/AndroidImportGuide';
 import { UpdatePromptModal } from './components/UpdatePromptModal';
-import { RepoImportModal } from './components/RepoImportModal';
+import { BackupRestoreModal } from './components/BackupRestoreModal';
 import {
   BUILD_APP_VERSION,
   BUILD_APP_VERSION_CODE,
@@ -27,18 +27,22 @@ import {
   buildSourcesJson,
   validateCloudStreamRepo,
 } from './lib/cloudstream';
-import { downloadRepositoryZip } from './lib/exporter';
+import { downloadRepositoryZip, downloadTextFile } from './lib/exporter';
 import {
-  applyImportedRepoToWorkspaces,
-  parseRepositoryZipFile,
-  type ParsedRepoImport,
-  type RepoImportMode,
-} from './lib/repoImporter';
+  applyFullBackupRestore,
+  buildFullBackupFilename,
+  buildFullBackupPayload,
+  getNonEmptyWorkspaces,
+  parseUnifiedBackupFile,
+  serializeFullBackup,
+  type ParsedUnifiedBackup,
+  type UnifiedRestoreMode,
+} from './lib/fullBackup';
+import type { RepoImportMode } from './lib/repoImporter';
 import { clearEphemeralHostSession } from './lib/nativeBrowser';
 import {
   hydrateSiteProfileFromMemory,
   loadSiteMemoryRecords,
-  mergeSiteMemoryRecords,
   removeSiteMemoryRecord,
   saveSiteMemoryRecords,
   syncSiteSearchStatusToMemory,
@@ -97,12 +101,14 @@ export default function App() {
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
 
-  // Repository ZIP import modal state
-  const [importModalState, setImportModalState] = useState<{
-    parsed: ParsedRepoImport;
+  // Unified backup & restore state
+  const [restoreModalState, setRestoreModalState] = useState<{
+    parsed: ParsedUnifiedBackup;
     fileName: string;
   } | null>(null);
-  const [isImportingRepo, setIsImportingRepo] = useState(false);
+  const [isExportingBackup, setIsExportingBackup] = useState(false);
+  const [isRestoringBackup, setIsRestoringBackup] = useState(false);
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeWorkspace = useMemo(
     () => workspaces.find((w) => w.id === activeWorkspaceId) || workspaces[0],
@@ -435,10 +441,6 @@ export default function App() {
     }
   }
 
-  function handleImportMemoryRecords(incoming: SiteMemoryRecord[], mode: 'merge' | 'replace') {
-    setSiteMemoryRecords((prev) => mergeSiteMemoryRecords(prev, incoming, mode));
-  }
-
   function handleGitHubSynced(res: GitHubSyncResult) {
     const rawBase = res.pluginsJsonUrl.includes('/builds/plugins.json')
       ? `https://raw.githubusercontent.com/${encodeURIComponent(res.owner)}/${encodeURIComponent(
@@ -486,58 +488,135 @@ export default function App() {
     showNotice('临时在线托管 JSON 链接已生成，可直接扫码或复制导入 CloudStream');
   }
 
-  async function handlePickRepoZip(file: File) {
-    setIsImportingRepo(true);
-    try {
-      const res = await parseRepositoryZipFile(file);
-      if (!res.ok) {
-        showNotice(`导入失败：${res.error}`, true);
-        return;
-      }
-      setImportModalState({ parsed: res.data, fileName: file.name });
-    } catch (err) {
-      showNotice(
-        err instanceof Error ? `读取压缩包失败：${err.message}` : '读取压缩包失败，请重试',
-        true
-      );
-    } finally {
-      setIsImportingRepo(false);
+  function handleOpenRestorePicker() {
+    restoreInputRef.current?.click();
+  }
+
+  function handleGlobalRestoreInputChange(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (file) {
+      void handlePickBackupFile(file);
     }
   }
 
-  function handleConfirmRepoImport(opts: {
-    mode: RepoImportMode;
-    overrideLabel: string;
-    overrideRepoName: string;
+  async function handleExportFullBackup() {
+    const nonEmpty = getNonEmptyWorkspaces(workspaces);
+    if (nonEmpty.length === 0 && siteMemoryRecords.length === 0) {
+      showNotice('当前没有非空仓库或历史记忆可供备份');
+      return;
+    }
+    setIsExportingBackup(true);
+    try {
+      const payload = buildFullBackupPayload({
+        workspaces,
+        activeWorkspaceId: activeWorkspace.id,
+        memoryRecords: siteMemoryRecords,
+      });
+      const filename = buildFullBackupFilename();
+      const result = await downloadTextFile(
+        filename,
+        serializeFullBackup(payload),
+        'application/json'
+      );
+      showNotice(
+        `已一键备份 ${payload.summary.repoCount} 个非空仓库（${payload.summary.siteCount} 站）及 ${payload.summary.memoryCount} 条记忆 · ${result.message}`,
+        true
+      );
+    } catch (err) {
+      showNotice(err instanceof Error ? `备份失败：${err.message}` : '备份失败，请稍后重试', true);
+    } finally {
+      setIsExportingBackup(false);
+    }
+  }
+
+  async function handlePickBackupFile(file: File) {
+    setIsRestoringBackup(true);
+    try {
+      const res = await parseUnifiedBackupFile(file);
+      if (!res.ok) {
+        showNotice(`恢复失败：${res.error}`, true);
+        return;
+      }
+      setRestoreModalState({ parsed: res.data, fileName: file.name });
+    } catch (err) {
+      showNotice(
+        err instanceof Error ? `读取备份文件失败：${err.message}` : '读取备份文件失败，请重试',
+        true
+      );
+    } finally {
+      setIsRestoringBackup(false);
+    }
+  }
+
+  function handleConfirmBackupRestore(opts: {
+    mode: UnifiedRestoreMode;
+    selectedRepoKeys: string[];
+    includeMemory: boolean;
+    legacyRepoMode?: RepoImportMode;
+    legacyOverrideLabel?: string;
+    legacyOverrideRepoName?: string;
   }) {
-    if (!importModalState) return;
-    const applied = applyImportedRepoToWorkspaces({
+    if (!restoreModalState) return;
+    const applied = applyFullBackupRestore({
       workspaces,
       activeWorkspaceId: activeWorkspace.id,
-      imported: importModalState.parsed,
+      memoryRecords: siteMemoryRecords,
+      parsed: restoreModalState.parsed,
       mode: opts.mode,
-      overrideLabel: opts.overrideLabel,
-      overrideRepoName: opts.overrideRepoName,
+      selectedRepoKeys: opts.selectedRepoKeys,
+      includeMemory: opts.includeMemory,
+      legacyRepoMode: opts.legacyRepoMode,
+      legacyOverrideLabel: opts.legacyOverrideLabel,
+      legacyOverrideRepoName: opts.legacyOverrideRepoName,
     });
+
     setWorkspaces(applied.workspaces);
     setActiveWorkspaceId(applied.activeWorkspaceId);
+    setSiteMemoryRecords(applied.memoryRecords);
     const targetWs = applied.workspaces.find((w) => w.id === applied.activeWorkspaceId);
     setSelectedSiteId(targetWs?.sites[0]?.id || null);
-    setImportModalState(null);
 
-    if (opts.mode === 'new') {
+    const kind = restoreModalState.parsed.kind;
+    setRestoreModalState(null);
+
+    if (kind === 'legacy-repo-zip') {
+      const lMode = opts.legacyRepoMode || 'new';
+      if (lMode === 'new') {
+        showNotice(
+          `已导入新仓库「${applied.summary.createdWorkspaceLabel || opts.legacyOverrideLabel}」（${applied.summary.restoredSiteCount} 站）`
+        );
+      } else if (lMode === 'merge') {
+        showNotice(
+          `已合并 ${applied.summary.restoredSiteCount} 站到「${activeWorkspace.label}」（更新 ${applied.summary.legacyMergedSiteCount ?? 0} 个重复站）`
+        );
+      } else {
+        showNotice(
+          `已用仓库包覆盖「${activeWorkspace.label}」（${applied.summary.restoredSiteCount} 站）`
+        );
+      }
+      return;
+    }
+
+    if (kind === 'memory-only') {
       showNotice(
-        `已导入新仓库「${applied.createdWorkspaceLabel || opts.overrideLabel}」（${applied.importedSiteCount} 个站点）`
+        `已${opts.mode === 'replace' ? '覆盖' : '合并'}恢复 ${applied.summary.restoredMemoryCount} 条历史站点记忆`
       );
-    } else if (opts.mode === 'merge') {
-      showNotice(
-        `已合并 ${applied.importedSiteCount} 个站点到「${activeWorkspace.label}」（更新 ${applied.mergedCount} 个重复站）`
-      );
-    } else {
-      showNotice(
-        `已用仓库包覆盖「${activeWorkspace.label}」（${applied.importedSiteCount} 个站点）`
+      return;
+    }
+
+    const parts: string[] = [];
+    if (applied.summary.restoredRepoCount > 0) {
+      parts.push(
+        `${applied.summary.restoredRepoCount} 个非空仓库（${applied.summary.restoredSiteCount} 站）`
       );
     }
+    if (applied.summary.restoredMemoryCount > 0) {
+      parts.push(`${applied.summary.restoredMemoryCount} 条记忆`);
+    }
+    showNotice(
+      `已${opts.mode === 'replace' ? '覆盖' : '合并'}恢复 ${parts.join(' 与 ') || '所选备份'}`
+    );
   }
 
   async function handleExportZip() {
@@ -567,7 +646,11 @@ export default function App() {
     }
   }
 
-  const enabledSiteCount = sites.filter((s) => s.enabled).length;
+  const nonEmptyWorkspaces = useMemo(() => getNonEmptyWorkspaces(workspaces), [workspaces]);
+  const totalNonEmptySites = useMemo(
+    () => nonEmptyWorkspaces.reduce((acc, w) => acc + w.sites.length, 0),
+    [nonEmptyWorkspaces]
+  );
   const otherWorkspaces = useMemo(
     () =>
       workspaces
@@ -578,14 +661,26 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
+      <input
+        ref={restoreInputRef}
+        type="file"
+        accept=".json,.zip,application/json,application/zip"
+        onChange={handleGlobalRestoreInputChange}
+        className="hidden"
+        aria-label="选择统一备份或旧版仓库包"
+      />
+
       <TopBar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
-        enabledSiteCount={enabledSiteCount}
+        nonEmptyRepoCount={nonEmptyWorkspaces.length}
+        totalSiteCount={totalNonEmptySites}
         memoryCount={siteMemoryRecords.length}
         hasAppUpdate={updateCheckResult?.status === 'update_available'}
-        onExportZip={handleExportZip}
-        isExporting={isExporting}
+        onExportBackup={() => void handleExportFullBackup()}
+        onOpenRestore={handleOpenRestorePicker}
+        isExporting={isExportingBackup}
+        isRestoring={isRestoringBackup}
       />
 
       {notice && (
@@ -646,8 +741,8 @@ export default function App() {
           onCreateWorkspace={handleCreateWorkspace}
           onUpdateWorkspace={handleUpdateWorkspace}
           onDeleteWorkspace={handleDeleteWorkspace}
-          onImportRepoFile={(file) => void handlePickRepoZip(file)}
-          isImportingRepo={isImportingRepo}
+          onImportRepoFile={(file) => void handlePickBackupFile(file)}
+          isImportingRepo={isRestoringBackup}
         />
 
         {activeTab === 'extractor' && (
@@ -673,12 +768,16 @@ export default function App() {
         {activeTab === 'memory' && (
           <SiteMemoryView
             records={siteMemoryRecords}
+            nonEmptyRepoCount={nonEmptyWorkspaces.length}
+            totalSiteCount={totalNonEmptySites}
+            isExportingBackup={isExportingBackup}
+            isRestoringBackup={isRestoringBackup}
+            onExportBackup={() => void handleExportFullBackup()}
+            onOpenRestore={handleOpenRestorePicker}
             onApplyToWorkspace={handleApplyMemoryToWorkspace}
             onRunAutoVerify={handleRunAutoVerifyFromMemory}
             onDeleteRecord={handleDeleteMemoryRecord}
-            onImportRecords={handleImportMemoryRecords}
             onGoToExtractor={() => setActiveTab('extractor')}
-            onNotify={(msg) => showNotice(msg, true)}
           />
         )}
 
@@ -692,8 +791,8 @@ export default function App() {
             sourcesJson={sourcesJson}
             issues={validationIssues}
             onExportZip={handleExportZip}
-            onImportRepoFile={(file) => void handlePickRepoZip(file)}
-            isImportingRepo={isImportingRepo}
+            onImportRepoFile={(file) => void handlePickBackupFile(file)}
+            isImportingRepo={isRestoringBackup}
             isExporting={isExporting}
             onGoToAndroid={() => setActiveTab('android')}
             onNotify={(msg) => showNotice(msg, true)}
@@ -744,14 +843,14 @@ export default function App() {
         />
       )}
 
-      <RepoImportModal
-        open={Boolean(importModalState)}
-        parsed={importModalState?.parsed || null}
-        fileName={importModalState?.fileName || ''}
+      <BackupRestoreModal
+        open={Boolean(restoreModalState)}
+        parsed={restoreModalState?.parsed || null}
+        fileName={restoreModalState?.fileName || ''}
         workspaces={workspaces}
         activeWorkspaceLabel={activeWorkspace.label}
-        onClose={() => setImportModalState(null)}
-        onConfirm={handleConfirmRepoImport}
+        onClose={() => setRestoreModalState(null)}
+        onConfirm={handleConfirmBackupRestore}
       />
 
       <footer className="border-t border-slate-200 bg-white">

@@ -68,7 +68,7 @@ const VALID_TV_TYPES = new Set<TvType>([
 
 const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
-function stripDangerousKeys<T>(value: T): T {
+export function stripDangerousKeys<T>(value: T): T {
   if (Array.isArray(value)) {
     return value.map((item) => stripDangerousKeys(item)) as unknown as T;
   }
@@ -83,7 +83,7 @@ function stripDangerousKeys<T>(value: T): T {
   return value;
 }
 
-function safeHttpUrl(raw: unknown, fallback = ''): string {
+export function safeHttpUrl(raw: unknown, fallback = ''): string {
   if (typeof raw !== 'string') return fallback;
   const trimmed = raw.trim();
   if (!trimmed) return fallback;
@@ -108,7 +108,7 @@ function safeOriginUrl(raw: unknown): string {
   }
 }
 
-function safeString(raw: unknown, fallback = '', maxLen = 500): string {
+export function safeString(raw: unknown, fallback = '', maxLen = 500): string {
   if (typeof raw !== 'string') return fallback;
   const trimmed = raw.trim();
   return trimmed ? trimmed.slice(0, maxLen) : fallback;
@@ -343,11 +343,11 @@ export function buildWorkspaceBackupPayload(params: {
   };
 }
 
-function makeImportedSiteId(internalName: string, index: number): string {
+export function makeImportedSiteId(internalName: string, index: number): string {
   return `imp-${sanitizeInternalName(internalName, `site${index + 1}`).toLowerCase()}-${Date.now().toString(36)}-${index}`;
 }
 
-function sanitizeImportedSite(raw: unknown, index: number): ExtractedSiteProfile | null {
+export function sanitizeImportedSite(raw: unknown, index: number): ExtractedSiteProfile | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Partial<ExtractedSiteProfile>;
   const mainUrl = safeOriginUrl(obj.mainUrl) || safeHttpUrl(obj.mainUrl, '');

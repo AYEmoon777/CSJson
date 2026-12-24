@@ -568,20 +568,20 @@ export function AutoPipelinePanel({
         <div
           role="tablist"
           aria-label="智能解析模式"
-          className="inline-flex items-center p-1 rounded-lg bg-slate-100 border border-slate-200"
+          className="w-full sm:w-auto grid grid-cols-2 sm:inline-flex items-center p-1 rounded-lg bg-slate-100 border border-slate-200"
         >
           <button
             type="button"
             role="tab"
             aria-selected={consoleMode === 'single'}
             onClick={() => setConsoleMode('single')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
+            className={`inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
               consoleMode === 'single'
                 ? 'bg-white text-blue-700 shadow-xs'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            <Brain className="w-3.5 h-3.5" aria-hidden="true" />
+            <Brain className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
             <span>单站极速智驾</span>
           </button>
           <button
@@ -589,14 +589,14 @@ export function AutoPipelinePanel({
             role="tab"
             aria-selected={consoleMode === 'batch'}
             onClick={() => setConsoleMode('batch')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
+            className={`inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
               consoleMode === 'batch'
                 ? 'bg-white text-blue-700 shadow-xs'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            <Layers className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>多站批量静默队列</span>
+            <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>批量静默队列</span>
           </button>
         </div>
 
@@ -663,16 +663,16 @@ export function AutoPipelinePanel({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2.5 pt-0.5">
-              <p className="text-xs text-slate-500">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-2.5 pt-0.5">
+              <p className="text-[11px] sm:text-xs text-slate-500 leading-relaxed">
                 并行竞速 HTTP 与 Chromium WebView（1~2 秒拿 DOM）；直连遇 TLS/403 自动熔断并全程切换 WebView 通道。
               </p>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto">
                 <button
                   type="button"
                   onClick={() => void handleDirectBrowserCaptureAndSolve()}
                   disabled={isRunning || isAssistingHuman || !urlInput.trim()}
-                  className="inline-flex items-center gap-1.5 h-9 px-3 text-xs sm:text-sm font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap"
+                  className="inline-flex items-center justify-center gap-1.5 h-9 px-3 text-xs sm:text-sm font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap"
                 >
                   <Compass className="w-4 h-4 shrink-0" aria-hidden="true" />
                   <span>秒开浏览器抓站并智解</span>
@@ -681,7 +681,7 @@ export function AutoPipelinePanel({
                   <button
                     type="button"
                     onClick={handleStopSingle}
-                    className="inline-flex items-center gap-1.5 h-9 px-3 text-sm font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
+                    className="inline-flex items-center justify-center gap-1.5 h-9 px-3 text-sm font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
                   >
                     <Square className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
                     <span>停止</span>
@@ -690,7 +690,7 @@ export function AutoPipelinePanel({
                 <button
                   type="submit"
                   disabled={isRunning || !urlInput.trim()}
-                  className="inline-flex items-center gap-1.5 h-9 px-4 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap"
+                  className="inline-flex items-center justify-center gap-1.5 h-9 px-4 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap"
                 >
                   {isRunning ? (
                     <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
