@@ -9,6 +9,7 @@ import {
   mergeProbedRouteResult,
   QueueCancelledError,
   rankRoutesBySpeedAndQuality,
+  runSilentBatchSniff,
 } from './verifyQueue.ts';
 import {
   isLikelyAdOrPreviewStreamUrl,
@@ -503,4 +504,67 @@ test('probeStreamLatencySmart uses CapacitorHttp on native Android with Referer/
   } finally {
     (globalThis as { window?: unknown }).window = prevWindow;
   }
+});
+
+test('runSilentBatchSniff caps concurrency at 2, halts on challengeDetected, and honors abort', async () => {
+  let active = 0;
+  let peakActive = 0;
+  const seenDone: Array<[number, number]> = [];
+
+  const summary = await runSilentBatchSniff(
+    ['v1', 'v2', 'v3', 'v4', 'v5'],
+    async (id) => {
+      active += 1;
+      peakActive = Math.max(peakActive, active);
+      await sleep(25);
+      active -= 1;
+      return { id, challenge: false };
+    },
+    {
+      concurrency: 2,
+      onItemDone: (_item, _res, done, total) => seenDone.push([done, total]),
+    }
+  );
+  assert.equal(peakActive, 2);
+  assert.equal(summary.results.length, 5);
+  assert.equal(summary.challengeHit, false);
+  assert.equal(summary.aborted, false);
+  assert.deepEqual(seenDone[seenDone.length - 1], [5, 5]);
+
+  // Challenge circuit breaker stops remaining items early
+  const startedCf: string[] = [];
+  const cfSummary = await runSilentBatchSniff(
+    ['c1', 'c2', 'c3', 'c4', 'c5'],
+    async (id) => {
+      startedCf.push(id);
+      await sleep(15);
+      return { id, challenge: id === 'c1' };
+    },
+    {
+      concurrency: 1,
+      isChallengeHit: (r) => r.challenge,
+    }
+  );
+  assert.equal(cfSummary.challengeHit, true);
+  assert.equal(cfSummary.challengeItem, 'c1');
+  assert.deepEqual(startedCf, ['c1']);
+
+  // Abort stops dispatching subsequent items
+  let cancel = false;
+  const startedAbort: string[] = [];
+  const abortSummary = await runSilentBatchSniff(
+    ['a1', 'a2', 'a3'],
+    async (id) => {
+      startedAbort.push(id);
+      await sleep(15);
+      cancel = true;
+      return { id };
+    },
+    {
+      concurrency: 1,
+      shouldAbort: () => cancel,
+    }
+  );
+  assert.equal(abortSummary.aborted, true);
+  assert.deepEqual(startedAbort, ['a1']);
 });

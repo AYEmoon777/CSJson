@@ -340,3 +340,75 @@ export function mergeProbedRouteResult<T extends MergeableRouteLike>(
         : '内置浏览器已捕获（直连测速受限/超时，可点「预览试播」播放）',
   };
 }
+
+export const DEFAULT_SILENT_SNIFF_CONCURRENCY = 2;
+
+export interface SilentBatchSniffOptions<T, R> {
+  concurrency?: number;
+  shouldAbort?: () => boolean;
+  isChallengeHit?: (result: R) => boolean;
+  onItemDone?: (item: T, result: R, done: number, total: number) => void;
+}
+
+export interface SilentBatchSniffSummary<T, R> {
+  results: Array<{ item: T; result: R }>;
+  aborted: boolean;
+  challengeHit: boolean;
+  challengeItem?: T;
+}
+
+/**
+ * Executes silent background WebView stream captures with strictly bounded concurrency
+ * (default 2) so batch speed tests never overwhelm mobile RAM/CPU, supports instant cancel,
+ * and stops immediately when an interactive Cloudflare challenge is detected.
+ */
+export async function runSilentBatchSniff<T, R>(
+  items: T[],
+  worker: (item: T) => Promise<R>,
+  options?: SilentBatchSniffOptions<T, R>
+): Promise<SilentBatchSniffSummary<T, R>> {
+  const total = items.length;
+  const results: Array<{ item: T; result: R }> = [];
+  if (total === 0) {
+    return { results, aborted: false, challengeHit: false };
+  }
+  const concurrency = Math.max(
+    1,
+    Math.min(4, Math.round(options?.concurrency ?? DEFAULT_SILENT_SNIFF_CONCURRENCY))
+  );
+  let cursor = 0;
+  let done = 0;
+  let aborted = false;
+  let challengeHit = false;
+  let challengeItem: T | undefined;
+
+  const shouldStop = () => aborted || challengeHit || Boolean(options?.shouldAbort?.());
+
+  const runWorker = async () => {
+    while (!shouldStop()) {
+      const idx = cursor++;
+      if (idx >= total) break;
+      const item = items[idx];
+      const result = await worker(item);
+      results.push({ item, result });
+      done += 1;
+      if (options?.isChallengeHit?.(result) && !challengeHit) {
+        challengeHit = true;
+        challengeItem = item;
+      }
+      options?.onItemDone?.(item, result, done, total);
+    }
+  };
+
+  const workerCount = Math.min(concurrency, total);
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  if (!challengeHit && options?.shouldAbort?.()) {
+    aborted = true;
+  }
+  return {
+    results,
+    aborted,
+    challengeHit,
+    ...(challengeItem !== undefined ? { challengeItem } : {}),
+  };
+}

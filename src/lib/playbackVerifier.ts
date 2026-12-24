@@ -91,6 +91,7 @@ export interface BrowserSniffCandidate {
 export interface BrowserSniffResult {
   used: boolean;
   available: boolean;
+  challengeDetected?: boolean;
   error?: string;
   cookies?: string;
   userAgent?: string;

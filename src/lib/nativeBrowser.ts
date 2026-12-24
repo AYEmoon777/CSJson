@@ -99,6 +99,7 @@ interface NativeBrowserPluginInterface {
   }) => Promise<{
     used?: boolean;
     available?: boolean;
+    challengeDetected?: boolean;
     error?: string;
     cookies?: string;
     userAgent?: string;
@@ -906,6 +907,7 @@ export async function sniffNativePlayback(
     return {
       used: Boolean(res.used ?? true),
       available: Boolean(res.available ?? true),
+      ...(res.challengeDetected ? { challengeDetected: true } : {}),
       error: res.error,
       cookies: res.cookies,
       userAgent: res.userAgent,

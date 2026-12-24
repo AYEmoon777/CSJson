@@ -95,13 +95,16 @@ import {
   parseCurlCommand,
 } from '../lib/fallbackExtract';
 import {
+  getEphemeralHostSession,
   getHostSessionStatus,
   isMediaResourceUrl,
   isNativeAutoChallengeAvailable,
   isNativeBrowserAvailable,
+  isNativePlaybackSniffAvailable,
   launchExternalPlayer,
   listAvailableExternalPlayers,
   openNativeBrowser,
+  sniffNativePlayback,
   solveNativeChallenge,
 } from '../lib/nativeBrowser';
 import {
@@ -136,6 +139,7 @@ import {
   mergeProbedRouteResult,
   QueueCancelledError,
   rankRoutesBySpeedAndQuality,
+  runSilentBatchSniff,
   type VerifyQueueSnapshot,
 } from '../lib/verifyQueue';
 import heroPrismArtwork from '../assets/images/studio_optical_prism_1797802232618.jpg';
@@ -315,6 +319,15 @@ export function ExtractorWorkbench({
   const [sortSearchByLatency, setSortSearchByLatency] = useState<boolean>(false);
   const [isBatchSpeedTesting, setIsBatchSpeedTesting] = useState<boolean>(false);
   const [batchSpeedProgress, setBatchSpeedProgress] = useState<{ done: number; total: number } | null>(null);
+  const [silentBatchSniffEnabled, setSilentBatchSniffEnabled] = useState<boolean>(true);
+  const [silentSniffProgress, setSilentSniffProgress] = useState<{
+    done: number;
+    total: number;
+    captured: number;
+  } | null>(null);
+  const [silentSniffChallengeUrl, setSilentSniffChallengeUrl] = useState<string | null>(null);
+  const [silentSniffSummary, setSilentSniffSummary] = useState<string | null>(null);
+  const silentSniffAbortRef = useRef(false);
   const [probingRouteUrls, setProbingRouteUrls] = useState<Record<string, boolean>>({});
   const [defaultExternalPlayer, setDefaultExternalPlayer] = useState<ExternalPlayerApp | null>(() =>
     loadDefaultExternalPlayer()
@@ -387,6 +400,12 @@ export function ExtractorWorkbench({
   } | null>(null);
 
   const selectedSite = sites.find((s) => s.id === selectedSiteId) || sites[0] || null;
+  useEffect(() => {
+    silentSniffAbortRef.current = true;
+    setSilentSniffProgress(null);
+    setSilentSniffChallengeUrl(null);
+    setSilentSniffSummary(null);
+  }, [selectedSite?.id]);
   const activeSniffResult = sniffResult ?? selectedSite?.savedSniffResult ?? null;
   const suggestedKeywordPick = useMemo(
     () =>
@@ -1140,7 +1159,14 @@ export function ExtractorWorkbench({
     pageItems: Array<{ title: string; url: string; posterUrl?: string }>
   ) {
     if (!selectedSite || pageItems.length === 0 || isBatchSpeedTesting) return;
-    const siteId = selectedSite.id;
+    const siteSnapshot = selectedSite;
+    const siteId = siteSnapshot.id;
+    const usePhase2SilentSniff =
+      Boolean(silentBatchSniffEnabled && isNativePlaybackSniffAvailable());
+    silentSniffAbortRef.current = false;
+    setSilentSniffProgress(null);
+    setSilentSniffChallengeUrl(null);
+    setSilentSniffSummary(null);
     setIsBatchSpeedTesting(true);
     setSortSearchByLatency(true);
     setBatchSpeedProgress({ done: 0, total: pageItems.length });
@@ -1150,14 +1176,27 @@ export function ExtractorWorkbench({
       setBatchSpeedProgress({ done, total: pageItems.length });
     };
 
+    const hasFullPlayableCached = (url: string): boolean => {
+      const c = videoPlaybackCacheRef.current[cacheKeyFor(siteId, url)];
+      if (!c) return false;
+      return c.verification.routes.some(
+        (r) =>
+          r.playable &&
+          !r.isAdSuspect &&
+          !r.isLiveStream &&
+          !r.isShortClip &&
+          !isLikelyAdOrPreviewStreamUrl(r.streamUrl)
+      );
+    };
+
     try {
+      // Phase 1: fast concurrent HTTP decryption & direct-link re-probe (no slow WebViews blocking pool)
       await Promise.all(
         pageItems.map(async (item) => {
           const key = cacheKeyFor(siteId, item.url);
           const cached = videoPlaybackCacheRef.current[key];
           try {
-            if (cached && cached.verification.routes.length > 0) {
-              // Fast direct-link latency re-probe for already-cached videos
+            if (cached && hasFullPlayableCached(item.url)) {
               await handleProbeRoutes(cached.verification);
             } else {
               await handleVerifyPlayback({
@@ -1166,6 +1205,8 @@ export function ExtractorWorkbench({
                 posterUrl: resolvedPosters[item.url] || item.posterUrl || undefined,
                 focusOnClick: false,
                 skipAutoBrowserPrompt: true,
+                forceRefresh: Boolean(cached),
+                enableBrowserSniffOverride: !usePhase2SilentSniff,
               });
             }
           } finally {
@@ -1173,7 +1214,200 @@ export function ExtractorWorkbench({
           }
         })
       );
+
+      // Phase 2: silent muted background WebView stream capture for items needing real browser playback
+      if (usePhase2SilentSniff && !silentSniffAbortRef.current) {
+        const pendingSniffItems = pageItems.filter(
+          (item) => !isMediaResourceUrl(item.url) && !hasFullPlayableCached(item.url)
+        );
+        if (pendingSniffItems.length > 0) {
+          let capturedCount = 0;
+          setSilentSniffProgress({
+            done: 0,
+            total: pendingSniffItems.length,
+            captured: 0,
+          });
+          const hostSession = getEphemeralHostSession(siteSnapshot.mainUrl);
+          const sniffCookie =
+            [customCookie.trim(), hostSession?.cookies].filter(Boolean).join('; ') || undefined;
+          const sniffUaMode: 'mobile' | 'desktop' =
+            (customUserAgent || hostSession?.userAgent || '').includes('Windows NT')
+              ? 'desktop'
+              : 'mobile';
+
+          const sniffSummary = await runSilentBatchSniff(
+            pendingSniffItems,
+            async (item) => {
+              const sniffStartedAt = Date.now();
+              const sniffRes = await sniffNativePlayback(item.url, {
+                ua: sniffUaMode,
+                cookie: sniffCookie,
+                referer: resolveSiteHomeUrl(siteSnapshot),
+                timeoutMs: 11000,
+              });
+              if (sniffRes.streams.length === 0) {
+                return {
+                  challengeDetected: Boolean(sniffRes.challengeDetected),
+                  captured: false,
+                };
+              }
+              const byUrl = new Map<string, (typeof sniffRes.streams)[number]>();
+              for (const s of sniffRes.streams) {
+                if (s?.streamUrl && /^https?:\/\//i.test(s.streamUrl) && !byUrl.has(s.streamUrl)) {
+                  byUrl.set(s.streamUrl, s);
+                }
+              }
+              const orderedUrls = rankAndFilterExtractedStreams(
+                Array.from(byUrl.keys()),
+                item.url
+              );
+              const hasNonAd = orderedUrls.some((u) => !isLikelyAdOrPreviewStreamUrl(u));
+              const rawRoutes: VerifiedStreamRoute[] = orderedUrls
+                .filter((u) => !hasNonAd || !isLikelyAdOrPreviewStreamUrl(u))
+                .slice(0, 6)
+                .map((u, idx) => {
+                  const s = byUrl.get(u)!;
+                  const adSuspect = isLikelyAdOrPreviewStreamUrl(u);
+                  const headers = resolveBestBrowserStreamHeaders(
+                    { url: s.streamUrl, referer: s.referer, origin: s.origin },
+                    item.url,
+                    s.userAgent || sniffRes.userAgent || customUserAgent.trim() || undefined
+                  );
+                  return {
+                    serverLabel: `后台抓流 ${idx + 1}`,
+                    streamUrl: s.streamUrl,
+                    streamType: s.streamType || 'hls',
+                    decryptionChain: ['后台静音 WebView 自动抓流'],
+                    capturedHeaders: headers,
+                    playable: !adSuspect,
+                    ...(adSuspect ? { isAdSuspect: true } : {}),
+                    decryptLatencyMs: Math.max(1, Date.now() - sniffStartedAt),
+                    statusText: adSuspect
+                      ? '疑似广告/直播窗流（已自动过滤）'
+                      : '后台抓流完成（正在校验可播性与延迟...）',
+                    source: 'browser-sniff' as const,
+                  };
+                });
+
+              if (rawRoutes.length === 0) {
+                return {
+                  challengeDetected: Boolean(sniffRes.challengeDetected),
+                  captured: false,
+                };
+              }
+
+              const probedRoutes = await Promise.all(
+                rawRoutes.map(async (route) => {
+                  const probed = await probeStreamLatencySmart(route);
+                  return mergeProbedRouteResult(route, probed);
+                })
+              );
+              const rankedRoutes = rankRoutesBySpeedAndQuality(probedRoutes, {
+                preferSpeed: true,
+                isDisguised: isDisguisedStreamRoute,
+              });
+              const nonAdRoutes = rankedRoutes.filter(
+                (r) =>
+                  !r.isAdSuspect &&
+                  !r.isLiveStream &&
+                  !r.isShortClip &&
+                  !isLikelyAdOrPreviewStreamUrl(r.streamUrl)
+              );
+              const fullPlayable = nonAdRoutes.filter((r) => r.playable);
+              const best = fullPlayable[0] || nonAdRoutes[0] || rankedRoutes[0];
+              const nextPv: PlaybackVerificationSummary = {
+                verifiedAt: new Date().toISOString(),
+                status: fullPlayable.length > 0 ? 'playable' : 'partial',
+                testedTitle: item.title,
+                testedDetailUrl: item.url,
+                playableCount: rankedRoutes.filter((r) => r.playable).length,
+                totalRoutesTested: rankedRoutes.length,
+                bestStreamUrl: best?.streamUrl,
+                bestStreamType: best?.streamType,
+                bestHeaders: best?.capturedHeaders,
+                decryptionMethods: ['browser-network-sniff'],
+                usedBrowserSniff: true,
+                totalDecryptMs: Math.max(1, Date.now() - sniffStartedAt),
+                summaryText:
+                  fullPlayable.length > 0
+                    ? `后台静默抓流成功：${fullPlayable.length} 条可用正片${
+                        typeof fullPlayable[0].responseLatencyMs === 'number'
+                          ? ` · 直链 ${formatLatencyLabel(fullPlayable[0].responseLatencyMs)}`
+                          : ''
+                      }`
+                    : '后台抓流仅检测到疑似广告/直播短窗/短片',
+                routes: rankedRoutes,
+              };
+
+              const key = cacheKeyFor(siteId, item.url);
+              const prevEntry = videoPlaybackCacheRef.current[key];
+              const entry: CachedVideoPlayback = {
+                siteId,
+                detailUrl: item.url,
+                title: item.title,
+                posterUrl: resolvedPosters[item.url] || item.posterUrl || prevEntry?.posterUrl,
+                metadata: prevEntry?.metadata,
+                verification: nextPv,
+                logs: [...(prevEntry?.logs || []), ...sniffRes.logs],
+                mediaProxyToken: prevEntry?.mediaProxyToken,
+                cachedAt: Date.now(),
+              };
+              videoPlaybackCacheRef.current = {
+                ...videoPlaybackCacheRef.current,
+                [key]: entry,
+              };
+              setVideoPlaybackCache((prev) => ({
+                ...prev,
+                [key]: entry,
+              }));
+              if (focusedVideoUrlRef.current === item.url) {
+                setSelectedRouteTabIdx(0);
+                setPlaybackVerifyLogs(entry.logs);
+                onUpdateSite(siteId, (prev) => ({
+                  ...prev,
+                  playbackVerification: nextPv,
+                  toolSteps: upsertPlaybackToolStep(prev.toolSteps, nextPv),
+                }));
+              }
+              return {
+                challengeDetected: false,
+                captured: fullPlayable.length > 0,
+              };
+            },
+            {
+              concurrency: 2,
+              shouldAbort: () => silentSniffAbortRef.current,
+              isChallengeHit: (r) => r.challengeDetected,
+              onItemDone: (_item, res, sDone, sTotal) => {
+                if (res.captured) capturedCount += 1;
+                setSilentSniffProgress({
+                  done: sDone,
+                  total: sTotal,
+                  captured: capturedCount,
+                });
+              },
+            }
+          );
+
+          if (sniffSummary.challengeHit && sniffSummary.challengeItem) {
+            setSilentSniffChallengeUrl(sniffSummary.challengeItem.url);
+            setSilentSniffSummary(
+              `后台捕获 ${capturedCount}/${pendingSniffItems.length} 条，遇人机验证已暂停`
+            );
+          } else if (sniffSummary.aborted) {
+            setSilentSniffSummary(
+              `已停止后台抓流（已捕获 ${capturedCount}/${pendingSniffItems.length} 条）`
+            );
+          } else {
+            setSilentSniffSummary(
+              `后台免开页抓流完成：捕获 ${capturedCount}/${pendingSniffItems.length} 条`
+            );
+          }
+          setSessionNowTick(Date.now());
+        }
+      }
     } finally {
+      setSilentSniffProgress(null);
       setIsBatchSpeedTesting(false);
     }
   }
@@ -1186,6 +1420,7 @@ export function ExtractorWorkbench({
     skipAutoBrowserPrompt?: boolean;
     forceRefresh?: boolean;
     focusOnClick?: boolean;
+    enableBrowserSniffOverride?: boolean;
   }) {
     if (!selectedSite) return;
     const siteSnapshot = selectedSite;
@@ -1251,7 +1486,10 @@ export function ExtractorWorkbench({
             {
               query: effectiveQuery,
               detailUrl: effectiveDetailUrl,
-              enableBrowserSniff: Boolean(enableBrowserSniff || opts?.forceBrowserSniff),
+              enableBrowserSniff:
+                opts?.enableBrowserSniffOverride !== undefined
+                  ? opts.enableBrowserSniffOverride
+                  : Boolean(enableBrowserSniff || opts?.forceBrowserSniff),
               forceBrowserSniff: Boolean(opts?.forceBrowserSniff),
             },
             {
@@ -4348,6 +4586,47 @@ export function ExtractorWorkbench({
                                   >
                                     <span>{sortSearchByLatency ? '已按延迟排序' : '按延迟排序'}</span>
                                   </button>
+                                  {isNativePlaybackSniffAvailable() && (
+                                    <button
+                                      type="button"
+                                      data-testid="toggle-silent-batch-sniff-btn"
+                                      onClick={() => setSilentBatchSniffEnabled((v) => !v)}
+                                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                                        silentBatchSniffEnabled
+                                          ? 'border-blue-200 bg-blue-50/80 text-blue-700'
+                                          : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-50'
+                                      }`}
+                                      title="直连解密失败时，在后台静音并发捕获直链，无需逐个打开播放页"
+                                    >
+                                      <span>{silentBatchSniffEnabled ? '免开页抓流:开' : '免开页抓流:关'}</span>
+                                    </button>
+                                  )}
+                                  {silentSniffProgress && (
+                                    <div
+                                      role="status"
+                                      data-testid="silent-sniff-progress"
+                                      className="inline-flex items-center gap-1.5 rounded-md border border-indigo-200 bg-indigo-50/80 px-2 py-1 text-[10px] font-medium text-indigo-800"
+                                    >
+                                      <Loader2 className="h-3 w-3 animate-spin text-indigo-600 shrink-0" />
+                                      <span>
+                                        后台抓流 {silentSniffProgress.done}/{silentSniffProgress.total} · 捕获 {silentSniffProgress.captured}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          silentSniffAbortRef.current = true;
+                                        }}
+                                        className="rounded border border-indigo-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 hover:bg-indigo-100"
+                                      >
+                                        停止
+                                      </button>
+                                    </div>
+                                  )}
+                                  {!silentSniffProgress && silentSniffSummary && (
+                                    <span className="text-[10px] text-slate-500">
+                                      {silentSniffSummary}
+                                    </span>
+                                  )}
                                 </div>
                                 {(verifyQueueSnap.totalActive > 0 || verifyQueueSnap.totalQueued > 0) && (
                                   <div
@@ -4374,6 +4653,36 @@ export function ExtractorWorkbench({
                                   </div>
                                 )}
                               </div>
+                              {silentSniffChallengeUrl && (
+                                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/90 px-2.5 py-1.5 text-[11px] text-amber-900">
+                                  <span>
+                                    检测到人机验证，只需过一次验证，回来后即可继续免开页后台批量抓流
+                                  </span>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const u = silentSniffChallengeUrl;
+                                        setSilentSniffChallengeUrl(null);
+                                        void handleOpenInAppBrowser(u, {
+                                          verifyOnly: true,
+                                          autoCloseOnStream: true,
+                                        });
+                                      }}
+                                      className="rounded border border-amber-300 bg-amber-600 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-amber-700"
+                                    >
+                                      过一次验证
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setSilentSniffChallengeUrl(null)}
+                                      className="rounded border border-amber-200 bg-white px-2 py-0.5 text-[10px] text-amber-800 hover:bg-amber-100"
+                                    >
+                                      关闭
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
 
                               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 items-start gap-2.5">
                                 {pageItems.map((item, idx) => {
