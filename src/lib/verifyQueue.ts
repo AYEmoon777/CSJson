@@ -276,3 +276,67 @@ export function rankRoutesBySpeedAndQuality<T extends RankableRouteLike>(
     return (a.streamType === 'hls' ? 0 : 1) - (b.streamType === 'hls' ? 0 : 1);
   });
 }
+
+export interface MergeableRouteLike extends RankableRouteLike {
+  source?: 'http-decrypt' | 'browser-sniff';
+  playlistStatus?: number;
+  segmentStatus?: number;
+  segmentMagic?: string;
+  statusText?: string;
+  errorReason?: string;
+  lastProbedAt?: number;
+}
+
+/**
+ * Merges a freshly probed route result back into its original route while protecting
+ * real Chromium WebView captures (`source === 'browser-sniff'`) from false downgrades
+ * caused by probe-side WAF/403/CORS/TLS limits. Confirmed ads, rolling live windows,
+ * 404/410 expired URLs, and HTML-instead-of-M3U8 responses are still applied honestly.
+ */
+export function mergeProbedRouteResult<T extends MergeableRouteLike>(
+  original: T,
+  probed: T
+): T {
+  if (original.source !== 'browser-sniff' || !original.playable) {
+    return probed;
+  }
+  if (probed.playable) {
+    return probed;
+  }
+  // Confirmed ad, live-cam rolling window, or non-media HTML body
+  if (
+    probed.isAdSuspect ||
+    probed.isLiveStream ||
+    probed.segmentMagic === 'html-error'
+  ) {
+    return probed;
+  }
+  const status = probed.playlistStatus ?? probed.segmentStatus;
+  // Confirmed missing/removed resource
+  if (status === 404 || status === 410 || status === 451) {
+    return probed;
+  }
+  const isProbeBlockedOrTransport =
+    status === 403 ||
+    status === 401 ||
+    status === 429 ||
+    status === 0 ||
+    status === undefined ||
+    (status >= 500 && status <= 599);
+  if (!isProbeBlockedOrTransport) {
+    return probed;
+  }
+
+  return {
+    ...original,
+    responseLatencyMs: probed.responseLatencyMs ?? original.responseLatencyMs,
+    lastProbedAt: probed.lastProbedAt ?? Date.now(),
+    playlistStatus: probed.playlistStatus,
+    segmentStatus: probed.segmentStatus,
+    errorReason: undefined,
+    statusText:
+      status && status > 0
+        ? `内置浏览器已捕获（直连测速受限 HTTP ${status}，可点「预览试播」播放）`
+        : '内置浏览器已捕获（直连测速受限/超时，可点「预览试播」播放）',
+  };
+}

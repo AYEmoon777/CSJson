@@ -6,6 +6,7 @@ import {
   createSemaphore,
   formatLatencyLabel,
   getLatencyTone,
+  mergeProbedRouteResult,
   QueueCancelledError,
   rankRoutesBySpeedAndQuality,
 } from './verifyQueue.ts';
@@ -19,7 +20,8 @@ import {
   verifyStreamPlayability,
   type VerifierFetcher,
 } from './playbackVerifier.ts';
-import type { ExtractedSiteProfile } from '../types/cloudstream.ts';
+import { probeStreamLatencySmart } from './clientExtract.ts';
+import type { ExtractedSiteProfile, VerifiedStreamRoute } from '../types/cloudstream.ts';
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
@@ -378,4 +380,127 @@ test('filters live-cam ad CDNs (saawsedge), normalizes CDN self-referer, flags r
   assert.equal(getLatencyTone(300), 'fast');
   assert.equal(getLatencyTone(1200), 'medium');
   assert.equal(getLatencyTone(3000), 'slow');
+});
+
+test('mergeProbedRouteResult preserves browser-sniff capture on probe 403/transport block but still drops ads and 404s', () => {
+  const baseBrowserRoute: VerifiedStreamRoute = {
+    serverLabel: '浏览器抓流 1',
+    streamUrl: 'https://c.surrit.com/313c64a3/playlist.m3u8',
+    streamType: 'hls',
+    decryptionChain: ['内置浏览器实时抓流'],
+    capturedHeaders: { referer: 'https://missav.ws/en/nact-226', origin: 'https://missav.ws' },
+    playable: true,
+    statusText: '内置浏览器捕获（正在校验可播性与延迟...）',
+    source: 'browser-sniff',
+  };
+
+  // HTTP 403 block on a real browser-sniff route must NOT downgrade to hard FAIL or wipe Referer
+  const blocked403 = mergeProbedRouteResult(baseBrowserRoute, {
+    ...baseBrowserRoute,
+    capturedHeaders: { referer: 'https://missav.ws/' },
+    playable: false,
+    playlistStatus: 403,
+    responseLatencyMs: 1370,
+    errorReason: 'HTTP 403',
+    statusText: '播放列表被 CDN 防盗链或 Cloudflare 拦截 (HTTP 403)',
+  });
+  assert.equal(blocked403.playable, true);
+  assert.equal(blocked403.capturedHeaders.referer, 'https://missav.ws/en/nact-226');
+  assert.equal(blocked403.errorReason, undefined);
+  assert.equal(blocked403.responseLatencyMs, 1370);
+  assert.match(blocked403.statusText || '', /HTTP 403/);
+
+  // Confirmed 404 expired URL MUST still fail
+  const dead404 = mergeProbedRouteResult(baseBrowserRoute, {
+    ...baseBrowserRoute,
+    playable: false,
+    playlistStatus: 404,
+    statusText: '播放列表请求失败 (HTTP 404)',
+  });
+  assert.equal(dead404.playable, false);
+
+  // Confirmed live-cam ad MUST still be flagged as ad/live
+  const adRoute = mergeProbedRouteResult(baseBrowserRoute, {
+    ...baseBrowserRoute,
+    playable: true,
+    isLiveStream: true,
+    isAdSuspect: true,
+    statusText: '疑似直播广告窗',
+  });
+  assert.equal(adRoute.isLiveStream, true);
+  assert.equal(adRoute.isAdSuspect, true);
+
+  // Non-browser-sniff (http-decrypt) route MUST still fail on 403
+  const httpRoute = { ...baseBrowserRoute, source: 'http-decrypt' as const };
+  const httpBlocked = mergeProbedRouteResult(httpRoute, {
+    ...httpRoute,
+    playable: false,
+    playlistStatus: 403,
+    statusText: 'HTTP 403',
+  });
+  assert.equal(httpBlocked.playable, false);
+});
+
+test('probeStreamLatencySmart uses CapacitorHttp on native Android with Referer/Origin/User-Agent and base64 TS decoding', async () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const seenCalls: Array<{ url: string; headers?: Record<string, string>; responseType?: string }> = [];
+  const tsBytes = makeMpegTsSample();
+  const tsBase64 = Buffer.from(tsBytes).toString('base64');
+
+  (globalThis as { window?: unknown }).window = {
+    location: { origin: 'http://localhost' },
+    Capacitor: {
+      isNativePlatform: () => true,
+      Plugins: {
+        CapacitorHttp: {
+          get: async (opts: { url: string; headers?: Record<string, string>; responseType?: string }) => {
+            seenCalls.push({ url: opts.url, headers: opts.headers, responseType: opts.responseType });
+            if (opts.url.endsWith('.m3u8')) {
+              return {
+                url: opts.url,
+                status: 200,
+                headers: { 'Content-Type': 'application/vnd.apple.mpegurl' },
+                data: '#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:60,\nseg0.ts\n#EXTINF:60,\nseg1.ts\n#EXT-X-ENDLIST\n',
+              };
+            }
+            return {
+              url: opts.url,
+              status: 200,
+              headers: { 'Content-Type': 'video/mp2t' },
+              data: tsBase64,
+            };
+          },
+        },
+      },
+    },
+  };
+
+  try {
+    const route: VerifiedStreamRoute = {
+      serverLabel: '浏览器抓流 1',
+      streamUrl: 'https://c.surrit.com/313c64a3/playlist.m3u8',
+      streamType: 'hls',
+      decryptionChain: ['内置浏览器实时抓流'],
+      capturedHeaders: {
+        referer: 'https://missav.ws/en/nact-226',
+        origin: 'https://missav.ws',
+        userAgent: 'TestMobileUA/131.0',
+      },
+      playable: true,
+      statusText: '内置浏览器捕获',
+      source: 'browser-sniff',
+    };
+    const probed = await probeStreamLatencySmart(route);
+    assert.equal(probed.playable, true);
+    assert.equal(probed.isAdSuspect, false);
+    assert.equal(probed.isLiveStream, undefined);
+    assert.equal(probed.playlistStatus, 200);
+    assert.ok(seenCalls.length >= 2);
+    assert.equal(seenCalls[0].headers?.['Referer'], 'https://missav.ws/en/nact-226');
+    assert.equal(seenCalls[0].headers?.['Origin'], 'https://missav.ws');
+    assert.equal(seenCalls[0].headers?.['User-Agent'], 'TestMobileUA/131.0');
+    assert.equal(seenCalls[1].responseType, 'arraybuffer');
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
 });

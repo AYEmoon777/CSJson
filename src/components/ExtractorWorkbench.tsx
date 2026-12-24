@@ -133,6 +133,7 @@ import {
   getLatencyTone,
   getRouteTotalLatencyMs,
   MAX_SEARCH_PAGE_SIZE,
+  mergeProbedRouteResult,
   QueueCancelledError,
   rankRoutesBySpeedAndQuality,
   type VerifyQueueSnapshot,
@@ -1030,23 +1031,45 @@ export function ExtractorWorkbench({
 
     try {
       const probedList = await Promise.all(
-        targets.map((route) => probeStreamLatencySmart(route))
+        targets.map(async (route) => {
+          const probeCandidate =
+            customUserAgent.trim() && !route.capturedHeaders?.userAgent
+              ? {
+                  ...route,
+                  capturedHeaders: {
+                    ...(route.capturedHeaders || {}),
+                    userAgent: customUserAgent.trim(),
+                  },
+                }
+              : route;
+          const probed = await probeStreamLatencySmart(probeCandidate);
+          return mergeProbedRouteResult(route, probed);
+        })
       );
       const probedMap = new Map(probedList.map((r) => [r.streamUrl, r]));
       const mergedRoutes = rankRoutesBySpeedAndQuality(
         pv.routes.map((r) => probedMap.get(r.streamUrl) || r),
         { preferSpeed: true, isDisguised: isDisguisedStreamRoute }
       );
-      const fullPlayable = mergedRoutes.filter(
+      const nonAdRoutes = mergedRoutes.filter(
         (r) =>
-          r.playable &&
           !r.isAdSuspect &&
           !r.isLiveStream &&
           !r.isShortClip &&
           !isLikelyAdOrPreviewStreamUrl(r.streamUrl)
       );
+      const hiddenAdCount = mergedRoutes.length - nonAdRoutes.length;
+      const fullPlayable = nonAdRoutes.filter((r) => r.playable);
+      const verifiedDirectPlayable = fullPlayable.filter(
+        (r) => typeof r.playlistStatus === 'number' && r.playlistStatus >= 200 && r.playlistStatus < 400
+      );
+      const probeBlockedBrowserCount = fullPlayable.filter(
+        (r) =>
+          r.source === 'browser-sniff' &&
+          !(typeof r.playlistStatus === 'number' && r.playlistStatus >= 200 && r.playlistStatus < 400)
+      ).length;
       const playableCount = mergedRoutes.filter((r) => r.playable).length;
-      const best = fullPlayable[0] || mergedRoutes.find((r) => r.playable) || mergedRoutes[0];
+      const best = verifiedDirectPlayable[0] || fullPlayable[0] || nonAdRoutes[0] || mergedRoutes[0];
       const nextPv: PlaybackVerificationSummary = {
         ...pv,
         verifiedAt: new Date().toISOString(),
@@ -1058,11 +1081,15 @@ export function ExtractorWorkbench({
         bestHeaders: best?.capturedHeaders,
         routes: mergedRoutes,
         summaryText:
-          fullPlayable.length > 0
-            ? `测速校验完成：${fullPlayable.length} 条可用正片 / 共 ${mergedRoutes.length} 条 · 最快直链 ${formatLatencyLabel(fullPlayable[0].responseLatencyMs)}`
-            : mergedRoutes.some((r) => r.isLiveStream || r.isAdSuspect || r.isShortClip)
-              ? `仅检测到疑似广告/直播短窗/短片，未发现有效正片流`
-              : `已校验 ${mergedRoutes.length} 条捕获流，均未通过可播检查（${mergedRoutes[0]?.errorReason || mergedRoutes[0]?.statusText || 'HTTP 错误'}）`,
+          verifiedDirectPlayable.length > 0
+            ? `测速校验完成：${verifiedDirectPlayable.length} 条可用正片 / 共 ${mergedRoutes.length} 条 · 最快直链 ${formatLatencyLabel(verifiedDirectPlayable[0].responseLatencyMs)}`
+            : probeBlockedBrowserCount > 0
+              ? `已保留 ${probeBlockedBrowserCount} 条内置浏览器捕获正片（直连测速受限，可直接点「预览试播」播放）${
+                  hiddenAdCount > 0 ? ` · 已过滤 ${hiddenAdCount} 条广告/短窗` : ''
+                }`
+              : nonAdRoutes.length === 0 && hiddenAdCount > 0
+                ? `仅检测到疑似广告/直播短窗/短片，未发现有效正片流`
+                : `${hiddenAdCount > 0 ? `已过滤 ${hiddenAdCount} 条广告/短窗，` : ''}其余 ${nonAdRoutes.length} 条未通过测速（${nonAdRoutes[0]?.errorReason || nonAdRoutes[0]?.statusText || 'HTTP 错误'}）`,
       };
 
       if (detailUrl) {
@@ -5555,7 +5582,7 @@ export function ExtractorWorkbench({
                                   </div>
 
                                   <div className="w-full min-w-0 flex flex-wrap items-center gap-1.5">
-                                    {route.playable && (
+                                    {(route.playable || route.source === 'browser-sniff') && (
                                       <button
                                         type="button"
                                         onClick={() =>

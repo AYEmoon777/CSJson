@@ -1279,6 +1279,20 @@ export async function probeStreamLatencySmart(
   const endpoint = apiUrl('/api/probe-stream');
   const hasExplicitBackend = /^https?:\/\//i.test(endpoint);
 
+  const getHeaderCI = (
+    hdrs: Record<string, string | string[]> | undefined,
+    name: string
+  ): string => {
+    if (!hdrs) return '';
+    const target = name.toLowerCase();
+    for (const [k, v] of Object.entries(hdrs)) {
+      if (k.toLowerCase() === target) {
+        return Array.isArray(v) ? v.join(', ') : String(v || '');
+      }
+    }
+    return '';
+  };
+
   const runDirectOnDevice = async (): Promise<VerifiedStreamRoute> => {
     const startedAt = Date.now();
     const res = await verifyStreamPlayability(
@@ -1293,8 +1307,81 @@ export async function probeStreamLatencySmart(
         source: route.source,
       },
       async (targetUrl, reqOpts) => {
+        const timeoutMs = reqOpts?.timeoutMs ?? 4500;
+        const cap = getCapacitorBridge();
+        const nativeHttp = cap?.Plugins?.CapacitorHttp;
+        const wantBinary = Boolean(reqOpts?.maxBytes && reqOpts.maxBytes <= 131072);
+
+        if (isNativeAndroidApp() && nativeHttp) {
+          const hostSession = getEphemeralHostSession(targetUrl);
+          const effectiveUa =
+            reqOpts?.headers?.['User-Agent'] ||
+            route.capturedHeaders?.userAgent ||
+            hostSession?.userAgent ||
+            DEFAULT_VERIFIER_UA;
+          const headers: Record<string, string> = {
+            Accept: '*/*',
+            ...reqOpts?.headers,
+            'User-Agent': effectiveUa,
+          };
+          // Never leak foreign-domain cookies onto a cross-origin CDN stream
+          if (!headers['Cookie'] && hostSession?.cookies) {
+            headers['Cookie'] = hostSession.cookies;
+          }
+          const nativeRes = await nativeHttp.get({
+            url: targetUrl,
+            headers,
+            connectTimeout: timeoutMs,
+            readTimeout: timeoutMs,
+            responseType: wantBinary ? 'arraybuffer' : 'text',
+          });
+          const ct = getHeaderCI(nativeRes.headers, 'content-type').toLowerCase();
+          const cr = getHeaderCI(nativeRes.headers, 'content-range');
+          const crTotal = cr.match(/\/(\d+)\s*$/)?.[1];
+          const cl = getHeaderCI(nativeRes.headers, 'content-length');
+          const parsedLen = crTotal ? Number.parseInt(crTotal, 10) : cl ? Number.parseInt(cl, 10) : NaN;
+          const contentLength = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : undefined;
+          let bytes: Uint8Array | undefined;
+          let text = '';
+          const rawData = nativeRes.data as unknown;
+          if (rawData instanceof Uint8Array) {
+            bytes = reqOpts?.maxBytes ? rawData.slice(0, reqOpts.maxBytes) : rawData;
+          } else if (rawData instanceof ArrayBuffer) {
+            const view = new Uint8Array(rawData);
+            bytes = reqOpts?.maxBytes ? view.slice(0, reqOpts.maxBytes) : view;
+          } else if (typeof rawData === 'string') {
+            if (wantBinary) {
+              try {
+                const binStr = atob(rawData);
+                const full = Uint8Array.from(binStr, (c) => c.charCodeAt(0));
+                bytes = reqOpts?.maxBytes ? full.slice(0, reqOpts.maxBytes) : full;
+              } catch {
+                const full = new TextEncoder().encode(rawData);
+                bytes = reqOpts?.maxBytes ? full.slice(0, reqOpts.maxBytes) : full;
+                text = rawData;
+              }
+            } else {
+              text = rawData;
+              bytes = new TextEncoder().encode(rawData.slice(0, 65536));
+            }
+          } else if (rawData && typeof rawData === 'object') {
+            text = JSON.stringify(rawData);
+          }
+          if (!text && bytes && !ct.startsWith('image/') && !ct.startsWith('video/') && !ct.startsWith('font/')) {
+            text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+          }
+          return {
+            finalUrl: nativeRes.url || targetUrl,
+            status: Number(nativeRes.status) || 0,
+            contentType: ct,
+            text,
+            bytes,
+            contentLength,
+          };
+        }
+
         const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), reqOpts?.timeoutMs ?? 4500);
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
         try {
           const resp = await fetch(targetUrl, {
             method: 'GET',
