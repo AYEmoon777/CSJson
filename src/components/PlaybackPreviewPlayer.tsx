@@ -142,6 +142,9 @@ export function PlaybackPreviewPlayer({
   const nativeDockedStartedRef = useRef(false);
   const boundsRafRef = useRef<number | null>(null);
   const nativeSeekingRef = useRef(false);
+  const lastPlayedPosMsRef = useRef(0);
+  const lastStreamKeyRef = useRef('');
+  const tapSeekDebounceRef = useRef<number | null>(null);
   const dragStateRef = useRef<{
     pointerId: number;
     startX: number;
@@ -312,10 +315,19 @@ export function PlaybackPreviewPlayer({
   useEffect(() => {
     if (!useSingleNativeEngine) return;
     let cancelled = false;
+    const isSameStreamRetry = lastStreamKeyRef.current === displayStreamUrl;
+    if (!isSameStreamRetry) {
+      lastStreamKeyRef.current = displayStreamUrl;
+      lastPlayedPosMsRef.current = 0;
+    }
+    const resumeFromMs = isSameStreamRetry ? Math.max(0, lastPlayedPosMsRef.current) : 0;
+
     setStatus('loading');
     setErrorMsg(null);
-    setNativePosMs(0);
-    setNativeDurMs(0);
+    setNativePosMs(resumeFromMs);
+    if (!isSameStreamRetry) {
+      setNativeDurMs(0);
+    }
     setUsingWebViewRelay(false);
     nativeDockedStartedRef.current = false;
 
@@ -333,7 +345,7 @@ export function PlaybackPreviewPlayer({
         userAgent: requestHeaders?.userAgent,
         cookie: requestHeaders?.cookie,
         muted: isMuted,
-        startPositionMs: 0,
+        startPositionMs: resumeFromMs,
         widthDp,
         mode: 'docked',
         dockRect: rect,
@@ -381,6 +393,9 @@ export function PlaybackPreviewPlayer({
       }
       if (!nativeSeekingRef.current && typeof st.positionMs === 'number') {
         setNativePosMs(st.positionMs);
+        if (st.positionMs > 0) {
+          lastPlayedPosMsRef.current = st.positionMs;
+        }
       }
       if (typeof st.durationMs === 'number' && st.durationMs > 0) {
         setNativeDurMs(st.durationMs);
@@ -815,6 +830,10 @@ export function PlaybackPreviewPlayer({
   useEffect(() => {
     return () => {
       warmupAttemptIdRef.current += 1;
+      if (tapSeekDebounceRef.current !== null) {
+        window.clearTimeout(tapSeekDebounceRef.current);
+        tapSeekDebounceRef.current = null;
+      }
       if (
         typeof document !== 'undefined' &&
         document.pictureInPictureElement === videoRef.current
@@ -1606,6 +1625,11 @@ export function PlaybackPreviewPlayer({
                   提示：部分 CDN 会校验浏览器内核或 TLS 指纹，若重试仍被拦截，请点「用内置浏览器直开播放页」在真实内核观看。
                 </div>
               )}
+              {/PARSING_CONTAINER_MALFORMED|PARSING_MANIFEST/i.test(errorMsg) && (
+                <div className="text-[11px] text-amber-200/80 leading-snug">
+                  提示：大幅拖动进度条或单个分片传输中断时可能触发解析异常，点击下方重试将自动从上次进度继续播放。
+                </div>
+              )}
               {!isFloating && (
                 <div className="space-y-1">
                   <div
@@ -1638,7 +1662,9 @@ export function PlaybackPreviewPlayer({
                   className="inline-flex items-center gap-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-100"
                 >
                   <RotateCw className="h-3 w-3" />
-                  重试播放
+                  {lastPlayedPosMsRef.current > 5000
+                    ? `从 ${formatDurationMs(lastPlayedPosMsRef.current)} 继续重试`
+                    : '重试播放'}
                 </button>
                 {onOpenEmbed && (embedUrl || pageUrl || displayStreamUrl) && (
                   <button
@@ -1790,7 +1816,11 @@ export function PlaybackPreviewPlayer({
                 <Play className="h-3.5 w-3.5" />
               )}
             </button>
-            <span className="text-[10px] font-mono text-slate-300 tabular-nums shrink-0">
+            <span
+              className={`text-[10px] font-mono tabular-nums shrink-0 transition-colors ${
+                nativeSeeking ? 'text-sky-300 font-semibold' : 'text-slate-300'
+              }`}
+            >
               {formatDurationMs(nativePosMs)}
             </span>
             <input
@@ -1800,27 +1830,60 @@ export function PlaybackPreviewPlayer({
               value={Math.min(nativePosMs, Math.max(1000, nativeDurMs))}
               aria-label="播放进度"
               onPointerDown={() => {
+                if (tapSeekDebounceRef.current !== null) {
+                  window.clearTimeout(tapSeekDebounceRef.current);
+                  tapSeekDebounceRef.current = null;
+                }
+                nativeSeekingRef.current = true;
+                setNativeSeeking(true);
+              }}
+              onTouchStart={() => {
+                if (tapSeekDebounceRef.current !== null) {
+                  window.clearTimeout(tapSeekDebounceRef.current);
+                  tapSeekDebounceRef.current = null;
+                }
                 nativeSeekingRef.current = true;
                 setNativeSeeking(true);
               }}
               onChange={(e) => {
                 const nextMs = Number(e.target.value);
                 setNativePosMs(nextMs);
-                if (!nativeSeeking) {
-                  void controlNativeFloatingPip('seek', nextMs);
+                lastPlayedPosMsRef.current = nextMs;
+                if (!nativeSeekingRef.current) {
+                  if (tapSeekDebounceRef.current !== null) {
+                    window.clearTimeout(tapSeekDebounceRef.current);
+                  }
+                  tapSeekDebounceRef.current = window.setTimeout(() => {
+                    tapSeekDebounceRef.current = null;
+                    void controlNativeFloatingPip('seek', nextMs);
+                  }, 120);
                 }
               }}
               onPointerUp={(e) => {
+                if (!nativeSeekingRef.current) return;
                 const nextMs = Number((e.target as HTMLInputElement).value);
                 nativeSeekingRef.current = false;
                 setNativeSeeking(false);
+                lastPlayedPosMsRef.current = nextMs;
+                void controlNativeFloatingPip('seek', nextMs);
+              }}
+              onTouchEnd={(e) => {
+                if (!nativeSeekingRef.current) return;
+                const nextMs = Number((e.target as HTMLInputElement).value);
+                nativeSeekingRef.current = false;
+                setNativeSeeking(false);
+                lastPlayedPosMsRef.current = nextMs;
                 void controlNativeFloatingPip('seek', nextMs);
               }}
               onPointerCancel={() => {
                 nativeSeekingRef.current = false;
                 setNativeSeeking(false);
               }}
-              className="flex-1 h-1 accent-sky-400 cursor-pointer"
+              onTouchCancel={() => {
+                nativeSeekingRef.current = false;
+                setNativeSeeking(false);
+              }}
+              className="flex-1 h-1 accent-sky-400 cursor-pointer touch-none"
             />
             <span className="text-[10px] font-mono text-slate-400 tabular-nums shrink-0">
               {nativeDurMs > 0 ? formatDurationMs(nativeDurMs) : '--:--'}

@@ -55,9 +55,12 @@ import androidx.media3.common.Player;
 import androidx.media3.common.VideoSize;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory;
 import androidx.media3.exoplayer.hls.HlsMediaSource;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.source.MediaSource;
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
+import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -393,6 +396,12 @@ public class FloatingPipService extends Service {
     private final AtomicInteger proxyHitCount = new AtomicInteger(0);
     private volatile String lastProxyError = "";
     private volatile String lastProxyTrace = "";
+    private volatile boolean playlistHasAes128 = false;
+    private volatile boolean hasPlayedSuccessfully = false;
+    private int midPlaybackRecoveryCount = 0;
+    private long lastRecoveryAtMs = 0L;
+    private Runnable pendingSeekRunnable = null;
+    private long lastSeekDispatchAtMs = 0L;
 
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
@@ -575,6 +584,10 @@ public class FloatingPipService extends Service {
             sUsingWebViewRelay = false;
             lastProxyError = "";
             lastProxyTrace = "";
+            playlistHasAes128 = false;
+            hasPlayedSuccessfully = false;
+            midPlaybackRecoveryCount = 0;
+            lastRecoveryAtMs = 0L;
             liveWindowRetried = false;
             proxyHitCount.set(0);
             proxyIdToUrl.clear();
@@ -866,9 +879,33 @@ public class FloatingPipService extends Service {
         } else if ("toggle".equals(action)) {
             togglePlayPause();
         } else if ("seek".equals(action) && positionMs >= 0L) {
-            exoPlayer.seekTo(positionMs);
-            sLastPositionMs = positionMs;
-            updateProgressBar();
+            final long targetMs = positionMs;
+            sLastPositionMs = targetMs;
+            if (pendingSeekRunnable != null) {
+                mainHandler.removeCallbacks(pendingSeekRunnable);
+                pendingSeekRunnable = null;
+            }
+            long now = System.currentTimeMillis();
+            long elapsed = now - lastSeekDispatchAtMs;
+            if (elapsed >= 90L) {
+                lastSeekDispatchAtMs = now;
+                exoPlayer.seekTo(targetMs);
+                updateProgressBar();
+            } else {
+                pendingSeekRunnable = new Runnable() {
+                    @Override
+                    public void run() {
+                        pendingSeekRunnable = null;
+                        if (exoPlayer != null) {
+                            lastSeekDispatchAtMs = System.currentTimeMillis();
+                            exoPlayer.seekTo(targetMs);
+                            sLastPositionMs = targetMs;
+                            updateProgressBar();
+                        }
+                    }
+                };
+                mainHandler.postDelayed(pendingSeekRunnable, 90L - elapsed);
+            }
         }
         syncPlayerTelemetry();
         updatePlayPauseButton();
@@ -1342,24 +1379,33 @@ public class FloatingPipService extends Service {
         }
 
         int scanLen = Math.min(body.length, 16384);
-        int stripOffset = lowerName.endsWith(".bin") ? 0 : findWrappedTsOffset(body, scanLen);
+        int stripOffset = (lowerName.endsWith(".bin") || playlistHasAes128)
+                ? 0
+                : findWrappedTsOffset(body, scanLen, lowerName.endsWith(".ts"));
+        if (lowerName.endsWith(".ts") && !playlistHasAes128 && looksLikeNonMediaTextError(body, stripOffset, scanLen)) {
+            lastProxyError = "分片返回异常文本数据";
+            lastProxyTrace = "wv-textseg@" + fileName;
+            writeSimpleError(out, 502, "Non-media text segment");
+            return;
+        }
         int outLen = Math.max(0, body.length - stripOffset);
         String resolvedCt = lowerName.endsWith(".bin")
                 ? "application/octet-stream"
                 : resolveMediaContentType(body, stripOffset, scanLen, lowerCt, finalUrl, lowerName);
-        lastProxyTrace = "wv" + status + "," + resolvedCt + "," + outLen + "B";
+        int effectiveStatus = (stripOffset > 0 && status == 206) ? 200 : status;
+        lastProxyTrace = "wv" + effectiveStatus + "," + resolvedCt + "," + outLen + "B";
 
         StringBuilder hdr = new StringBuilder();
-        hdr.append("HTTP/1.1 ").append(status).append(status == 206 ? " Partial Content\r\n" : " OK\r\n");
+        hdr.append("HTTP/1.1 ").append(effectiveStatus).append(effectiveStatus == 206 ? " Partial Content\r\n" : " OK\r\n");
         hdr.append("Content-Type: ").append(resolvedCt).append("\r\n");
         hdr.append("Content-Length: ").append(outLen).append("\r\n");
-        if (stripOffset == 0) {
+        if (stripOffset == 0 && effectiveStatus == 206) {
             if (wv.contentRange != null && !wv.contentRange.isEmpty()) {
                 hdr.append("Content-Range: ").append(wv.contentRange).append("\r\n");
             }
-            if (wv.acceptRanges != null && !wv.acceptRanges.isEmpty()) {
-                hdr.append("Accept-Ranges: ").append(wv.acceptRanges).append("\r\n");
-            }
+        }
+        if (stripOffset == 0 && wv.acceptRanges != null && !wv.acceptRanges.isEmpty()) {
+            hdr.append("Accept-Ranges: ").append(wv.acceptRanges).append("\r\n");
         }
         hdr.append("Connection: close\r\n\r\n");
         out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
@@ -1375,16 +1421,23 @@ public class FloatingPipService extends Service {
         } catch (Exception ignored) {
         }
 
+        // Avoid spurious HTTP 206 chunked responses on trivial open-ended Range: bytes=0- for HLS segments
+        String effectiveRange = rangeHeader;
+        if (effectiveRange != null && "bytes=0-".equalsIgnoreCase(effectiveRange.trim())
+                && fileName != null && (fileName.endsWith(".ts") || fileName.endsWith(".m3u8") || fileName.endsWith(".bin"))) {
+            effectiveRange = null;
+        }
+
         // Fast-path: hosts previously verified to require Chromium Blink TLS/HTTP2 skip HttpURLConnection 403 retries
         if (!hostKey.isEmpty() && webviewRelayHosts.contains(hostKey)) {
-            forwardViaWebViewRelay(initialUrl, hostKey, fileName, rangeHeader, headOnly, out);
+            forwardViaWebViewRelay(initialUrl, hostKey, fileName, effectiveRange, headOnly, out);
             return;
         }
 
         Integer learnedMode = !hostKey.isEmpty() ? winningHeaderModeByHost.get(hostKey) : null;
         int startMode = (learnedMode != null && learnedMode >= 0 && learnedMode <= 6) ? learnedMode : 0;
 
-        HttpResult res = openUpstreamWithMode(initialUrl, rangeHeader, startMode);
+        HttpResult res = openUpstreamWithMode(initialUrl, effectiveRange, startMode);
         if (res == null || res.conn == null) {
             lastProxyError = "上游连接超时";
             lastProxyTrace = "err@" + fileName;
@@ -1397,7 +1450,7 @@ public class FloatingPipService extends Service {
             triedAllModes = true;
             for (int mode = 0; mode <= 6; mode++) {
                 if (mode == startMode) continue;
-                HttpResult retry = openUpstreamWithMode(initialUrl, rangeHeader, mode);
+                HttpResult retry = openUpstreamWithMode(initialUrl, effectiveRange, mode);
                 if (retry != null && retry.conn != null) {
                     if (retry.status >= 200 && retry.status < 400) {
                         drainAndDisconnect(res.conn);
@@ -1415,7 +1468,7 @@ public class FloatingPipService extends Service {
         // Escalate 403/503 (Cloudflare TLS/JA3/HTTP2 fingerprint blocks) to real Chromium WebView relay!
         if (res.status == 403 || res.status == 503) {
             drainAndDisconnect(res.conn);
-            forwardViaWebViewRelay(initialUrl, hostKey, fileName, rangeHeader, headOnly, out);
+            forwardViaWebViewRelay(initialUrl, hostKey, fileName, effectiveRange, headOnly, out);
             return;
         }
 
@@ -1513,25 +1566,42 @@ public class FloatingPipService extends Service {
                 return;
             }
 
-            int stripOffset = lowerName.endsWith(".bin") ? 0 : findWrappedTsOffset(peek, peekLen);
+            boolean isRangePartial = effectiveRange != null && !effectiveRange.trim().isEmpty();
+            int stripOffset = (lowerName.endsWith(".bin") || playlistHasAes128 || isRangePartial)
+                    ? 0
+                    : findWrappedTsOffset(peek, peekLen, lowerName.endsWith(".ts"));
+            if (lowerName.endsWith(".ts") && !playlistHasAes128 && !isRangePartial
+                    && looksLikeNonMediaTextError(peek, stripOffset, peekLen)) {
+                lastProxyError = "分片返回异常文本数据";
+                lastProxyTrace = "textseg@" + fileName;
+                writeSimpleError(out, 502, "Non-media text segment");
+                return;
+            }
             String resolvedCt = lowerName.endsWith(".bin")
                     ? "application/octet-stream"
                     : resolveMediaContentType(peek, stripOffset, peekLen, lowerCt, finalUrl, lowerName);
             long upstreamLen = getContentLengthCompat(conn);
             long outLen = (upstreamLen >= 0) ? Math.max(0L, upstreamLen - stripOffset) : -1L;
-            lastProxyTrace = status + "," + resolvedCt + "," + (outLen >= 0 ? outLen + "B" : "stream");
+            String contentRange = conn.getHeaderField("Content-Range");
+            boolean canEmit206 = (status == 206 && stripOffset == 0 && contentRange != null && !contentRange.isEmpty());
+            int effectiveStatus = canEmit206 ? 206 : (status == 206 ? 200 : status);
+            boolean useChunked = (outLen < 0);
+            lastProxyTrace = effectiveStatus + "," + resolvedCt + "," + (outLen >= 0 ? outLen + "B" : "chunked");
 
             StringBuilder hdr = new StringBuilder();
-            hdr.append("HTTP/1.1 ").append(status).append(status == 206 ? " Partial Content\r\n" : " OK\r\n");
+            hdr.append("HTTP/1.1 ").append(effectiveStatus).append(effectiveStatus == 206 ? " Partial Content\r\n" : " OK\r\n");
             hdr.append("Content-Type: ").append(resolvedCt).append("\r\n");
-            if (outLen >= 0) {
+            if (!useChunked) {
                 hdr.append("Content-Length: ").append(outLen).append("\r\n");
+            } else {
+                // HTTP/1.1 chunked framing guarantees ExoPlayer detects mid-stream TCP drops as retryable IO errors
+                // instead of treating a truncated stream as valid EOF (which causes ERROR_CODE_PARSING_CONTAINER_MALFORMED).
+                hdr.append("Transfer-Encoding: chunked\r\n");
+            }
+            if (canEmit206) {
+                hdr.append("Content-Range: ").append(contentRange).append("\r\n");
             }
             if (stripOffset == 0) {
-                String contentRange = conn.getHeaderField("Content-Range");
-                if (contentRange != null && !contentRange.isEmpty()) {
-                    hdr.append("Content-Range: ").append(contentRange).append("\r\n");
-                }
                 String acceptRanges = conn.getHeaderField("Accept-Ranges");
                 if (acceptRanges != null && !acceptRanges.isEmpty()) {
                     hdr.append("Accept-Ranges: ").append(acceptRanges).append("\r\n");
@@ -1540,16 +1610,42 @@ public class FloatingPipService extends Service {
             hdr.append("Connection: close\r\n\r\n");
             out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
 
-            out.write(peek, stripOffset, peekLen - stripOffset);
-            byte[] buf = new byte[16384];
-            int n;
-            while ((n = in.read(buf)) != -1) {
-                out.write(buf, 0, n);
+            int firstLen = peekLen - stripOffset;
+            if (useChunked) {
+                if (firstLen > 0) {
+                    writeHttpChunk(out, peek, stripOffset, firstLen);
+                }
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    if (n > 0) {
+                        writeHttpChunk(out, buf, 0, n);
+                    }
+                }
+                // Only emit terminating 0-chunk after clean upstream EOF!
+                out.write("0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            } else {
+                if (firstLen > 0) {
+                    out.write(peek, stripOffset, firstLen);
+                }
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
             }
             out.flush();
         } finally {
             conn.disconnect();
         }
+    }
+
+    private static void writeHttpChunk(OutputStream out, byte[] data, int offset, int length) throws IOException {
+        if (length <= 0) return;
+        String hex = Integer.toHexString(length) + "\r\n";
+        out.write(hex.getBytes(StandardCharsets.US_ASCII));
+        out.write(data, offset, length);
+        out.write("\r\n".getBytes(StandardCharsets.US_ASCII));
     }
 
     private static class HttpResult {
@@ -1785,6 +1881,9 @@ public class FloatingPipService extends Service {
                 if (upper.startsWith("#EXT-X-STREAM-INF")) {
                     nextLineIsVariantPlaylist = true;
                 }
+                if (upper.startsWith("#EXT-X-KEY") && upper.contains("AES-128")) {
+                    playlistHasAes128 = true;
+                }
                 if (trimmed.contains("URI=\"") || trimmed.contains("URI =\"")) {
                     boolean isKeyLine = upper.startsWith("#EXT-X-KEY");
                     boolean isMapLine = upper.startsWith("#EXT-X-MAP");
@@ -1897,12 +1996,18 @@ public class FloatingPipService extends Service {
     }
 
     /**
-     * Strips disguised fake-image / fake-font headers (BMP, PNG, GIF, JPEG, WebP, WOFF/WOFF2)
-     * when followed by verified MPEG-TS 0x47 sync bytes at 188-byte stride.
+     * Strips disguised fake-image / fake-font / fake-JS-comment headers when followed
+     * by verified MPEG-TS 0x47 sync bytes at exact 188-byte packet stride.
      */
-    private static int findWrappedTsOffset(byte[] bytes, int len) {
+    private static int findWrappedTsOffset(byte[] bytes, int len, boolean allowGenericScan) {
         if (len <= 32) return 0;
         if ((bytes[0] & 0xFF) == 0x47) return 0;
+        // Never touch valid fMP4 / WebM / ID3 media containers
+        if (isBinaryMediaMagic(bytes, len)) return 0;
+        if (len >= 3 && bytes[0] == 'I' && bytes[1] == 'D' && bytes[2] == '3') return 0;
+        if (len >= 4 && (bytes[0] & 0xFF) == 0x1A && (bytes[1] & 0xFF) == 0x45
+                && (bytes[2] & 0xFF) == 0xDF && (bytes[3] & 0xFF) == 0xA3) return 0;
+
         boolean isBmp = bytes[0] == 0x42 && bytes[1] == 0x4D;
         boolean isPng = (bytes[0] & 0xFF) == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47;
         boolean isGif = bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8';
@@ -1920,8 +2025,49 @@ public class FloatingPipService extends Service {
                     return i;
                 }
             }
+        } else if (allowGenericScan && len >= 565) {
+            // Require 4 consecutive 0x47 sync bytes at exact 188-byte stride (false-positive rate ~1 in 4 billion)
+            int limit = Math.min(len - 565, 16384);
+            for (int i = 1; i <= limit; i++) {
+                if ((bytes[i] & 0xFF) == 0x47
+                        && (bytes[i + 188] & 0xFF) == 0x47
+                        && (bytes[i + 376] & 0xFF) == 0x47
+                        && (bytes[i + 564] & 0xFF) == 0x47) {
+                    return i;
+                }
+            }
         }
         return 0;
+    }
+
+    /**
+     * Detects short JSON / plain-text error responses (e.g. CDN rate-limit, token-expired JSON,
+     * or empty text stubs) disguised under a .ts segment URL so ExoPlayer retries via HTTP 502
+     * instead of crashing fatally with ERROR_CODE_PARSING_CONTAINER_MALFORMED.
+     */
+    private static boolean looksLikeNonMediaTextError(byte[] bytes, int offset, int len) {
+        int avail = len - offset;
+        if (avail <= 0) return true;
+        int first = bytes[offset] & 0xFF;
+        if (first == 0x47) return false;
+        if (avail >= 3 && bytes[offset] == 'I' && bytes[offset + 1] == 'D' && bytes[offset + 2] == '3') return false;
+        if (avail >= 8 && bytes[offset + 4] == 'f' && bytes[offset + 5] == 't'
+                && bytes[offset + 6] == 'y' && bytes[offset + 7] == 'p') return false;
+        if (avail >= 8 && bytes[offset + 4] == 'm' && bytes[offset + 5] == 'o'
+                && bytes[offset + 6] == 'o' && bytes[offset + 7] == 'f') return false;
+        if (avail >= 8 && bytes[offset + 4] == 's' && bytes[offset + 5] == 't'
+                && bytes[offset + 6] == 'y' && bytes[offset + 7] == 'p') return false;
+
+        int checkLen = Math.min(avail, 256);
+        int printable = 0;
+        for (int i = 0; i < checkLen; i++) {
+            int b = bytes[offset + i] & 0xFF;
+            if ((b >= 0x20 && b <= 0x7E) || b == '\r' || b == '\n' || b == '\t') {
+                printable++;
+            }
+        }
+        // Almost purely ASCII text where an unencrypted MPEG-TS segment was expected -> CDN error/rate-limit stub
+        return printable >= (checkLen * 95) / 100;
     }
 
     private static String resolveMediaContentType(
@@ -2688,6 +2834,7 @@ public class FloatingPipService extends Service {
                 @Override
                 public void onRenderedFirstFrame() {
                     sReady = true;
+                    hasPlayedSuccessfully = true;
                     if (loadingSpinner != null) loadingSpinner.setVisibility(View.GONE);
                     syncPlayerTelemetry();
                     updatePlayPauseButton();
@@ -2711,6 +2858,7 @@ public class FloatingPipService extends Service {
                 public void onPlaybackStateChanged(int playbackState) {
                     if (playbackState == Player.STATE_READY) {
                         sReady = true;
+                        hasPlayedSuccessfully = true;
                         if (loadingSpinner != null) loadingSpinner.setVisibility(View.GONE);
                         syncPlayerTelemetry();
                         updatePlayPauseButton();
@@ -2756,6 +2904,49 @@ public class FloatingPipService extends Service {
                         });
                         return;
                     }
+
+                    // Smooth mid-playback auto-recovery for single corrupted TS segment or post-seek transient glitches
+                    int errCode = error != null ? error.errorCode : 0;
+                    boolean isRecoverableMidStream = hasPlayedSuccessfully && (
+                            errCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
+                                    || errCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+                                    || errCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
+                                    || errCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+                                    || errCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
+                    );
+                    if (isRecoverableMidStream) {
+                        long now = System.currentTimeMillis();
+                        if (now - lastRecoveryAtMs > 30000L) {
+                            midPlaybackRecoveryCount = 0;
+                        }
+                        if (midPlaybackRecoveryCount < 3) {
+                            midPlaybackRecoveryCount++;
+                            lastRecoveryAtMs = now;
+                            long basePos = Math.max(0L, sLastPositionMs);
+                            long dur = sDurationMs;
+                            // On malformed segment, nudge forward 3s to hop cleanly past a single corrupted TS packet
+                            long bumpMs = (errCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED)
+                                    ? (3000L * midPlaybackRecoveryCount)
+                                    : 0L;
+                            final long resumeTarget = (dur > 6000L)
+                                    ? Math.min(dur - 2000L, basePos + bumpMs)
+                                    : basePos + bumpMs;
+                            lastProxyError = "";
+                            mainHandler.postDelayed(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (exoPlayer == player && sRunning) {
+                                        sLastError = "";
+                                        player.seekTo(Math.max(0L, resumeTarget));
+                                        player.prepare();
+                                        player.setPlayWhenReady(true);
+                                    }
+                                }
+                            }, 280L);
+                            return;
+                        }
+                    }
+
                     String trace = "hits=" + proxyHitCount.get()
                             + (lastProxyTrace != null && !lastProxyTrace.isEmpty() ? "," + lastProxyTrace : "");
                     String codeName = error != null ? error.getErrorCodeName() : "UNKNOWN";
@@ -2784,7 +2975,9 @@ public class FloatingPipService extends Service {
             DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
                     .setAllowCrossProtocolRedirects(true)
                     .setConnectTimeoutMs(10000)
-                    .setReadTimeoutMs(15000);
+                    .setReadTimeoutMs(18000);
+
+            DefaultLoadErrorHandlingPolicy loadErrorPolicy = new DefaultLoadErrorHandlingPolicy(4);
 
             MediaSource mediaSource;
             if (isHls) {
@@ -2792,12 +2985,20 @@ public class FloatingPipService extends Service {
                         .setUri(playUrl)
                         .setMimeType(MimeTypes.APPLICATION_M3U8)
                         .build();
+                DefaultHlsExtractorFactory extractorFactory = new DefaultHlsExtractorFactory(
+                        DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES
+                                | DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS,
+                        true
+                );
                 mediaSource = new HlsMediaSource.Factory(httpFactory)
+                        .setExtractorFactory(extractorFactory)
+                        .setLoadErrorHandlingPolicy(loadErrorPolicy)
                         .setAllowChunklessPreparation(true)
                         .createMediaSource(item);
             } else {
                 MediaItem item = MediaItem.fromUri(playUrl);
                 mediaSource = new DefaultMediaSourceFactory(httpFactory)
+                        .setLoadErrorHandlingPolicy(loadErrorPolicy)
                         .createMediaSource(item);
             }
 
@@ -2916,6 +3117,10 @@ public class FloatingPipService extends Service {
         sCurrentUrl = "";
         mainHandler.removeCallbacks(positionSyncRunnable);
         mainHandler.removeCallbacks(hideHudRunnable);
+        if (pendingSeekRunnable != null) {
+            mainHandler.removeCallbacks(pendingSeekRunnable);
+            pendingSeekRunnable = null;
+        }
         cancelSizeAnimator();
         cancelMorphAnimator();
         releaseExoPlayer();

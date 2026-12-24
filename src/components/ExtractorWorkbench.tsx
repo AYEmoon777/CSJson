@@ -5899,13 +5899,13 @@ export function ExtractorWorkbench({
                                         onClick={() =>
                                           void handleOpenPreview(pv, route, originalIdx)
                                         }
-                                        className={`inline-flex items-center gap-1 rounded px-2 sm:px-2.5 py-1 text-[11px] font-medium text-white transition-colors whitespace-nowrap ${
+                                        className={`inline-flex items-center gap-0.5 sm:gap-1 rounded px-1.5 sm:px-2.5 py-1 text-[10px] sm:text-[11px] font-medium text-white transition-colors whitespace-nowrap ${
                                           isActivePlaying
                                             ? 'bg-blue-700'
                                             : 'bg-blue-600 hover:bg-blue-700'
                                         }`}
                                       >
-                                        <Play className="h-3 w-3 shrink-0" />
+                                        <Play className="h-2.5 w-2.5 sm:h-3 sm:w-3 shrink-0" />
                                         <span>{isActivePlaying ? '正在试播' : '预览试播'}</span>
                                       </button>
                                     )}
@@ -5917,9 +5917,9 @@ export function ExtractorWorkbench({
                                           { verifyOnly: true, autoCloseOnStream: true }
                                         )
                                       }
-                                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-1.5 sm:px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
+                                      className="inline-flex items-center gap-0.5 sm:gap-1 rounded border border-slate-200 bg-white px-1.5 sm:px-2 py-1 text-[10px] sm:text-[11px] font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
                                     >
-                                      <ExternalLink className="h-3 w-3 shrink-0" />
+                                      <ExternalLink className="h-2.5 w-2.5 sm:h-3 sm:w-3 shrink-0" />
                                       <span>直开播放页</span>
                                     </button>
                                     <button
@@ -5937,12 +5937,12 @@ export function ExtractorWorkbench({
                                         }
                                         void handleCopyRouteInfo(route, originalIdx);
                                       }}
-                                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-1.5 sm:px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 transition-colors select-none [-webkit-touch-callout:none] whitespace-nowrap"
+                                      className="inline-flex items-center gap-0.5 sm:gap-1 rounded border border-slate-200 bg-white px-1.5 sm:px-2 py-1 text-[10px] sm:text-[11px] font-medium text-slate-700 hover:bg-slate-50 transition-colors select-none [-webkit-touch-callout:none] whitespace-nowrap"
                                     >
                                       {copiedRouteIdx === originalIdx ? (
-                                        <Check className="h-3 w-3 shrink-0 text-emerald-600" />
+                                        <Check className="h-2.5 w-2.5 sm:h-3 sm:w-3 shrink-0 text-emerald-600" />
                                       ) : (
-                                        <Copy className="h-3 w-3 shrink-0" />
+                                        <Copy className="h-2.5 w-2.5 sm:h-3 sm:w-3 shrink-0" />
                                       )}
                                       <span>{copiedRouteIdx === originalIdx ? '已复制' : '复制直链'}</span>
                                     </button>
@@ -5950,12 +5950,12 @@ export function ExtractorWorkbench({
                                       type="button"
                                       disabled={isRouteProbing}
                                       onClick={() => void handleProbeRoutes(pv, route.streamUrl)}
-                                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-1.5 sm:px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 disabled:opacity-60 transition-colors whitespace-nowrap"
+                                      className="inline-flex items-center gap-0.5 sm:gap-1 rounded border border-slate-200 bg-white px-1.5 sm:px-2 py-1 text-[10px] sm:text-[11px] font-medium text-slate-700 hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 disabled:opacity-60 transition-colors whitespace-nowrap"
                                     >
                                       {isRouteProbing ? (
-                                        <Loader2 className="h-3 w-3 animate-spin text-blue-600 shrink-0" />
+                                        <Loader2 className="h-2.5 w-2.5 sm:h-3 sm:w-3 animate-spin text-blue-600 shrink-0" />
                                       ) : (
-                                        <Zap className="h-3 w-3 text-blue-600 shrink-0" />
+                                        <Zap className="h-2.5 w-2.5 sm:h-3 sm:w-3 text-blue-600 shrink-0" />
                                       )}
                                       <span>测速</span>
                                     </button>
