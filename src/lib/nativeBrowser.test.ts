@@ -4,6 +4,7 @@ import {
   clearEphemeralHostSession,
   clearEphemeralHostSessions,
   getEphemeralHostSession,
+  isMediaResourceUrl,
   saveEphemeralHostSession,
   solveNativeChallenge,
   stripEphemeralAntiBotCookies,
@@ -136,5 +137,42 @@ test('solveNativeChallenge deduplicates concurrent calls per host and caches ret
   } finally {
     (globalThis as { window?: unknown }).window = prevWindow;
     clearEphemeralHostSessions();
+  }
+});
+
+test('isMediaResourceUrl detects media manifests/segments and solveNativeChallenge skips CDN URLs', async () => {
+  assert.equal(isMediaResourceUrl('https://c.surrit.com/11111111-2222-3333-4444-555555555555/playlist.m3u8'), true);
+  assert.equal(isMediaResourceUrl('https://cdn.example.net/hls/seg_0001.ts?token=abc'), true);
+  assert.equal(isMediaResourceUrl('https://cdn.example.net/video/feature.mp4'), true);
+  assert.equal(isMediaResourceUrl('https://cdn.example.net/hls/enc.key'), true);
+  assert.equal(isMediaResourceUrl('https://missav.ws/en/dldss-588-uncensored-leak'), false);
+  assert.equal(isMediaResourceUrl('https://example.com/e/abc123'), false);
+
+  let pluginCalled = false;
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    Capacitor: {
+      isNativePlatform: () => true,
+      Plugins: {
+        NativeBrowser: {
+          open: async () => null,
+          solveChallenge: async () => {
+            pluginCalled = true;
+            return { solved: true };
+          },
+        },
+      },
+    },
+  };
+
+  try {
+    const res = await solveNativeChallenge({
+      url: 'https://c.surrit.com/11111111-2222-3333-4444-555555555555/playlist.m3u8',
+    });
+    assert.equal(res.solved, false);
+    assert.equal(res.reason, 'media_resource_url');
+    assert.equal(pluginCalled, false);
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWindow;
   }
 });

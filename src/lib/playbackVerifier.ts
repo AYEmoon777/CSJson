@@ -832,7 +832,7 @@ function shouldRetryPlaylistStatus(status: number): boolean {
   return status === 400 || status === 401 || status === 403 || status === 502 || status === 503;
 }
 
-function buildPlaylistHeaderVariants(
+export function buildPlaylistHeaderVariants(
   baseHeaders: Record<string, string>,
   captured: CapturedStreamHeaders,
   playlistUrl: string,
@@ -861,19 +861,34 @@ function buildPlaylistHeaderVariants(
       },
     });
   };
-  try {
-    const streamOrigin = new URL(playlistUrl).origin;
-    addVariant(`${streamOrigin}/`, streamOrigin);
-  } catch {
-    // ignore invalid stream URL
+
+  // Strict HLS CDNs (e.g. surrit.com / MissAV) commonly require origin-root Referer (`https://site/`)
+  // with or without Origin, and reject mismatched CDN-origin headers. Try page-origin variants first.
+  if (captured.referer) {
+    try {
+      const refOrigin = new URL(captured.referer).origin;
+      addVariant(`${refOrigin}/`, refOrigin);
+      addVariant(`${refOrigin}/`, undefined);
+    } catch {
+      // ignore invalid referer
+    }
+    addVariant(captured.referer, undefined);
   }
   if (altReferer) {
     try {
       const altOrigin = new URL(altReferer).origin;
       addVariant(altReferer, altOrigin);
+      addVariant(`${altOrigin}/`, altOrigin);
+      addVariant(`${altOrigin}/`, undefined);
     } catch {
       addVariant(altReferer, undefined);
     }
+  }
+  try {
+    const streamOrigin = new URL(playlistUrl).origin;
+    addVariant(`${streamOrigin}/`, streamOrigin);
+  } catch {
+    // ignore invalid stream URL
   }
   // Finally try completely without Referer/Origin (many CDNs block hotlink Referer or reject mismatches)
   addVariant(undefined, undefined);
@@ -985,6 +1000,11 @@ async function verifyStreamPlayabilityInner(
       }
 
       if (mRes.status < 200 || mRes.status >= 400) {
+        const isCdnWafBlock =
+          mRes.status === 403 &&
+          /sorry,\s*you have been blocked|you are unable to access|attention required!\s*\|\s*cloudflare|cf-error-details/i.test(
+            mRes.text || ''
+          );
         return {
           serverLabel: candidate.serverLabel,
           embedUrl: candidate.embedUrl,
@@ -994,9 +1014,13 @@ async function verifyStreamPlayabilityInner(
           capturedHeaders: activeCapturedHeaders,
           capturedKeys: candidate.keys,
           playable: false,
-          statusText: `播放列表请求失败 (HTTP ${mRes.status})`,
+          statusText: isCdnWafBlock
+            ? '播放列表被 CDN 防盗链或 Cloudflare 拦截 (HTTP 403)'
+            : `播放列表请求失败 (HTTP ${mRes.status})`,
           playlistStatus: mRes.status,
-          errorReason: `HTTP ${mRes.status}`,
+          errorReason: isCdnWafBlock
+            ? 'CDN 拦截直连请求 (HTTP 403)，未弹出 CDN 域名页面，将尝试页面级抓流或需带来源头播放'
+            : `HTTP ${mRes.status}`,
           source: candidate.source,
         };
       }

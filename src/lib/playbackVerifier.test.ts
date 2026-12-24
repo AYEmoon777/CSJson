@@ -9,6 +9,7 @@ import {
   rankAndFilterExtractedStreams,
 } from './autoDecrypt.ts';
 import {
+  buildPlaylistHeaderVariants,
   classifySegmentBytes,
   clearLearnedSitePlayerMemory,
   formatDurationLabel,
@@ -2497,6 +2498,52 @@ test('verifyPlayableStreamsForDetailPage falls back to DooPlay v2 REST API and m
   );
   assert.equal(trailerResult.verification.status, 'partial');
   assert.equal(trailerResult.verification.routes[0].isShortClip, true);
+});
+
+test('buildPlaylistHeaderVariants tries page-origin Referer with/without Origin before CDN streamOrigin and surfaces WAF 403 clearly', async () => {
+  const variants = buildPlaylistHeaderVariants(
+    {
+      Accept: '*/*',
+      Referer: 'https://missav.ws/en/dldss-588-uncensored-leak',
+      Origin: 'https://missav.ws',
+      'User-Agent': 'TestMobileUA',
+    },
+    {
+      referer: 'https://missav.ws/en/dldss-588-uncensored-leak',
+      origin: 'https://missav.ws',
+      userAgent: 'TestMobileUA',
+    },
+    'https://c.surrit.com/11111111-2222-3333-4444-555555555555/playlist.m3u8'
+  );
+
+  const labels = variants.map((v) => `${v.captured.referer || 'NONE'}|${v.captured.origin || 'NONE'}`);
+  assert.equal(labels[0], 'https://missav.ws/en/dldss-588-uncensored-leak|https://missav.ws');
+  assert.ok(labels.indexOf('https://missav.ws/|https://missav.ws') < labels.indexOf('https://c.surrit.com/|https://c.surrit.com'));
+  assert.ok(labels.indexOf('https://missav.ws/|NONE') < labels.indexOf('https://c.surrit.com/|https://c.surrit.com'));
+  assert.ok(labels.indexOf('https://missav.ws/en/dldss-588-uncensored-leak|NONE') < labels.indexOf('https://c.surrit.com/|https://c.surrit.com'));
+
+  const wafHtml = '<html><head><title>Attention Required! | Cloudflare</title></head><body><div class="cf-error-details">Sorry, you have been blocked</div></body></html>';
+  const blockedRoute = await verifyStreamPlayability(
+    {
+      serverLabel: '详情页直解',
+      streamUrl: 'https://c.surrit.com/11111111-2222-3333-4444-555555555555/playlist.m3u8',
+      decryptionChain: ['packer'],
+      headers: {
+        referer: 'https://missav.ws/en/dldss-588-uncensored-leak',
+        origin: 'https://missav.ws',
+      },
+      source: 'http-decrypt',
+    },
+    async (url) => ({
+      finalUrl: url,
+      status: 403,
+      contentType: 'text/html',
+      text: wafHtml,
+    })
+  );
+  assert.equal(blockedRoute.playable, false);
+  assert.equal(blockedRoute.playlistStatus, 403);
+  assert.match(blockedRoute.statusText, /CDN 防盗链或 Cloudflare 拦截/);
 });
 
 

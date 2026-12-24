@@ -60,15 +60,15 @@ function getHttpTokenClass(text: string): string {
   const m = text.match(/([1-5]\d\d)/);
   const code = m ? Number(m[1]) : 0;
   if (code >= 500) {
-    return 'px-1 rounded bg-rose-500/20 text-rose-300 font-semibold';
+    return 'px-1 rounded bg-rose-50 text-rose-700 border border-rose-200/70 font-semibold';
   }
   if (code >= 400) {
-    return 'px-1 rounded bg-amber-500/20 text-amber-300 font-semibold';
+    return 'px-1 rounded bg-amber-50 text-amber-700 border border-amber-200/70 font-semibold';
   }
   if (code >= 200 && code < 300) {
-    return 'px-1 rounded bg-emerald-500/20 text-emerald-300 font-semibold';
+    return 'px-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/70 font-semibold';
   }
-  return 'px-1 rounded bg-sky-500/20 text-sky-300 font-semibold';
+  return 'px-1 rounded bg-sky-50 text-sky-700 border border-sky-200/70 font-semibold';
 }
 
 function renderToken(token: LogToken, key: number) {
@@ -77,7 +77,7 @@ function renderToken(token: LogToken, key: number) {
       return (
         <mark
           key={key}
-          className="bg-amber-300 text-slate-950 rounded-xs px-0.5 font-semibold"
+          className="bg-amber-200 text-amber-950 rounded-sm px-0.5 font-semibold"
         >
           {token.text}
         </mark>
@@ -86,14 +86,17 @@ function renderToken(token: LogToken, key: number) {
       return (
         <span
           key={key}
-          className="text-indigo-300 bg-indigo-500/15 rounded-xs px-1 font-medium"
+          className="text-indigo-700 bg-indigo-50 border border-indigo-200/60 rounded-sm px-1 font-medium"
         >
           {token.text}
         </span>
       );
     case 'url':
       return (
-        <span key={key} className="text-sky-300 underline decoration-sky-500/40 underline-offset-2">
+        <span
+          key={key}
+          className="text-blue-600 underline decoration-blue-300/80 underline-offset-2"
+        >
           {token.text}
         </span>
       );
@@ -105,25 +108,25 @@ function renderToken(token: LogToken, key: number) {
       );
     case 'keyword':
       return (
-        <span key={key} className="text-cyan-300 font-medium">
+        <span key={key} className="text-teal-700 font-medium">
           {token.text}
         </span>
       );
     case 'ok':
       return (
-        <span key={key} className="text-emerald-300 font-medium">
+        <span key={key} className="text-emerald-700 font-medium">
           {token.text}
         </span>
       );
     case 'warn':
       return (
-        <span key={key} className="text-amber-300 font-medium">
+        <span key={key} className="text-amber-700 font-medium">
           {token.text}
         </span>
       );
     case 'error':
       return (
-        <span key={key} className="text-rose-300 font-semibold">
+        <span key={key} className="text-rose-700 font-semibold">
           {token.text}
         </span>
       );
@@ -134,30 +137,30 @@ function renderToken(token: LogToken, key: number) {
 
 function getLevelRowStyle(level: LogLevel): string {
   if (level === 'error') {
-    return 'border-l-2 border-l-rose-500 bg-rose-500/[0.07] hover:bg-rose-500/[0.12]';
+    return 'border-l-2 border-l-rose-400 bg-rose-50/45 hover:bg-rose-50/75';
   }
   if (level === 'warn') {
-    return 'border-l-2 border-l-amber-400 bg-amber-500/[0.05] hover:bg-amber-500/[0.10]';
+    return 'border-l-2 border-l-amber-400 bg-amber-50/40 hover:bg-amber-50/70';
   }
-  return 'border-l-2 border-l-transparent hover:bg-slate-900/80';
+  return 'border-l-2 border-l-transparent bg-white hover:bg-slate-50/90';
 }
 
 function getLevelBadge(level: LogLevel): { label: string; className: string } {
   if (level === 'error') {
     return {
       label: 'ERR',
-      className: 'bg-rose-500/20 text-rose-300 border border-rose-500/30',
+      className: 'bg-rose-50 text-rose-700 border border-rose-200/80',
     };
   }
   if (level === 'warn') {
     return {
       label: 'WRN',
-      className: 'bg-amber-500/15 text-amber-300 border border-amber-500/25',
+      className: 'bg-amber-50 text-amber-700 border border-amber-200/80',
     };
   }
   return {
     label: 'INF',
-    className: 'bg-sky-500/15 text-sky-300 border border-sky-500/20',
+    className: 'bg-sky-50 text-sky-700 border border-sky-200/70',
   };
 }
 
@@ -219,62 +222,62 @@ export function DebugLogConsole({
     key: LogFilterLevel;
     label: string;
     count: number;
-    activeClass: string;
+    activeTextClass: string;
     countClass: string;
   }> = [
     {
       key: 'all',
       label: '全部',
       count: counts.all,
-      activeClass: 'bg-slate-700 text-white border-slate-500',
-      countClass: 'text-slate-300',
+      activeTextClass: 'text-slate-900',
+      countClass: 'text-slate-500',
     },
     {
       key: 'info',
       label: 'Info',
       count: counts.info,
-      activeClass: 'bg-sky-500/25 text-sky-200 border-sky-400/60',
-      countClass: counts.info > 0 ? 'text-sky-300' : 'text-slate-500',
+      activeTextClass: 'text-sky-700',
+      countClass: counts.info > 0 ? 'text-sky-600' : 'text-slate-400',
     },
     {
       key: 'warn',
       label: 'Warn',
       count: counts.warn,
-      activeClass: 'bg-amber-500/25 text-amber-200 border-amber-400/60',
-      countClass: counts.warn > 0 ? 'text-amber-300' : 'text-slate-500',
+      activeTextClass: 'text-amber-700',
+      countClass: counts.warn > 0 ? 'text-amber-600' : 'text-slate-400',
     },
     {
       key: 'error',
       label: 'Error',
       count: counts.error,
-      activeClass: 'bg-rose-500/25 text-rose-200 border-rose-400/60',
-      countClass: counts.error > 0 ? 'text-rose-300' : 'text-slate-500',
+      activeTextClass: 'text-rose-700',
+      countClass: counts.error > 0 ? 'text-rose-600' : 'text-slate-400',
     },
   ];
 
   return (
     <div
-      className={`rounded-lg border border-slate-800 bg-slate-950 text-slate-200 overflow-hidden shadow-xs ${className}`}
+      className={`rounded-xl border border-slate-200 bg-white overflow-hidden ${className}`}
     >
-      {/* Top toolbar */}
-      <div className="border-b border-slate-800/90 bg-slate-900/90 px-2.5 sm:px-3 py-2 space-y-2">
+      {/* Light airy header toolbar */}
+      <div className="border-b border-slate-200/80 bg-slate-50/75 px-3 py-2 space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">
-            <Terminal className="w-3.5 h-3.5 text-cyan-400 shrink-0" aria-hidden="true" />
-            <span className="text-[11px] font-semibold text-slate-100 truncate">
+            <Terminal className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+            <span className="text-xs font-semibold text-slate-800 truncate">
               {title}
             </span>
-            <span className="text-[10px] font-mono text-slate-400 tabular-nums shrink-0">
+            <span className="text-[11px] font-mono text-slate-400 tabular-nums shrink-0">
               {counts.all} 条
             </span>
             {counts.error > 0 && (
-              <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[10px] font-mono font-semibold tabular-nums shrink-0">
-                {counts.error} ERR
+              <span className="px-1.5 py-0.5 rounded-md bg-rose-50 text-rose-600 border border-rose-200/80 text-[10px] font-mono font-semibold tabular-nums shrink-0">
+                {counts.error} 错误
               </span>
             )}
             {counts.warn > 0 && counts.error === 0 && (
-              <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10px] font-mono font-semibold tabular-nums shrink-0">
-                {counts.warn} WRN
+              <span className="px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-700 border border-amber-200/80 text-[10px] font-mono font-semibold tabular-nums shrink-0">
+                {counts.warn} 警告
               </span>
             )}
           </div>
@@ -284,10 +287,10 @@ export function DebugLogConsole({
               <button
                 type="button"
                 onClick={() => setFollowTail((prev) => !prev)}
-                className={`inline-flex items-center h-6 px-2 rounded text-[10px] font-medium border transition-colors whitespace-nowrap ${
+                className={`inline-flex items-center h-6 px-2 rounded-md text-[11px] font-medium border transition-colors whitespace-nowrap ${
                   followTail
-                    ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-200'
-                    : 'border-slate-700 bg-slate-800/70 text-slate-400 hover:text-slate-200'
+                    ? 'border-blue-200 bg-blue-50 text-blue-700'
+                    : 'border-slate-200 bg-white text-slate-500 hover:text-slate-800 hover:bg-slate-50'
                 }`}
                 title="自动滚动到最新日志"
               >
@@ -297,7 +300,7 @@ export function DebugLogConsole({
             <button
               type="button"
               onClick={() => setIsExpanded((prev) => !prev)}
-              className="inline-flex items-center justify-center w-6 h-6 rounded border border-slate-700 bg-slate-800/70 text-slate-300 hover:text-white hover:bg-slate-700 transition-colors"
+              className="inline-flex items-center justify-center w-6 h-6 rounded-md border border-slate-200 bg-white text-slate-500 hover:text-slate-800 hover:bg-slate-100/70 transition-colors"
               title={isExpanded ? '收起高度' : '展开更高视图'}
               aria-label={isExpanded ? '收起高度' : '展开更高视图'}
             >
@@ -311,26 +314,30 @@ export function DebugLogConsole({
               type="button"
               onClick={() => void handleCopyFull()}
               disabled={counts.all === 0}
-              className={`inline-flex items-center gap-1 h-6 px-2 rounded text-[11px] font-medium border transition-colors whitespace-nowrap disabled:opacity-40 ${
+              className={`inline-flex items-center gap-1 h-6 px-2 rounded-md text-[11px] font-medium border transition-colors whitespace-nowrap disabled:opacity-40 ${
                 copiedFull
-                  ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-200'
-                  : 'border-slate-600 bg-slate-800 text-slate-100 hover:bg-slate-700'
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100/80 hover:text-slate-900'
               }`}
               title="一键复制包含统计信息、等级标记与全部行的完整调试日志"
             >
               {copiedFull ? (
-                <Check className="w-3 h-3 text-emerald-300" aria-hidden="true" />
+                <Check className="w-3 h-3 text-emerald-600" aria-hidden="true" />
               ) : (
-                <Copy className="w-3 h-3" aria-hidden="true" />
+                <Copy className="w-3 h-3 text-slate-400" aria-hidden="true" />
               )}
               <span>{copiedFull ? '已复制' : '复制完整日志'}</span>
             </button>
           </div>
         </div>
 
-        {/* Filter & keyword highlight bar */}
+        {/* Soft segmented level filter & keyword search */}
         <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-          <div className="flex items-center gap-1 flex-wrap" role="group" aria-label="日志等级过滤">
+          <div
+            className="inline-flex items-center gap-0.5 rounded-lg bg-slate-200/55 p-0.5 self-start flex-wrap"
+            role="group"
+            aria-label="日志等级过滤"
+          >
             {levelTabs.map((tab) => {
               const active = levelFilter === tab.key;
               return (
@@ -338,16 +345,16 @@ export function DebugLogConsole({
                   key={tab.key}
                   type="button"
                   onClick={() => setLevelFilter(tab.key)}
-                  className={`inline-flex items-center gap-1 h-6 px-2 rounded border text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  className={`inline-flex items-center gap-1 h-6 px-2 rounded-md text-[11px] font-medium transition-all whitespace-nowrap ${
                     active
-                      ? tab.activeClass
-                      : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                      ? `bg-white shadow-2xs ring-1 ring-slate-200/80 ${tab.activeTextClass}`
+                      : 'text-slate-500 hover:text-slate-800'
                   }`}
                 >
                   <span>{tab.label}</span>
                   <span
                     className={`font-mono text-[10px] tabular-nums ${
-                      active ? 'text-current opacity-90' : tab.countClass
+                      active ? 'opacity-80' : tab.countClass
                     }`}
                   >
                     {tab.count}
@@ -359,7 +366,7 @@ export function DebugLogConsole({
 
           <div className="relative flex-1 min-w-0">
             <Search
-              className="w-3 h-3 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none"
+              className="w-3 h-3 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
               aria-hidden="true"
             />
             <input
@@ -368,13 +375,13 @@ export function DebugLogConsole({
               onChange={(e) => setQuery(e.target.value)}
               placeholder="筛选并高亮关键字..."
               aria-label="筛选并高亮日志关键字"
-              className="w-full h-6 pl-6 pr-6 rounded border border-slate-700/90 bg-slate-950 text-[11px] text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500/70"
+              className="w-full h-7 pl-7 pr-7 rounded-lg border border-slate-200 bg-white text-[11px] text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15"
             />
             {query && (
               <button
                 type="button"
                 onClick={() => setQuery('')}
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
                 aria-label="清除日志关键字"
               >
                 <X className="w-3 h-3" aria-hidden="true" />
@@ -384,15 +391,15 @@ export function DebugLogConsole({
         </div>
       </div>
 
-      {/* Log viewport */}
+      {/* Crisp light log stream */}
       <div
         ref={scrollRef}
-        className={`overflow-y-auto overflow-x-hidden font-mono text-[11px] leading-relaxed divide-y divide-slate-900/80 ${
+        className={`overflow-y-auto overflow-x-hidden bg-white font-mono text-[11px] leading-relaxed divide-y divide-slate-100 ${
           isExpanded ? 'max-h-[28rem]' : compactMaxHeightClass
         }`}
       >
         {filteredEntries.length === 0 ? (
-          <div className="px-3 py-5 text-center text-[11px] text-slate-400 space-y-2">
+          <div className="px-3 py-6 text-center text-[11px] text-slate-500 space-y-2">
             <p>
               {counts.all === 0
                 ? '暂无抓取日志'
@@ -405,7 +412,7 @@ export function DebugLogConsole({
                   setLevelFilter('all');
                   setQuery('');
                 }}
-                className="inline-flex items-center h-6 px-2.5 rounded border border-slate-700 bg-slate-800 text-[11px] text-slate-200 hover:bg-slate-700 transition-colors"
+                className="inline-flex items-center h-6 px-2.5 rounded-md border border-slate-200 bg-white text-[11px] font-medium text-slate-700 hover:bg-slate-50 transition-colors"
               >
                 显示全部日志
               </button>
@@ -419,9 +426,9 @@ export function DebugLogConsole({
             return (
               <div
                 key={`${entry.index}-${entry.raw.slice(0, 24)}`}
-                className={`group flex items-start gap-2 px-2 sm:px-2.5 py-1 transition-colors ${getLevelRowStyle(entry.level)}`}
+                className={`group flex items-start gap-2 px-2.5 py-1.5 transition-colors ${getLevelRowStyle(entry.level)}`}
               >
-                <span className="text-[10px] text-slate-500 tabular-nums shrink-0 select-none pt-0.5">
+                <span className="text-[10px] text-slate-300 tabular-nums shrink-0 select-none pt-0.5">
                   {String(entry.index).padStart(padWidth, '0')}
                 </span>
                 <span
@@ -429,15 +436,15 @@ export function DebugLogConsole({
                 >
                   {badge.label}
                 </span>
-                <span className="flex-1 min-w-0 break-all text-slate-200">
+                <span className="flex-1 min-w-0 break-all text-slate-700">
                   {tokens.map((tok, i) => renderToken(tok, i))}
                 </span>
                 <button
                   type="button"
                   onClick={() => void handleCopySingleLine(entry.index, entry.raw)}
-                  className={`shrink-0 inline-flex items-center justify-center w-5 h-5 rounded text-slate-500 hover:text-white hover:bg-slate-800 transition-opacity ${
+                  className={`shrink-0 inline-flex items-center justify-center w-5 h-5 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-opacity ${
                     lineCopied
-                      ? 'opacity-100 text-emerald-300'
+                      ? 'opacity-100 text-emerald-600'
                       : 'opacity-70 sm:opacity-0 sm:group-hover:opacity-100'
                   }`}
                   title="复制此行"
@@ -455,29 +462,33 @@ export function DebugLogConsole({
         )}
       </div>
 
-      {/* Subtle footer legend & filtered summary */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 bg-slate-900/60 px-2.5 sm:px-3 py-1 text-[10px] text-slate-400">
+      {/* Subtle footer legend & summary */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/70 px-3 py-1.5 text-[10px] text-slate-500">
         <div className="flex items-center gap-2.5 flex-wrap">
           <span className="inline-flex items-center gap-1">
-            <span className="w-1.5 h-1.5 rounded-full bg-sky-400" aria-hidden="true" />
-            URL/HTTP
+            <span className="w-1.5 h-1.5 rounded-full bg-blue-500" aria-hidden="true" />
+            URL
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
+            <span className="w-1.5 h-1.5 rounded-full bg-teal-500" aria-hidden="true" />
+            协议
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
             成功
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="w-1.5 h-1.5 rounded-full bg-amber-400" aria-hidden="true" />
+            <span className="w-1.5 h-1.5 rounded-full bg-amber-500" aria-hidden="true" />
             警告
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="w-1.5 h-1.5 rounded-full bg-rose-400" aria-hidden="true" />
+            <span className="w-1.5 h-1.5 rounded-full bg-rose-500" aria-hidden="true" />
             错误
           </span>
         </div>
-        <span className="font-mono tabular-nums">
+        <span className="font-mono tabular-nums text-slate-400">
           {isFiltered
-            ? `显示 ${filteredEntries.length} / ${counts.all} 条（复制按钮始终导出全部）`
+            ? `显示 ${filteredEntries.length} / ${counts.all} 条 · 复制始终导出全部`
             : `共 ${counts.all} 条`}
         </span>
       </div>

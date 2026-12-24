@@ -629,6 +629,32 @@ export async function openNativeBrowser(options: {
   return result;
 }
 
+const MEDIA_RESOURCE_PATH_RE =
+  /\.(?:m3u8|m3u|mpd|mp4|mkv|webm|mov|avi|flv|ts|m4s|m4a|aac|mp3|ogg|key|jpeg|jpg|png|webp|gif|ico|css|woff2?)$/i;
+
+/**
+ * Identifies direct media manifests, encrypted keys, segments, and static asset URLs.
+ * Anti-bot browser popups must never strip these down to a CDN origin root (e.g. `https://c.surrit.com/`).
+ */
+export function isMediaResourceUrl(rawUrl: string): boolean {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const path = parsed.pathname.toLowerCase();
+    if (MEDIA_RESOURCE_PATH_RE.test(path)) return true;
+    if (/\/(?:playlist|master|index|manifest|chunklist)\.(?:m3u8|mpd|m3u)(?:$|\/)/i.test(path)) {
+      return true;
+    }
+    if (/\.(?:m3u8|mpd|mp4|ts|m4s|key)(?:$|[&?])/i.test(parsed.search)) {
+      return true;
+    }
+    return false;
+  } catch {
+    return MEDIA_RESOURCE_PATH_RE.test(trimmed.split(/[?#]/)[0] || '');
+  }
+}
+
 /**
  * Automatically clears an anti-bot JS challenge on Android APK using a hidden
  * WebView first (escalating to auto-closing InAppBrowserActivity only if manual
@@ -645,6 +671,9 @@ export async function solveNativeChallenge(options: {
   const plugin = getNativeBrowserPlugin();
   if (!plugin || typeof plugin.solveChallenge !== 'function') {
     return { solved: false, reason: 'unavailable' };
+  }
+  if (isMediaResourceUrl(options.url)) {
+    return { solved: false, reason: 'media_resource_url' };
   }
   const host = extractHostname(options.url);
   if (!host) {

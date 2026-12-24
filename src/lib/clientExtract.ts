@@ -25,6 +25,7 @@ import { isAntiBotChallengeHtml } from './fallbackExtract';
 import {
   fetchNativePageHtml,
   getEphemeralHostSession,
+  isMediaResourceUrl,
   isNativeAutoChallengeAvailable,
   isNativePageHtmlAvailable,
   isNativePlaybackSniffAvailable,
@@ -185,6 +186,35 @@ function hasCfMitigatedHeader(headers: Record<string, string> | undefined): bool
   return false;
 }
 
+function isPermanentWafBlockHtml(html: string): boolean {
+  if (!html) return false;
+  const hasHardBlock =
+    /sorry,\s*you have been blocked|you are unable to access|attention required!\s*\|\s*cloudflare|cf-error-details/i.test(
+      html
+    );
+  if (!hasHardBlock) return false;
+  const hasSolvableChallenge =
+    /__?cf_chl_opt|cf-turnstile|just a moment|checking (?:your )?browser|cf-browser-verification/i.test(
+      html
+    );
+  return !hasSolvableChallenge;
+}
+
+function isCrossOriginMediaBlock(
+  targetUrl: string,
+  headers: Record<string, string>,
+  body: string
+): boolean {
+  if (isMediaResourceUrl(targetUrl)) return true;
+  const ref = headers['Referer'] || '';
+  if (!ref || !isPermanentWafBlockHtml(body)) return false;
+  try {
+    return new URL(ref).origin !== new URL(targetUrl).origin;
+  } catch {
+    return false;
+  }
+}
+
 function buildClientHeaders(
   targetUrl: string,
   opts?: PipelineFetchOptions,
@@ -297,11 +327,13 @@ async function fetchDirectly(
     }
 
     const body = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
+    const skipChallengeForMedia = isCrossOriginMediaBlock(targetUrl, headers, body);
     const isChallenge =
-      hasCfMitigatedHeader(res.headers) ||
-      isAntiBotChallengeHtml(body);
+      !skipChallengeForMedia &&
+      (hasCfMitigatedHeader(res.headers) || isAntiBotChallengeHtml(body));
 
     if (
+      !skipChallengeForMedia &&
       (isChallenge || res.status === 403 || res.status === 503) &&
       method === 'GET' &&
       !opts?.acceptJson &&
@@ -329,7 +361,7 @@ async function fetchDirectly(
       }
     }
 
-    if (isChallenge && retryCount < 1 && isNativeAutoChallengeAvailable()) {
+    if (isChallenge && !skipChallengeForMedia && retryCount < 1 && isNativeAutoChallengeAvailable()) {
       const hostSession = getEphemeralHostSession(targetUrl);
       const hadCookie = Boolean(
         hostSession?.cookies || /cf_clearance=/i.test(headers['Cookie'] || '')
@@ -998,10 +1030,12 @@ export async function verifySitePlaybackSmart(
           const trimmedText = text.trim();
           const looksLikeJsonBody =
             trimmedText.startsWith('{') || trimmedText.startsWith('[');
+          const skipChallengeForMedia =
+            wantBinary || isCrossOriginMediaBlock(targetUrl, headers, text);
           const isExplicitCfChallenge =
             hasCfMitigatedHeader(res.headers) || isAntiBotChallengeHtml(text);
           const isAjax403Challenge =
-            !wantBinary &&
+            !skipChallengeForMedia &&
             res.status === 403 &&
             (method === 'POST' ||
               Boolean(reqOpts?.acceptJson) ||
@@ -1012,7 +1046,7 @@ export async function verifySitePlaybackSmart(
                 trimmedText
               ));
           const isChallenge =
-            !wantBinary && (isExplicitCfChallenge || isAjax403Challenge);
+            !skipChallengeForMedia && (isExplicitCfChallenge || isAjax403Challenge);
           if (isChallenge) {
             markEphemeralHostSessionExpired(targetUrl);
           }
@@ -1025,6 +1059,7 @@ export async function verifySitePlaybackSmart(
           })();
           if (
             isChallenge &&
+            !skipChallengeForMedia &&
             retryCount < 1 &&
             targetHost &&
             !challengeAttemptedHosts.has(targetHost) &&
@@ -1054,7 +1089,7 @@ export async function verifySitePlaybackSmart(
 
           if (
             retryCount === 0 &&
-            !wantBinary &&
+            !skipChallengeForMedia &&
             method === 'GET' &&
             !reqOpts?.acceptJson &&
             (isChallenge || res.status === 403 || res.status === 503) &&
