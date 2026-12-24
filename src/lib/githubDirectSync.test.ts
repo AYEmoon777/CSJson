@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  GitHubAuthError,
   fetchGitHubBuildStatus,
   formatBuildDuration,
   getTokenFormatHint,
+  isTokenExpiringSoon,
   pollGitHubDeviceFlowDirect,
+  refreshGitHubOAuthToken,
   startGitHubDeviceFlow,
   syncToGitHubDirect,
   utf8ToBase64,
@@ -532,6 +535,86 @@ test('formatBuildDuration and fetchGitHubBuildStatus report success duration, ac
   assert.equal(failStatus.durationSec, 70);
   assert.equal(failStatus.stepName, 'Build changed .cs3 plugins and merge plugins.json');
 });
+
+test('pollGitHubDeviceFlowDirect captures refresh_token and refreshGitHubOAuthToken rotates expiring tokens', async () => {
+  assert.equal(isTokenExpiringSoon(undefined), false);
+  assert.equal(isTokenExpiringSoon(Date.now() + 60 * 60 * 1000), false);
+  assert.equal(isTokenExpiringSoon(Date.now() + 60 * 1000), true);
+
+  const authFetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes('/oauth/access_token')) {
+      return new Response(
+        JSON.stringify({
+          access_token: 'ghu_expiring_access_1',
+          expires_in: 28800,
+          refresh_token: 'ghr_refresh_1',
+          refresh_token_expires_in: 15811200,
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        login: 'carol',
+        name: 'Carol',
+        avatar_url: 'https://avatars.githubusercontent.com/u/3',
+        html_url: 'https://github.com/carol',
+      }),
+      { status: 200 }
+    );
+  }) as typeof fetch;
+
+  const authorized = await pollGitHubDeviceFlowDirect({
+    clientId: 'Iv23testapp',
+    deviceCode: 'dev_expiring',
+    fetchImpl: authFetch,
+  });
+  assert.equal(authorized.status, 'authorized');
+  if (authorized.status === 'authorized') {
+    assert.equal(authorized.refreshToken, 'ghr_refresh_1');
+    assert.equal(authorized.expiresIn, 28800);
+  }
+
+  const refreshOkFetch = (async () =>
+    new Response(
+      JSON.stringify({
+        access_token: 'ghu_new_access_2',
+        expires_in: 28800,
+        refresh_token: 'ghr_new_refresh_2',
+      }),
+      { status: 200 }
+    )) as typeof fetch;
+
+  const refreshed = await refreshGitHubOAuthToken({
+    clientId: 'Iv23testapp',
+    refreshToken: 'ghr_refresh_1',
+    fetchImpl: refreshOkFetch,
+  });
+  assert.equal(refreshed.accessToken, 'ghu_new_access_2');
+  assert.equal(refreshed.refreshToken, 'ghr_new_refresh_2');
+  assert.equal(refreshed.expiresIn, 28800);
+
+  const refreshBadFetch = (async () =>
+    new Response(
+      JSON.stringify({
+        error: 'bad_refresh_token',
+        error_description: 'The refresh token passed is incorrect or expired.',
+      }),
+      { status: 200 }
+    )) as typeof fetch;
+
+  await assert.rejects(
+    () =>
+      refreshGitHubOAuthToken({
+        clientId: 'Iv23testapp',
+        refreshToken: 'ghr_expired',
+        fetchImpl: refreshBadFetch,
+      }),
+    (err: unknown) => err instanceof GitHubAuthError && err.status === 401
+  );
+});
+
 
 
 

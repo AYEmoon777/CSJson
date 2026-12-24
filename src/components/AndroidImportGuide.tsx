@@ -42,9 +42,11 @@ import {
   fetchGitHubBuildStatus,
   formatBuildDuration,
   getTokenFormatHint,
+  isTokenExpiringSoon,
   normalizeDeviceUserCode,
   normalizeGitHubToken,
   pollGitHubDeviceFlowDirect,
+  refreshGitHubOAuthToken,
   startGitHubDeviceFlow,
   syncToGitHubDirect,
   verifyGitHubToken,
@@ -58,6 +60,8 @@ import type { AppUpdateCheckResult, AppVersionInfo } from '../lib/appUpdater';
 
 const STORAGE_REPO_NAME_KEY = 'cloudstream_forge_github_repo_name_v1';
 const STORAGE_DIRECT_TOKEN_KEY = 'cloudstream_forge_gh_token_v1';
+const STORAGE_DIRECT_REFRESH_TOKEN_KEY = 'cloudstream_forge_gh_refresh_v1';
+const STORAGE_DIRECT_TOKEN_EXP_KEY = 'cloudstream_forge_gh_token_exp_v1';
 const STORAGE_DIRECT_USER_KEY = 'cloudstream_forge_gh_user_v1';
 const STORAGE_REMEMBER_TOKEN_KEY = 'cloudstream_forge_remember_gh_token_v1';
 const STORAGE_CLIENT_ID_KEY = 'cloudstream_forge_gh_client_id_v1';
@@ -80,6 +84,53 @@ function loadSavedDirectToken(): string {
     return localStorage.getItem(STORAGE_DIRECT_TOKEN_KEY)?.trim() || '';
   } catch {
     return '';
+  }
+}
+
+function loadSavedDirectRefreshToken(): string {
+  try {
+    return localStorage.getItem(STORAGE_DIRECT_REFRESH_TOKEN_KEY)?.trim() || '';
+  } catch {
+    return '';
+  }
+}
+
+function loadSavedDirectTokenExpiresAt(): number | undefined {
+  try {
+    const raw = localStorage.getItem(STORAGE_DIRECT_TOKEN_EXP_KEY)?.trim();
+    if (!raw) return undefined;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function saveDirectRefreshMeta(refreshToken: string, expiresAt?: number): void {
+  try {
+    if (refreshToken) {
+      localStorage.setItem(STORAGE_DIRECT_REFRESH_TOKEN_KEY, refreshToken);
+    } else {
+      localStorage.removeItem(STORAGE_DIRECT_REFRESH_TOKEN_KEY);
+    }
+    if (typeof expiresAt === 'number' && Number.isFinite(expiresAt) && expiresAt > 0) {
+      localStorage.setItem(STORAGE_DIRECT_TOKEN_EXP_KEY, String(Math.floor(expiresAt)));
+    } else {
+      localStorage.removeItem(STORAGE_DIRECT_TOKEN_EXP_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function clearSavedDirectAuth(): void {
+  try {
+    localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
+    localStorage.removeItem(STORAGE_DIRECT_REFRESH_TOKEN_KEY);
+    localStorage.removeItem(STORAGE_DIRECT_TOKEN_EXP_KEY);
+    localStorage.removeItem(STORAGE_DIRECT_USER_KEY);
+  } catch {
+    // ignore storage errors
   }
 }
 
@@ -199,10 +250,16 @@ export function AndroidImportGuide({
   // Direct APK GitHub token sync state (optionally remembered in device localStorage, never exported or committed)
   const [directTokenInput, setDirectTokenInput] = useState('');
   const [directToken, setDirectToken] = useState<string>(loadSavedDirectToken);
+  const [directRefreshToken, setDirectRefreshToken] = useState<string>(loadSavedDirectRefreshToken);
+  const [directTokenExpiresAt, setDirectTokenExpiresAt] = useState<number | undefined>(
+    loadSavedDirectTokenExpiresAt
+  );
   const [directUser, setDirectUser] = useState<GitHubUserInfo | null>(loadSavedDirectUser);
   const [rememberToken, setRememberToken] = useState<boolean>(loadRememberTokenPref);
   const [verifyingToken, setVerifyingToken] = useState(false);
   const mountedRef = useRef(true);
+  const authStatusRef = useRef<GitHubAuthStatus | null>(null);
+  authStatusRef.current = authStatus;
 
   // Quick Device Flow (8-character code login) state — works in both Web and APK
   const [deviceClientIdInput, setDeviceClientIdInput] = useState<string>(loadSavedClientId);
@@ -374,43 +431,107 @@ export function AndroidImportGuide({
     return () => window.clearInterval(tickId);
   }, [isBuildActive]);
 
+  const attemptDirectTokenRefresh = useCallback(
+    async (explicitRefreshToken?: string): Promise<string | null> => {
+      const rt = (explicitRefreshToken ?? directRefreshToken) || loadSavedDirectRefreshToken();
+      const clientId = loadSavedClientId() || deviceClientIdInput.trim();
+      if (!rt || !clientId) return null;
+
+      const refreshed = await refreshGitHubOAuthToken({
+        clientId,
+        refreshToken: rt,
+      });
+      const nextExp =
+        typeof refreshed.expiresIn === 'number'
+          ? Date.now() + refreshed.expiresIn * 1000
+          : undefined;
+      const nextRt = refreshed.refreshToken || rt;
+
+      if (mountedRef.current) {
+        setDirectToken(refreshed.accessToken);
+        setDirectRefreshToken(nextRt);
+        setDirectTokenExpiresAt(nextExp);
+      }
+      if (loadRememberTokenPref()) {
+        try {
+          localStorage.setItem(STORAGE_DIRECT_TOKEN_KEY, refreshed.accessToken);
+        } catch {
+          // ignore
+        }
+        saveDirectRefreshMeta(nextRt, nextExp);
+      }
+      return refreshed.accessToken;
+    },
+    [directRefreshToken, deviceClientIdInput]
+  );
+
   const verifySavedOfflineToken = useCallback(async () => {
-    const savedToken = loadSavedDirectToken();
-    if (!savedToken) return;
+    let activeToken = loadSavedDirectToken();
+    const savedRefresh = loadSavedDirectRefreshToken();
+    const savedExpiresAt = loadSavedDirectTokenExpiresAt();
+    if (!activeToken && !savedRefresh) return;
+
     setVerifyingToken(true);
     try {
-      const user = await verifyGitHubToken(savedToken);
+      // Proactively refresh expiring GitHub App / OAuth tokens before calling /user
+      if (savedRefresh && (!activeToken || isTokenExpiringSoon(savedExpiresAt))) {
+        try {
+          const refreshed = await attemptDirectTokenRefresh(savedRefresh);
+          if (refreshed) activeToken = refreshed;
+        } catch (refreshErr) {
+          if (refreshErr instanceof GitHubAuthError && refreshErr.status === 401 && !activeToken) {
+            throw refreshErr;
+          }
+          // Fall through and test activeToken if network blipped or refresh failed transiently
+        }
+      }
+      if (!activeToken) return;
+
+      let user: GitHubUserInfo;
+      try {
+        user = await verifyGitHubToken(activeToken);
+      } catch (verifyErr) {
+        if (verifyErr instanceof GitHubAuthError && verifyErr.status === 401 && savedRefresh) {
+          const refreshed = await attemptDirectTokenRefresh(savedRefresh);
+          if (!refreshed) throw verifyErr;
+          activeToken = refreshed;
+          user = await verifyGitHubToken(activeToken);
+        } else {
+          throw verifyErr;
+        }
+      }
+
       if (!mountedRef.current) return;
-      setDirectToken(savedToken);
+      setDirectToken(activeToken);
       setDirectUser(user);
       if (loadRememberTokenPref()) {
         saveCachedDirectUser(user);
       }
     } catch (err) {
       if (!mountedRef.current) return;
-      // Only wipe the saved token when GitHub explicitly rejects it (401 invalid/expired)
+      // Only wipe saved credentials when GitHub explicitly rejects them (401 invalid/expired)
+      // and refresh_token (if any) also failed.
       if (err instanceof GitHubAuthError && err.status === 401) {
-        try {
-          localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
-        } catch {
-          // ignore
-        }
-        saveCachedDirectUser(null);
+        clearSavedDirectAuth();
         setDirectToken('');
+        setDirectRefreshToken('');
+        setDirectTokenExpiresAt(undefined);
         setDirectUser(null);
-        setAuthError('本机保存的 GitHub 令牌已失效或过期，请重新生成并粘贴（建议有效期选 90 天或不过期）。');
+        setAuthError('本机保存的 GitHub 授权已失效或被撤销，请重新授权连接（建议开启 8 位授权码登录或使用长效 PAT）。');
       }
     } finally {
       if (mountedRef.current) setVerifyingToken(false);
     }
-  }, []);
+  }, [attemptDirectTokenRefresh]);
 
   const refreshAuthStatus = useCallback(async () => {
     setAuthLoading(true);
     let offline = false;
+    let networkError = false;
     try {
       const response = await fetch(apiUrl('/api/auth/status'), {
         credentials: 'include',
+        cache: 'no-store',
       });
       const contentType = (response.headers.get('content-type') || '').toLowerCase();
       if (!response.ok || !contentType.includes('application/json')) {
@@ -425,9 +546,18 @@ export function AndroidImportGuide({
       }
     } catch {
       offline = true;
+      networkError = true;
     }
 
     if (!offline || !mountedRef.current) return;
+
+    // If Web mode already had a confirmed connected session and /api/auth/status only
+    // suffered a transient network hiccup, keep the existing logged-in UI instead of flashing logout.
+    if (networkError && authStatusRef.current?.connected) {
+      setAuthLoading(false);
+      return;
+    }
+
     setAuthStatus(null);
     setBackendOffline(true);
 
@@ -441,8 +571,8 @@ export function AndroidImportGuide({
       void verifySavedOfflineToken();
       return;
     }
-    if (savedToken) {
-      // Hold loading state until token verification finishes so the 8-char login card never flashes
+    if (savedToken || loadSavedDirectRefreshToken()) {
+      // Hold loading state until token verification/refresh finishes so the 8-char login card never flashes
       await verifySavedOfflineToken();
     }
     if (mountedRef.current) {
@@ -470,16 +600,16 @@ export function AndroidImportGuide({
     try {
       localStorage.setItem(STORAGE_REMEMBER_TOKEN_KEY, rememberToken ? '1' : '0');
       if (!rememberToken) {
-        localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
-        saveCachedDirectUser(null);
+        clearSavedDirectAuth();
       } else if (directToken) {
         localStorage.setItem(STORAGE_DIRECT_TOKEN_KEY, directToken);
         if (directUser) saveCachedDirectUser(directUser);
+        saveDirectRefreshMeta(directRefreshToken, directTokenExpiresAt);
       }
     } catch {
       // ignore storage errors
     }
-  }, [rememberToken, directToken, directUser]);
+  }, [rememberToken, directToken, directRefreshToken, directTokenExpiresAt, directUser]);
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
@@ -643,6 +773,11 @@ export function AndroidImportGuide({
           interval: data.interval || 5,
           clientId: data.clientId || resolvedClientId,
         };
+        try {
+          localStorage.setItem(STORAGE_CLIENT_ID_KEY, started.clientId);
+        } catch {
+          // ignore
+        }
       } else {
         const res = await startGitHubDeviceFlow({ clientId: resolvedClientId });
         started = { ...res, clientId: resolvedClientId };
@@ -707,15 +842,22 @@ export function AndroidImportGuide({
               stopDevicePolling();
               setDeviceFlow(null);
               setDeviceStatusText(null);
+              const nextRefresh = res.refreshToken || '';
+              const nextExp =
+                typeof res.expiresIn === 'number'
+                  ? Date.now() + res.expiresIn * 1000
+                  : undefined;
               setDirectToken(res.accessToken);
+              setDirectRefreshToken(nextRefresh);
+              setDirectTokenExpiresAt(nextExp);
               setDirectUser(res.user);
               try {
                 if (rememberToken) {
                   localStorage.setItem(STORAGE_DIRECT_TOKEN_KEY, res.accessToken);
                   saveCachedDirectUser(res.user);
+                  saveDirectRefreshMeta(nextRefresh, nextExp);
                 } else {
-                  localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
-                  saveCachedDirectUser(null);
+                  clearSavedDirectAuth();
                 }
               } catch {
                 // ignore
@@ -773,15 +915,17 @@ export function AndroidImportGuide({
 
       const user = await verifyGitHubToken(trimmed);
       setDirectToken(trimmed);
+      setDirectRefreshToken('');
+      setDirectTokenExpiresAt(undefined);
       setDirectUser(user);
       setDirectTokenInput('');
       try {
         if (rememberToken) {
           localStorage.setItem(STORAGE_DIRECT_TOKEN_KEY, trimmed);
           saveCachedDirectUser(user);
+          saveDirectRefreshMeta('', undefined);
         } else {
-          localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
-          saveCachedDirectUser(null);
+          clearSavedDirectAuth();
         }
       } catch {
         // ignore storage errors
@@ -800,14 +944,11 @@ export function AndroidImportGuide({
     cancelDeviceFlow();
     if (backendOffline) {
       setDirectToken('');
+      setDirectRefreshToken('');
+      setDirectTokenExpiresAt(undefined);
       setDirectUser(null);
       setDirectTokenInput('');
-      try {
-        localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
-        saveCachedDirectUser(null);
-      } catch {
-        // ignore storage errors
-      }
+      clearSavedDirectAuth();
       return;
     }
     try {
@@ -856,20 +997,52 @@ export function AndroidImportGuide({
     try {
       // Standalone APK / offline direct mode: commit straight to api.github.com (no API_BASE_URL needed)
       if (backendOffline && directToken && directUser) {
-        const result = await syncToGitHubDirect({
-          token: directToken,
-          owner: directUser.login,
-          repoName: nameCheck.repoName,
-          config,
-          sites,
-          includeKotlinProviders,
-          onProgress: (current, total, filePath) => {
-            setSyncProgress(`正在同步 ${current}/${total}：${filePath}`);
-          },
-        });
-        setSyncProgress(null);
-        onGitHubSynced(result);
-        return;
+        let tokenToUse = directToken;
+        if (directRefreshToken && isTokenExpiringSoon(directTokenExpiresAt)) {
+          try {
+            const refreshed = await attemptDirectTokenRefresh(directRefreshToken);
+            if (refreshed) tokenToUse = refreshed;
+          } catch {
+            // Fall through and let syncToGitHubDirect surface actual error or retry on 401
+          }
+        }
+        try {
+          const result = await syncToGitHubDirect({
+            token: tokenToUse,
+            owner: directUser.login,
+            repoName: nameCheck.repoName,
+            config,
+            sites,
+            includeKotlinProviders,
+            onProgress: (current, total, filePath) => {
+              setSyncProgress(`正在同步 ${current}/${total}：${filePath}`);
+            },
+          });
+          setSyncProgress(null);
+          onGitHubSynced(result);
+          return;
+        } catch (directErr) {
+          if (directErr instanceof GitHubAuthError && directErr.status === 401 && directRefreshToken) {
+            const refreshed = await attemptDirectTokenRefresh(directRefreshToken);
+            if (refreshed) {
+              const result = await syncToGitHubDirect({
+                token: refreshed,
+                owner: directUser.login,
+                repoName: nameCheck.repoName,
+                config,
+                sites,
+                includeKotlinProviders,
+                onProgress: (current, total, filePath) => {
+                  setSyncProgress(`正在同步 ${current}/${total}：${filePath}`);
+                },
+              });
+              setSyncProgress(null);
+              onGitHubSynced(result);
+              return;
+            }
+          }
+          throw directErr;
+        }
       }
 
       const response = await fetch(apiUrl('/api/github/sync'), {
@@ -896,13 +1069,10 @@ export function AndroidImportGuide({
       onGitHubSynced(data);
     } catch (err) {
       if (err instanceof GitHubAuthError && err.status === 401 && backendOffline) {
-        try {
-          localStorage.removeItem(STORAGE_DIRECT_TOKEN_KEY);
-          saveCachedDirectUser(null);
-        } catch {
-          // ignore
-        }
+        clearSavedDirectAuth();
         setDirectToken('');
+        setDirectRefreshToken('');
+        setDirectTokenExpiresAt(undefined);
         setDirectUser(null);
       }
       setSyncError(

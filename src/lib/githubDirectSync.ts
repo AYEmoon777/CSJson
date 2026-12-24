@@ -151,9 +151,109 @@ export interface GitHubDeviceStartResult {
 export type GitHubDevicePollResult =
   | { status: 'pending' }
   | { status: 'slow_down'; interval?: number }
-  | { status: 'authorized'; accessToken?: string; user: GitHubUserInfo }
+  | {
+      status: 'authorized';
+      accessToken?: string;
+      refreshToken?: string;
+      expiresIn?: number;
+      refreshTokenExpiresIn?: number;
+      user: GitHubUserInfo;
+    }
   | { status: 'expired'; error: string }
   | { status: 'denied'; error: string };
+
+export interface GitHubRefreshTokenResult {
+  accessToken: string;
+  refreshToken?: string;
+  expiresIn?: number;
+  refreshTokenExpiresIn?: number;
+}
+
+const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
+
+export function isTokenExpiringSoon(
+  tokenExpiresAt: number | undefined | null,
+  bufferMs = TOKEN_REFRESH_BUFFER_MS
+): boolean {
+  if (typeof tokenExpiresAt !== 'number' || !Number.isFinite(tokenExpiresAt)) {
+    return false;
+  }
+  return Date.now() >= tokenExpiresAt - bufferMs;
+}
+
+/**
+ * Exchanges a GitHub refresh_token (`ghr_...`) for a fresh access_token (`ghu_...`).
+ * Needed when the user authenticates with a GitHub App or expiring OAuth token
+ * (default 8-hour access token TTL, 6-month refresh token TTL).
+ */
+export async function refreshGitHubOAuthToken(params: {
+  clientId: string;
+  refreshToken: string;
+  clientSecret?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<GitHubRefreshTokenResult> {
+  const { clientId, refreshToken, clientSecret, fetchImpl = fetch } = params;
+  const cleanClientId = clientId.trim();
+  const cleanRefreshToken = normalizeGitHubToken(refreshToken);
+  if (!cleanClientId || !cleanRefreshToken) {
+    throw new GitHubAuthError('缺少 refresh_token 或 clientId，无法自动续期 GitHub 登录', 401);
+  }
+
+  const body = new URLSearchParams({
+    client_id: cleanClientId,
+    grant_type: 'refresh_token',
+    refresh_token: cleanRefreshToken,
+  });
+  if (clientSecret?.trim()) {
+    body.set('client_secret', clientSecret.trim());
+  }
+
+  const resp = await fetchImpl(GITHUB_OAUTH_TOKEN_URL, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body,
+  });
+
+  const data = (await resp.json().catch(() => ({}))) as {
+    access_token?: string;
+    refresh_token?: string;
+    expires_in?: number;
+    refresh_token_expires_in?: number;
+    error?: string;
+    error_description?: string;
+  };
+
+  if (!resp.ok || !data.access_token) {
+    const authRejected =
+      resp.status === 401 ||
+      data.error === 'bad_refresh_token' ||
+      data.error === 'invalid_grant' ||
+      data.error === 'incorrect_client_credentials';
+    const message =
+      data.error_description || data.error || `自动续期 GitHub 登录失败 (HTTP ${resp.status})`;
+    if (authRejected) {
+      throw new GitHubAuthError(message, 401);
+    }
+    throw new Error(message);
+  }
+
+  return {
+    accessToken: data.access_token,
+    ...(typeof data.refresh_token === 'string' && data.refresh_token
+      ? { refreshToken: data.refresh_token }
+      : { refreshToken: cleanRefreshToken }),
+    ...(typeof data.expires_in === 'number' && Number.isFinite(data.expires_in)
+      ? { expiresIn: data.expires_in }
+      : {}),
+    ...(typeof data.refresh_token_expires_in === 'number' &&
+    Number.isFinite(data.refresh_token_expires_in)
+      ? { refreshTokenExpiresIn: data.refresh_token_expires_in }
+      : {}),
+  };
+}
 
 export function normalizeGitHubToken(raw: string): string {
   return raw
@@ -366,6 +466,9 @@ export async function pollGitHubDeviceFlowDirect(params: {
 
   const data = (await resp.json().catch(() => ({}))) as {
     access_token?: string;
+    refresh_token?: string;
+    expires_in?: number;
+    refresh_token_expires_in?: number;
     error?: string;
     error_description?: string;
     interval?: number;
@@ -373,7 +476,21 @@ export async function pollGitHubDeviceFlowDirect(params: {
 
   if (data.access_token) {
     const user = await verifyGitHubToken(data.access_token, fetchImpl);
-    return { status: 'authorized', accessToken: data.access_token, user };
+    return {
+      status: 'authorized',
+      accessToken: data.access_token,
+      ...(typeof data.refresh_token === 'string' && data.refresh_token
+        ? { refreshToken: data.refresh_token }
+        : {}),
+      ...(typeof data.expires_in === 'number' && Number.isFinite(data.expires_in)
+        ? { expiresIn: data.expires_in }
+        : {}),
+      ...(typeof data.refresh_token_expires_in === 'number' &&
+      Number.isFinite(data.refresh_token_expires_in)
+        ? { refreshTokenExpiresIn: data.refresh_token_expires_in }
+        : {}),
+      user,
+    };
   }
   if (data.error === 'authorization_pending') {
     return { status: 'pending' };

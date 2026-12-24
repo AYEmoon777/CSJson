@@ -45,12 +45,15 @@ import {
   fetchExistingPluginVersions,
   fetchGitHubBuildStatus,
   getTokenFormatHint,
+  isTokenExpiringSoon,
   normalizeGitHubToken,
+  refreshGitHubOAuthToken,
   startGitHubDeviceFlow,
   verifyGitHubToken,
 } from './src/lib/githubDirectSync.ts';
 import {
   SESSION_COOKIE_NAME,
+  SESSION_TTL_MS,
   STATE_COOKIE_NAME,
   consumeOAuthState,
   createOAuthState,
@@ -58,8 +61,11 @@ import {
   getRedirectUri,
   getSession,
   isAllowedRequestOrigin,
+  renewSession,
   renderOAuthCallbackHtml,
   saveSession,
+  shouldRenewSessionCookie,
+  type OAuthSessionEntry,
 } from './server/oauthHelpers.ts';
 import {
   fetchHtmlInHeadlessBrowser,
@@ -732,6 +738,79 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function setSessionCookie(res: express.Response, cookieValue: string): void {
+  res.cookie(SESSION_COOKIE_NAME, cookieValue, {
+    ...BASE_COOKIE_OPTIONS,
+    maxAge: SESSION_TTL_MS,
+  });
+}
+
+async function ensureFreshServerSession(
+  req: express.Request,
+  res: express.Response,
+  forceRefresh = false
+): Promise<OAuthSessionEntry | null> {
+  const rawCookie = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const session = getSession(rawCookie);
+  if (!session) return null;
+
+  const envClientId = process.env['GITHUB_CLIENT_ID']?.trim() || '';
+  const envClientSecret = process.env['GITHUB_CLIENT_SECRET']?.trim() || '';
+  const refreshClientId = session.clientId || envClientId;
+
+  const needsTokenRefresh =
+    Boolean(session.refreshToken && refreshClientId) &&
+    (forceRefresh || isTokenExpiringSoon(session.tokenExpiresAt));
+
+  if (needsTokenRefresh && session.refreshToken) {
+    try {
+      const refreshed = await refreshGitHubOAuthToken({
+        clientId: refreshClientId,
+        refreshToken: session.refreshToken,
+        clientSecret: refreshClientId === envClientId ? envClientSecret : undefined,
+      });
+      const nextTokenExpiresAt =
+        typeof refreshed.expiresIn === 'number'
+          ? Date.now() + refreshed.expiresIn * 1000
+          : undefined;
+      const cookieValue = saveSession(session.sid, refreshed.accessToken, session.user, {
+        refreshToken: refreshed.refreshToken,
+        tokenExpiresAt: nextTokenExpiresAt,
+        clientId: refreshClientId,
+      });
+      setSessionCookie(res, cookieValue);
+      return getSession(cookieValue) || {
+        ...session,
+        accessToken: refreshed.accessToken,
+        refreshToken: refreshed.refreshToken,
+        tokenExpiresAt: nextTokenExpiresAt,
+        clientId: refreshClientId,
+        expiresAt: Date.now() + SESSION_TTL_MS,
+      };
+    } catch (err) {
+      if (err instanceof GitHubAuthError && err.status === 401) {
+        deleteSession(rawCookie);
+        res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
+        return null;
+      }
+      if (forceRefresh) {
+        return null;
+      }
+      // Keep current session on transient network errors during proactive refresh
+    }
+  } else if (forceRefresh) {
+    return null;
+  }
+
+  if (shouldRenewSessionCookie(session)) {
+    const renewed = renewSession(session);
+    setSessionCookie(res, renewed.cookieValue);
+    return renewed.entry;
+  }
+
+  return session;
+}
+
 async function waitForGitHubBranchReady(
   accessToken: string,
   owner: string,
@@ -867,11 +946,11 @@ async function createServer(): Promise<void> {
   });
 
   // --- GitHub OAuth 2.0 & Auto-Sync Routes ---
-  app.get('/api/auth/status', (req, res) => {
+  app.get('/api/auth/status', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const clientId = process.env['GITHUB_CLIENT_ID']?.trim() || '';
     const configured = Boolean(clientId && process.env['GITHUB_CLIENT_SECRET']?.trim());
-    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    const session = getSession(sid);
+    const session = await ensureFreshServerSession(req, res, false);
     res.json({
       configured,
       connected: Boolean(session),
@@ -949,6 +1028,8 @@ async function createServer(): Promise<void> {
 
       const tokenData = (await tokenResp.json()) as {
         access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
         error?: string;
         error_description?: string;
       };
@@ -980,12 +1061,20 @@ async function createServer(): Promise<void> {
         htmlUrl: rawUser.html_url || `https://github.com/${encodeURIComponent(rawUser.login)}`,
       };
 
-      const sessionId = crypto.randomBytes(32).toString('hex');
-      saveSession(sessionId, tokenData.access_token, userInfo);
-      res.cookie(SESSION_COOKIE_NAME, sessionId, {
-        ...BASE_COOKIE_OPTIONS,
-        maxAge: 7 * 24 * 60 * 60 * 1000,
+      const sessionId = crypto.randomBytes(16).toString('hex');
+      const tokenExpiresAt =
+        typeof tokenData.expires_in === 'number' && Number.isFinite(tokenData.expires_in)
+          ? Date.now() + tokenData.expires_in * 1000
+          : undefined;
+      const cookieValue = saveSession(sessionId, tokenData.access_token, userInfo, {
+        refreshToken:
+          typeof tokenData.refresh_token === 'string' && tokenData.refresh_token
+            ? tokenData.refresh_token
+            : undefined,
+        tokenExpiresAt,
+        clientId: process.env['GITHUB_CLIENT_ID']?.trim() || undefined,
       });
+      setSessionCookie(res, cookieValue);
       res.type('html').send(renderOAuthCallbackHtml(true));
     } catch (err) {
       console.error('GitHub OAuth callback error:', err);
@@ -1049,6 +1138,8 @@ async function createServer(): Promise<void> {
       });
       const tokenData = (await tokenResp.json().catch(() => ({}))) as {
         access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
         error?: string;
         error_description?: string;
         interval?: number;
@@ -1056,12 +1147,20 @@ async function createServer(): Promise<void> {
 
       if (tokenData.access_token) {
         const userInfo = await verifyGitHubToken(tokenData.access_token);
-        const sessionId = crypto.randomBytes(32).toString('hex');
-        saveSession(sessionId, tokenData.access_token, userInfo);
-        res.cookie(SESSION_COOKIE_NAME, sessionId, {
-          ...BASE_COOKIE_OPTIONS,
-          maxAge: 7 * 24 * 60 * 60 * 1000,
+        const sessionId = crypto.randomBytes(16).toString('hex');
+        const tokenExpiresAt =
+          typeof tokenData.expires_in === 'number' && Number.isFinite(tokenData.expires_in)
+            ? Date.now() + tokenData.expires_in * 1000
+            : undefined;
+        const cookieValue = saveSession(sessionId, tokenData.access_token, userInfo, {
+          refreshToken:
+            typeof tokenData.refresh_token === 'string' && tokenData.refresh_token
+              ? tokenData.refresh_token
+              : undefined,
+          tokenExpiresAt,
+          clientId,
         });
+        setSessionCookie(res, cookieValue);
         res.json({ status: 'authorized', user: userInfo });
         return;
       }
@@ -1111,12 +1210,9 @@ async function createServer(): Promise<void> {
 
     try {
       const userInfo = await verifyGitHubToken(token);
-      const sessionId = crypto.randomBytes(32).toString('hex');
-      saveSession(sessionId, token, userInfo);
-      res.cookie(SESSION_COOKIE_NAME, sessionId, {
-        ...BASE_COOKIE_OPTIONS,
-        maxAge: 7 * 24 * 60 * 60 * 1000,
-      });
+      const sessionId = crypto.randomBytes(16).toString('hex');
+      const cookieValue = saveSession(sessionId, token, userInfo);
+      setSessionCookie(res, cookieValue);
       res.json({ ok: true, user: userInfo });
     } catch (err) {
       const status = err instanceof GitHubAuthError ? err.status : 400;
@@ -1144,7 +1240,7 @@ async function createServer(): Promise<void> {
     }
 
     const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    const session = getSession(sid);
+    let session = await ensureFreshServerSession(req, res, false);
     if (!session) {
       res.status(401).json({ error: '请先点击“连接 GitHub 账号”完成授权后再同步' });
       return;
@@ -1190,16 +1286,28 @@ async function createServer(): Promise<void> {
     const includeKotlinProviders = req.body?.includeKotlinProviders !== false;
     const repoName = repoCheck.repoName;
     const owner = session.user.login;
-    const accessToken = session.accessToken;
+    let accessToken = session.accessToken;
 
     try {
       let branch = 'main';
       let createdNewRepo = false;
 
-      const repoCheckResp = await fetch(
+      let repoCheckResp = await fetch(
         `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}`,
         { headers: githubHeaders(accessToken) }
       );
+
+      if (repoCheckResp.status === 401 && session.refreshToken) {
+        const refreshedSession = await ensureFreshServerSession(req, res, true);
+        if (refreshedSession) {
+          session = refreshedSession;
+          accessToken = refreshedSession.accessToken;
+          repoCheckResp = await fetch(
+            `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}`,
+            { headers: githubHeaders(accessToken) }
+          );
+        }
+      }
 
       if (repoCheckResp.status === 401) {
         deleteSession(sid);
@@ -1426,8 +1534,7 @@ async function createServer(): Promise<void> {
       return;
     }
 
-    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    const session = getSession(sid);
+    const session = await ensureFreshServerSession(req, res, false);
 
     try {
       const status = await fetchGitHubBuildStatus({
