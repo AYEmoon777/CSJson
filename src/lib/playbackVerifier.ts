@@ -218,6 +218,20 @@ function formatIsoDuration(raw: string): string {
   return s.replace(/\s+/g, ' ').slice(0, 32);
 }
 
+const GENERIC_OR_LANGUAGE_TITLE_RE =
+  /^(?:english|japanese|chinese|korean|thai|vietnamese|malay|indonesian|german|french|spanish|portuguese|russian|日本語|中文|简体中文|繁體中文|英文|英语|日文|日语|韩文|韩语|字幕|中字|无码|有码|uncensored|censored|sub|subtitle|subtitles|hd|fhd|4k|1080p|720p|login|sign\s*in|sign\s*up|register|home|menu|search|video|movie|watch|play|untitled|未命名影片|未命名样本)$/i;
+
+/**
+ * Returns true if a title is blank, a generic placeholder, or just a language/badge label (e.g. "English").
+ */
+export function isGenericOrLanguageTitle(title?: string): boolean {
+  const clean = (title || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return true;
+  if (GENERIC_OR_LANGUAGE_TITLE_RE.test(clean)) return true;
+  if (clean.length <= 2 && !/[\u4e00-\u9fff\u3040-\u30ff]/.test(clean)) return true;
+  return false;
+}
+
 function isPlaceholderMetaImage(val: string): boolean {
   const low = val.trim().toLowerCase();
   if (!low || low.startsWith('data:image/')) return true;
@@ -891,60 +905,86 @@ export function buildPlaylistHeaderVariants(
   playlistUrl: string,
   altReferer?: string
 ): Array<{ headers: Record<string, string>; captured: CapturedStreamHeaders }> {
+  let streamHost = '';
+  try {
+    streamHost = new URL(playlistUrl).hostname.toLowerCase();
+  } catch {
+    // ignore invalid stream URL
+  }
+  const refHost = (() => {
+    try {
+      return captured.referer ? new URL(captured.referer).hostname.toLowerCase() : '';
+    } catch {
+      return '';
+    }
+  })();
+  const isCrossOriginStream = Boolean(streamHost && refHost && streamHost !== refHost);
+
+  // Never leak the main site's cookies (e.g. missav.ws `__cf_bm`) onto a different-hostname CDN (e.g. c.surrit.com)
+  const cleanInitialHeaders: Record<string, string> = { ...baseHeaders };
+  const cleanInitialCaptured: CapturedStreamHeaders = { ...captured };
+  if (isCrossOriginStream) {
+    delete cleanInitialHeaders['Cookie'];
+    delete cleanInitialCaptured.cookie;
+  }
+
   const variants: Array<{ headers: Record<string, string>; captured: CapturedStreamHeaders }> = [
-    { headers: baseHeaders, captured },
+    { headers: cleanInitialHeaders, captured: cleanInitialCaptured },
   ];
-  const seen = new Set<string>([`${captured.referer || ''}|${captured.origin || ''}`]);
-  const addVariant = (referer?: string, origin?: string) => {
-    const key = `${referer || ''}|${origin || ''}`;
+  const seen = new Set<string>([
+    `${cleanInitialCaptured.referer || ''}|${cleanInitialCaptured.origin || ''}|${cleanInitialHeaders['Cookie'] ? 'C' : ''}`,
+  ]);
+  const addVariant = (referer?: string, origin?: string, includeCookie = false) => {
+    const useCookie = includeCookie && !isCrossOriginStream && Boolean(baseHeaders['Cookie']);
+    const key = `${referer || ''}|${origin || ''}|${useCookie ? 'C' : ''}`;
     if (seen.has(key)) return;
     seen.add(key);
     const hdrs: Record<string, string> = { Accept: '*/*' };
     if (baseHeaders['User-Agent']) hdrs['User-Agent'] = baseHeaders['User-Agent'];
     if (referer) hdrs['Referer'] = referer;
     if (origin) hdrs['Origin'] = origin;
-    if (baseHeaders['Cookie'] && referer === captured.referer) hdrs['Cookie'] = baseHeaders['Cookie'];
+    if (useCookie && baseHeaders['Cookie']) hdrs['Cookie'] = baseHeaders['Cookie'];
     variants.push({
       headers: hdrs,
       captured: {
         userAgent: captured.userAgent,
         ...(referer ? { referer } : {}),
         ...(origin ? { origin } : {}),
-        ...(baseHeaders['Cookie'] && referer === captured.referer ? { cookie: captured.cookie } : {}),
+        ...(useCookie && captured.cookie ? { cookie: captured.cookie } : {}),
       },
     });
   };
 
   // Strict HLS CDNs (e.g. surrit.com / MissAV) commonly require origin-root Referer (`https://site/`)
-  // with or without Origin, and reject mismatched CDN-origin headers. Try page-origin variants first.
+  // with or without Origin, and reject mismatched CDN-origin headers or foreign-domain cookies.
   if (captured.referer) {
     try {
       const refOrigin = new URL(captured.referer).origin;
-      addVariant(`${refOrigin}/`, refOrigin);
-      addVariant(`${refOrigin}/`, undefined);
+      addVariant(`${refOrigin}/`, refOrigin, false);
+      addVariant(`${refOrigin}/`, undefined, false);
     } catch {
       // ignore invalid referer
     }
-    addVariant(captured.referer, undefined);
+    addVariant(captured.referer, undefined, false);
   }
   if (altReferer) {
     try {
       const altOrigin = new URL(altReferer).origin;
-      addVariant(altReferer, altOrigin);
-      addVariant(`${altOrigin}/`, altOrigin);
-      addVariant(`${altOrigin}/`, undefined);
+      addVariant(altReferer, altOrigin, false);
+      addVariant(`${altOrigin}/`, altOrigin, false);
+      addVariant(`${altOrigin}/`, undefined, false);
     } catch {
-      addVariant(altReferer, undefined);
+      addVariant(altReferer, undefined, false);
     }
   }
   try {
     const streamOrigin = new URL(playlistUrl).origin;
-    addVariant(`${streamOrigin}/`, streamOrigin);
+    addVariant(`${streamOrigin}/`, streamOrigin, false);
   } catch {
     // ignore invalid stream URL
   }
   // Finally try completely without Referer/Origin (many CDNs block hotlink Referer or reject mismatches)
-  addVariant(undefined, undefined);
+  addVariant(undefined, undefined, false);
   return variants;
 }
 
@@ -1016,8 +1056,8 @@ async function verifyStreamPlayabilityInner(
         candidate.streamUrl,
         candidate.embedUrl
       );
-      let activeReqHeaders = reqHeaders;
-      let activeCapturedHeaders = candidate.headers;
+      let activeReqHeaders = headerVariants[0].headers;
+      let activeCapturedHeaders = headerVariants[0].captured;
       let mRes = await sessionRequest(candidate.streamUrl, {
         timeoutMs: 3000,
         headers: activeReqHeaders,
@@ -1055,7 +1095,7 @@ async function verifyStreamPlayabilityInner(
       if (mRes.status < 200 || mRes.status >= 400) {
         const isCdnWafBlock =
           mRes.status === 403 &&
-          /sorry,\s*you have been blocked|you are unable to access|attention required!\s*\|\s*cloudflare|cf-error-details/i.test(
+          /sorry,\s*you have been blocked|you are unable to access|attention required!\s*\|\s*cloudflare|cf-error-details|just\s*a\s*moment|cf-challenge|turnstile|enable\s+javascript\s+and\s+cookies/i.test(
             mRes.text || ''
           );
         return {
@@ -1072,7 +1112,7 @@ async function verifyStreamPlayabilityInner(
             : `播放列表请求失败 (HTTP ${mRes.status})`,
           playlistStatus: mRes.status,
           errorReason: isCdnWafBlock
-            ? 'CDN 拦截直连请求 (HTTP 403)，未弹出 CDN 域名页面，将尝试页面级抓流或需带来源头播放'
+            ? 'CDN 拦截直连请求 (HTTP 403)，需在内置浏览器打开视频详情页过人机验证或直接播测抓流'
             : `HTTP ${mRes.status}`,
           source: candidate.source,
         };
@@ -1551,7 +1591,9 @@ export async function verifyPlayableStreamsForDetailPage(
   let discoveredDynamicPlayer: DynamicPlayerConfig | undefined = site.dynamicPlayer
     ? { ...site.dynamicPlayer }
     : undefined;
-  let capturedTitle = options?.testedTitle;
+  let capturedTitle = isGenericOrLanguageTitle(options?.testedTitle)
+    ? undefined
+    : options?.testedTitle?.trim();
   let capturedMetadata: VideoDetailMetadata | undefined;
 
   let learnedScriptUrls: string[] = [];
@@ -2016,13 +2058,21 @@ export async function verifyPlayableStreamsForDetailPage(
 
       const $det = cheerio.load(detailHtml);
       if (detRes.status >= 200 && detRes.status < 400) {
-        if (!capturedTitle) {
+        if (!capturedTitle || isGenericOrLanguageTitle(capturedTitle)) {
+          const titleCandidates = [
+            $det('h1').first().text().trim(),
+            $det('meta[property="og:title"]').attr('content')?.trim() || '',
+            $det('title').first().text().trim(),
+          ].filter((t) => Boolean(t));
           capturedTitle =
-            $det('h1').first().text().trim() ||
-            $det('meta[property="og:title"]').attr('content')?.trim() ||
-            $det('title').first().text().trim();
+            titleCandidates.find((t) => !isGenericOrLanguageTitle(t)) ||
+            titleCandidates[0] ||
+            capturedTitle;
         }
         capturedMetadata = extractVideoDetailMetadata($det, effectiveDetailUrl, capturedTitle);
+        if ((!capturedTitle || isGenericOrLanguageTitle(capturedTitle)) && capturedMetadata?.code) {
+          capturedTitle = capturedMetadata.code;
+        }
       }
 
       // Helper: collect candidate same-origin non-vendor script URLs (broad default: up to 8)
@@ -3453,6 +3503,22 @@ export async function verifyPlayableStreamsForDetailPage(
   const fullLengthPlayableCount = sortedRoutes.filter(
     (r) => r.playable && !r.isAdSuspect && !r.isShortClip
   ).length;
+  const hasWafBlockedFullRoute =
+    fullLengthPlayableCount === 0 &&
+    sortedRoutes.some(
+      (r) =>
+        !r.playable &&
+        !r.isAdSuspect &&
+        !r.isShortClip &&
+        r.playlistStatus === 403 &&
+        /cloudflare|防盗链|blocked|challenge|拦截/i.test(`${r.statusText} ${r.errorReason || ''}`)
+    );
+  if (hasWafBlockedFullRoute) {
+    challengeExpired = true;
+    logs.push(
+      '检测到正片播放列表被 Cloudflare / CDN 拦截 (HTTP 403)，当前站点 Cookie 无法解锁该流，需在内置浏览器打开视频详情页过人机验证或直接播测抓流'
+    );
+  }
   const capturedCookies = mergeCookieStrings(
     session.getAllCapturedCookies(detailOrigin) || '',
     browserCookies ? [browserCookies] : []
@@ -3464,21 +3530,23 @@ export async function verifyPlayableStreamsForDetailPage(
   const bestQualityTag = bestPlayable?.videoSpec?.qualityLabel
     ? ` · ${bestPlayable.videoSpec.qualityLabel}`
     : '';
-  const summaryText = bestPlayable
-    ? fullLengthPlayableCount > 0
-      ? `实测可播 (${fullLengthPlayableCount} 条正片 / ${sortedRoutes.length} 条线路) · 最佳：${bestPlayable.serverLabel}${bestQualityTag} · ${bestPlayable.statusText}`
-      : `仅捕获到样片/短片或疑似广告 (${playableCount}/${sortedRoutes.length} 条，${
-          bestPlayable.durationSeconds !== undefined
-            ? `最长 ${formatDurationLabel(bestPlayable.durationSeconds)}`
-            : bestPlayable.statusText
-        })，建议在内置浏览器播放正片后再回填`
-    : sortedRoutes.length > 0
-      ? `发现 ${sortedRoutes.length} 条候选流，但分片未通过可播校验（${sortedRoutes[0]?.errorReason || sortedRoutes[0]?.statusText}）`
-      : challengeExpired
-        ? '人机验证或会话 Cookie 已过期（动态接口返回 HTTP 403），非脚本问题，请重新过人机验证后重试'
-        : adblockBlocked
-          ? '动态接口返回 E_ADBLOCK（站点反广告拦截检查未通过，非视频资源过期或脚本缺失），可点“内置浏览器打开播测”直接捕流'
-          : '未能在静态或抓流模式中捕获到有效视频流（可能需手动在内置浏览器登录/过人机验证）';
+  const summaryText = hasWafBlockedFullRoute
+    ? `正片线路被 Cloudflare / CDN 拦截 (HTTP 403)，${playableCount > 0 ? `仅捕获到 ${playableCount} 条样片/短片，` : ''}请点击「打开详情页过验证」在内置浏览器完成勾选并播放正片后自动回填`
+    : bestPlayable
+      ? fullLengthPlayableCount > 0
+        ? `实测可播 (${fullLengthPlayableCount} 条正片 / ${sortedRoutes.length} 条线路) · 最佳：${bestPlayable.serverLabel}${bestQualityTag} · ${bestPlayable.statusText}`
+        : `仅捕获到样片/短片或疑似广告 (${playableCount}/${sortedRoutes.length} 条，${
+            bestPlayable.durationSeconds !== undefined
+              ? `最长 ${formatDurationLabel(bestPlayable.durationSeconds)}`
+              : bestPlayable.statusText
+          })，建议在内置浏览器播放正片后再回填`
+      : sortedRoutes.length > 0
+        ? `发现 ${sortedRoutes.length} 条候选流，但分片未通过可播校验（${sortedRoutes[0]?.errorReason || sortedRoutes[0]?.statusText}）`
+        : challengeExpired
+          ? '人机验证或会话 Cookie 已过期（动态接口返回 HTTP 403），非脚本问题，请重新过人机验证后重试'
+          : adblockBlocked
+            ? '动态接口返回 E_ADBLOCK（站点反广告拦截检查未通过，非视频资源过期或脚本缺失），可点“内置浏览器打开播测”直接捕流'
+            : '未能在静态或抓流模式中捕获到有效视频流（可能需手动在内置浏览器登录/过人机验证）';
 
   // Persist winning per-site dynamic script memory ONLY after a playable route is verified
   let persistedDynamicPlayer = discoveredDynamicPlayer;
@@ -3543,7 +3611,7 @@ export async function verifyPlayableStreamsForDetailPage(
       decryptionMethods: Array.from(discoveredMethods),
       capturedCookies,
       usedBrowserSniff,
-      ...(challengeExpired && playableCount === 0 ? { challengeExpired: true } : {}),
+      ...(challengeExpired && fullLengthPlayableCount === 0 ? { challengeExpired: true } : {}),
       ...(adblockBlocked && playableCount === 0 ? { adblockBlocked: true } : {}),
       ...(displayLearnedScripts.length > 0 ? { learnedScripts: displayLearnedScripts } : {}),
       ...(scriptCacheStatus ? { scriptCacheStatus } : {}),

@@ -76,7 +76,11 @@ import {
   type SniffSearchDirectoriesResult,
 } from '../lib/searchEngine';
 import { isLikelyAdOrPreviewStreamUrl, rankAndFilterExtractedStreams } from '../lib/autoDecrypt';
-import { formatDurationLabel, isDisguisedStreamRoute } from '../lib/playbackVerifier';
+import {
+  formatDurationLabel,
+  isDisguisedStreamRoute,
+  isGenericOrLanguageTitle,
+} from '../lib/playbackVerifier';
 import { formatVideoSpecDetails } from '../lib/videoSpecs';
 import {
   buildProfileFromJsonPayload,
@@ -86,6 +90,7 @@ import {
 } from '../lib/fallbackExtract';
 import {
   getHostSessionStatus,
+  isMediaResourceUrl,
   isNativeAutoChallengeAvailable,
   isNativeBrowserAvailable,
   launchExternalPlayer,
@@ -856,6 +861,7 @@ export function ExtractorWorkbench({
     detailUrl?: string;
     posterUrl?: string;
     forceBrowserSniff?: boolean;
+    skipAutoBrowserPrompt?: boolean;
   }) {
     if (!selectedSite) return;
     const effectiveDetailUrl = (opts?.detailUrl ?? verifyDetailUrl).trim() || undefined;
@@ -928,12 +934,27 @@ export function ExtractorWorkbench({
       }
 
       setExpandedDescription(false);
+      const pickBestDisplayTitle = (
+        tested?: string,
+        fallbackQuery?: string,
+        code?: string
+      ): string => {
+        if (tested && !isGenericOrLanguageTitle(tested)) return tested.trim();
+        if (fallbackQuery && !isGenericOrLanguageTitle(fallbackQuery)) return fallbackQuery.trim();
+        if (code?.trim()) return code.trim();
+        return tested?.trim() || fallbackQuery?.trim() || '未命名影片';
+      };
+      const resolvedDisplayTitle = pickBestDisplayTitle(
+        result.verification.testedTitle,
+        opts?.query,
+        meta?.code
+      );
       if (resolvedDetailUrl) {
         setSelectedVideoUrl(resolvedDetailUrl);
         const entry: CachedVideoPlayback = {
           siteId: selectedSite.id,
           detailUrl: resolvedDetailUrl,
-          title: opts?.query || result.verification.testedTitle || '未命名影片',
+          title: resolvedDisplayTitle,
           posterUrl: matchedPoster || meta?.posterUrl,
           metadata: meta,
           verification: result.verification,
@@ -963,6 +984,29 @@ export function ExtractorWorkbench({
       ) {
         onMemorizeSite?.(updatedSiteSnapshot);
       }
+
+      // Automatically open the built-in browser on the REAL video detail page (never on a CDN domain)
+      // when Cloudflare / WAF 403 blocks full-length playback, so the user can check the Turnstile box directly.
+      const fullLengthCount = result.verification.routes.filter(
+        (r) => r.playable && !r.isAdSuspect && !r.isShortClip
+      ).length;
+      if (
+        !opts?.skipAutoBrowserPrompt &&
+        result.verification.challengeExpired &&
+        fullLengthCount === 0
+      ) {
+        const challengeTarget =
+          resolvedDetailUrl && !isMediaResourceUrl(resolvedDetailUrl)
+            ? resolvedDetailUrl
+            : resolveSiteHomeUrl(selectedSite);
+        if (challengeTarget && !isMediaResourceUrl(challengeTarget)) {
+          setPlaybackVerifyLogs((prev) => [
+            ...prev,
+            `检测到 Cloudflare / CDN 人机拦截，正在自动跳转内置浏览器打开视频页过验证：${challengeTarget}`,
+          ]);
+          void handleOpenInAppBrowser(challengeTarget);
+        }
+      }
     } catch (err) {
       setPlaybackVerifyError(
         err instanceof Error ? err.message : '视频解密与可播性实测失败，请检查网络连接或目标网址'
@@ -975,7 +1019,11 @@ export function ExtractorWorkbench({
 
   async function handleReverifyChallenge(detailUrlOverride?: string) {
     if (!selectedSite) return;
-    const targetUrl = resolveSiteHomeUrl(selectedSite);
+    const candidateDetail =
+      detailUrlOverride && !isMediaResourceUrl(detailUrlOverride)
+        ? detailUrlOverride
+        : undefined;
+    const targetUrl = candidateDetail || resolveSiteHomeUrl(selectedSite);
     if (!isNativeBrowserAvailable()) {
       setBrowserUrl(targetUrl);
       return;
@@ -988,6 +1036,7 @@ export function ExtractorWorkbench({
         const solved = await solveNativeChallenge({
           url: targetUrl,
           ua: 'mobile',
+          useExactUrl: Boolean(candidateDetail),
           forceFresh: true,
         });
         ok = Boolean(solved.solved);
@@ -1002,13 +1051,16 @@ export function ExtractorWorkbench({
       setSessionNowTick(Date.now());
       if (ok) {
         const retryUrl =
-          detailUrlOverride ||
+          candidateDetail ||
           selectedSite.playbackVerification?.testedDetailUrl ||
           verifyDetailUrl.trim() ||
           undefined;
-        await handleVerifyPlayback(retryUrl ? { detailUrl: retryUrl } : undefined);
+        await handleVerifyPlayback({
+          ...(retryUrl ? { detailUrl: retryUrl } : {}),
+          skipAutoBrowserPrompt: true,
+        });
       } else {
-        setPlaybackVerifyError('未能完成人机验证，可点击“内置浏览器抓源码”手动勾选后重试');
+        setPlaybackVerifyError('未能自动完成人机验证，请点击「打开详情页过验证」在内置浏览器手动勾选');
       }
     } catch (err) {
       setPlaybackVerifyError(
@@ -1660,21 +1712,66 @@ export function ExtractorWorkbench({
     if (isNativeBrowserAvailable()) {
       try {
         const res = await openNativeBrowser({ url: target, ua: 'mobile' });
-        if (res && res.html) {
+        if (res) {
           const capture: InAppBrowserCapture = {
-            url: res.url,
-            html: res.html,
+            url: res.url || target,
+            html: res.html || '',
             title: res.title,
             source: 'dom',
             cookies: res.cookies,
             userAgent: res.userAgent,
             capturedStreams: res.capturedStreams,
           };
-          if (res.action === 'fill') {
+          const syncNotes = syncBrowserSessionEphemeral(capture);
+          if (res.action === 'fill' && capture.html) {
             handleApplyBrowserFill(capture);
-          } else if (res.action === 'extract') {
+          } else if (res.action === 'extract' && capture.html) {
             handleApplyBrowserExtract(capture);
+          } else if (selectedSite && capture.capturedStreams && capture.capturedStreams.length > 0) {
+            const withStreams = applyCapturedStreamsToSite(selectedSite, capture);
+            onUpdateSite(selectedSite.id, (prev) =>
+              applyCapturedStreamsToSite(prev, capture)
+            );
+            if (withStreams.playbackVerification) {
+              const capturedUrl = withStreams.playbackVerification.testedDetailUrl || target;
+              setVideoPlaybackCache((prev) => {
+                const key = cacheKeyFor(selectedSite.id, capturedUrl);
+                const existing = prev[key];
+                return {
+                  ...prev,
+                  [key]: {
+                    siteId: selectedSite.id,
+                    detailUrl: capturedUrl,
+                    title:
+                      (!isGenericOrLanguageTitle(existing?.title) ? existing?.title : undefined) ||
+                      (!isGenericOrLanguageTitle(capture.title) ? capture.title : undefined) ||
+                      existing?.metadata?.code ||
+                      existing?.title ||
+                      capture.title ||
+                      '未命名影片',
+                    posterUrl: existing?.posterUrl,
+                    metadata: existing?.metadata,
+                    verification: withStreams.playbackVerification!,
+                    logs: [
+                      ...(existing?.logs || []),
+                      ...syncNotes,
+                      `已从内置浏览器直接回填 ${withStreams.playbackVerification!.playableCount} 条实时捕获流`,
+                    ],
+                    mediaProxyToken: existing?.mediaProxyToken,
+                    cachedAt: Date.now(),
+                  },
+                };
+              });
+              setPlaybackVerifyLogs((prev) => [
+                ...prev,
+                ...syncNotes,
+                `已从内置浏览器直接回填 ${withStreams.playbackVerification!.playableCount} 条实时捕获流`,
+              ]);
+            }
+          } else if (syncNotes.length > 0) {
+            setPlaybackVerifyLogs((prev) => [...prev, ...syncNotes]);
           }
+          setSessionNowTick(Date.now());
         }
         return;
       } catch {
@@ -4087,7 +4184,14 @@ export function ExtractorWorkbench({
                                   />
                                 </div>
                                 <span className="text-[11px] font-medium line-clamp-2 break-words min-w-0">
-                                  {entry.title}
+                                  {(!isGenericOrLanguageTitle(entry.title)
+                                    ? entry.title
+                                    : undefined) ||
+                                    (!isGenericOrLanguageTitle(entry.verification.testedTitle)
+                                      ? entry.verification.testedTitle
+                                      : undefined) ||
+                                    entry.metadata?.code ||
+                                    entry.title}
                                 </span>
                               </button>
                             );
@@ -4181,7 +4285,16 @@ export function ExtractorWorkbench({
                                 </div>
 
                                 <h4 className="text-[13px] sm:text-sm font-semibold leading-snug text-slate-900 break-words">
-                                  {activeCacheEntry?.title || pv.testedTitle || '未命名样本'}
+                                  {(!isGenericOrLanguageTitle(activeCacheEntry?.title)
+                                    ? activeCacheEntry?.title
+                                    : undefined) ||
+                                    (!isGenericOrLanguageTitle(pv.testedTitle)
+                                      ? pv.testedTitle
+                                      : undefined) ||
+                                    activeMeta?.code ||
+                                    activeCacheEntry?.title ||
+                                    pv.testedTitle ||
+                                    '未命名样本'}
                                 </h4>
 
                                 {visiblePlayableCount === 0 && (
@@ -4273,19 +4386,32 @@ export function ExtractorWorkbench({
                               </div>
                             )}
 
-                            {/* Live human-verification session validity countdown & 403 one-tap re-verify */}
+                            {/* Live human-verification session validity countdown & 403 one-tap browser verify */}
                             {(() => {
                               const hs = getHostSessionStatus(selectedSite.mainUrl, sessionNowTick);
-                              const needsReverify = Boolean(pv.challengeExpired) || Boolean(hs?.expired);
-                              if (!hs && !pv.challengeExpired) return null;
+                              const hasCdnWaf403 = pv.routes.some(
+                                (r) =>
+                                  !r.playable &&
+                                  !r.isAdSuspect &&
+                                  !r.isShortClip &&
+                                  r.playlistStatus === 403 &&
+                                  /cloudflare|防盗链|blocked|challenge|拦截/i.test(
+                                    `${r.statusText} ${r.errorReason || ''}`
+                                  )
+                              );
+                              const needsReverify =
+                                Boolean(pv.challengeExpired) ||
+                                Boolean(hs?.expired) ||
+                                (hasCdnWaf403 && visiblePlayableCount === 0);
+                              if (!hs && !needsReverify) return null;
                               const elapsedMin = hs ? Math.floor(hs.elapsedMs / 60_000) : 0;
                               const remainMin = hs ? Math.ceil(hs.remainingMs / 60_000) : 0;
                               const isExpiringSoon = Boolean(hs && !hs.expired && remainMin <= 5);
                               return (
                                 <div
-                                  className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-[11px] ${
+                                  className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-[11px] ${
                                     needsReverify
-                                      ? 'border-red-200 bg-red-50 text-red-800'
+                                      ? 'border-red-200 bg-red-50/90 text-red-800'
                                       : isExpiringSoon
                                         ? 'border-amber-200 bg-amber-50 text-amber-800'
                                         : 'border-emerald-200/80 bg-emerald-50/70 text-emerald-800'
@@ -4294,9 +4420,11 @@ export function ExtractorWorkbench({
                                   <span className="leading-snug">
                                     {needsReverify ? (
                                       <>
-                                        {pv.challengeExpired
-                                          ? '动态接口返回 HTTP 403：人机验证或会话 Cookie 已过期（非脚本问题）'
-                                          : `人机验证会话已过期（距上次验证已过 ${elapsedMin} 分钟）`}
+                                        {hasCdnWaf403 && visiblePlayableCount === 0
+                                          ? '播放源被 Cloudflare / CDN 拦截 (HTTP 403)：当前站点 Cookie 无法解锁该流，请在内置浏览器打开视频页完成验证并直接捕流'
+                                          : pv.challengeExpired
+                                            ? '动态接口返回 HTTP 403：人机验证或会话 Cookie 已过期（非脚本问题）'
+                                            : `人机验证会话已过期（距上次验证已过 ${elapsedMin} 分钟）`}
                                       </>
                                     ) : hs ? (
                                       <>
@@ -4313,14 +4441,25 @@ export function ExtractorWorkbench({
                                     ) : null}
                                   </span>
                                   {needsReverify && (
-                                    <button
-                                      type="button"
-                                      disabled={isReverifyingChallenge || isVerifyingPlayback}
-                                      onClick={() => void handleReverifyChallenge(pvDetailUrl || undefined)}
-                                      className="inline-flex shrink-0 items-center gap-1 rounded bg-red-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-red-700 disabled:opacity-60"
-                                    >
-                                      {isReverifyingChallenge ? '正在重验...' : '重新过人机验证'}
-                                    </button>
+                                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          void handleOpenInAppBrowser(pvDetailUrl || selectedSite.mainUrl)
+                                        }
+                                        className="inline-flex shrink-0 items-center gap-1 rounded-md bg-red-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-red-700"
+                                      >
+                                        打开详情页过验证
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={isReverifyingChallenge || isVerifyingPlayback}
+                                        onClick={() => void handleReverifyChallenge(pvDetailUrl || undefined)}
+                                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-red-200 bg-white px-2.5 py-1 text-[11px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-60"
+                                      >
+                                        {isReverifyingChallenge ? '正在重验...' : '自动重验'}
+                                      </button>
+                                    </div>
                                   )}
                                 </div>
                               );

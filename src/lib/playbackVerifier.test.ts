@@ -13,6 +13,7 @@ import {
   classifySegmentBytes,
   clearLearnedSitePlayerMemory,
   formatDurationLabel,
+  isGenericOrLanguageTitle,
   verifyPlayableStreamsForDetailPage,
   verifySitePlaybackWorkflow,
   verifyStreamPlayability,
@@ -2652,6 +2653,95 @@ test('verifyPlayableStreamsForDetailPage recovers from 404 /en/club-176 via site
   assert.ok(result.logs.some((l) => l.includes('已通过站内搜索定位真实路径') && l.includes('/dm43/en/club-176')));
   assert.ok(result.verification.playableCount >= 1);
   assert.equal(result.verification.bestStreamUrl, m3u8Url);
+});
+
+test('cross-origin CDN playlists never leak site cookies, WAF 403 sets challengeExpired even with ad clips, and generic titles are replaced', async () => {
+  clearLearnedSitePlayerMemory();
+  assert.equal(isGenericOrLanguageTitle('English'), true);
+  assert.equal(isGenericOrLanguageTitle('未命名影片'), true);
+  assert.equal(isGenericOrLanguageTitle('CLUB-176 Real Movie Title'), false);
+
+  const variants = buildPlaylistHeaderVariants(
+    {
+      Accept: '*/*',
+      Referer: 'https://missav.ws/dm43/en/club-176',
+      Origin: 'https://missav.ws',
+      Cookie: '__cf_bm=site-only-cookie',
+    },
+    {
+      referer: 'https://missav.ws/dm43/en/club-176',
+      origin: 'https://missav.ws',
+      cookie: '__cf_bm=site-only-cookie',
+    },
+    'https://c.surrit.com/e0c2d559-e5e4-4b44-a001-000000000000/playlist.m3u8'
+  );
+  assert.equal(
+    variants.some((v) => Boolean(v.headers['Cookie'])),
+    false
+  );
+
+  const site = createBaseMockSite({
+    name: 'MissAVWafMock',
+    internalName: 'MissAVWafMock',
+    mainUrl: 'https://missav.ws',
+    searchUrlTemplate: '/en/search/{query}',
+    sampleItems: [],
+  });
+  const m3u8Url = 'https://c.surrit.com/e0c2d559-e5e4-4b44-a001-000000000000/playlist.m3u8';
+  const adMp4Url = 'https://ads.example.com/preroll-promo.mp4';
+  const wafHtml =
+    '<html><head><title>Attention Required! | Cloudflare</title></head><body><div class="cf-error-details">Sorry, you have been blocked</div></body></html>';
+  const mp4Bytes = new Uint8Array(256);
+  mp4Bytes[4] = 0x66; // f
+  mp4Bytes[5] = 0x74; // t
+  mp4Bytes[6] = 0x79; // y
+  mp4Bytes[7] = 0x70; // p
+
+  const fetcher: VerifierFetcher = async (url) => {
+    if (url === 'https://missav.ws/dm43/en/club-176') {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'text/html',
+        text: `<html><head><title>CLUB-176 Real Detail Title</title></head><body>
+          <h1>CLUB-176 Real Detail Title</h1>
+          <script>var hls = "${m3u8Url}"; var ad = "${adMp4Url}";</script>
+          ${'<!-- pad -->'.repeat(80)}
+        </body></html>`,
+      };
+    }
+    if (url === m3u8Url) {
+      return {
+        finalUrl: url,
+        status: 403,
+        contentType: 'text/html',
+        text: wafHtml,
+      };
+    }
+    if (url === adMp4Url) {
+      return {
+        finalUrl: url,
+        status: 200,
+        contentType: 'video/mp4',
+        text: '',
+        bytes: mp4Bytes,
+        contentLength: 200_000,
+      };
+    }
+    return { finalUrl: url, status: 404, contentType: 'text/plain', text: 'not found' };
+  };
+
+  const result = await verifyPlayableStreamsForDetailPage(
+    site,
+    'https://missav.ws/dm43/en/club-176',
+    fetcher,
+    { testedTitle: 'English' }
+  );
+
+  assert.equal(result.verification.testedTitle, 'CLUB-176 Real Detail Title');
+  assert.equal(result.verification.challengeExpired, true);
+  assert.match(result.verification.summaryText, /Cloudflare \/ CDN 拦截 \(HTTP 403\)/);
+  assert.match(result.verification.summaryText, /打开详情页过验证/);
 });
 
 
