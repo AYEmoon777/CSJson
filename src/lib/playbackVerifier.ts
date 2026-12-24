@@ -5,6 +5,7 @@ import {
   isLikelyAdOrPreviewStreamUrl,
   rankAndFilterExtractedStreams,
 } from './autoDecrypt.ts';
+import { rankRoutesBySpeedAndQuality } from './verifyQueue.ts';
 import {
   detectDynamicPlayerConfig,
   isExternalSocialOrPromoUrl,
@@ -893,9 +894,12 @@ function parsePlaylistInfo(playlistText: string): {
   mapUri?: string;
   durationSeconds?: number;
   segmentCount: number;
+  hasEndList: boolean;
+  isLiveRollingWindow: boolean;
 } {
   const lines = playlistText.split(/\r?\n/).map((l) => l.trim());
   const isMaster = lines.some((l) => l.startsWith('#EXT-X-STREAM-INF'));
+  const hasEndList = lines.some((l) => l.startsWith('#EXT-X-ENDLIST'));
 
   let keyMethod: string | undefined;
   let keyUri: string | undefined;
@@ -954,6 +958,16 @@ function parsePlaylistInfo(playlistText: string): {
   }
 
   const durationSeconds = !isMaster && extInfCount > 0 ? Math.round(durationSum * 10) / 10 : undefined;
+  const hasMediaSequence = lines.some((l) => l.startsWith('#EXT-X-MEDIA-SEQUENCE:'));
+  const hasTargetDuration = lines.some((l) => l.startsWith('#EXT-X-TARGETDURATION:'));
+  const isLiveRollingWindow =
+    !isMaster &&
+    !hasEndList &&
+    segmentCount >= 2 &&
+    segmentCount <= 8 &&
+    (hasMediaSequence || (hasTargetDuration && extInfCount >= 2)) &&
+    durationSeconds !== undefined &&
+    durationSeconds < 90;
   return {
     isMaster,
     firstTarget,
@@ -962,6 +976,8 @@ function parsePlaylistInfo(playlistText: string): {
     mapUri,
     durationSeconds,
     segmentCount: isMaster ? 0 : segmentCount,
+    hasEndList,
+    isLiveRollingWindow,
   };
 }
 
@@ -1110,6 +1126,7 @@ async function verifyStreamPlayabilityInner(
   sessionRequest: (url: string, opts?: VerifierFetchRequest) => Promise<VerifierFetchResponse>,
   effectiveType: 'hls' | 'mp4' | 'dash'
 ): Promise<VerifiedStreamRoute> {
+  const probeStartedAt = Date.now();
   const reqHeaders: Record<string, string> = {
     Accept: '*/*',
     ...(candidate.headers.userAgent ? { 'User-Agent': candidate.headers.userAgent } : {}),
@@ -1385,11 +1402,14 @@ async function verifyStreamPlayabilityInner(
 
       const durationSeconds = parsed.durationSeconds;
       const segmentCount = parsed.segmentCount;
+      const isLiveStream = parsed.isLiveRollingWindow;
       const isAdSuspect =
         isLikelyAdOrPreviewStreamUrl(candidate.streamUrl) ||
+        isLiveStream ||
         (durationSeconds !== undefined && durationSeconds < LIKELY_AD_MAX_SECONDS);
       const isShortClip =
-        durationSeconds !== undefined && durationSeconds < MIN_FULL_VIDEO_SECONDS;
+        isLiveStream ||
+        (durationSeconds !== undefined && durationSeconds < MIN_FULL_VIDEO_SECONDS);
 
       if (segRes.status < 200 || segRes.status >= 400) {
         return {
@@ -1428,11 +1448,14 @@ async function verifyStreamPlayabilityInner(
             : '';
       const prefix = !magic.valid
         ? ''
-        : isAdSuspect
-          ? '疑似广告/片头 · '
-          : isShortClip
-            ? '短片/预告 · '
-            : '可播 · ';
+        : isLiveStream
+          ? '疑似直播广告窗 · '
+          : isAdSuspect
+            ? '疑似广告/片头 · '
+            : isShortClip
+              ? '短片/预告 · '
+              : '可播 · ';
+      const responseLatencyMs = Math.max(1, Date.now() - probeStartedAt);
       return {
         serverLabel: candidate.serverLabel,
         embedUrl: candidate.embedUrl,
@@ -1456,6 +1479,9 @@ async function verifyStreamPlayabilityInner(
         segmentCount,
         isShortClip,
         isAdSuspect,
+        ...(isLiveStream ? { isLiveStream: true } : {}),
+        responseLatencyMs,
+        lastProbedAt: Date.now(),
         ...(videoSpec ? { videoSpec } : {}),
         ...(magic.valid ? {} : { errorReason: magic.note }),
         source: candidate.source,
@@ -1550,6 +1576,7 @@ async function verifyStreamPlayabilityInner(
         : totalBytes
           ? { qualityLabel: '', source: 'mp4-header', fileSizeBytes: totalBytes }
           : undefined;
+    const responseLatencyMs = Math.max(1, Date.now() - probeStartedAt);
     return {
       serverLabel: candidate.serverLabel,
       embedUrl: candidate.embedUrl,
@@ -1569,6 +1596,8 @@ async function verifyStreamPlayabilityInner(
       requiresReferer: Boolean(candidate.headers.referer),
       isShortClip: isShortMp4,
       isAdSuspect,
+      responseLatencyMs,
+      lastProbedAt: Date.now(),
       ...(mp4Spec && (mp4Spec.qualityLabel || mp4Spec.width) ? { videoSpec: mp4Spec } : {}),
       ...(magic.valid ? {} : { errorReason: magic.note }),
       source: candidate.source,
@@ -3593,39 +3622,15 @@ export async function verifyPlayableStreamsForDetailPage(
     playableCount = verifiedRoutes.filter((r) => r.playable).length;
   }
 
-  // Build final verification summary & rank clean full-length non-ad playable streams first
-  const sortedRoutes = [...verifiedRoutes].sort((a, b) => {
-    if (a.playable !== b.playable) return Number(b.playable) - Number(a.playable);
-    if (Boolean(a.isAdSuspect) !== Boolean(b.isAdSuspect)) {
-      return Number(Boolean(a.isAdSuspect)) - Number(Boolean(b.isAdSuspect));
-    }
-    if (Boolean(a.isShortClip) !== Boolean(b.isShortClip)) {
-      return Number(Boolean(a.isShortClip)) - Number(Boolean(b.isShortClip));
-    }
-    const disgA = isDisguisedStreamRoute(a);
-    const disgB = isDisguisedStreamRoute(b);
-    if (disgA !== disgB) {
-      return Number(disgA) - Number(disgB);
-    }
-    const durA = a.durationSeconds ?? -1;
-    const durB = b.durationSeconds ?? -1;
-    if (durA !== durB) return durB - durA;
-    const specScore = (r: VerifiedStreamRoute) => {
-      const s = r.videoSpec;
-      if (!s) return 0;
-      const shortEdge = s.width && s.height ? Math.min(s.width, s.height) : s.height || s.width || 0;
-      if (shortEdge > 0) return shortEdge * 1000 + Math.round((s.bandwidthBps || 0) / 100_000);
-      if (s.qualityLabel === '4K') return 2160 * 1000;
-      const n = Number.parseInt(s.qualityLabel.replace(/[^\d]/g, ''), 10) || 0;
-      return n * 1000;
-    };
-    const scoreA = specScore(a);
-    const scoreB = specScore(b);
-    if (scoreA !== scoreB) return scoreB - scoreA;
-    const segA = a.segmentCount ?? 0;
-    const segB = b.segmentCount ?? 0;
-    if (segA !== segB) return segB - segA;
-    return (a.streamType === 'hls' ? 0 : 1) - (b.streamType === 'hls' ? 0 : 1);
+  const totalDecryptMs = Math.max(1, Date.now() - verifyStartedAt);
+  const annotatedRoutes = verifiedRoutes.map((r) => ({
+    ...r,
+    decryptLatencyMs: r.decryptLatencyMs ?? totalDecryptMs,
+  }));
+  // Build final verification summary & rank clean full-length non-ad playable streams by speed & quality
+  const sortedRoutes = rankRoutesBySpeedAndQuality(annotatedRoutes, {
+    preferSpeed: true,
+    isDisguised: isDisguisedStreamRoute,
   });
   const bestPlayable = sortedRoutes.find((r) => r.playable);
   const fullLengthPlayableCount = sortedRoutes.filter(
@@ -3744,6 +3749,7 @@ export async function verifyPlayableStreamsForDetailPage(
       ...(displayLearnedScripts.length > 0 ? { learnedScripts: displayLearnedScripts } : {}),
       ...(scriptCacheStatus ? { scriptCacheStatus } : {}),
       summaryText,
+      totalDecryptMs,
       routes: sortedRoutes,
       suggestedSitePatch:
         Object.keys(suggestedSitePatch).length > 0 ? suggestedSitePatch : undefined,

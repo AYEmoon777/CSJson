@@ -21,6 +21,11 @@ import {
 } from './clientExtract';
 import { parseSearchResponse } from './searchEngine';
 import {
+  isLikelyAdOrPreviewStreamUrl,
+  rankAndFilterExtractedStreams,
+  resolveBestBrowserStreamHeaders,
+} from './autoDecrypt';
+import {
   applyMemoryRecipeToSite,
   buildMemoryRecordFromSite,
   findMatchingSiteMemory,
@@ -163,42 +168,51 @@ function buildVerificationFromCapturedStreams(
   title: string,
   userAgent?: string
 ): PlaybackVerificationSummary | null {
-  const seen = new Set<string>();
-  const routes: VerifiedStreamRoute[] = [];
+  const byUrl = new Map<string, CapturedBrowserStream>();
   for (const s of streams) {
     const cleanUrl = (s.url || '').trim();
-    if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl) || seen.has(cleanUrl)) continue;
-    seen.add(cleanUrl);
+    if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl) || byUrl.has(cleanUrl)) continue;
+    byUrl.set(cleanUrl, { ...s, url: cleanUrl });
+  }
+  const ordered = rankAndFilterExtractedStreams(Array.from(byUrl.keys()), pageUrl);
+  const routes: VerifiedStreamRoute[] = [];
+  for (const u of ordered) {
+    const s = byUrl.get(u);
+    if (!s) continue;
+    const adSuspect = isLikelyAdOrPreviewStreamUrl(u);
+    if (adSuspect && ordered.some((cand) => !isLikelyAdOrPreviewStreamUrl(cand))) continue;
+    const headers = resolveBestBrowserStreamHeaders(s, pageUrl, userAgent);
     routes.push({
-      serverLabel: `内置浏览器捕获线路 #${routes.length + 1}`,
-      streamUrl: cleanUrl,
+      serverLabel: `浏览器抓流 ${routes.length + 1}`,
+      streamUrl: u,
       streamType: s.streamType || 'hls',
       decryptionChain: ['内置浏览器实时抓流'],
-      capturedHeaders: {
-        referer: s.referer || pageUrl,
-        ...(s.origin ? { origin: s.origin } : {}),
-        ...(userAgent ? { userAgent } : {}),
-      },
-      playable: true,
-      statusText: '内置浏览器实时捕获（已确认播放流）',
+      capturedHeaders: headers,
+      playable: !adSuspect,
+      isAdSuspect: adSuspect || undefined,
+      statusText: adSuspect ? '疑似广告/直播窗流（已过滤）' : '内置浏览器捕获（待测速校验）',
       source: 'browser-sniff',
     });
   }
   if (routes.length === 0) return null;
-  const best = routes[0];
+  const playableRoutes = routes.filter((r) => r.playable && !r.isAdSuspect);
+  const best = playableRoutes[0] || routes[0];
   return {
     verifiedAt: new Date().toISOString(),
-    status: 'playable',
+    status: playableRoutes.length > 0 ? 'playable' : 'partial',
     testedTitle: title,
     testedDetailUrl: pageUrl,
-    playableCount: routes.length,
+    playableCount: playableRoutes.length,
     totalRoutesTested: routes.length,
     bestStreamUrl: best.streamUrl,
     bestStreamType: best.streamType,
     bestHeaders: best.capturedHeaders,
     decryptionMethods: ['browser-network-sniff'],
     usedBrowserSniff: true,
-    summaryText: `内置浏览器实时捕获 ${routes.length} 条可播视频流`,
+    summaryText:
+      playableRoutes.length > 0
+        ? `内置浏览器实时捕获 ${playableRoutes.length} 条候选播放流`
+        : '仅捕获到疑似广告/直播窗流，请继续播放正片后再回填',
     routes,
   };
 }

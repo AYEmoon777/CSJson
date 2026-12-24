@@ -83,7 +83,7 @@ public class InAppBrowserActivity extends Activity {
             Pattern.CASE_INSENSITIVE
     );
     private static final Pattern SKIP_STREAM_PATTERN = Pattern.compile(
-            "(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|://(?:sample|preview|trailer|ads?)\\.|/thumb|/previews?|/samples?|/trailers?|/litevideo/|/freepv/|/dmc/|/short/|/clips?/|/sprite|/banner|/preroll|/pre-roll|/vast|/vpaid|/adserver|/ads?/|/teaser|/popunder|/commercial|/bumper|doubleclick|googlesyndication|analytics|[_-](?:preview|trailer|sample|ad)\\.(?:mp4|m3u8|webm))",
+            "(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|://(?:sample|preview|trailer|ads?)\\.|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop)\\.|/hls/\\d{6,}/master/|/thumb|/previews?|/samples?|/trailers?|/litevideo/|/freepv/|/dmc/|/short/|/clips?/|/sprite|/banner|/preroll|/pre-roll|/vast|/vpaid|/adserver|/ads?/|/teaser|/popunder|/commercial|/bumper|doubleclick|googlesyndication|analytics|[_-](?:preview|trailer|sample|ad)\\.(?:mp4|m3u8|webm))",
             Pattern.CASE_INSENSITIVE
     );
 
@@ -1149,6 +1149,36 @@ public class InAppBrowserActivity extends Activity {
                 }
             }
         }
+        try {
+            String pageUrl = (webView != null && webView.getUrl() != null) ? webView.getUrl() : initialUrl;
+            Uri streamUri = Uri.parse(url);
+            Uri pageUri = Uri.parse(pageUrl);
+            String streamHost = streamUri.getHost() != null ? streamUri.getHost().toLowerCase(Locale.ROOT) : "";
+            String pageHost = pageUri.getHost() != null ? pageUri.getHost().toLowerCase(Locale.ROOT) : "";
+            String pageOrigin = (pageUri.getScheme() != null && pageUri.getAuthority() != null)
+                    ? (pageUri.getScheme() + "://" + pageUri.getAuthority())
+                    : "";
+            if (!streamHost.isEmpty() && !pageHost.isEmpty() && !streamHost.equals(pageHost) && !pageOrigin.isEmpty()) {
+                String refHost = "";
+                if (!referer.isEmpty()) {
+                    Uri ru = Uri.parse(referer);
+                    refHost = ru.getHost() != null ? ru.getHost().toLowerCase(Locale.ROOT) : "";
+                }
+                if (referer.isEmpty() || refHost.equals(streamHost)) {
+                    referer = pageOrigin + "/";
+                }
+                String originHost = "";
+                if (!origin.isEmpty()) {
+                    Uri ou = Uri.parse(origin);
+                    originHost = ou.getHost() != null ? ou.getHost().toLowerCase(Locale.ROOT) : "";
+                }
+                if (origin.isEmpty() || originHost.equals(streamHost)) {
+                    origin = pageOrigin;
+                }
+            }
+        } catch (Exception ignored) {
+            // keep original headers if URI parsing fails
+        }
 
         final int count;
         final boolean isFirst;
@@ -1231,7 +1261,7 @@ public class InAppBrowserActivity extends Activity {
                 finishWithVerifiedSession();
             }
         };
-        challengeHandler.postDelayed(autoCloseStreamRunnable, 1200L);
+        challengeHandler.postDelayed(autoCloseStreamRunnable, 1600L);
         return true;
     }
 

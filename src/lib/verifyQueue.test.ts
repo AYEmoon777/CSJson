@@ -4,11 +4,19 @@ import {
   clampSearchPageSize,
   createAsyncVerifyPool,
   createSemaphore,
+  formatLatencyLabel,
+  getLatencyTone,
   QueueCancelledError,
+  rankRoutesBySpeedAndQuality,
 } from './verifyQueue.ts';
+import {
+  isLikelyAdOrPreviewStreamUrl,
+  resolveBestBrowserStreamHeaders,
+} from './autoDecrypt.ts';
 import {
   clearLearnedSitePlayerMemory,
   verifyPlayableStreamsForDetailPage,
+  verifyStreamPlayability,
   type VerifierFetcher,
 } from './playbackVerifier.ts';
 import type { ExtractedSiteProfile } from '../types/cloudstream.ts';
@@ -300,4 +308,74 @@ test('benchmark: parallel verification pool, 404 path race, sniff stream verific
   );
   assert.equal(altRes.verification.status, 'playable');
   assert.ok(altHits.some((u) => u.endsWith('/club-176')));
+});
+
+test('filters live-cam ad CDNs (saawsedge), normalizes CDN self-referer, flags rolling live windows, and ranks by speed', async () => {
+  // 1. Live-cam / banner-ad HLS CDN detection
+  assert.equal(
+    isLikelyAdOrPreviewStreamUrl('https://edge-hls.saawsedge.com/hls/208379894/master/208379894_480p.m3u8'),
+    true
+  );
+  assert.equal(
+    isLikelyAdOrPreviewStreamUrl('https://c.surrit.com/3953ecdd-dc41-40e7-be03-000000000000/playlist.m3u8'),
+    false
+  );
+
+  // 2. Self-referer normalization (c.surrit.com -> https://missav.ws/)
+  const hdrs = resolveBestBrowserStreamHeaders(
+    {
+      url: 'https://c.surrit.com/49723cd8-a273-4312-b2d0-7685a3e616a7/360p/video.m3u8',
+      referer: 'https://c.surrit.com/49723cd8-a273-4312-b2d0-7685a3e616a7/playlist.m3u8',
+      origin: 'https://c.surrit.com',
+    },
+    'https://missav.ws/en/dldss-605',
+    'TestUA/1.0'
+  );
+  assert.equal(hdrs.referer, 'https://missav.ws/');
+  assert.equal(hdrs.origin, 'https://missav.ws');
+  assert.equal(hdrs.userAgent, 'TestUA/1.0');
+
+  // 3. Rolling live-window playlist detection (missing #EXT-X-ENDLIST, short duration)
+  const tsBytes = makeMpegTsSample();
+  const liveRes = await verifyStreamPlayability(
+    {
+      serverLabel: 'CamAd',
+      streamUrl: 'https://unknown-cdn.example/stream.m3u8',
+      streamType: 'hls',
+      decryptionChain: ['test'],
+      headers: {},
+      source: 'browser-sniff',
+    },
+    async (url) => {
+      if (url.endsWith('.m3u8')) {
+        return {
+          finalUrl: url,
+          status: 200,
+          contentType: 'application/vnd.apple.mpegurl',
+          text: '#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg1.ts\n#EXTINF:6,\nseg2.ts\n#EXTINF:6,\nseg3.ts\n',
+        };
+      }
+      return { finalUrl: url, status: 200, contentType: 'video/mp2t', text: '', bytes: tsBytes };
+    }
+  );
+  assert.equal(liveRes.isLiveStream, true);
+  assert.equal(liveRes.isAdSuspect, true);
+  assert.ok(typeof liveRes.responseLatencyMs === 'number' && liveRes.responseLatencyMs >= 1);
+
+  // 4. Latency/quality ranking puts fastest non-ad non-live VOD route first
+  const ranked = rankRoutesBySpeedAndQuality([
+    { streamUrl: 'a', streamType: 'hls', playable: true, isLiveStream: true, responseLatencyMs: 50 },
+    { streamUrl: 'b', streamType: 'hls', playable: true, responseLatencyMs: 920 },
+    { streamUrl: 'c', streamType: 'hls', playable: true, responseLatencyMs: 210 },
+    { streamUrl: 'd', streamType: 'hls', playable: false, responseLatencyMs: 10 },
+  ]);
+  assert.deepEqual(
+    ranked.map((r) => r.streamUrl),
+    ['c', 'b', 'a', 'd']
+  );
+  assert.equal(formatLatencyLabel(420), '420ms');
+  assert.equal(formatLatencyLabel(1450), '1.45s');
+  assert.equal(getLatencyTone(300), 'fast');
+  assert.equal(getLatencyTone(1200), 'medium');
+  assert.equal(getLatencyTone(3000), 'slow');
 });

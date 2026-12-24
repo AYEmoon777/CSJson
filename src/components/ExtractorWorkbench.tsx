@@ -61,6 +61,7 @@ import {
   ensureMediaProxySession,
   extractHtmlLocally,
   extractUrlsSmart,
+  probeStreamLatencySmart,
   sniffSearchDirectoriesSmart,
   testSiteSearchSmart,
   verifySitePlaybackSmart,
@@ -76,7 +77,11 @@ import {
   type SearchDirectoryProbeAttempt,
   type SniffSearchDirectoriesResult,
 } from '../lib/searchEngine';
-import { isLikelyAdOrPreviewStreamUrl, rankAndFilterExtractedStreams } from '../lib/autoDecrypt';
+import {
+  isLikelyAdOrPreviewStreamUrl,
+  rankAndFilterExtractedStreams,
+  resolveBestBrowserStreamHeaders,
+} from '../lib/autoDecrypt';
 import {
   formatDurationLabel,
   isDisguisedStreamRoute,
@@ -124,8 +129,12 @@ import {
   createAsyncVerifyPool,
   DEFAULT_SEARCH_PAGE_SIZE,
   DEFAULT_VERIFY_CONCURRENCY,
+  formatLatencyLabel,
+  getLatencyTone,
+  getRouteTotalLatencyMs,
   MAX_SEARCH_PAGE_SIZE,
   QueueCancelledError,
+  rankRoutesBySpeedAndQuality,
   type VerifyQueueSnapshot,
 } from '../lib/verifyQueue';
 import heroPrismArtwork from '../assets/images/studio_optical_prism_1797802232618.jpg';
@@ -299,6 +308,13 @@ export function ExtractorWorkbench({
   const [mediaProxyToken, setMediaProxyToken] = useState<string | undefined>(undefined);
   const [appliedPlaybackPatch, setAppliedPlaybackPatch] = useState(false);
   const [copiedRouteIdx, setCopiedRouteIdx] = useState<number | null>(null);
+  const [copiedDetailUrl, setCopiedDetailUrl] = useState(false);
+  const [selectedRouteTabIdx, setSelectedRouteTabIdx] = useState<number>(0);
+  const [unlockedDetailUrls, setUnlockedDetailUrls] = useState<Record<string, boolean>>({});
+  const [sortSearchByLatency, setSortSearchByLatency] = useState<boolean>(false);
+  const [isBatchSpeedTesting, setIsBatchSpeedTesting] = useState<boolean>(false);
+  const [batchSpeedProgress, setBatchSpeedProgress] = useState<{ done: number; total: number } | null>(null);
+  const [probingRouteUrls, setProbingRouteUrls] = useState<Record<string, boolean>>({});
   const [defaultExternalPlayer, setDefaultExternalPlayer] = useState<ExternalPlayerApp | null>(() =>
     loadDefaultExternalPlayer()
   );
@@ -931,10 +947,208 @@ export function ExtractorWorkbench({
     setAppliedPlaybackPatch(false);
     setPreviewRoute(null);
     setExpandedDescription(false);
+    setSelectedRouteTabIdx(0);
     onUpdateSite(selectedSite.id, (prev) => ({
       ...prev,
       playbackVerification: entry.verification,
     }));
+  }
+
+  async function copyTextSafe(text: string): Promise<boolean> {
+    if (!text) return false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // fall through to legacy textarea copy
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.className = 'fixed -left-[9999px] top-0 opacity-0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async function handleCopyDetailUrl() {
+    const val = verifyDetailUrl.trim();
+    if (!val) return;
+    const ok = await copyTextSafe(val);
+    if (ok) {
+      setCopiedDetailUrl(true);
+      setTimeout(() => setCopiedDetailUrl(false), 1800);
+    }
+  }
+
+  function getCachedBestLatencyMs(entry?: CachedVideoPlayback): number | undefined {
+    if (!entry) return undefined;
+    const usable = entry.verification.routes.filter(
+      (r) =>
+        r.playable &&
+        !r.isAdSuspect &&
+        !r.isLiveStream &&
+        !r.isShortClip &&
+        !isLikelyAdOrPreviewStreamUrl(r.streamUrl)
+    );
+    if (usable.length === 0) return undefined;
+    const sorted = rankRoutesBySpeedAndQuality(usable, {
+      preferSpeed: true,
+      isDisguised: isDisguisedStreamRoute,
+    });
+    const best = sorted[0];
+    return typeof best.responseLatencyMs === 'number'
+      ? best.responseLatencyMs
+      : getRouteTotalLatencyMs(best);
+  }
+
+  async function handleProbeRoutes(
+    pv: PlaybackVerificationSummary,
+    targetStreamUrl?: string
+  ) {
+    if (!selectedSite || pv.routes.length === 0) return;
+    const siteId = selectedSite.id;
+    const detailUrl = pv.testedDetailUrl || '';
+    const targets = targetStreamUrl
+      ? pv.routes.filter((r) => r.streamUrl === targetStreamUrl)
+      : pv.routes;
+    if (targets.length === 0) return;
+
+    setProbingRouteUrls((prev) => {
+      const next = { ...prev };
+      for (const t of targets) next[t.streamUrl] = true;
+      return next;
+    });
+
+    try {
+      const probedList = await Promise.all(
+        targets.map((route) => probeStreamLatencySmart(route))
+      );
+      const probedMap = new Map(probedList.map((r) => [r.streamUrl, r]));
+      const mergedRoutes = rankRoutesBySpeedAndQuality(
+        pv.routes.map((r) => probedMap.get(r.streamUrl) || r),
+        { preferSpeed: true, isDisguised: isDisguisedStreamRoute }
+      );
+      const fullPlayable = mergedRoutes.filter(
+        (r) =>
+          r.playable &&
+          !r.isAdSuspect &&
+          !r.isLiveStream &&
+          !r.isShortClip &&
+          !isLikelyAdOrPreviewStreamUrl(r.streamUrl)
+      );
+      const playableCount = mergedRoutes.filter((r) => r.playable).length;
+      const best = fullPlayable[0] || mergedRoutes.find((r) => r.playable) || mergedRoutes[0];
+      const nextPv: PlaybackVerificationSummary = {
+        ...pv,
+        verifiedAt: new Date().toISOString(),
+        status: fullPlayable.length > 0 ? 'playable' : mergedRoutes.length > 0 ? 'partial' : 'failed',
+        playableCount,
+        totalRoutesTested: mergedRoutes.length,
+        bestStreamUrl: best?.streamUrl,
+        bestStreamType: best?.streamType,
+        bestHeaders: best?.capturedHeaders,
+        routes: mergedRoutes,
+        summaryText:
+          fullPlayable.length > 0
+            ? `测速校验完成：${fullPlayable.length} 条可用正片 / 共 ${mergedRoutes.length} 条 · 最快直链 ${formatLatencyLabel(fullPlayable[0].responseLatencyMs)}`
+            : mergedRoutes.some((r) => r.isLiveStream || r.isAdSuspect || r.isShortClip)
+              ? `仅检测到疑似广告/直播短窗/短片，未发现有效正片流`
+              : `已校验 ${mergedRoutes.length} 条捕获流，均未通过可播检查（${mergedRoutes[0]?.errorReason || mergedRoutes[0]?.statusText || 'HTTP 错误'}）`,
+      };
+
+      if (detailUrl) {
+        const key = cacheKeyFor(siteId, detailUrl);
+        setVideoPlaybackCache((prev) => {
+          const existing = prev[key];
+          if (!existing) return prev;
+          return {
+            ...prev,
+            [key]: {
+              ...existing,
+              verification: nextPv,
+              cachedAt: Date.now(),
+            },
+          };
+        });
+      }
+
+      if (
+        !focusedVideoUrlRef.current ||
+        !detailUrl ||
+        focusedVideoUrlRef.current === detailUrl
+      ) {
+        setSelectedRouteTabIdx(0);
+        onUpdateSite(siteId, (prev) => ({
+          ...prev,
+          playbackVerification: nextPv,
+        }));
+      }
+      if (fullPlayable.length > 0) {
+        setUnlockedDetailUrls((prev) => {
+          if (!detailUrl || !(detailUrl in prev)) return prev;
+          const next = { ...prev };
+          delete next[detailUrl];
+          return next;
+        });
+      }
+    } finally {
+      setProbingRouteUrls((prev) => {
+        const next = { ...prev };
+        for (const t of targets) delete next[t.streamUrl];
+        return next;
+      });
+    }
+  }
+
+  async function handleBatchSpeedTestPage(
+    pageItems: Array<{ title: string; url: string; posterUrl?: string }>
+  ) {
+    if (!selectedSite || pageItems.length === 0 || isBatchSpeedTesting) return;
+    const siteId = selectedSite.id;
+    setIsBatchSpeedTesting(true);
+    setSortSearchByLatency(true);
+    setBatchSpeedProgress({ done: 0, total: pageItems.length });
+    let done = 0;
+    const bump = () => {
+      done += 1;
+      setBatchSpeedProgress({ done, total: pageItems.length });
+    };
+
+    try {
+      await Promise.all(
+        pageItems.map(async (item) => {
+          const key = cacheKeyFor(siteId, item.url);
+          const cached = videoPlaybackCacheRef.current[key];
+          try {
+            if (cached && cached.verification.routes.length > 0) {
+              // Fast direct-link latency re-probe for already-cached videos
+              await handleProbeRoutes(cached.verification);
+            } else {
+              await handleVerifyPlayback({
+                detailUrl: item.url,
+                query: item.title,
+                posterUrl: resolvedPosters[item.url] || item.posterUrl || undefined,
+                focusOnClick: false,
+                skipAutoBrowserPrompt: true,
+              });
+            }
+          } finally {
+            bump();
+          }
+        })
+      );
+    } finally {
+      setIsBatchSpeedTesting(false);
+    }
   }
 
   async function handleVerifyPlayback(opts?: {
@@ -1272,12 +1486,10 @@ export function ExtractorWorkbench({
   }
 
   async function handleCopyRouteInfo(route: VerifiedStreamRoute, rIdx: number) {
-    try {
-      await navigator.clipboard.writeText(route.streamUrl);
+    const ok = await copyTextSafe(route.streamUrl);
+    if (ok) {
       setCopiedRouteIdx(rIdx);
       setTimeout(() => setCopiedRouteIdx((cur) => (cur === rIdx ? null : cur)), 2000);
-    } catch {
-      // ignore clipboard errors
     }
   }
 
@@ -1764,42 +1976,49 @@ export function ExtractorWorkbench({
       }
     }
     const orderedUrls = rankAndFilterExtractedStreams(Array.from(byUrl.keys()), capture.url);
+    const hasNonAd = orderedUrls.some((u) => !isLikelyAdOrPreviewStreamUrl(u));
     const routes = orderedUrls
-      .slice(0, 6)
+      .filter((u) => !hasNonAd || !isLikelyAdOrPreviewStreamUrl(u))
+      .slice(0, 8)
       .map((u, idx) => {
         const s = byUrl.get(u)!;
+        const adSuspect = isLikelyAdOrPreviewStreamUrl(u);
+        const headers = resolveBestBrowserStreamHeaders(s, capture.url, capture.userAgent);
         return {
           serverLabel: `浏览器抓流 ${idx + 1}`,
           streamUrl: s.url,
           streamType: s.streamType || ('hls' as const),
           decryptionChain: ['内置浏览器实时抓流'],
-          capturedHeaders: {
-            referer: s.referer || capture.url,
-            ...(s.origin ? { origin: s.origin } : {}),
-            ...(capture.userAgent ? { userAgent: capture.userAgent } : {}),
-          },
-          playable: true,
-          statusText: '内置浏览器实时捕获（可试播/复制直链）',
+          capturedHeaders: headers,
+          playable: !adSuspect,
+          isAdSuspect: adSuspect || undefined,
+          statusText: adSuspect
+            ? '疑似广告/直播窗流（已自动过滤）'
+            : '内置浏览器捕获（正在校验可播性与延迟...）',
           source: 'browser-sniff' as const,
         };
       });
     if (routes.length === 0) return site;
-    const best = routes[0];
+    const nonAdRoutes = routes.filter((r) => !r.isAdSuspect);
+    const best = nonAdRoutes[0] || routes[0];
     return {
       ...site,
       playbackVerification: {
         verifiedAt: new Date().toISOString(),
-        status: 'playable',
+        status: nonAdRoutes.length > 0 ? 'playable' : 'partial',
         testedTitle: capture.title || site.name,
         testedDetailUrl: capture.url,
-        playableCount: routes.length,
+        playableCount: nonAdRoutes.length,
         totalRoutesTested: routes.length,
         bestStreamUrl: best.streamUrl,
         bestStreamType: best.streamType,
         bestHeaders: best.capturedHeaders,
         decryptionMethods: ['browser-network-sniff'],
         usedBrowserSniff: true,
-        summaryText: `内置浏览器实时捕获 ${routes.length} 条播放流`,
+        summaryText:
+          nonAdRoutes.length > 0
+            ? `内置浏览器实时捕获 ${nonAdRoutes.length} 条候选流（正在校验真实可播性与延迟）`
+            : '仅捕获到疑似广告/直播窗流，请继续在内置浏览器播放正片后再回填',
         routes,
       },
     };
@@ -1976,8 +2195,10 @@ export function ExtractorWorkbench({
               setPlaybackVerifyLogs((prev) => [
                 ...prev,
                 ...syncNotes,
-                `已从内置浏览器自动捕获并回填 ${withStreams.playbackVerification!.playableCount} 条播放流`,
+                `已从内置浏览器捕获 ${withStreams.playbackVerification!.totalRoutesTested} 条候选流，正在并发校验真实可播性、直播广告窗与响应延迟...`,
               ]);
+              setSelectedRouteTabIdx(0);
+              void handleProbeRoutes(withStreams.playbackVerification);
             }
           } else if (syncNotes.length > 0) {
             setPlaybackVerifyLogs((prev) => [...prev, ...syncNotes]);
@@ -4049,39 +4270,83 @@ export function ExtractorWorkbench({
                           const totalPages = Math.max(1, Math.ceil(totalItems / searchPageSize));
                           const safePage = Math.min(Math.max(1, searchPage), totalPages);
                           const startIdx = (safePage - 1) * searchPageSize;
-                          const pageItems = searchTestResult.items.slice(startIdx, startIdx + searchPageSize);
+                          const rawPageItems = searchTestResult.items.slice(startIdx, startIdx + searchPageSize);
+                          const pageItems = sortSearchByLatency && selectedSite
+                            ? [...rawPageItems].sort((a, b) => {
+                                const cA = videoPlaybackCache[cacheKeyFor(selectedSite.id, a.url)];
+                                const cB = videoPlaybackCache[cacheKeyFor(selectedSite.id, b.url)];
+                                const lA = getCachedBestLatencyMs(cA);
+                                const lB = getCachedBestLatencyMs(cB);
+                                const okA = lA !== undefined ? 0 : cA ? 1 : 2;
+                                const okB = lB !== undefined ? 0 : cB ? 1 : 2;
+                                if (okA !== okB) return okA - okB;
+                                return (lA ?? Number.POSITIVE_INFINITY) - (lB ?? Number.POSITIVE_INFINITY);
+                              })
+                            : rawPageItems;
 
                           return (
                             <div className="space-y-2.5">
-                              {(verifyQueueSnap.totalActive > 0 || verifyQueueSnap.totalQueued > 0) && (
-                                <div
-                                  role="status"
-                                  data-testid="verify-queue-status"
-                                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-blue-200 bg-blue-50/80 px-2.5 py-1.5 text-[11px] text-blue-800"
-                                >
-                                  <span className="inline-flex items-center gap-1.5">
-                                    <Loader2 className="h-3 w-3 animate-spin text-blue-600 shrink-0" />
-                                    <span>
-                                      并行解析中 <strong>{verifyQueueSnap.totalActive}</strong>/{DEFAULT_VERIFY_CONCURRENCY}
-                                      {verifyQueueSnap.totalQueued > 0 && (
-                                        <>
-                                          {' · '}排队 <strong>{verifyQueueSnap.totalQueued}</strong>
-                                        </>
-                                      )}
-                                      （其他封面可继续自由点击）
-                                    </span>
-                                  </span>
-                                  {verifyQueueSnap.totalQueued > 0 && (
-                                    <button
-                                      type="button"
-                                      onClick={() => verifyPoolRef.current.cancelQueued()}
-                                      className="rounded border border-blue-300 bg-white px-2 py-0.5 text-[10px] font-medium text-blue-700 hover:bg-blue-100"
-                                    >
-                                      取消排队
-                                    </button>
-                                  )}
+                              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50/70 px-2.5 py-1.5 text-[11px] text-slate-700">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={isBatchSpeedTesting}
+                                    data-testid="batch-speed-test-btn"
+                                    onClick={() => void handleBatchSpeedTestPage(rawPageItems)}
+                                    className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-white px-2.5 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-50 disabled:opacity-60 transition-colors"
+                                  >
+                                    {isBatchSpeedTesting ? (
+                                      <>
+                                        <Loader2 className="h-3 w-3 animate-spin text-blue-600 shrink-0" />
+                                        <span>
+                                          测速中 {batchSpeedProgress?.done ?? 0}/{batchSpeedProgress?.total ?? rawPageItems.length}
+                                        </span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Zap className="h-3 w-3 text-blue-600 shrink-0" />
+                                        <span>批量测速本页 ({rawPageItems.length})</span>
+                                      </>
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid="toggle-latency-sort-btn"
+                                    onClick={() => setSortSearchByLatency((v) => !v)}
+                                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                                      sortSearchByLatency
+                                        ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    <span>{sortSearchByLatency ? '已按延迟排序' : '按延迟排序'}</span>
+                                  </button>
                                 </div>
-                              )}
+                                {(verifyQueueSnap.totalActive > 0 || verifyQueueSnap.totalQueued > 0) && (
+                                  <div
+                                    role="status"
+                                    data-testid="verify-queue-status"
+                                    className="inline-flex flex-wrap items-center gap-2 text-[11px] text-blue-800"
+                                  >
+                                    <span className="inline-flex items-center gap-1">
+                                      <Loader2 className="h-3 w-3 animate-spin text-blue-600 shrink-0" />
+                                      <span>
+                                        并行 {verifyQueueSnap.totalActive}/{DEFAULT_VERIFY_CONCURRENCY}
+                                        {verifyQueueSnap.totalQueued > 0 && ` · 排队 ${verifyQueueSnap.totalQueued}`}
+                                      </span>
+                                    </span>
+                                    {verifyQueueSnap.totalQueued > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() => verifyPoolRef.current.cancelQueued()}
+                                        className="rounded border border-blue-200 bg-white px-2 py-0.5 text-[10px] font-medium text-blue-700 hover:bg-blue-50"
+                                      >
+                                        取消排队
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
 
                               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 items-start gap-2.5">
                                 {pageItems.map((item, idx) => {
@@ -4113,10 +4378,13 @@ export function ExtractorWorkbench({
                                         (r) =>
                                           r.playable &&
                                           !r.isAdSuspect &&
+                                          !r.isLiveStream &&
                                           !r.isShortClip &&
                                           !isLikelyAdOrPreviewStreamUrl(r.streamUrl)
                                       ).length
                                     : 0;
+                                  const bestLatencyMs = getCachedBestLatencyMs(cacheEntry);
+                                  const latencyTone = getLatencyTone(bestLatencyMs);
 
                                   const triggerCardAction = () => {
                                     if (cacheEntry) {
@@ -4164,6 +4432,19 @@ export function ExtractorWorkbench({
                                                 失败
                                               </span>
                                             ) : null}
+                                            {bestLatencyMs !== undefined && (
+                                              <span
+                                                className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium shadow-sm ${
+                                                  latencyTone === 'fast'
+                                                    ? 'bg-emerald-50/95 text-emerald-800 border border-emerald-200'
+                                                    : latencyTone === 'medium'
+                                                      ? 'bg-amber-50/95 text-amber-800 border border-amber-200'
+                                                      : 'bg-rose-50/95 text-rose-800 border border-rose-200'
+                                                }`}
+                                              >
+                                                {formatLatencyLabel(bestLatencyMs)}
+                                              </span>
+                                            )}
                                           </>
                                         }
                                       />
@@ -4423,13 +4704,27 @@ export function ExtractorWorkbench({
                             className="flex-1 min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
                           />
                           {verifyDetailUrl.trim() && (
-                            <button
-                              type="button"
-                              onClick={() => setVerifyDetailUrl('')}
-                              className="shrink-0 rounded-md border border-slate-200 bg-slate-100 px-2 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-200"
-                            >
-                              清空
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                data-testid="copy-detail-url-btn"
+                                onClick={() => void handleCopyDetailUrl()}
+                                className={`shrink-0 rounded-md border px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                                  copiedDetailUrl
+                                    ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
+                                    : 'border-slate-200 bg-slate-100 text-slate-700 hover:bg-slate-200'
+                                }`}
+                              >
+                                {copiedDetailUrl ? '已复制' : '复制'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setVerifyDetailUrl('')}
+                                className="shrink-0 rounded-md border border-slate-200 bg-slate-100 px-2 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-200"
+                              >
+                                清空
+                              </button>
+                            </>
                           )}
                         </div>
                       </div>
@@ -4459,6 +4754,27 @@ export function ExtractorWorkbench({
                         const isFocusedBusy =
                           verifyQueueSnap.activeKeys.includes(focusedKey) ||
                           verifyQueueSnap.queuedKeys.includes(focusedKey);
+                        const focusedPv =
+                          focusedTarget && videoPlaybackCache[cacheKeyFor(selectedSite.id, focusedTarget)]?.verification
+                            ? videoPlaybackCache[cacheKeyFor(selectedSite.id, focusedTarget)].verification
+                            : selectedSite.playbackVerification &&
+                                (!focusedTarget || selectedSite.playbackVerification.testedDetailUrl === focusedTarget)
+                              ? selectedSite.playbackVerification
+                              : undefined;
+                        const hasUsableRoute = Boolean(
+                          focusedPv?.routes.some(
+                            (r) =>
+                              r.playable &&
+                              !r.isAdSuspect &&
+                              !r.isLiveStream &&
+                              !r.isShortClip &&
+                              !isLikelyAdOrPreviewStreamUrl(r.streamUrl)
+                          )
+                        );
+                        const isLockedByResult = Boolean(
+                          hasUsableRoute && !unlockedDetailUrls[focusedTarget || '__current__']
+                        );
+
                         return (
                           <div className="flex flex-wrap items-center gap-2">
                             <button
@@ -4476,27 +4792,55 @@ export function ExtractorWorkbench({
                               <Compass className="h-3.5 w-3.5 text-blue-600" />
                               <span>真机抓流强制重测</span>
                             </button>
-                            <button
-                              type="button"
-                              data-testid="verify-playback-btn"
-                              disabled={isFocusedBusy}
-                              onClick={() =>
-                                void handleVerifyPlayback({ forceRefresh: true })
-                              }
-                              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
-                            >
-                              {isFocusedBusy ? (
-                                <>
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                  解密与分片检验中...
-                                </>
-                              ) : (
-                                <>
-                                  <Play className="h-3.5 w-3.5" />
-                                  搜片并验证可播性
-                                </>
-                              )}
-                            </button>
+                            {isLockedByResult ? (
+                              <>
+                                <button
+                                  type="button"
+                                  data-testid="verify-playback-btn"
+                                  disabled
+                                  className="inline-flex items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-800 cursor-not-allowed"
+                                >
+                                  <Lock className="h-3.5 w-3.5 text-emerald-600" />
+                                  已出可用线路 · 已锁定
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid="unlock-verify-btn"
+                                  onClick={() =>
+                                    setUnlockedDetailUrls((prev) => ({
+                                      ...prev,
+                                      [focusedTarget || '__current__']: true,
+                                    }))
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                                >
+                                  <Unlock className="h-3.5 w-3.5 text-slate-500" />
+                                  解锁重搜
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                data-testid="verify-playback-btn"
+                                disabled={isFocusedBusy}
+                                onClick={() =>
+                                  void handleVerifyPlayback({ forceRefresh: true })
+                                }
+                                className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                              >
+                                {isFocusedBusy ? (
+                                  <>
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                    解密与分片检验中...
+                                  </>
+                                ) : (
+                                  <>
+                                    <Play className="h-3.5 w-3.5" />
+                                    搜片并验证可播性
+                                  </>
+                                )}
+                              </button>
+                            )}
                           </div>
                         );
                       })()}
@@ -4574,14 +4918,22 @@ export function ExtractorWorkbench({
                         searchTestResult?.items.find((it) => it.url === pvDetailUrl)
                           ?.posterUrl ||
                         '';
-                      const visibleRoutesWithIdx = pv.routes
+                      const visibleRoutesRaw = pv.routes
                         .map((route, originalIdx) => ({ route, originalIdx }))
                         .filter(
                           ({ route }) =>
                             !route.isAdSuspect &&
+                            !route.isLiveStream &&
                             !route.isShortClip &&
                             !isLikelyAdOrPreviewStreamUrl(route.streamUrl)
                         );
+                      const visibleRoutesWithIdx = rankRoutesBySpeedAndQuality(
+                        visibleRoutesRaw.map((item) => item.route),
+                        { preferSpeed: true, isDisguised: isDisguisedStreamRoute }
+                      ).map((sortedRoute) => {
+                        const orig = visibleRoutesRaw.find((x) => x.route === sortedRoute);
+                        return orig || { route: sortedRoute, originalIdx: 0 };
+                      });
                       const hiddenAdRouteCount = pv.routes.length - visibleRoutesWithIdx.length;
                       const visiblePlayableCount = visibleRoutesWithIdx.filter(
                         ({ route }) => route.playable
@@ -4978,304 +5330,453 @@ export function ExtractorWorkbench({
                             </div>
                           )}
 
-                          {visibleRoutesWithIdx.length > 0 ? (
-                            <div
-                              className={`space-y-2 overflow-y-auto overflow-x-hidden min-w-0 ${
-                                playerPickerRouteIdx !== null ? 'max-h-[440px]' : 'max-h-64'
-                              }`}
-                            >
-                              {visibleRoutesWithIdx.map(({ route, originalIdx }) => {
-                                const isActivePlaying = previewRoute?.rawUrl === route.streamUrl;
-                                const isDisguised = isDisguisedStreamRoute(route);
-                                return (
-                                  <div
-                                    key={`${route.streamUrl}-${originalIdx}`}
-                                    className={`rounded border p-2 space-y-1.5 transition-colors min-w-0 overflow-hidden ${
-                                      isActivePlaying
-                                        ? 'border-blue-500 bg-blue-50/40'
-                                        : 'border-slate-200/80 bg-white'
-                                    }`}
+                          {visibleRoutesWithIdx.length > 0 ? (() => {
+                            const safeTabIdx = Math.min(
+                              Math.max(0, selectedRouteTabIdx),
+                              visibleRoutesWithIdx.length - 1
+                            );
+                            const { route, originalIdx } = visibleRoutesWithIdx[safeTabIdx];
+                            const isActivePlaying = previewRoute?.rawUrl === route.streamUrl;
+                            const isDisguised = isDisguisedStreamRoute(route);
+                            const isRouteProbing = Boolean(probingRouteUrls[route.streamUrl]);
+                            const isAnyProbing = visibleRoutesWithIdx.some(
+                              (item) => probingRouteUrls[item.route.streamUrl]
+                            );
+                            const routeRespMs = route.responseLatencyMs;
+                            const routeDecMs = route.decryptLatencyMs ?? pv.totalDecryptMs;
+                            const routeTone = getLatencyTone(routeRespMs);
+                            const fastestMs = visibleRoutesWithIdx
+                              .map((x) => x.route.responseLatencyMs)
+                              .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+                              .sort((a, b) => a - b)[0];
+
+                            return (
+                              <div className="rounded-lg border border-slate-200/90 bg-slate-50/70 p-2.5 space-y-2.5 min-w-0 overflow-hidden">
+                                {/* Light timing summary header + batch re-probe */}
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                    <span className="font-semibold text-slate-800">
+                                      线路列表 ({visibleRoutesWithIdx.length})
+                                    </span>
+                                    {typeof pv.totalDecryptMs === 'number' && (
+                                      <span className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
+                                        解密 {formatLatencyLabel(pv.totalDecryptMs)}
+                                      </span>
+                                    )}
+                                    {typeof fastestMs === 'number' && (
+                                      <span className="rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700">
+                                        最快 {formatLatencyLabel(fastestMs)}
+                                      </span>
+                                    )}
+                                    <span className="text-[10px] text-slate-400">
+                                      按速度与质量自动排序
+                                    </span>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={isAnyProbing}
+                                    data-testid="probe-all-routes-btn"
+                                    onClick={() => void handleProbeRoutes(pv)}
+                                    className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 disabled:opacity-60"
                                   >
-                                    <div className="space-y-1.5 min-w-0">
-                                      <div className="min-w-0 flex flex-wrap items-center gap-1.5">
-                                        <span
-                                          className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                                            route.playable
-                                              ? 'bg-emerald-100 text-emerald-800'
-                                              : 'bg-red-100 text-red-700'
-                                          }`}
-                                        >
-                                          {route.playable ? '可播 PASS' : '失败 FAIL'}
-                                        </span>
-                                        <span className="font-semibold text-slate-900 break-words">
-                                          {route.serverLabel}
-                                        </span>
-                                        <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 uppercase">
-                                          {route.streamType}
-                                        </span>
-                                        {isDisguised && (
-                                          <span
-                                            title="该直链后缀为 .txt 或分片带伪装头部，优先建议切换纯净 .m3u8 线路或使用内置预览/CloudStream 插件"
-                                            className="shrink-0 rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800"
-                                          >
-                                            伪装直链
-                                          </span>
-                                        )}
-                                        {route.videoSpec?.qualityLabel && (
-                                          <span
-                                            data-testid="route-quality-badge"
-                                            className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                                              route.videoSpec.qualityLabel === '4K' ||
-                                              route.videoSpec.qualityLabel === '1440p'
-                                                ? 'bg-amber-100 text-amber-800 border border-amber-200/80'
-                                                : route.videoSpec.qualityLabel === '1080p'
-                                                  ? 'bg-indigo-100 text-indigo-800 border border-indigo-200/80'
-                                                  : route.videoSpec.qualityLabel === '720p'
-                                                    ? 'bg-sky-100 text-sky-800 border border-sky-200/80'
-                                                    : 'bg-slate-100 text-slate-700 border border-slate-200/80'
-                                            }`}
-                                          >
-                                            {route.videoSpec.qualityLabel}
-                                          </span>
-                                        )}
-                                        {route.durationSeconds !== undefined && (
-                                          <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700">
-                                            {formatDurationLabel(route.durationSeconds)}
-                                          </span>
-                                        )}
-                                        <span className="text-[11px] text-slate-500 min-w-0 break-words">
-                                          {route.statusText}
-                                        </span>
-                                      </div>
+                                    {isAnyProbing ? (
+                                      <Loader2 className="h-2.5 w-2.5 animate-spin text-blue-600" />
+                                    ) : (
+                                      <Zap className="h-2.5 w-2.5 text-blue-600" />
+                                    )}
+                                    <span>{isAnyProbing ? '测速中...' : '重测并排序'}</span>
+                                  </button>
+                                </div>
 
-                                      {(() => {
-                                        const specDetails = formatVideoSpecDetails(route.videoSpec);
-                                        const altLabels =
-                                          route.videoSpec?.variants && route.videoSpec.variants.length > 1
-                                            ? Array.from(new Set(route.videoSpec.variants.map((v) => v.label))).join(' / ')
-                                            : '';
-                                        if (!specDetails && !altLabels) return null;
-                                        return (
-                                          <div className="w-full min-w-0 break-words text-[10px] font-mono text-slate-500">
-                                            {specDetails && <span>规格：{specDetails}</span>}
-                                            {altLabels && (
-                                              <span className={specDetails ? 'ml-2 text-slate-400' : 'text-slate-400'}>
-                                                可选档位：{altLabels}
-                                              </span>
-                                            )}
-                                          </div>
-                                        );
-                                      })()}
-
-                                      {route.playable && (
-                                        <div className="w-full min-w-0 flex flex-wrap items-center gap-1.5">
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              void handleOpenPreview(pv, route, originalIdx)
-                                            }
-                                            className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium text-white ${
-                                              isActivePlaying
-                                                ? 'bg-blue-700'
-                                                : 'bg-blue-600 hover:bg-blue-700'
-                                            }`}
-                                          >
-                                            <Play className="h-3 w-3 shrink-0" />
-                                            <span>{isActivePlaying ? '正在试播' : '预览试播'}</span>
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              void handleOpenInAppBrowser(
-                                                route.embedUrl || pv.testedDetailUrl || route.streamUrl,
-                                                { verifyOnly: true, autoCloseOnStream: true }
-                                              )
-                                            }
-                                            className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
-                                          >
-                                            <ExternalLink className="h-3 w-3 shrink-0" />
-                                            <span>直开播放页</span>
-                                          </button>
-                                          <button
-                                            type="button"
-                                            title="点击复制纯 HTTP 直链；长按选择第三方播放器跳转"
-                                            {...makeLongPressHandlers(() =>
-                                              openExternalPlayerPicker(originalIdx)
-                                            )}
-                                            onClick={(e) => {
-                                              if (longPressTriggeredRef.current) {
-                                                longPressTriggeredRef.current = false;
-                                                e.preventDefault();
-                                                e.stopPropagation();
-                                                return;
-                                              }
-                                              void handleCopyRouteInfo(route, originalIdx);
-                                            }}
-                                            className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 select-none [-webkit-touch-callout:none]"
-                                          >
-                                            {copiedRouteIdx === originalIdx ? (
-                                              <Check className="h-3 w-3 shrink-0 text-emerald-600" />
-                                            ) : (
-                                              <Copy className="h-3 w-3 shrink-0" />
-                                            )}
-                                            <span>{copiedRouteIdx === originalIdx ? '已复制' : '复制直链'}</span>
-                                          </button>
-                                          {defaultExternalPlayer && (
-                                            <button
-                                              type="button"
-                                              data-testid={`default-external-player-chip-${originalIdx}`}
-                                              title="点击直接跳转播放；长按更换默认第三方播放器"
-                                              {...makeLongPressHandlers(() =>
-                                                openExternalPlayerPicker(originalIdx)
-                                              )}
-                                              onClick={(e) => {
-                                                if (longPressTriggeredRef.current) {
-                                                  longPressTriggeredRef.current = false;
-                                                  e.preventDefault();
-                                                  e.stopPropagation();
-                                                  return;
-                                                }
-                                                void handleLaunchExternalPlayer(
-                                                  pv,
-                                                  route,
-                                                  originalIdx,
-                                                  defaultExternalPlayer
-                                                );
-                                              }}
-                                              className="inline-flex min-w-0 max-w-full items-center gap-1 rounded border border-emerald-300 bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 select-none [-webkit-touch-callout:none]"
-                                            >
-                                              <Play className="h-3 w-3 shrink-0 fill-current" />
-                                              <span className="max-w-[116px] truncate">
-                                                {defaultExternalPlayer.label}
-                                              </span>
-                                              <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
-                                            </button>
-                                          )}
-                                        </div>
-                                      )}
-                                    </div>
-
-                                    {route.playable && playerPickerRouteIdx === originalIdx && (
-                                      <div
-                                        data-testid={`external-player-dropdown-${originalIdx}`}
-                                        className="rounded-md border border-blue-200 bg-slate-50/95 p-2 space-y-1.5"
+                                {/* Horizontal numbered route tab row */}
+                                <div
+                                  role="tablist"
+                                  aria-label="线路编号切换"
+                                  className="flex items-center gap-1.5 overflow-x-auto pb-1 min-w-0"
+                                >
+                                  {visibleRoutesWithIdx.map(({ route: r, originalIdx: oIdx }, listIdx) => {
+                                    const active = listIdx === safeTabIdx;
+                                    const probingThis = Boolean(probingRouteUrls[r.streamUrl]);
+                                    const rMs = r.responseLatencyMs;
+                                    const dotClass = probingThis
+                                      ? 'bg-blue-500 animate-pulse'
+                                      : r.playable
+                                        ? 'bg-emerald-500'
+                                        : 'bg-rose-500';
+                                    return (
+                                      <button
+                                        key={`${r.streamUrl}-${oIdx}`}
+                                        type="button"
+                                        role="tab"
+                                        aria-selected={active}
+                                        data-testid={`route-tab-${listIdx + 1}`}
+                                        onClick={() => setSelectedRouteTabIdx(listIdx)}
+                                        className={`shrink-0 inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                                          active
+                                            ? 'border-blue-500 bg-white text-blue-700 shadow-xs ring-1 ring-blue-100'
+                                            : 'border-slate-200/90 bg-white/70 text-slate-600 hover:bg-white hover:border-slate-300'
+                                        }`}
                                       >
-                                        <div className="flex items-center justify-between gap-2">
-                                          <div className="text-[11px] font-medium text-slate-800">
-                                            选择第三方播放器跳转
-                                            <span className="ml-1.5 font-normal text-[10px] text-slate-500">
-                                              点击立即播放 · 设为默认后可一键直跳
-                                            </span>
-                                          </div>
-                                          <button
-                                            type="button"
-                                            aria-label="关闭播放器选择"
-                                            onClick={() => setPlayerPickerRouteIdx(null)}
-                                            className="rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
+                                        <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${dotClass}`} />
+                                        <span className="font-mono font-semibold">#{listIdx + 1}</span>
+                                        {r.videoSpec?.qualityLabel && (
+                                          <span className="text-[10px] text-slate-500">
+                                            {r.videoSpec.qualityLabel}
+                                          </span>
+                                        )}
+                                        {typeof rMs === 'number' ? (
+                                          <span
+                                            className={`font-mono text-[10px] ${
+                                              getLatencyTone(rMs) === 'fast'
+                                                ? 'text-emerald-600'
+                                                : getLatencyTone(rMs) === 'medium'
+                                                  ? 'text-amber-600'
+                                                  : 'text-rose-600'
+                                            }`}
                                           >
-                                            <X className="h-3.5 w-3.5" />
-                                          </button>
+                                            {formatLatencyLabel(rMs)}
+                                          </span>
+                                        ) : !r.playable ? (
+                                          <span className="text-[10px] text-rose-500">FAIL</span>
+                                        ) : null}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+
+                                {/* Active route card below numbered row (soft light styling) */}
+                                <div
+                                  data-testid={`active-route-card-${safeTabIdx + 1}`}
+                                  className={`rounded-md border p-2.5 space-y-2 transition-colors min-w-0 overflow-hidden bg-white ${
+                                    isActivePlaying
+                                      ? 'border-blue-400 ring-1 ring-blue-100'
+                                      : 'border-slate-200/90'
+                                  }`}
+                                >
+                                  <div className="min-w-0 flex flex-wrap items-center gap-1.5">
+                                    <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
+                                      #{safeTabIdx + 1}
+                                    </span>
+                                    <span
+                                      className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                        route.playable
+                                          ? 'bg-emerald-50 border border-emerald-200/80 text-emerald-700'
+                                          : 'bg-rose-50 border border-rose-200/80 text-rose-700'
+                                      }`}
+                                    >
+                                      {route.playable ? '可播 PASS' : '失败 FAIL'}
+                                    </span>
+                                    <span className="font-semibold text-slate-900 break-words">
+                                      {route.serverLabel}
+                                    </span>
+                                    <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 uppercase">
+                                      {route.streamType}
+                                    </span>
+                                    {isDisguised && (
+                                      <span
+                                        title="该直链后缀为 .txt 或分片带伪装头部，优先建议切换纯净 .m3u8 线路或使用内置预览/CloudStream 插件"
+                                        className="shrink-0 rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800"
+                                      >
+                                        伪装直链
+                                      </span>
+                                    )}
+                                    {route.videoSpec?.qualityLabel && (
+                                      <span
+                                        data-testid="route-quality-badge"
+                                        className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                                          route.videoSpec.qualityLabel === '4K' ||
+                                          route.videoSpec.qualityLabel === '1440p'
+                                            ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                            : route.videoSpec.qualityLabel === '1080p'
+                                              ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                                              : route.videoSpec.qualityLabel === '720p'
+                                                ? 'bg-sky-50 text-sky-700 border border-sky-200'
+                                                : 'bg-slate-50 text-slate-700 border border-slate-200'
+                                        }`}
+                                      >
+                                        {route.videoSpec.qualityLabel}
+                                      </span>
+                                    )}
+                                    {route.durationSeconds !== undefined && (
+                                      <span className="shrink-0 rounded bg-emerald-50 border border-emerald-200/70 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700">
+                                        {formatDurationLabel(route.durationSeconds)}
+                                      </span>
+                                    )}
+                                    {typeof routeDecMs === 'number' && (
+                                      <span className="shrink-0 rounded bg-slate-50 border border-slate-200 px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
+                                        解密 {formatLatencyLabel(routeDecMs)}
+                                      </span>
+                                    )}
+                                    {typeof routeRespMs === 'number' && (
+                                      <span
+                                        className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                                          routeTone === 'fast'
+                                            ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                                            : routeTone === 'medium'
+                                              ? 'border-amber-200 bg-amber-50 text-amber-700'
+                                              : 'border-rose-200 bg-rose-50 text-rose-700'
+                                        }`}
+                                      >
+                                        直链 {formatLatencyLabel(routeRespMs)}
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <div className="text-[11px] text-slate-500 break-words">
+                                    {route.statusText}
+                                  </div>
+
+                                  {(() => {
+                                    const specDetails = formatVideoSpecDetails(route.videoSpec);
+                                    const altLabels =
+                                      route.videoSpec?.variants && route.videoSpec.variants.length > 1
+                                        ? Array.from(new Set(route.videoSpec.variants.map((v) => v.label))).join(' / ')
+                                        : '';
+                                    if (!specDetails && !altLabels) return null;
+                                    return (
+                                      <div className="w-full min-w-0 break-words text-[10px] font-mono text-slate-500">
+                                        {specDetails && <span>规格：{specDetails}</span>}
+                                        {altLabels && (
+                                          <span className={specDetails ? 'ml-2 text-slate-400' : 'text-slate-400'}>
+                                            可选档位：{altLabels}
+                                          </span>
+                                        )}
+                                      </div>
+                                    );
+                                  })()}
+
+                                  {/* Single-line horizontally scrollable direct stream URL */}
+                                  <div
+                                    data-testid="active-route-url-scroll"
+                                    title="左右滑动查看完整直链"
+                                    className="w-full min-w-0 overflow-x-auto whitespace-nowrap rounded border border-slate-200/90 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-700 select-all"
+                                  >
+                                    {route.streamUrl}
+                                  </div>
+
+                                  <div className="w-full min-w-0 flex flex-wrap items-center gap-1.5">
+                                    {route.playable && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          void handleOpenPreview(pv, route, originalIdx)
+                                        }
+                                        className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium text-white ${
+                                          isActivePlaying
+                                            ? 'bg-blue-700'
+                                            : 'bg-blue-600 hover:bg-blue-700'
+                                        }`}
+                                      >
+                                        <Play className="h-3 w-3 shrink-0" />
+                                        <span>{isActivePlaying ? '正在试播' : '预览试播'}</span>
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void handleOpenInAppBrowser(
+                                          route.embedUrl || pv.testedDetailUrl || route.streamUrl,
+                                          { verifyOnly: true, autoCloseOnStream: true }
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                                    >
+                                      <ExternalLink className="h-3 w-3 shrink-0" />
+                                      <span>直开播放页</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title="点击复制纯 HTTP 直链；长按选择第三方播放器跳转"
+                                      {...makeLongPressHandlers(() =>
+                                        openExternalPlayerPicker(originalIdx)
+                                      )}
+                                      onClick={(e) => {
+                                        if (longPressTriggeredRef.current) {
+                                          longPressTriggeredRef.current = false;
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          return;
+                                        }
+                                        void handleCopyRouteInfo(route, originalIdx);
+                                      }}
+                                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 select-none [-webkit-touch-callout:none]"
+                                    >
+                                      {copiedRouteIdx === originalIdx ? (
+                                        <Check className="h-3 w-3 shrink-0 text-emerald-600" />
+                                      ) : (
+                                        <Copy className="h-3 w-3 shrink-0" />
+                                      )}
+                                      <span>{copiedRouteIdx === originalIdx ? '已复制' : '复制直链'}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isRouteProbing}
+                                      onClick={() => void handleProbeRoutes(pv, route.streamUrl)}
+                                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 disabled:opacity-60"
+                                    >
+                                      {isRouteProbing ? (
+                                        <Loader2 className="h-3 w-3 animate-spin text-blue-600 shrink-0" />
+                                      ) : (
+                                        <Zap className="h-3 w-3 text-blue-600 shrink-0" />
+                                      )}
+                                      <span>测速</span>
+                                    </button>
+                                    {route.playable && defaultExternalPlayer && (
+                                      <button
+                                        type="button"
+                                        data-testid={`default-external-player-chip-${originalIdx}`}
+                                        title="点击直接跳转播放；长按更换默认第三方播放器"
+                                        {...makeLongPressHandlers(() =>
+                                          openExternalPlayerPicker(originalIdx)
+                                        )}
+                                        onClick={(e) => {
+                                          if (longPressTriggeredRef.current) {
+                                            longPressTriggeredRef.current = false;
+                                            e.preventDefault();
+                                            e.stopPropagation();
+                                            return;
+                                          }
+                                          void handleLaunchExternalPlayer(
+                                            pv,
+                                            route,
+                                            originalIdx,
+                                            defaultExternalPlayer
+                                          );
+                                        }}
+                                        className="inline-flex min-w-0 max-w-full items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 select-none [-webkit-touch-callout:none]"
+                                      >
+                                        <Play className="h-3 w-3 shrink-0 fill-current" />
+                                        <span className="max-w-[116px] truncate">
+                                          {defaultExternalPlayer.label}
+                                        </span>
+                                        <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+                                      </button>
+                                    )}
+                                  </div>
+
+                                  {route.playable && playerPickerRouteIdx === originalIdx && (
+                                    <div
+                                      data-testid={`external-player-dropdown-${originalIdx}`}
+                                      className="rounded-md border border-blue-200 bg-slate-50/95 p-2 space-y-1.5"
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <div className="text-[11px] font-medium text-slate-800">
+                                          选择第三方播放器跳转
+                                          <span className="ml-1.5 font-normal text-[10px] text-slate-500">
+                                            点击立即播放 · 设为默认后可一键直跳
+                                          </span>
                                         </div>
-                                        {isLoadingExternalPlayers ? (
-                                          <div className="flex items-center gap-1.5 py-1 text-[11px] text-slate-500">
-                                            <Loader2 className="h-3 w-3 animate-spin" />
-                                            正在读取本机播放器应用...
-                                          </div>
-                                        ) : (
-                                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1">
-                                            {availableExternalPlayers.map((player) => {
-                                              const isDefault =
-                                                defaultExternalPlayer?.packageName ===
-                                                player.packageName;
-                                              return (
-                                                <div
-                                                  key={player.packageName}
-                                                  className={`flex items-center justify-between gap-1.5 rounded border px-2 py-1 text-[11px] ${
-                                                    isDefault
-                                                      ? 'border-emerald-300 bg-emerald-50/80'
-                                                      : 'border-slate-200 bg-white hover:border-blue-300'
-                                                  }`}
+                                        <button
+                                          type="button"
+                                          aria-label="关闭播放器选择"
+                                          onClick={() => setPlayerPickerRouteIdx(null)}
+                                          className="rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
+                                        >
+                                          <X className="h-3.5 w-3.5" />
+                                        </button>
+                                      </div>
+                                      {isLoadingExternalPlayers ? (
+                                        <div className="flex items-center gap-1.5 py-1 text-[11px] text-slate-500">
+                                          <Loader2 className="h-3 w-3 animate-spin" />
+                                          正在读取本机播放器应用...
+                                        </div>
+                                      ) : (
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1">
+                                          {availableExternalPlayers.map((player) => {
+                                            const isDefault =
+                                              defaultExternalPlayer?.packageName ===
+                                              player.packageName;
+                                            return (
+                                              <div
+                                                key={player.packageName}
+                                                className={`flex items-center justify-between gap-1.5 rounded border px-2 py-1 text-[11px] ${
+                                                  isDefault
+                                                    ? 'border-emerald-300 bg-emerald-50/80'
+                                                    : 'border-slate-200 bg-white hover:border-blue-300'
+                                                }`}
+                                              >
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    void handleLaunchExternalPlayer(
+                                                      pv,
+                                                      route,
+                                                      originalIdx,
+                                                      player
+                                                    )
+                                                  }
+                                                  className="min-w-0 flex-1 flex items-center gap-1.5 text-left font-medium text-slate-800 hover:text-blue-700"
                                                 >
+                                                  <Play className="h-3 w-3 shrink-0 text-blue-600" />
+                                                  <span className="truncate">{player.label}</span>
+                                                  {player.installed && !player.isChooser && (
+                                                    <span className="shrink-0 rounded bg-slate-100 px-1 py-0.2 text-[9px] text-slate-500">
+                                                      已装
+                                                    </span>
+                                                  )}
+                                                </button>
+                                                {isDefault ? (
                                                   <button
                                                     type="button"
                                                     onClick={() =>
-                                                      void handleLaunchExternalPlayer(
-                                                        pv,
-                                                        route,
-                                                        originalIdx,
-                                                        player
+                                                      handleClearDefaultExternalPlayer(originalIdx)
+                                                    }
+                                                    className="shrink-0 rounded border border-emerald-300 bg-white px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 hover:bg-emerald-100"
+                                                  >
+                                                    默认中·取消
+                                                  </button>
+                                                ) : (
+                                                  <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                      handleSetDefaultExternalPlayer(
+                                                        player,
+                                                        originalIdx
                                                       )
                                                     }
-                                                    className="min-w-0 flex-1 flex items-center gap-1.5 text-left font-medium text-slate-800 hover:text-blue-700"
+                                                    className="shrink-0 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700"
                                                   >
-                                                    <Play className="h-3 w-3 shrink-0 text-blue-600" />
-                                                    <span className="truncate">{player.label}</span>
-                                                    {player.installed && !player.isChooser && (
-                                                      <span className="shrink-0 rounded bg-slate-100 px-1 py-0.2 text-[9px] text-slate-500">
-                                                        已装
-                                                      </span>
-                                                    )}
+                                                    设为默认
                                                   </button>
-                                                  {isDefault ? (
-                                                    <button
-                                                      type="button"
-                                                      onClick={() =>
-                                                        handleClearDefaultExternalPlayer(originalIdx)
-                                                      }
-                                                      className="shrink-0 rounded border border-emerald-300 bg-white px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 hover:bg-emerald-100"
-                                                    >
-                                                      默认中·取消
-                                                    </button>
-                                                  ) : (
-                                                    <button
-                                                      type="button"
-                                                      onClick={() =>
-                                                        handleSetDefaultExternalPlayer(
-                                                          player,
-                                                          originalIdx
-                                                        )
-                                                      }
-                                                      className="shrink-0 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700"
-                                                    >
-                                                      设为默认
-                                                    </button>
-                                                  )}
-                                                </div>
-                                              );
-                                            })}
-                                          </div>
-                                        )}
-                                      </div>
-                                    )}
-
-                                    {playerActionNotice?.routeIdx === originalIdx && (
-                                      <div className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200/80 rounded px-2 py-1">
-                                        {playerActionNotice.text}
-                                      </div>
-                                    )}
-
-                                    <div className="min-w-0 max-w-full text-[11px] font-mono text-slate-500 truncate">
-                                      {route.streamUrl}
-                                    </div>
-                                    <div className="min-w-0 flex flex-wrap items-center gap-2 text-[10px] text-slate-400 break-all">
-                                      <span>链路：{route.decryptionChain.join(' → ')}</span>
-                                      {route.capturedKeys?.pt && (
-                                        <span>pt={route.capturedKeys.pt.slice(0, 10)}…</span>
-                                      )}
-                                      {route.capturedKeys?.pk && (
-                                        <span>pk={route.capturedKeys.pk.slice(0, 10)}…</span>
-                                      )}
-                                      {route.capturedKeys?.hlsKeyMethod && (
-                                        <span>KEY={route.capturedKeys.hlsKeyMethod}</span>
+                                                )}
+                                              </div>
+                                            );
+                                          })}
+                                        </div>
                                       )}
                                     </div>
+                                  )}
+
+                                  {playerActionNotice?.routeIdx === originalIdx && (
+                                    <div className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200/80 rounded px-2 py-1">
+                                      {playerActionNotice.text}
+                                    </div>
+                                  )}
+
+                                  <div className="min-w-0 flex flex-wrap items-center gap-2 text-[10px] text-slate-400 break-all">
+                                    <span>链路：{route.decryptionChain.join(' → ')}</span>
+                                    {route.capturedKeys?.pt && (
+                                      <span>pt={route.capturedKeys.pt.slice(0, 10)}…</span>
+                                    )}
+                                    {route.capturedKeys?.pk && (
+                                      <span>pk={route.capturedKeys.pk.slice(0, 10)}…</span>
+                                    )}
+                                    {route.capturedKeys?.hlsKeyMethod && (
+                                      <span>KEY={route.capturedKeys.hlsKeyMethod}</span>
+                                    )}
                                   </div>
-                                );
-                              })}
-                            </div>
-                          ) : hiddenAdRouteCount > 0 ? (
+                                </div>
+
+                                {hiddenAdRouteCount > 0 && (
+                                  <div className="text-[10px] text-amber-700 bg-amber-50/80 border border-amber-200/80 rounded px-2 py-1">
+                                    已自动过滤 {hiddenAdRouteCount} 条疑似广告/直播短窗/短片线路
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })() : hiddenAdRouteCount > 0 ? (
                             <div className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
-                              已自动剔除 {hiddenAdRouteCount} 条疑似广告/短片/预览线路，不在此处展示。请点击上方「真机抓流强制重测」或在内置浏览器中播放正片后再回填。
+                              已自动剔除 {hiddenAdRouteCount} 条疑似广告/直播短窗/短片/预览线路，不在此处展示。请点击上方「真机抓流强制重测」或在内置浏览器中播放正片后再回填。
                             </div>
                           ) : null}
 

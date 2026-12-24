@@ -676,14 +676,64 @@ export async function decryptCryptoJsJsonEnvelopeAsync(html: string): Promise<st
 }
 
 const AD_OR_PREVIEW_STREAM_RE =
-  /(?:https?:\/\/(?:sample|preview|trailer|ads?)\.|preroll|pre-roll|midroll|postroll|vast|vpaid|adbreak|adserver|popunder|commercial|bumper|teaser|sample[-_]?(?:video|clip|mhb)|preview[-_]?video|short[-_]?clip|litevideo|freepv|\/(?:ads?|promo|samples?|previews?|trailers?|litevideo|freepv|dmc|short|teaser|clips?)\/|[_-](?:preview|trailer|sample|ad|promo)\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)/i;
+  /(?:https?:\/\/(?:sample|preview|trailer|ads?)\.|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop)\.|\/hls\/\d{6,}\/master\/|preroll|pre-roll|midroll|postroll|vast|vpaid|adbreak|adserver|popunder|commercial|bumper|teaser|sample[-_]?(?:video|clip|mhb)|preview[-_]?video|short[-_]?clip|litevideo|freepv|\/(?:ads?|promo|samples?|previews?|trailers?|litevideo|freepv|dmc|short|teaser|clips?)\/|[_-](?:preview|trailer|sample|ad|promo)\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)/i;
 
 /**
- * Returns true if a media URL strongly resembles an ad, pre-roll, bumper, teaser, sample, or short preview clip.
+ * Returns true if a media URL strongly resembles an ad, pre-roll, bumper, teaser, sample, live-cam banner, or short preview clip.
  */
 export function isLikelyAdOrPreviewStreamUrl(url: string): boolean {
   if (!url) return false;
   return AD_OR_PREVIEW_STREAM_RE.test(url);
+}
+
+/**
+ * Resolves safe cross-origin playback headers for browser-captured media URLs.
+ * Prevents a CDN's own URL (e.g. `https://c.surrit.com/...`) from masquerading as the Referer
+ * when the video actually played inside a different site origin (e.g. `https://missav.ws/`).
+ */
+export function resolveBestBrowserStreamHeaders(
+  stream: { url: string; referer?: string; origin?: string },
+  pageUrl: string,
+  userAgent?: string
+): { referer?: string; origin?: string; userAgent?: string } {
+  const safeHost = (u?: string): string => {
+    if (!u) return '';
+    try {
+      return new URL(u).hostname.toLowerCase();
+    } catch {
+      return '';
+    }
+  };
+  const safeOrigin = (u?: string): string => {
+    if (!u) return '';
+    try {
+      return new URL(u).origin;
+    } catch {
+      return '';
+    }
+  };
+
+  const streamHost = safeHost(stream.url);
+  const pageOrigin = safeOrigin(pageUrl);
+  const pageHost = safeHost(pageUrl);
+  const refHost = safeHost(stream.referer);
+  const originHost = safeHost(stream.origin);
+
+  const isSelfRef = Boolean(stream.referer && streamHost && refHost === streamHost && pageHost && pageHost !== streamHost);
+  const isSelfOrigin = Boolean(stream.origin && streamHost && originHost === streamHost && pageHost && pageHost !== streamHost);
+
+  const referer = isSelfRef
+    ? (pageOrigin ? `${pageOrigin}/` : pageUrl)
+    : stream.referer || (pageOrigin ? `${pageOrigin}/` : pageUrl || undefined);
+  const origin = isSelfOrigin
+    ? (pageOrigin || undefined)
+    : stream.origin || (pageOrigin && streamHost !== pageHost ? pageOrigin : undefined);
+
+  return {
+    ...(referer ? { referer } : {}),
+    ...(origin ? { origin } : {}),
+    ...(userAgent ? { userAgent } : {}),
+  };
 }
 
 /**

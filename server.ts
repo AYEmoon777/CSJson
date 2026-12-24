@@ -74,6 +74,7 @@ import {
 } from './server/browserSniff.ts';
 import {
   verifySitePlaybackWorkflow,
+  verifyStreamPlayability,
   DEFAULT_VERIFIER_UA,
   type VerifierFetcher,
 } from './src/lib/playbackVerifier.ts';
@@ -2241,6 +2242,63 @@ async function createServer(): Promise<void> {
 
     const mediaProxyToken = issueMediaProxyToken(sanitizedRoutes);
     res.json({ mediaProxyToken });
+  });
+
+  app.post('/api/probe-stream', async (req, res) => {
+    try {
+      const rawUrl = typeof req.body?.streamUrl === 'string' ? req.body.streamUrl.trim() : '';
+      const check = validatePublicUrl(rawUrl);
+      if (!check.ok || !check.url) {
+        res.status(400).json({ error: check.error || '视频直链格式无效' });
+        return;
+      }
+      await assertResolvedPublicHost(check.url);
+
+      const rawType = req.body?.streamType;
+      const streamType: 'hls' | 'mp4' | 'dash' | undefined =
+        rawType === 'hls' || rawType === 'mp4' || rawType === 'dash' ? rawType : undefined;
+      const hdrs =
+        req.body?.headers && typeof req.body.headers === 'object'
+          ? (req.body.headers as Record<string, unknown>)
+          : {};
+      const sanitizeStr = (v: unknown, max: number) =>
+        typeof v === 'string' ? v.replace(/[\r\n\0]+/g, ' ').trim().slice(0, max) || undefined : undefined;
+      const customReferer = sanitizeStr(hdrs['referer'], 512);
+      const customOrigin = sanitizeStr(hdrs['origin'], 256);
+      const customUserAgent = sanitizeStr(hdrs['userAgent'], 512);
+      const customCookie = sanitizeStr(hdrs['cookie'], 4096);
+      const capturedHeaders: CapturedStreamHeaders = {
+        ...(customReferer ? { referer: customReferer } : {}),
+        ...(customOrigin ? { origin: customOrigin } : {}),
+        ...(customUserAgent ? { userAgent: customUserAgent } : {}),
+        ...(customCookie ? { cookie: customCookie } : {}),
+      };
+      const embedUrl = sanitizeStr(req.body?.embedUrl, 512);
+      const serverLabel = sanitizeStr(req.body?.serverLabel, 120) || '测速线路';
+
+      const fetcher = createServerVerifierFetcher({
+        customCookie,
+        customReferer,
+        customUserAgent,
+      });
+
+      const probed = await verifyStreamPlayability(
+        {
+          serverLabel,
+          embedUrl,
+          streamUrl: check.url.toString(),
+          streamType,
+          decryptionChain: ['实时测速校验'],
+          headers: capturedHeaders,
+          source: req.body?.source === 'browser-sniff' ? 'browser-sniff' : 'http-decrypt',
+        },
+        fetcher
+      );
+      res.json({ route: probed });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '测速请求失败';
+      res.status(500).json({ error: msg });
+    }
   });
 
   // SSRF-safe media preview proxy for hls.js (injects stored session Referer/Origin/Cookie without

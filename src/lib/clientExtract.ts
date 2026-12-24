@@ -17,6 +17,7 @@ import {
 import {
   DEFAULT_VERIFIER_UA,
   verifySitePlaybackWorkflow,
+  verifyStreamPlayability,
   type VerifierFetcher,
   type VerifyPlaybackResult,
 } from './playbackVerifier';
@@ -42,6 +43,7 @@ import type {
   CapturedStreamHeaders,
   ExtractedSiteProfile,
   ExtractionErrorItem,
+  VerifiedStreamRoute,
 } from '../types/cloudstream';
 
 interface CapacitorHttpRequestOptions {
@@ -1265,4 +1267,124 @@ export function extractHtmlLocally(url: string, html: string): ExtractedSiteProf
     throw new Error('HTML 内容超过 2MB 大小限制');
   }
   return enrichHtmlProfile(html, check.url.toString(), { sourceMode: 'html' });
+}
+
+/**
+ * Probes a single stream route's real-time HTTP response latency, playability, duration,
+ * and rolling live-window / ad status (works via direct CapacitorHttp on Android or `/api/probe-stream` on Web).
+ */
+export async function probeStreamLatencySmart(
+  route: VerifiedStreamRoute
+): Promise<VerifiedStreamRoute> {
+  const endpoint = apiUrl('/api/probe-stream');
+  const hasExplicitBackend = /^https?:\/\//i.test(endpoint);
+
+  const runDirectOnDevice = async (): Promise<VerifiedStreamRoute> => {
+    const startedAt = Date.now();
+    const res = await verifyStreamPlayability(
+      {
+        serverLabel: route.serverLabel,
+        embedUrl: route.embedUrl,
+        streamUrl: route.streamUrl,
+        streamType: route.streamType,
+        decryptionChain: route.decryptionChain,
+        headers: route.capturedHeaders || {},
+        keys: route.capturedKeys,
+        source: route.source,
+      },
+      async (targetUrl, reqOpts) => {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), reqOpts?.timeoutMs ?? 4500);
+        try {
+          const resp = await fetch(targetUrl, {
+            method: 'GET',
+            headers: reqOpts?.headers,
+            signal: ctrl.signal,
+          });
+          const ct = (resp.headers.get('content-type') || '').toLowerCase();
+          const cr = resp.headers.get('content-range') || '';
+          const crTotal = cr.match(/\/(\d+)\s*$/)?.[1];
+          const cl = resp.headers.get('content-length') || '';
+          const parsedLen = crTotal ? Number.parseInt(crTotal, 10) : cl ? Number.parseInt(cl, 10) : NaN;
+          const contentLength = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : undefined;
+          const buf = new Uint8Array(await resp.arrayBuffer());
+          const sliced = reqOpts?.maxBytes ? buf.slice(0, reqOpts.maxBytes) : buf;
+          const text =
+            ct.startsWith('image/') || ct.startsWith('video/') || ct.startsWith('font/')
+              ? ''
+              : new TextDecoder('utf-8', { fatal: false }).decode(sliced);
+          return {
+            finalUrl: resp.url || targetUrl,
+            status: resp.status,
+            contentType: ct,
+            text,
+            bytes: sliced,
+            contentLength,
+          };
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    );
+    return {
+      ...res,
+      decryptLatencyMs: route.decryptLatencyMs,
+      responseLatencyMs: res.responseLatencyMs ?? Math.max(1, Date.now() - startedAt),
+      lastProbedAt: Date.now(),
+    };
+  };
+
+  if (isNativeAndroidApp() && !hasExplicitBackend) {
+    try {
+      return await runDirectOnDevice();
+    } catch {
+      return {
+        ...route,
+        lastProbedAt: Date.now(),
+      };
+    }
+  }
+
+  try {
+    const resp = await fetchWithTimeout(
+      endpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          streamUrl: route.streamUrl,
+          streamType: route.streamType,
+          headers: route.capturedHeaders || {},
+          embedUrl: route.embedUrl,
+          serverLabel: route.serverLabel,
+          source: route.source,
+        }),
+      },
+      10000,
+      '直链测速超时'
+    );
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('application/json') || !resp.ok) {
+      return await runDirectOnDevice();
+    }
+    const data = (await resp.json()) as { route?: VerifiedStreamRoute };
+    if (!data?.route) {
+      return await runDirectOnDevice();
+    }
+    return {
+      ...data.route,
+      decryptionChain: route.decryptionChain.length > 0 ? route.decryptionChain : data.route.decryptionChain,
+      decryptLatencyMs: route.decryptLatencyMs,
+      lastProbedAt: Date.now(),
+    };
+  } catch {
+    try {
+      return await runDirectOnDevice();
+    } catch {
+      return {
+        ...route,
+        lastProbedAt: Date.now(),
+      };
+    }
+  }
 }

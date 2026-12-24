@@ -173,3 +173,106 @@ export function createSemaphore(maxPermits: number) {
     }
   };
 }
+
+export interface RankableRouteLike {
+  streamUrl: string;
+  streamType: 'hls' | 'mp4' | 'dash';
+  playable: boolean;
+  isAdSuspect?: boolean;
+  isShortClip?: boolean;
+  isLiveStream?: boolean;
+  durationSeconds?: number;
+  segmentCount?: number;
+  decryptLatencyMs?: number;
+  responseLatencyMs?: number;
+  videoSpec?: {
+    qualityLabel?: string;
+    width?: number;
+    height?: number;
+    bandwidthBps?: number;
+  };
+}
+
+export function getRouteTotalLatencyMs(route: Pick<RankableRouteLike, 'decryptLatencyMs' | 'responseLatencyMs'>): number | undefined {
+  const hasResp = typeof route.responseLatencyMs === 'number' && Number.isFinite(route.responseLatencyMs);
+  const hasDec = typeof route.decryptLatencyMs === 'number' && Number.isFinite(route.decryptLatencyMs);
+  if (hasResp && hasDec) return Math.round(route.decryptLatencyMs! + route.responseLatencyMs!);
+  if (hasResp) return Math.round(route.responseLatencyMs!);
+  if (hasDec) return Math.round(route.decryptLatencyMs!);
+  return undefined;
+}
+
+export function formatLatencyLabel(ms?: number): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '—';
+  if (ms >= 1000) return `${(ms / 1000).toFixed(ms >= 10000 ? 0 : 2)}s`;
+  return `${Math.round(ms)}ms`;
+}
+
+export function getLatencyTone(ms?: number): 'fast' | 'medium' | 'slow' | 'unknown' {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return 'unknown';
+  if (ms < 800) return 'fast';
+  if (ms <= 2200) return 'medium';
+  return 'slow';
+}
+
+function routeQualityScore(route: RankableRouteLike): number {
+  const s = route.videoSpec;
+  if (!s) return 0;
+  const shortEdge = s.width && s.height ? Math.min(s.width, s.height) : s.height || s.width || 0;
+  if (shortEdge > 0) return shortEdge * 1000 + Math.round((s.bandwidthBps || 0) / 100_000);
+  const ql = s.qualityLabel || '';
+  if (ql === '4K') return 2160 * 1000;
+  const n = Number.parseInt(ql.replace(/[^\d]/g, ''), 10) || 0;
+  return n * 1000;
+}
+
+/**
+ * Ranks stream routes cleanly by playability -> non-ad/non-live/full-VOD -> direct response latency ->
+ * total latency (decrypt + response) -> quality/resolution.
+ * When `preferSpeed` is true (default), faster healthy VOD streams take priority in numbering.
+ */
+export function rankRoutesBySpeedAndQuality<T extends RankableRouteLike>(
+  routes: T[],
+  options?: { preferSpeed?: boolean; isDisguised?: (route: T) => boolean }
+): T[] {
+  const preferSpeed = options?.preferSpeed !== false;
+  const isDisguised = options?.isDisguised ?? (() => false);
+  return [...routes].sort((a, b) => {
+    if (a.playable !== b.playable) return Number(b.playable) - Number(a.playable);
+    if (Boolean(a.isAdSuspect) !== Boolean(b.isAdSuspect)) {
+      return Number(Boolean(a.isAdSuspect)) - Number(Boolean(b.isAdSuspect));
+    }
+    if (Boolean(a.isLiveStream) !== Boolean(b.isLiveStream)) {
+      return Number(Boolean(a.isLiveStream)) - Number(Boolean(b.isLiveStream));
+    }
+    if (Boolean(a.isShortClip) !== Boolean(b.isShortClip)) {
+      return Number(Boolean(a.isShortClip)) - Number(Boolean(b.isShortClip));
+    }
+    const dA = isDisguised(a);
+    const dB = isDisguised(b);
+    if (dA !== dB) return Number(dA) - Number(dB);
+
+    if (preferSpeed) {
+      const rA = typeof a.responseLatencyMs === 'number' ? a.responseLatencyMs : Number.POSITIVE_INFINITY;
+      const rB = typeof b.responseLatencyMs === 'number' ? b.responseLatencyMs : Number.POSITIVE_INFINITY;
+      if (Number.isFinite(rA) || Number.isFinite(rB)) {
+        if (Math.abs(rA - rB) >= 40) return rA - rB;
+      }
+      const tA = getRouteTotalLatencyMs(a) ?? Number.POSITIVE_INFINITY;
+      const tB = getRouteTotalLatencyMs(b) ?? Number.POSITIVE_INFINITY;
+      if (Number.isFinite(tA) || Number.isFinite(tB)) {
+        if (Math.abs(tA - tB) >= 40) return tA - tB;
+      }
+    }
+
+    const durA = a.durationSeconds ?? -1;
+    const durB = b.durationSeconds ?? -1;
+    if (Math.abs(durA - durB) >= 30) return durB - durA;
+
+    const qA = routeQualityScore(a);
+    const qB = routeQualityScore(b);
+    if (qA !== qB) return qB - qA;
+
+    return (a.streamType === 'hls' ? 0 : 1) - (b.streamType === 'hls' ? 0 : 1);
+  });
+}

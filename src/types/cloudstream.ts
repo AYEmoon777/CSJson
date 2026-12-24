@@ -168,6 +168,10 @@ export interface VerifiedStreamRoute {
   segmentCount?: number;
   isShortClip?: boolean;
   isAdSuspect?: boolean;
+  isLiveStream?: boolean;
+  decryptLatencyMs?: number;
+  responseLatencyMs?: number;
+  lastProbedAt?: number;
   videoSpec?: VideoSpecInfo;
   errorReason?: string;
   source: 'http-decrypt' | 'browser-sniff';
@@ -208,6 +212,7 @@ export interface PlaybackVerificationSummary {
   learnedScripts?: string[];
   scriptCacheStatus?: 'memory-hit' | 'learned-new' | 'inline-hit' | 'fallback-relearned';
   summaryText: string;
+  totalDecryptMs?: number;
   routes: VerifiedStreamRoute[];
   suggestedSitePatch?: {
     autoCookie?: string;
