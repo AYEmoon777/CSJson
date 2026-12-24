@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -14,6 +15,7 @@ import android.net.http.SslError;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Process;
 import android.provider.Settings;
 import android.view.View;
 import android.view.ViewGroup;
@@ -87,12 +89,40 @@ public class NativeBrowserPlugin extends Plugin {
             Pattern.CASE_INSENSITIVE
     );
     private static final int MAX_CAPTURED_STREAMS = 25;
+    private static final String UPDATE_PREFS_NAME = "sf_updater_prefs";
+    private static final String KEY_COMPLETED_INSTALL_COUNT = "completed_install_count";
+    private static final String KEY_INSTALL_LAUNCH_COUNT = "install_launch_count";
+    private static final String KEY_LAST_SEEN_VERSION_CODE = "last_seen_version_code";
+    private static final String KEY_LAST_CLEANUP_AT_MS = "last_cleanup_at_ms";
+    private static final int CLEANUP_EVERY_N_INSTALLS = 3;
+    private static final long STALE_TMP_MAX_AGE_MS = 10L * 60L * 1000L;
+    private static final long STALE_APK_MAX_AGE_MS = 7L * 24L * 60L * 60L * 1000L;
+    private static final long INSTALLER_GRACE_WINDOW_MS = 2L * 60L * 1000L;
+    private static final long CLEANUP_MIN_CHECK_INTERVAL_MS = 30L * 1000L;
+    private static final long STARTUP_CLEANUP_DELAY_MS = 2500L;
+    private static final String UPDATE_APK_FILE_NAME = "cloudstream-forge-update.apk";
+    private static final String UPDATE_TMP_FILE_NAME = "cloudstream-forge-update.tmp";
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private WebView silentWebView;
     private Runnable silentPollRunnable;
     private boolean silentActive = false;
     private final List<WebView> activeHiddenWebViews = Collections.synchronizedList(new ArrayList<WebView>());
+    private final AtomicBoolean updateTransferInProgress = new AtomicBoolean(false);
+    private final AtomicBoolean updateCleanupRunning = new AtomicBoolean(false);
+    private volatile long lastInstallerLaunchAtMs = 0L;
+    private volatile long lastUpdateCleanupCheckAtMs = 0L;
+
+    @Override
+    public void load() {
+        super.load();
+        mainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                scheduleSilentUpdateCacheCleanup(false);
+            }
+        }, STARTUP_CLEANUP_DELAY_MS);
+    }
 
     private static boolean isAllowedHttpUrl(String url) {
         if (url == null) return false;
@@ -1648,19 +1678,214 @@ public class NativeBrowserPlugin extends Plugin {
         }
     }
 
-    private File getUpdateApkFile() throws Exception {
-        File cacheDir = getContext().getCacheDir();
+    private File getUpdatesCacheDir(boolean createIfMissing) throws Exception {
+        Context ctx = getContext();
+        if (ctx == null) {
+            throw new Exception("应用上下文不可用");
+        }
+        File cacheDir = ctx.getCacheDir();
         File updatesDir = new File(cacheDir, "updates");
-        if (!updatesDir.exists() && !updatesDir.mkdirs()) {
+        if (createIfMissing && !updatesDir.exists() && !updatesDir.mkdirs()) {
             throw new Exception("无法创建更新缓存目录");
         }
-        File outFile = new File(updatesDir, "cloudstream-forge-update.apk");
+        return updatesDir;
+    }
+
+    private File getUpdateApkFile() throws Exception {
+        File updatesDir = getUpdatesCacheDir(true);
+        File outFile = new File(updatesDir, UPDATE_APK_FILE_NAME);
         String baseCanonical = updatesDir.getCanonicalPath() + File.separator;
         String fileCanonical = outFile.getCanonicalPath();
         if (!fileCanonical.startsWith(baseCanonical)) {
             throw new Exception("无效的更新文件路径");
         }
         return outFile;
+    }
+
+    private long readCurrentVersionCode(Context ctx) {
+        try {
+            PackageManager pm = ctx.getPackageManager();
+            PackageInfo info = pm.getPackageInfo(ctx.getPackageName(), 0);
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    ? info.getLongVersionCode()
+                    : info.versionCode;
+        } catch (Exception ignored) {
+            return -1L;
+        }
+    }
+
+    private void recordInstallerLaunch() {
+        lastInstallerLaunchAtMs = System.currentTimeMillis();
+        try {
+            Context ctx = getContext();
+            if (ctx == null) return;
+            SharedPreferences prefs = ctx.getSharedPreferences(UPDATE_PREFS_NAME, Context.MODE_PRIVATE);
+            int nextLaunchCount = prefs.getInt(KEY_INSTALL_LAUNCH_COUNT, 0) + 1;
+            long currentVersion = readCurrentVersionCode(ctx);
+            SharedPreferences.Editor editor = prefs.edit()
+                    .putInt(KEY_INSTALL_LAUNCH_COUNT, nextLaunchCount);
+            if (currentVersion > 0L && prefs.getLong(KEY_LAST_SEEN_VERSION_CODE, -1L) <= 0L) {
+                editor.putLong(KEY_LAST_SEEN_VERSION_CODE, currentVersion);
+            }
+            editor.apply();
+        } catch (Exception ignored) {
+            // keep silent
+        }
+    }
+
+    private void cleanupOtherFilesInUpdatesDir(File keepFile) {
+        try {
+            File dir = keepFile.getParentFile();
+            if (dir == null || !dir.isDirectory()) return;
+            String baseCanonical = dir.getCanonicalPath() + File.separator;
+            String keepName = keepFile.getName();
+            File[] children = dir.listFiles();
+            if (children == null) return;
+            for (File child : children) {
+                if (child == null || !child.isFile()) continue;
+                String name = child.getName();
+                if (keepName.equals(name)) continue;
+                if (!name.endsWith(".apk") && !name.endsWith(".tmp") && !name.endsWith(".part")) {
+                    continue;
+                }
+                try {
+                    String childCanonical = child.getCanonicalPath();
+                    if (!childCanonical.startsWith(baseCanonical)) continue;
+                    //noinspection ResultOfMethodCallIgnored
+                    child.delete();
+                } catch (Exception ignored) {
+                    // keep silent
+                }
+            }
+        } catch (Exception ignored) {
+            // keep silent
+        }
+    }
+
+    private JSObject performSilentUpdateCacheCleanup(boolean force) {
+        JSObject result = new JSObject();
+        int deletedCount = 0;
+        long freedBytes = 0L;
+        boolean skipped = false;
+        try {
+            Context ctx = getContext();
+            if (ctx == null || updateTransferInProgress.get()) {
+                result.put("deletedCount", 0);
+                result.put("freedBytes", 0L);
+                result.put("skipped", true);
+                return result;
+            }
+            long now = System.currentTimeMillis();
+            SharedPreferences prefs = ctx.getSharedPreferences(UPDATE_PREFS_NAME, Context.MODE_PRIVATE);
+            long currentVersion = readCurrentVersionCode(ctx);
+            long lastSeenVersion = prefs.getLong(KEY_LAST_SEEN_VERSION_CODE, -1L);
+            int completedCount = prefs.getInt(KEY_COMPLETED_INSTALL_COUNT, 0);
+            int launchCount = prefs.getInt(KEY_INSTALL_LAUNCH_COUNT, 0);
+
+            boolean versionBumped = lastSeenVersion > 0L && currentVersion > lastSeenVersion;
+            if (versionBumped) {
+                completedCount += 1;
+            }
+
+            SharedPreferences.Editor editor = prefs.edit();
+            if (currentVersion > 0L && currentVersion != lastSeenVersion) {
+                editor.putLong(KEY_LAST_SEEN_VERSION_CODE, currentVersion);
+            }
+            if (versionBumped) {
+                editor.putInt(KEY_COMPLETED_INSTALL_COUNT, completedCount);
+            }
+
+            File updatesDir = getUpdatesCacheDir(false);
+            boolean inGraceWindow = (lastInstallerLaunchAtMs > 0L)
+                    && (now - lastInstallerLaunchAtMs < INSTALLER_GRACE_WINDOW_MS);
+
+            boolean cycleDue = (completedCount >= CLEANUP_EVERY_N_INSTALLS)
+                    || (launchCount >= CLEANUP_EVERY_N_INSTALLS)
+                    || force;
+
+            if (updatesDir.exists() && updatesDir.isDirectory()) {
+                String baseCanonical = updatesDir.getCanonicalPath() + File.separator;
+                File mainApk = new File(updatesDir, UPDATE_APK_FILE_NAME);
+                boolean mainApkExpired = mainApk.exists()
+                        && mainApk.isFile()
+                        && (now - mainApk.lastModified() >= STALE_APK_MAX_AGE_MS);
+                boolean shouldPurgeMainApk = (cycleDue || mainApkExpired) && !inGraceWindow;
+
+                File[] children = updatesDir.listFiles();
+                if (children != null) {
+                    for (File child : children) {
+                        if (child == null || !child.isFile()) continue;
+                        String name = child.getName();
+                        boolean shouldDelete = false;
+                        if (UPDATE_TMP_FILE_NAME.equals(name)) {
+                            shouldDelete = force || (now - child.lastModified() >= STALE_TMP_MAX_AGE_MS);
+                        } else if (UPDATE_APK_FILE_NAME.equals(name)) {
+                            shouldDelete = shouldPurgeMainApk;
+                        } else if (name.endsWith(".tmp") || name.endsWith(".apk") || name.endsWith(".part")) {
+                            shouldDelete = true;
+                        }
+                        if (!shouldDelete) continue;
+                        try {
+                            String childCanonical = child.getCanonicalPath();
+                            if (!childCanonical.startsWith(baseCanonical)) continue;
+                            long size = Math.max(0L, child.length());
+                            if (child.delete()) {
+                                deletedCount += 1;
+                                freedBytes += size;
+                            }
+                        } catch (Exception ignored) {
+                            // keep silent
+                        }
+                    }
+                }
+
+                if (shouldPurgeMainApk) {
+                    editor.putInt(KEY_COMPLETED_INSTALL_COUNT, 0);
+                    editor.putInt(KEY_INSTALL_LAUNCH_COUNT, 0);
+                    editor.putLong(KEY_LAST_CLEANUP_AT_MS, now);
+                } else if (cycleDue && inGraceWindow) {
+                    skipped = true;
+                }
+            } else if (cycleDue && !inGraceWindow) {
+                editor.putInt(KEY_COMPLETED_INSTALL_COUNT, 0);
+                editor.putInt(KEY_INSTALL_LAUNCH_COUNT, 0);
+                editor.putLong(KEY_LAST_CLEANUP_AT_MS, now);
+            }
+
+            editor.apply();
+        } catch (Exception ignored) {
+            skipped = true;
+        }
+        result.put("deletedCount", deletedCount);
+        result.put("freedBytes", freedBytes);
+        result.put("skipped", skipped);
+        return result;
+    }
+
+    private void scheduleSilentUpdateCacheCleanup(final boolean force) {
+        long now = System.currentTimeMillis();
+        if (!force && (now - lastUpdateCleanupCheckAtMs < CLEANUP_MIN_CHECK_INTERVAL_MS)) {
+            return;
+        }
+        if (updateTransferInProgress.get() || !updateCleanupRunning.compareAndSet(false, true)) {
+            return;
+        }
+        lastUpdateCleanupCheckAtMs = now;
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                    performSilentUpdateCacheCleanup(force);
+                } catch (Throwable ignored) {
+                    // completely silent
+                } finally {
+                    updateCleanupRunning.set(false);
+                }
+            }
+        }, "sf-update-cache-cleanup");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     private static String bytesToHex(byte[] bytes) {
@@ -1704,6 +1929,7 @@ public class NativeBrowserPlugin extends Plugin {
             installIntent.setDataAndType(contentUri, "application/vnd.android.package-archive");
             installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
             activity.startActivity(installIntent);
+            recordInstallerLaunch();
             ret.put("needsPermission", false);
             ret.put("installedPromptOpened", true);
             return ret;
@@ -1724,6 +1950,7 @@ public class NativeBrowserPlugin extends Plugin {
             long versionCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
                     ? info.getLongVersionCode()
                     : info.versionCode;
+            scheduleSilentUpdateCacheCleanup(false);
             JSObject ret = new JSObject();
             ret.put("packageName", pkg);
             ret.put("versionName", info.versionName != null ? info.versionName : "0.0.0");
@@ -1733,6 +1960,46 @@ public class NativeBrowserPlugin extends Plugin {
         } catch (Exception e) {
             call.reject(e.getMessage() != null ? e.getMessage() : "读取应用版本失败");
         }
+    }
+
+    @PluginMethod
+    public void cleanupUpdateCache(final PluginCall call) {
+        final boolean force = call.getBoolean("force", false);
+        if (updateTransferInProgress.get() || !updateCleanupRunning.compareAndSet(false, true)) {
+            JSObject skipped = new JSObject();
+            skipped.put("deletedCount", 0);
+            skipped.put("freedBytes", 0L);
+            skipped.put("skipped", true);
+            call.resolve(skipped);
+            return;
+        }
+        lastUpdateCleanupCheckAtMs = System.currentTimeMillis();
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                JSObject res;
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                    res = performSilentUpdateCacheCleanup(force);
+                } catch (Throwable ignored) {
+                    res = new JSObject();
+                    res.put("deletedCount", 0);
+                    res.put("freedBytes", 0L);
+                    res.put("skipped", true);
+                } finally {
+                    updateCleanupRunning.set(false);
+                }
+                final JSObject finalRes = res;
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        call.resolve(finalRes);
+                    }
+                });
+            }
+        }, "sf-update-cache-cleanup");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     @PluginMethod
@@ -1760,6 +2027,10 @@ public class NativeBrowserPlugin extends Plugin {
             return;
         }
         final Activity activity = getActivity();
+        if (!updateTransferInProgress.compareAndSet(false, true)) {
+            call.reject("正在下载更新包，请稍候");
+            return;
+        }
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -1769,7 +2040,7 @@ public class NativeBrowserPlugin extends Plugin {
                 File tempFile = null;
                 try {
                     File finalFile = getUpdateApkFile();
-                    tempFile = new File(finalFile.getParentFile(), "cloudstream-forge-update.tmp");
+                    tempFile = new File(finalFile.getParentFile(), UPDATE_TMP_FILE_NAME);
                     String currentUrl = startUrl;
                     int redirects = 0;
                     while (true) {
@@ -1862,6 +2133,7 @@ public class NativeBrowserPlugin extends Plugin {
                         throw new Exception("保存更新安装包失败");
                     }
                     tempFile = null;
+                    cleanupOtherFilesInUpdatesDir(finalFile);
 
                     final File readyApk = finalFile;
                     final String verifiedSha = actualSha;
@@ -1896,6 +2168,7 @@ public class NativeBrowserPlugin extends Plugin {
                     } catch (Exception ignored) {
                     }
                     if (conn != null) conn.disconnect();
+                    updateTransferInProgress.set(false);
                 }
             }
         }).start();

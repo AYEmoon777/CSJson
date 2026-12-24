@@ -47,6 +47,14 @@ export function UpdatePromptModal({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    setDownloadedReady(false);
+    setNeedsPermission(false);
+    setInstallOpened(false);
+    setError(null);
+    setProgress(null);
+  }, [latest.tagName]);
+
+  useEffect(() => {
     if (!open) return;
     setError(null);
     setInstallOpened(false);

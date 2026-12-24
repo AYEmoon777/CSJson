@@ -6,6 +6,7 @@ import {
   getEphemeralHostSession,
   isMediaResourceUrl,
   saveEphemeralHostSession,
+  scheduleSilentApkCacheCleanup,
   solveNativeChallenge,
   stripEphemeralAntiBotCookies,
 } from './nativeBrowser.ts';
@@ -172,6 +173,51 @@ test('isMediaResourceUrl detects media manifests/segments and solveNativeChallen
     assert.equal(res.solved, false);
     assert.equal(res.reason, 'media_resource_url');
     assert.equal(pluginCalled, false);
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});
+
+test('scheduleSilentApkCacheCleanup no-ops on web, delegates on native, and swallows errors silently', async () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = undefined;
+  assert.equal(await scheduleSilentApkCacheCleanup(), null);
+
+  const seenForce: Array<boolean | undefined> = [];
+  (globalThis as { window?: unknown }).window = {
+    Capacitor: {
+      isNativePlatform: () => true,
+      Plugins: {
+        NativeBrowser: {
+          open: async () => null,
+          cleanupUpdateCache: async (opts?: { force?: boolean }) => {
+            seenForce.push(opts?.force);
+            return { deletedCount: 2, freedBytes: 1024 * 1024, skipped: false };
+          },
+        },
+      },
+    },
+  };
+
+  try {
+    const res = await scheduleSilentApkCacheCleanup({ force: false });
+    assert.deepEqual(res, { deletedCount: 2, freedBytes: 1048576, skipped: false });
+    assert.deepEqual(seenForce, [false]);
+
+    (globalThis as { window?: unknown }).window = {
+      Capacitor: {
+        isNativePlatform: () => true,
+        Plugins: {
+          NativeBrowser: {
+            open: async () => null,
+            cleanupUpdateCache: async () => {
+              throw new Error('disk busy');
+            },
+          },
+        },
+      },
+    };
+    assert.equal(await scheduleSilentApkCacheCleanup({ force: true }), null);
   } finally {
     (globalThis as { window?: unknown }).window = prevWindow;
   }

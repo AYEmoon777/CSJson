@@ -151,6 +151,11 @@ interface NativeBrowserPluginInterface {
     fileName?: string;
     error?: string;
   } | null>;
+  cleanupUpdateCache?: (options?: { force?: boolean }) => Promise<{
+    deletedCount?: number;
+    freedBytes?: number;
+    skipped?: boolean;
+  } | null>;
   isFloatingPipRunning?: () => Promise<{
     running?: boolean;
     ready?: boolean;
@@ -1091,6 +1096,30 @@ export async function installDownloadedNativeApk(): Promise<NativeApkInstallResu
     fileName: res?.fileName,
     error: res?.error,
   };
+}
+
+export interface NativeUpdateCacheCleanupResult {
+  deletedCount: number;
+  freedBytes: number;
+  skipped: boolean;
+}
+
+export async function scheduleSilentApkCacheCleanup(options?: {
+  force?: boolean;
+}): Promise<NativeUpdateCacheCleanupResult | null> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.cleanupUpdateCache !== 'function') return null;
+  try {
+    const res = await plugin.cleanupUpdateCache({ force: Boolean(options?.force) });
+    if (!res) return null;
+    return {
+      deletedCount: Number(res.deletedCount) || 0,
+      freedBytes: Number(res.freedBytes) || 0,
+      skipped: Boolean(res.skipped),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export interface NativeOverlayStatus {
