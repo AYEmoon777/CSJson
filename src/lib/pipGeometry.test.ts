@@ -10,6 +10,7 @@ import {
   formatAspectRatioLabel,
   getDefaultPipRect,
   getMaxPipWidth,
+  hasDrawerCrossedRegionCenter,
   hasPlayerCrossedScreenCenter,
   PIP_MIN_WIDTH,
   resizePipFromCorner,
@@ -94,9 +95,10 @@ test('computeYoutubeTransitionFrame hugs right edge and shrinks proportionally',
   assert.ok(mid.width < start.width && mid.width > end.width);
   assert.ok(mid.y > start.y && mid.y < end.y);
 
-  // Aspect ratio stays strictly proportional
+  // Aspect ratio stays strictly proportional and default mobile mini width is exactly half screen width
   assert.ok(Math.abs(mid.width / mid.videoHeight - 16 / 9) < 0.05);
   assert.ok(Math.abs(end.width / end.videoHeight - 16 / 9) < 0.05);
+  assert.equal(end.width, Math.round(phone.width / 2));
   assert.equal(end.borderRadius, 14);
   assert.equal(end.rightEdge, 380);
 });
@@ -189,5 +191,14 @@ test('hasPlayerCrossedScreenCenter triggers only once player centerline reaches 
   assert.equal(hasPlayerCrossedScreenCenter(312, 220, 844), true);  // centerY = 422
   assert.equal(hasPlayerCrossedScreenCenter(420, 180, 844), true);  // centerY = 510
 });
+
+test('hasDrawerCrossedRegionCenter triggers only once drawer top edge passes midpoint below docked player', () => {
+  // Region from docked player bottom (324) to screen bottom (844) -> regionHeight = 520, midpoint offset = 260
+  assert.equal(hasDrawerCrossedRegionCenter(0, 520), false);
+  assert.equal(hasDrawerCrossedRegionCenter(259, 520), false);
+  assert.equal(hasDrawerCrossedRegionCenter(260, 520), true);
+  assert.equal(hasDrawerCrossedRegionCenter(380, 520), true);
+});
+
 
 

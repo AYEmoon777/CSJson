@@ -9,7 +9,7 @@ export interface ViewportSize {
   height: number;
 }
 
-export const PIP_MIN_WIDTH = 160;
+export const PIP_MIN_WIDTH = 140;
 export const PIP_MAX_WIDTH = 760;
 export const PIP_SAFE_MARGIN = 8;
 export const PIP_DEFAULT_HEADER_HEIGHT = 34;
@@ -208,12 +208,14 @@ export function getYoutubeMiniWidth(
   preferredWidth?: number | null
 ): number {
   const safeRatio = Math.min(2.8, Math.max(0.45, aspectRatio || 16 / 9));
+  const halfScreenDefault =
+    viewport.width < 640
+      ? Math.round(viewport.width / 2)
+      : Math.min(340, Math.round(viewport.width / 2));
   const target =
     preferredWidth && Number.isFinite(preferredWidth) && preferredWidth >= PIP_MIN_WIDTH
       ? preferredWidth
-      : viewport.width < 640
-        ? Math.min(232, Math.max(188, Math.round(viewport.width * 0.56)))
-        : Math.min(316, Math.max(256, Math.round(viewport.width * 0.28)));
+      : halfScreenDefault;
   const maxWidth = getMaxPipWidth(viewport, safeRatio, headerHeight);
   return Math.round(Math.min(maxWidth, Math.max(PIP_MIN_WIDTH, target)));
 }
@@ -470,6 +472,20 @@ export function hasPlayerCrossedScreenCenter(
     return false;
   }
   return frameY + frameHeight / 2 >= viewportHeight / 2;
+}
+
+/**
+ * Returns true once the detail drawer's top edge (playerBottom + drawerOffsetY)
+ * crosses the horizontal midpoint between the docked player's bottom edge and screen bottom.
+ */
+export function hasDrawerCrossedRegionCenter(
+  drawerOffsetY: number,
+  regionHeight: number
+): boolean {
+  if (!Number.isFinite(drawerOffsetY) || !Number.isFinite(regionHeight) || regionHeight <= 0) {
+    return false;
+  }
+  return drawerOffsetY >= regionHeight / 2;
 }
 
 export interface PortraitFullscreenFrame {

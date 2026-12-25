@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { createPortal } from 'react-dom';
 import Hls from 'hls.js';
 import {
   AlertTriangle,
@@ -19,6 +20,7 @@ import {
   Cpu,
   Download,
   ExternalLink,
+  FastForward,
   Layers,
   Loader2,
   Lock,
@@ -27,6 +29,7 @@ import {
   Music2,
   Pause,
   Play,
+  Rewind,
   RotateCw,
   ScrollText,
   Settings2,
@@ -265,10 +268,31 @@ export const PlaybackPreviewPlayer = forwardRef<
   const [webPosSec, setWebPosSec] = useState(0);
   const [webDurSec, setWebDurSec] = useState(0);
   const [controlsVisible, setControlsVisible] = useState(false);
+  const [seekFeedback, setSeekFeedback] = useState<{
+    side: 'left' | 'right';
+    totalDelta: number;
+    pulseId: number;
+  } | null>(null);
   const [usingWebViewRelay, setUsingWebViewRelay] = useState(false);
+
+  const seekComboRef = useRef<{
+    side: 'left' | 'right';
+    baseSec: number;
+    totalDelta: number;
+    commitTimer: number | null;
+    fadeTimer: number | null;
+  } | null>(null);
+  const miniTapTimerRef = useRef<number | null>(null);
+  const zoneTapRef = useRef<{
+    timer: number | null;
+    lastTime: number;
+    lastZone: 'left' | 'center' | 'right' | null;
+  }>({ timer: null, lastTime: 0, lastZone: null });
+  const lastHandledEnterNonceRef = useRef<number>(0);
 
   // Real-time Japanese -> Chinese dual subtitle state
   const [subtitleEnabled, setSubtitleEnabled] = useState(false);
+  const [showSubtitlePanel, setShowSubtitlePanel] = useState(false);
   const [subtitleMode, setSubtitleMode] = useState<SubtitleDisplayMode>(
     () => loadSubtitlePrefs().mode
   );
@@ -643,6 +667,116 @@ export const PlaybackPreviewPlayer = forwardRef<
     });
   }, [useSingleNativeEngine]);
 
+  const clearPendingTapTimers = useCallback(() => {
+    if (miniTapTimerRef.current !== null) {
+      window.clearTimeout(miniTapTimerRef.current);
+      miniTapTimerRef.current = null;
+    }
+    if (zoneTapRef.current.timer !== null) {
+      window.clearTimeout(zoneTapRef.current.timer);
+      zoneTapRef.current.timer = null;
+    }
+  }, []);
+
+  const commitSeekToSec = useCallback(
+    (targetSec: number) => {
+      const safeTarget = Math.max(0, targetSec);
+      if (useSingleNativeEngine) {
+        const durSec = nativeDurMs > 0 ? nativeDurMs / 1000 : 0;
+        const clampedSec = durSec > 0 ? Math.min(durSec, safeTarget) : safeTarget;
+        const targetMs = Math.round(clampedSec * 1000);
+        setNativePosMs(targetMs);
+        lastPlayedPosMsRef.current = targetMs;
+        if (durSec > 0) updateMiniProgressBarDom(clampedSec / durSec);
+        void controlNativeFloatingPip('seek', targetMs);
+        return;
+      }
+      const video = videoRef.current;
+      const durSec =
+        video && Number.isFinite(video.duration) && video.duration > 0
+          ? video.duration
+          : webDurSec;
+      const clampedSec = durSec > 0 ? Math.min(durSec, safeTarget) : safeTarget;
+      if (video) {
+        try {
+          video.currentTime = clampedSec;
+        } catch {
+          // ignore media not ready seek errors
+        }
+      }
+      setWebPosSec(clampedSec);
+      if (durSec > 0) updateMiniProgressBarDom(clampedSec / durSec);
+    },
+    [useSingleNativeEngine, nativeDurMs, webDurSec, updateMiniProgressBarDom]
+  );
+
+  // Accumulates consecutive +-10s taps and commits ONE smooth jump once tapping pauses
+  const queueStepSeek = useCallback(
+    (deltaSec: 10 | -10) => {
+      const side: 'left' | 'right' = deltaSec > 0 ? 'right' : 'left';
+      const curSec = useSingleNativeEngine
+        ? lastPlayedPosMsRef.current / 1000
+        : videoRef.current && Number.isFinite(videoRef.current.currentTime)
+          ? videoRef.current.currentTime
+          : webPosSec;
+
+      const existing = seekComboRef.current;
+      let combo: NonNullable<typeof seekComboRef.current>;
+      if (existing && existing.side === side && existing.commitTimer !== null) {
+        window.clearTimeout(existing.commitTimer);
+        if (existing.fadeTimer !== null) {
+          window.clearTimeout(existing.fadeTimer);
+          existing.fadeTimer = null;
+        }
+        existing.totalDelta += deltaSec;
+        combo = existing;
+      } else {
+        if (existing) {
+          if (existing.commitTimer !== null) window.clearTimeout(existing.commitTimer);
+          if (existing.fadeTimer !== null) window.clearTimeout(existing.fadeTimer);
+        }
+        combo = {
+          side,
+          baseSec: curSec,
+          totalDelta: deltaSec,
+          commitTimer: null,
+          fadeTimer: null,
+        };
+        seekComboRef.current = combo;
+      }
+
+      setSeekFeedback({
+        side,
+        totalDelta: combo.totalDelta,
+        pulseId: Date.now() + Math.random(),
+      });
+
+      combo.commitTimer = window.setTimeout(() => {
+        combo.commitTimer = null;
+        commitSeekToSec(combo.baseSec + combo.totalDelta);
+        combo.fadeTimer = window.setTimeout(() => {
+          if (seekComboRef.current === combo) {
+            seekComboRef.current = null;
+            setSeekFeedback(null);
+          }
+        }, 280);
+      }, 560);
+    },
+    [useSingleNativeEngine, webPosSec, commitSeekToSec]
+  );
+
+  useEffect(() => {
+    return () => {
+      clearPendingTapTimers();
+      const combo = seekComboRef.current;
+      if (combo) {
+        if (combo.commitTimer !== null) window.clearTimeout(combo.commitTimer);
+        if (combo.fadeTimer !== null) window.clearTimeout(combo.fadeTimer);
+        seekComboRef.current = null;
+      }
+    };
+  }, [clearPendingTapTimers]);
+
   useEffect(() => {
     return () => {
       if (controlsHideTimerRef.current !== null) {
@@ -707,8 +841,8 @@ export const PlaybackPreviewPlayer = forwardRef<
     return getTopBarBottomOffset();
   }, []);
 
-  // Sets the base docked box of cardRef in youtubeMode using left:0/top:0 + translate3d (Android 11 safe, zero scale() on <video>)
-  const applyYoutubeBaseLayout = useCallback(() => {
+  // Computes & caches docked rect metrics WITHOUT overwriting cardRef DOM styles (prevents 1-frame snap on expand!)
+  const syncYoutubeBaseRectMetrics = useCallback(() => {
     if (!ytModeRef.current || isFullscreen) return null;
     const viewport = getViewportSize();
     const topBarBottom = resolveYoutubeTopOffset();
@@ -728,6 +862,13 @@ export const PlaybackPreviewPlayer = forwardRef<
       height: exp.videoHeight,
     };
     ytBaseRectRef.current = base;
+    return base;
+  }, [isFullscreen, resolveYoutubeTopOffset]);
+
+  // Sets the base docked box of cardRef in youtubeMode using left:0/top:0 + translate3d (Android 11 safe, zero scale() on <video>)
+  const applyYoutubeBaseLayout = useCallback(() => {
+    const base = syncYoutubeBaseRectMetrics();
+    if (!base) return null;
 
     const el = cardRef.current;
     if (el) {
@@ -746,7 +887,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       wrap.style.aspectRatio = '';
     }
     return base;
-  }, [isFullscreen, resolveYoutubeTopOffset]);
+  }, [syncYoutubeBaseRectMetrics]);
 
   // Unified real-pixel width/height + GPU translate3d positioning (NO CSS scale() on <video> so Android 11 WebView always shrinks 100% in sync!)
   const applyGpuBoxTransform = useCallback(
@@ -928,7 +1069,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         topBarBottom,
         expandedHeaderHeight: 0,
         miniHeaderHeight: 0,
-        preferredMiniWidth: loadPreferredPipWidth(),
+        preferredMiniWidth: null,
         customMiniRect: customMiniRect ?? ytCustomMiniRectRef.current,
       });
 
@@ -1028,7 +1169,10 @@ export const PlaybackPreviewPlayer = forwardRef<
             ? 1
             : portraitProgressRef.current;
       const fromRect = options?.fromRect || null;
-      const durationMs = targetProgress === 1 ? 240 : 270;
+      const durationMs =
+        targetProgress === 1
+          ? Math.max(240, Math.round((1 - startProgress) * 360))
+          : 400;
       const startedAt = performance.now();
 
       if (targetProgress === 1) {
@@ -1055,9 +1199,12 @@ export const PlaybackPreviewPlayer = forwardRef<
         return Math.round(dockedRect.y + dockedRect.videoHeight);
       };
 
+      const startBlackOpacity = Math.pow(Math.max(0, startProgress), 0.55);
+
       const step = (now: number) => {
         const rawT = Math.min(1, (now - startedAt) / durationMs);
-        const eased = 1 - Math.pow(1 - rawT, 3.2);
+        // Smooth, unhurried ease-out (zero abrupt whip or harsh flicker)
+        const eased = 1 - Math.pow(1 - rawT, 2.35);
         const cur = startProgress + (targetProgress - startProgress) * eased;
 
         if (targetProgress === 0 && fromRect) {
@@ -1067,19 +1214,19 @@ export const PlaybackPreviewPlayer = forwardRef<
           const width = fromRect.width + (dockedRect.width - fromRect.width) * eased;
           const height = fromRect.height + (dockedRect.videoHeight - fromRect.height) * eased;
           applyGpuBoxTransform({ x, y, width, height, borderRadius: 0 });
-          const pf = computePortraitFullscreenFrame({
-            progress: cur,
-            viewport,
-            aspectRatio: ar,
-            topBarBottom,
-          });
+          // Keep pure-black backdrop dissolving gradually across the full glide back to docked
+          const smoothBlack = Math.max(0, startBlackOpacity * (1 - Math.pow(eased, 1.35)));
+          const smoothSheetOpacity = Math.max(0, Math.min(1, Math.pow(eased, 1.45)));
+          const smoothSheetY = 36 * (1 - eased);
+          const smoothSheetScale = 0.96 + 0.04 * eased;
+          const smoothTopOffset = -topBarBottom * (1 - eased);
           ytCinemaBackdropRef.current?.({
-            backdropOpacity: Math.round(Math.pow(Math.max(0, cur), 0.85) * 1000) / 1000,
-            sheetTranslateY: pf.sheetTranslateY,
-            sheetScale: pf.sheetScale,
-            sheetOpacity: pf.sheetOpacity,
+            backdropOpacity: Math.round(smoothBlack * 1000) / 1000,
+            sheetTranslateY: Math.round(smoothSheetY * 10) / 10,
+            sheetScale: Math.round(smoothSheetScale * 1000) / 1000,
+            sheetOpacity: Math.round(smoothSheetOpacity * 1000) / 1000,
             sheetPointerEvents: 'none',
-            topCurtainOffset: pf.topCurtainOffset,
+            topCurtainOffset: Math.round(smoothTopOffset * 10) / 10,
             topPx: getTopPx(),
             portraitProgress: cur,
           });
@@ -1095,24 +1242,13 @@ export const PlaybackPreviewPlayer = forwardRef<
             cardRef.current.style.willChange = 'auto';
           }
           if (targetProgress === 1) {
-            // Clear inline docked geometry so fixed inset-0 w-full h-full bg-black fills the entire screen cleanly!
-            const card = cardRef.current;
-            if (card) {
-              card.style.left = '';
-              card.style.top = '';
-              card.style.width = '';
-              card.style.height = '';
-              card.style.transform = '';
-              card.style.transformOrigin = '';
-              card.style.borderRadius = '';
-              card.style.boxShadow = '';
-              card.style.backgroundColor = '';
-            }
+            // Do NOT clear cardRef inline geometry before React commits isFullscreen=true;
+            // useLayoutEffect clears it & applies exact videoWrapRef dimensions synchronously before paint!
             fullscreenKindRef.current = 'portrait_fs';
             portraitProgressRef.current = 1;
             setIsFullscreen(true);
             onViewModeChangeRef.current?.('portrait_fs');
-            // KEEP cinema backdrop at pure solid black (opacity: 1) so top/bottom NEVER flash!
+            // KEEP cinema backdrop at pure solid black (opacity: 1) continuously with zero layer-swap flash!
             ytCinemaBackdropRef.current?.({
               backdropOpacity: 1,
               sheetTranslateY: 56,
@@ -1158,18 +1294,22 @@ export const PlaybackPreviewPlayer = forwardRef<
   const animateYoutubeTo = useCallback(
     (targetProgress: 0 | 1) => {
       stopMotionLoops();
+      clearPendingTapTimers();
       portraitProgressRef.current = 0;
       const startProgress = ytProgressRef.current;
       const customRectSnapshot =
         targetProgress === 0 ? ytCustomMiniRectRef.current || pipRectRef.current : null;
 
+      // Refresh docked target metrics ONLY — never snap cardRef to docked size before rAF starts!
       if (ytModeRef.current && !isFullscreen) {
-        applyYoutubeBaseLayout();
+        syncYoutubeBaseRectMetrics();
       }
+      hideControlsNow();
 
       const settleState = () => {
         if (targetProgress === 0) {
           ytCustomMiniRectRef.current = null;
+          hideControlsNow();
           setIsFloating(false);
           ytMinimizedChangeRef.current?.(false);
           onFloatingChange?.(false, 'user');
@@ -1182,7 +1322,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             topBarBottom: resolveYoutubeTopOffset(),
             expandedHeaderHeight: 0,
             miniHeaderHeight: 0,
-            preferredMiniWidth: loadPreferredPipWidth(),
+            preferredMiniWidth: null,
             customMiniRect: ytCustomMiniRectRef.current,
           });
           applyMiniPixelRect({
@@ -1206,9 +1346,6 @@ export const PlaybackPreviewPlayer = forwardRef<
       }
 
       setIsYtTransitioning(true);
-      if (targetProgress === 1) {
-        hideControlsNow();
-      }
       const distance = Math.abs(targetProgress - startProgress);
       const durationMs = Math.max(190, Math.min(320, Math.round(distance * 300)));
       const startedAt = performance.now();
@@ -1236,8 +1373,9 @@ export const PlaybackPreviewPlayer = forwardRef<
     },
     [
       stopMotionLoops,
+      clearPendingTapTimers,
       isFullscreen,
-      applyYoutubeBaseLayout,
+      syncYoutubeBaseRectMetrics,
       applyYoutubeFrame,
       applyMiniPixelRect,
       resolveYoutubeTopOffset,
@@ -2035,20 +2173,24 @@ export const PlaybackPreviewPlayer = forwardRef<
       }
       return;
     }
-    applyYoutubeBaseLayout();
     if (youtubeMinimized && ytProgressRef.current < 0.99) {
+      syncYoutubeBaseRectMetrics();
       animateYoutubeTo(1);
     } else if (!youtubeMinimized && ytProgressRef.current > 0.01) {
+      syncYoutubeBaseRectMetrics();
       animateYoutubeTo(0);
     } else {
+      applyYoutubeBaseLayout();
       applyYoutubeFrame(youtubeMinimized ? 1 : 0);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [youtubeMode, youtubeMinimized, youtubeTopOffset, isFullscreen]);
 
-  // Reset entrance state cleanly when playing a new video from ExtractorWorkbench or History drawer
+  // Reset entrance state cleanly ONLY when a new video starts (youtubeEnterNonce changes), NEVER when expanding from mini!
   useEffect(() => {
     if (!youtubeMode || !youtubeEnterNonce || youtubeMinimized) return;
+    if (lastHandledEnterNonceRef.current === youtubeEnterNonce) return;
+    lastHandledEnterNonceRef.current = youtubeEnterNonce;
     ytCustomMiniRectRef.current = null;
     ytProgressRef.current = 0;
     portraitProgressRef.current = 0;
@@ -2103,8 +2245,22 @@ export const PlaybackPreviewPlayer = forwardRef<
     syncDockedBoundsBurst(200);
   }, [dockSyncKey, useSingleNativeEngine, isFloating, isFullscreen, isPhoneOverlayActive, syncDockedBoundsBurst]);
 
-  // Refit strict aspect-ratio fullscreen box on resize / gravity-sensor rotation
-  useEffect(() => {
+  // Refit strict aspect-ratio fullscreen box SYNCHRONOUSLY before paint (eliminates top/bottom enter flash!)
+  useLayoutEffect(() => {
+    if (isFullscreen) {
+      const card = cardRef.current;
+      if (card) {
+        card.style.left = '';
+        card.style.top = '';
+        card.style.width = '';
+        card.style.height = '';
+        card.style.transform = '';
+        card.style.transformOrigin = '';
+        card.style.borderRadius = '';
+        card.style.boxShadow = '';
+        card.style.backgroundColor = '';
+      }
+    }
     applyAspectRatio();
     if (!isFullscreen) return;
     const onRefit = () => {
@@ -3484,6 +3640,68 @@ export const PlaybackPreviewPlayer = forwardRef<
     detachWindowDragRef.current = cleanup;
   }
 
+  function handleVideoZoneTap(clientX: number) {
+    ytVideoSuppressClickRef.current = true;
+    window.setTimeout(() => {
+      ytVideoSuppressClickRef.current = false;
+    }, 380);
+
+    const wrap = videoWrapRef.current;
+    const rect = wrap?.getBoundingClientRect();
+    let zone: 'left' | 'center' | 'right' = 'center';
+    if (rect && rect.width > 40) {
+      const relX = (clientX - rect.left) / rect.width;
+      if (relX < 0.36) zone = 'left';
+      else if (relX > 0.64) zone = 'right';
+    }
+
+    const now = performance.now();
+    const activeCombo = seekComboRef.current;
+
+    // Continuous tap accumulation: while a seek combo is active on this side, every tap adds another +-10s immediately
+    if (
+      activeCombo &&
+      activeCombo.commitTimer !== null &&
+      (zone === 'left' || zone === 'right') &&
+      zone === activeCombo.side
+    ) {
+      clearPendingTapTimers();
+      zoneTapRef.current.lastTime = now;
+      zoneTapRef.current.lastZone = zone;
+      queueStepSeek(zone === 'right' ? 10 : -10);
+      return;
+    }
+
+    if (zone === 'left' || zone === 'right') {
+      if (
+        zoneTapRef.current.lastZone === zone &&
+        now - zoneTapRef.current.lastTime < 320
+      ) {
+        // Double tap on left/right -> start +-10s seek combo without flashing controls
+        clearPendingTapTimers();
+        zoneTapRef.current.lastTime = 0;
+        zoneTapRef.current.lastZone = null;
+        queueStepSeek(zone === 'right' ? 10 : -10);
+        return;
+      }
+      // First tap on left/right -> wait briefly for potential 2nd tap before toggling controls
+      clearPendingTapTimers();
+      zoneTapRef.current.lastTime = now;
+      zoneTapRef.current.lastZone = zone;
+      zoneTapRef.current.timer = window.setTimeout(() => {
+        zoneTapRef.current.timer = null;
+        toggleControlsVisibility();
+      }, 240);
+      return;
+    }
+
+    // Center tap -> instant control toggle
+    clearPendingTapTimers();
+    zoneTapRef.current.lastTime = 0;
+    zoneTapRef.current.lastZone = null;
+    toggleControlsVisibility();
+  }
+
   // Unified drag-anywhere pointer handler on the pure borderless video frame:
   // - Fullscreen: pull down anywhere -> video follows finger -> release springs UP to docked + reverses card+history
   // - Top-docked YouTube mode: pull down anywhere -> right-edge proportional GPU shrink to mini
@@ -3550,7 +3768,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             wrap.style.transform = `translate3d(0, ${shiftY.toFixed(1)}px, 0)`;
           }
           if (ytModeRef.current) {
-            const pExit = clamp01(1 - fsDrag.dy / 340);
+            const pExit = clamp01(1 - fsDrag.dy / 560);
             const vp = getViewportSize();
             const topBar = resolveYoutubeTopOffset();
             const pf = computePortraitFullscreenFrame({
@@ -3566,7 +3784,7 @@ export const PlaybackPreviewPlayer = forwardRef<
               height: Math.round(vp.width / (aspectRatioRef.current || 16 / 9)),
             };
             ytCinemaBackdropRef.current?.({
-              backdropOpacity: Math.round(Math.pow(pExit, 0.85) * 1000) / 1000,
+              backdropOpacity: Math.round(Math.pow(pExit, 0.55) * 1000) / 1000,
               sheetTranslateY: pf.sheetTranslateY,
               sheetScale: pf.sheetScale,
               sheetOpacity: pf.sheetOpacity,
@@ -3584,18 +3802,14 @@ export const PlaybackPreviewPlayer = forwardRef<
           if (!fsDrag) return;
           if (!fsDrag.active) {
             if (performance.now() - startTime < 360) {
-              ytVideoSuppressClickRef.current = true;
-              toggleControlsVisibility();
-              window.setTimeout(() => {
-                ytVideoSuppressClickRef.current = false;
-              }, 220);
+              handleVideoZoneTap(startX);
             }
             return;
           }
 
           if (fsDrag.dy > 58 || fsDrag.vy > 0.32) {
             const liveRect = videoWrapRef.current?.getBoundingClientRect();
-            const pExit = clamp01(1 - fsDrag.dy / 340);
+            const pExit = clamp01(1 - fsDrag.dy / 560);
             exitPureFullscreen({
               springToDocked: ytModeRef.current,
               fromRect:
@@ -3728,22 +3942,28 @@ export const PlaybackPreviewPlayer = forwardRef<
               cardRef.current.style.willChange = 'auto';
             }
             const now = performance.now();
+            ytVideoSuppressClickRef.current = true;
+            window.setTimeout(() => {
+              ytVideoSuppressClickRef.current = false;
+            }, 380);
             if (youtubeMode && isFloating && now - lastTapTimeRef.current < 300) {
               lastTapTimeRef.current = 0;
-              ytVideoSuppressClickRef.current = true;
+              clearPendingTapTimers();
               hideControlsNow();
               animateYoutubeTo(0);
-              window.setTimeout(() => {
-                ytVideoSuppressClickRef.current = false;
-              }, 220);
               return;
             }
             lastTapTimeRef.current = now;
-            ytVideoSuppressClickRef.current = true;
-            toggleControlsVisibility();
-            window.setTimeout(() => {
-              ytVideoSuppressClickRef.current = false;
-            }, 220);
+            if (youtubeMode && isFloating) {
+              // Brief disambiguation so double-tap expand never flashes mini controls on tap 1
+              clearPendingTapTimers();
+              miniTapTimerRef.current = window.setTimeout(() => {
+                miniTapTimerRef.current = null;
+                toggleControlsVisibility();
+              }, 230);
+            } else {
+              toggleControlsVisibility();
+            }
             return;
           }
           if (pipRectRef.current) {
@@ -3811,7 +4031,7 @@ export const PlaybackPreviewPlayer = forwardRef<
           topBarBottom,
           expandedHeaderHeight: 0,
           miniHeaderHeight: 0,
-          preferredMiniWidth: loadPreferredPipWidth(),
+          preferredMiniWidth: null,
         });
         const dragRange = Math.max(220, miniEnd.y - expFrame.y);
         const now = performance.now();
@@ -3829,11 +4049,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         if (!ytDrag) return;
         if (!ytDrag.active) {
           if (performance.now() - startTime < 360) {
-            ytVideoSuppressClickRef.current = true;
-            toggleControlsVisibility();
-            window.setTimeout(() => {
-              ytVideoSuppressClickRef.current = false;
-            }, 220);
+            handleVideoZoneTap(startX);
           }
           return;
         }
@@ -3845,7 +4061,7 @@ export const PlaybackPreviewPlayer = forwardRef<
           topBarBottom: resolveYoutubeTopOffset(),
           expandedHeaderHeight: 0,
           miniHeaderHeight: 0,
-          preferredMiniWidth: loadPreferredPipWidth(),
+          preferredMiniWidth: null,
           customMiniRect: ytCustomMiniRectRef.current,
         });
         const shouldMinimize = hasPlayerCrossedScreenCenter(
@@ -3960,9 +4176,11 @@ export const PlaybackPreviewPlayer = forwardRef<
         data-fullscreen={isFullscreen ? 'true' : 'false'}
         className={
           isFullscreen
-            ? 'fixed inset-0 z-[90] h-full w-full bg-black text-white flex flex-col overflow-hidden focus:outline-none border-0 touch-none'
+            ? `fixed inset-0 z-[90] h-full w-full ${
+                youtubeMode ? 'bg-transparent' : 'bg-black'
+              } text-white flex flex-col overflow-hidden focus:outline-none border-0 touch-none`
             : youtubeMode
-              ? `fixed top-0 left-0 z-40 bg-black text-white overflow-hidden border-0 focus:outline-none touch-none ${
+              ? `fixed top-0 left-0 z-50 bg-black text-white overflow-hidden border-0 focus:outline-none touch-none ${
                   isFloating ? 'shadow-[0_12px_32px_rgba(0,0,0,0.45)]' : ''
                 } ${ytEntering ? 'animate-sf-yt-dock-enter' : ''}`
               : isFloating
@@ -4139,8 +4357,8 @@ export const PlaybackPreviewPlayer = forwardRef<
               </div>
             )}
 
-            {/* Persistent bright-white mini floating corner controls (same size: top-left Play/Pause, top-right Close) */}
-            {isFloating && !isFullscreen && !errorMsg && !isPhoneOverlayActive && !isSystemPip && (
+            {/* Persistent bright-white mini floating corner controls (hidden during transition so icons never jump) */}
+            {isFloating && !isYtTransitioning && !isFullscreen && !errorMsg && !isPhoneOverlayActive && !isSystemPip && (
               <div
                 data-testid="mini-persistent-controls"
                 className="pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between p-1.5"
@@ -4180,10 +4398,38 @@ export const PlaybackPreviewPlayer = forwardRef<
               </div>
             )}
 
-            {/* Auto-hiding bright-white minimalist overlay controls (hidden by default until tapped) */}
+            {/* Left / Right double-tap & button +-10s seek visual feedback */}
+            {seekFeedback && !isFloating && !errorMsg && (
+              <div
+                data-testid="seek-step-feedback"
+                className={`pointer-events-none absolute inset-y-0 z-[25] w-[38%] flex items-center justify-center ${
+                  seekFeedback.side === 'left'
+                    ? 'left-0 rounded-r-full bg-gradient-to-r from-black/45 to-transparent'
+                    : 'right-0 rounded-l-full bg-gradient-to-l from-black/45 to-transparent'
+                }`}
+              >
+                <div
+                  key={seekFeedback.pulseId}
+                  className="animate-sf-seek-pop flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-2xl bg-black/55 text-white drop-shadow-[0_2px_8px_rgba(0,0,0,0.75)]"
+                >
+                  {seekFeedback.side === 'left' ? (
+                    <Rewind className="h-4.5 w-4.5" />
+                  ) : (
+                    <FastForward className="h-4.5 w-4.5" />
+                  )}
+                  <span className="text-[15px] font-bold font-mono tabular-nums tracking-tight">
+                    {seekFeedback.totalDelta > 0
+                      ? `+${seekFeedback.totalDelta}s`
+                      : `${seekFeedback.totalDelta}s`}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {/* Auto-hiding bright-white minimalist overlay controls (hidden cleanly with zero transition during resize) */}
             {!errorMsg && !isPhoneOverlayActive && !isSystemPip && (
               <div
-                aria-hidden={!controlsVisible}
+                aria-hidden={!controlsVisible || isYtTransitioning}
                 data-testid="player-overlay-controls"
                 onClick={(e) => {
                   if (ytVideoSuppressClickRef.current) return;
@@ -4191,10 +4437,12 @@ export const PlaybackPreviewPlayer = forwardRef<
                     toggleControlsVisibility();
                   }
                 }}
-                className={`absolute inset-0 z-20 flex flex-col justify-between transition-opacity duration-200 ease-out touch-none ${
-                  controlsVisible
-                    ? 'opacity-100 pointer-events-auto bg-gradient-to-b from-black/45 via-transparent to-black/55'
-                    : 'opacity-0 pointer-events-none'
+                className={`absolute inset-0 z-20 flex flex-col justify-between touch-none ${
+                  isYtTransitioning
+                    ? 'opacity-0 pointer-events-none transition-none'
+                    : controlsVisible
+                      ? 'transition-opacity duration-200 ease-out opacity-100 pointer-events-auto bg-gradient-to-b from-black/45 via-transparent to-black/55'
+                      : 'transition-opacity duration-200 ease-out opacity-0 pointer-events-none'
                 }`}
               >
                 {/* Top edge minimalist bright-white icons (hidden in mini mode where persistent corners live) */}
@@ -4257,10 +4505,15 @@ export const PlaybackPreviewPlayer = forwardRef<
                       onClick={(e) => {
                         e.stopPropagation();
                         revealControlsBriefly();
-                        handleToggleSubtitle();
+                        if (!subtitleEnabled) {
+                          setSubtitleEnabled(true);
+                          setShowSubtitlePanel(true);
+                        } else {
+                          setShowSubtitlePanel((v) => !v);
+                        }
                       }}
-                      aria-label={subtitleEnabled ? '关闭实时字幕' : '开启实时字幕'}
-                      title={subtitleEnabled ? '关闭实时字幕' : '开启实时字幕'}
+                      aria-label="实时翻译设置"
+                      title={subtitleEnabled ? '打开实时翻译设置' : '开启实时翻译'}
                       className={`h-8 w-8 inline-flex items-center justify-center rounded-full active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)] ${
                         subtitleEnabled
                           ? 'text-emerald-300 bg-white/15'
@@ -4341,9 +4594,24 @@ export const PlaybackPreviewPlayer = forwardRef<
                 </div>
                 )}
 
-                {/* Center translucent bright-white Play / Pause (only outside mini mode, since mini keeps Play/Pause pinned top-left) */}
+                {/* Center translucent bright-white Rewind (-10s) / Play-Pause / FastForward (+10s), matching style & size */}
                 {!isFloating && (
-                  <div className="flex items-center justify-center pointer-events-none">
+                  <div className="flex items-center justify-center gap-7 sm:gap-9 pointer-events-none">
+                    <button
+                      type="button"
+                      data-testid="preview-rewind-10s-btn"
+                      data-no-yt-drag="true"
+                      aria-label="快退 10 秒"
+                      title="快退 10 秒"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        queueStepSeek(-10);
+                        revealControlsBriefly();
+                      }}
+                      className="pointer-events-auto h-12 w-12 inline-flex items-center justify-center rounded-full bg-black/45 text-white/95 hover:bg-black/60 active:scale-95 transition-transform"
+                    >
+                      <Rewind className="h-5.5 w-5.5" />
+                    </button>
                     <button
                       type="button"
                       aria-label={isPlaying ? '暂停' : '播放'}
@@ -4359,6 +4627,21 @@ export const PlaybackPreviewPlayer = forwardRef<
                       ) : (
                         <Play className="h-5.5 w-5.5 ml-0.5" />
                       )}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="preview-forward-10s-btn"
+                      data-no-yt-drag="true"
+                      aria-label="快进 10 秒"
+                      title="快进 10 秒"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        queueStepSeek(10);
+                        revealControlsBriefly();
+                      }}
+                      className="pointer-events-auto h-12 w-12 inline-flex items-center justify-center rounded-full bg-black/45 text-white/95 hover:bg-black/60 active:scale-95 transition-transform"
+                    >
+                      <FastForward className="h-5.5 w-5.5" />
                     </button>
                   </div>
                 )}
@@ -4712,8 +4995,10 @@ export const PlaybackPreviewPlayer = forwardRef<
           </div>
         )}
 
-        {/* Slim real-time Japanese -> Chinese subtitle toolbar (only visible when subtitles are ON) */}
-        {subtitleEnabled && !errorMsg && !isFloating && !isFullscreen && (() => {
+      </div>
+
+      {/* Floating Real-Time Translation Settings Panel (portaled above player so never clipped by borderless cardRef; closable after setup) */}
+      {showSubtitlePanel && !errorMsg && typeof document !== 'undefined' && (() => {
           const isNativeSubtitle = useSingleNativeEngine || isPhoneOverlayActive;
           const savedCloudBase = cloudBackendVersion >= 0 ? getApiBaseUrl() : '';
           const hasCloudBackend = Boolean(savedCloudBase);
@@ -4754,11 +5039,50 @@ export const PlaybackPreviewPlayer = forwardRef<
               ? Math.round(subtitleModelState.sizeBytes / (1024 * 1024))
               : 228;
 
-          return (
+          return createPortal(
             <div
-              data-testid="live-subtitle-toolbar"
-              className="bg-slate-900/95 border-t border-white/5 px-2.5 py-2 space-y-1.5 select-none"
+              data-testid="live-subtitle-overlay-root"
+              className="fixed inset-0 z-[110] flex items-start justify-center px-3 pt-14 sm:pt-16 pb-6"
+              onClick={() => setShowSubtitlePanel(false)}
             >
+              <div className="absolute inset-0 bg-black/45" />
+              <div
+                data-testid="live-subtitle-toolbar"
+                onClick={(e) => e.stopPropagation()}
+                className="relative w-full max-w-lg max-h-[76vh] overflow-y-auto overscroll-contain rounded-2xl bg-slate-900/95 backdrop-blur-md border border-white/15 shadow-2xl px-3 py-2.5 space-y-2 select-none text-white"
+              >
+                {/* Overlay Header: title + translation ON/OFF switch + close button */}
+                <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-white/10">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <Captions className="h-4 w-4 text-emerald-300 shrink-0" />
+                    <span className="text-xs font-semibold text-white truncate">实时双语翻译</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      data-testid="subtitle-master-toggle-btn"
+                      onClick={() => handleToggleSubtitle()}
+                      className={`px-2 py-0.5 rounded-md border text-[11px] font-medium transition-colors ${
+                        subtitleEnabled
+                          ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-200 hover:bg-emerald-500/30'
+                          : 'bg-slate-800 border-white/15 text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {subtitleEnabled ? '翻译已开启' : '翻译已关闭'}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="subtitle-panel-close-btn"
+                      onClick={() => setShowSubtitlePanel(false)}
+                      aria-label="关闭翻译设置界面"
+                      title="关闭设置界面"
+                      className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/20 text-[11px] font-medium text-white transition-colors"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                      <span>关闭</span>
+                    </button>
+                  </div>
+                </div>
               {/* Row 1: Live engine badge + OS auto-adapt readout + 1-tap Cloud Settings + transcript history */}
               <div className="flex items-center justify-between gap-1.5 min-w-0">
                 <div className="flex items-center gap-1.5 min-w-0 flex-1">
@@ -5268,11 +5592,11 @@ export const PlaybackPreviewPlayer = forwardRef<
                   )}
                 </div>
               )}
-            </div>
+              </div>
+            </div>,
+            document.body
           );
         })()}
-
-      </div>
     </>
   );
 });

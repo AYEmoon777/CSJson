@@ -2139,6 +2139,16 @@ export default function App() {
                 title={historyPlayerState.title}
                 item={liveItem}
                 allItems={watchHistory}
+                isActiveDocked={Boolean(
+                  historyPlayerState.youtubeMode && !historyPlayerState.youtubeMinimized
+                )}
+                getDrawerTopPx={() => {
+                  const panelTop = companionPanelRef.current
+                    ? parseFloat(companionPanelRef.current.style.top)
+                    : NaN;
+                  if (Number.isFinite(panelTop) && panelTop > 0) return Math.round(panelTop);
+                  return Math.round(lastCompanionTopRef.current || companionTopPx);
+                }}
                 onUpdateTags={handleUpdateWatchHistoryTags}
                 onOpenInWorkbench={(it) => {
                   setHistoryPlayerState((prev) =>
