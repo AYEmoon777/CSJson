@@ -2705,10 +2705,11 @@ public class FloatingPipService extends Service {
             winFlags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
         }
 
-        int initW = (isDockedMode && dockW > 0) ? dockW : currentWidthPx;
-        int initH = (isDockedMode && dockH > 0) ? dockH : videoH;
-        int initX = (isDockedMode && dockW > 0) ? dockX : Math.max(dp(SAFE_MARGIN_DP), screenW - currentWidthPx - dp(12));
-        int initY = (isDockedMode && dockH > 0) ? dockY : Math.max(dp(56), screenH - videoH - dp(104));
+        boolean hasValidDockRect = isDockedMode && dockW > 4 && dockH > 4;
+        int initW = isDockedMode ? (hasValidDockRect ? dockW : 1) : currentWidthPx;
+        int initH = isDockedMode ? (hasValidDockRect ? dockH : 1) : videoH;
+        int initX = isDockedMode ? (hasValidDockRect ? dockX : 0) : Math.max(dp(SAFE_MARGIN_DP), screenW - currentWidthPx - dp(12));
+        int initY = isDockedMode ? (hasValidDockRect ? dockY : 0) : Math.max(dp(56), screenH - videoH - dp(104));
 
         wmParams = new WindowManager.LayoutParams(
                 initW,
@@ -2727,6 +2728,9 @@ public class FloatingPipService extends Service {
         rootView = new FrameLayout(this);
         rootView.setClipChildren(true);
         rootView.setClipToPadding(true);
+        if (isDockedMode && !hasValidDockRect) {
+            rootView.setAlpha(0f);
+        }
         rootView.setBackground(roundedBg(
                 Color.BLACK,
                 isDockedMode ? Color.TRANSPARENT : Color.parseColor("#40FFFFFF"),

@@ -452,8 +452,12 @@ export const PlaybackPreviewPlayer = forwardRef<
   const nativeFloatingPipAvailable = isNativeFloatingPipAvailable();
   const nativeSeamlessDockAvailable =
     isNativeSeamlessDockAvailable() && /^https?:\/\//i.test(displayStreamUrl);
+  // In youtubeMode (borderless docked/mini/fullscreen with swipe transitions), keep playback inside
+  // the unified WebView <video> engine so an OS-level TYPE_APPLICATION_OVERLAY window can never sit
+  // above React's overlay controls, swallow taps, or get stuck at the bottom before layout settles.
+  // The system-wide "置顶悬浮" button still launches FloatingPipService in overlay mode seamlessly.
   const useSingleNativeEngine =
-    nativeSeamlessDockAvailable && nativeOverlayPerm === true;
+    !youtubeMode && nativeSeamlessDockAvailable && nativeOverlayPerm === true;
   const canLaunchPhoneOverlay =
     nativeFloatingPipAvailable && /^https?:\/\//i.test(displayStreamUrl);
 
@@ -1497,9 +1501,9 @@ export const PlaybackPreviewPlayer = forwardRef<
     };
   }, [useSingleNativeEngine, isPhoneOverlayActive, isFloating, youtubeMode, scheduleDockedBoundsSync]);
 
-  // WebView HLS / native <video> lifecycle (used on Web/iOS or when overlay permission isn't granted yet)
+  // WebView HLS / native <video> lifecycle (used in youtubeMode, Web/iOS, or when overlay permission isn't granted)
   useEffect(() => {
-    if (nativeSeamlessDockAvailable && nativeOverlayPerm !== false) return;
+    if (useSingleNativeEngine) return;
     const video = videoRef.current;
     if (!video || !src) return;
     if (!/^https?:\/\//i.test(src) && !src.startsWith('/api/') && !src.startsWith('blob:')) {
@@ -1607,7 +1611,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         video.load();
       }
     };
-  }, [src, streamType, useCapacitorLoader, requestHeaders, nativeSeamlessDockAvailable, nativeOverlayPerm, retryNonce, useProxy]);
+  }, [src, streamType, useCapacitorLoader, requestHeaders, useSingleNativeEngine, retryNonce, useProxy]);
 
   const appliedSeekKeyRef = useRef<string | null>(null);
   useEffect(() => {
@@ -1886,9 +1890,11 @@ export const PlaybackPreviewPlayer = forwardRef<
     setYtEntering(true);
     applyYoutubeBaseLayout();
     applyYoutubeFrame(0);
+    // Briefly reveal the bright-white controls (play/pause, close, seekbar, fullscreen) on video start
+    revealControlsBriefly(2600);
     const t = window.setTimeout(() => setYtEntering(false), 240);
     return () => window.clearTimeout(t);
-  }, [youtubeMode, youtubeEnterNonce, youtubeMinimized, applyYoutubeBaseLayout, applyYoutubeFrame]);
+  }, [youtubeMode, youtubeEnterNonce, youtubeMinimized, applyYoutubeBaseLayout, applyYoutubeFrame, revealControlsBriefly]);
 
   // Sync progress line smoothly on mount / source change using pure GPU scaleX
   useEffect(() => {
@@ -3341,7 +3347,17 @@ export const PlaybackPreviewPlayer = forwardRef<
           const fsDrag = fsExitDragRef.current;
           fsExitDragRef.current = null;
           isDraggingRef.current = false;
-          if (!fsDrag || !fsDrag.active) return;
+          if (!fsDrag) return;
+          if (!fsDrag.active) {
+            if (performance.now() - startTime < 360) {
+              ytVideoSuppressClickRef.current = true;
+              toggleControlsVisibility();
+              window.setTimeout(() => {
+                ytVideoSuppressClickRef.current = false;
+              }, 220);
+            }
+            return;
+          }
 
           if (fsDrag.dy > 58 || fsDrag.vy > 0.32) {
             exitPureFullscreen({ springToDocked: ytModeRef.current });
@@ -3454,7 +3470,7 @@ export const PlaybackPreviewPlayer = forwardRef<
           isDraggingRef.current = false;
           if (!drag) return;
           const elapsed = performance.now() - drag.startTime;
-          if (!drag.moved && elapsed < 320) {
+          if (!drag.moved && elapsed < 360) {
             if (cardRef.current) {
               cardRef.current.style.willChange = 'auto';
             }
@@ -3466,7 +3482,7 @@ export const PlaybackPreviewPlayer = forwardRef<
               animateYoutubeTo(0);
               window.setTimeout(() => {
                 ytVideoSuppressClickRef.current = false;
-              }, 120);
+              }, 220);
               return;
             }
             lastTapTimeRef.current = now;
@@ -3474,7 +3490,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             toggleControlsVisibility();
             window.setTimeout(() => {
               ytVideoSuppressClickRef.current = false;
-            }, 120);
+            }, 220);
             return;
           }
           if (pipRectRef.current) {
@@ -3484,7 +3500,7 @@ export const PlaybackPreviewPlayer = forwardRef<
           }
           window.setTimeout(() => {
             ytVideoSuppressClickRef.current = false;
-          }, 80);
+          }, 120);
         }
       );
       return;
@@ -3540,12 +3556,22 @@ export const PlaybackPreviewPlayer = forwardRef<
         const ytDrag = ytDragRef.current;
         ytDragRef.current = null;
         isDraggingRef.current = false;
-        if (!ytDrag || !ytDrag.active) return;
+        if (!ytDrag) return;
+        if (!ytDrag.active) {
+          if (performance.now() - startTime < 360) {
+            ytVideoSuppressClickRef.current = true;
+            toggleControlsVisibility();
+            window.setTimeout(() => {
+              ytVideoSuppressClickRef.current = false;
+            }, 220);
+          }
+          return;
+        }
         const shouldMinimize = ytProgressRef.current > 0.22 || ytDrag.vy > 0.35;
         animateYoutubeTo(shouldMinimize ? 1 : 0);
         window.setTimeout(() => {
           ytVideoSuppressClickRef.current = false;
-        }, 80);
+        }, 120);
       }
     );
   }
@@ -3629,7 +3655,7 @@ export const PlaybackPreviewPlayer = forwardRef<
           isFullscreen
             ? 'fixed inset-0 z-[90] h-[100dvh] w-full bg-black text-white flex flex-col overflow-hidden focus:outline-none border-0'
             : youtubeMode
-              ? `fixed z-40 bg-black text-white overflow-hidden border-0 focus:outline-none ${
+              ? `fixed top-0 left-0 z-40 bg-black text-white overflow-hidden border-0 focus:outline-none ${
                   isFloating ? 'shadow-[0_12px_32px_rgba(0,0,0,0.45)]' : ''
                 } ${ytEntering ? 'animate-sf-yt-dock-enter' : ''}`
               : isFloating
@@ -3797,6 +3823,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                 aria-hidden={!controlsVisible}
                 data-testid="player-overlay-controls"
                 onClick={(e) => {
+                  if (ytVideoSuppressClickRef.current) return;
                   if (e.target === e.currentTarget) {
                     toggleControlsVisibility();
                   }
@@ -4104,7 +4131,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                           {durSec > 0 ? formatDurationMs(durSec * 1000) : '--:--'}
                         </span>
 
-                        {/* Fullscreen icon shown in bottom-right ONLY when top-docked (not mini, not already fullscreen) */}
+                        {/* Fullscreen icon shown INSIDE bottom-right corner ONLY when top-docked (not mini, not already fullscreen) */}
                         {!isFullscreen && (
                           <button
                             type="button"
@@ -4115,9 +4142,9 @@ export const PlaybackPreviewPlayer = forwardRef<
                             }}
                             aria-label="进入全屏"
                             title="全屏播放"
-                            className="ml-0.5 h-7 w-7 inline-flex items-center justify-center rounded-full text-white/95 hover:bg-white/15 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)] shrink-0"
+                            className="ml-0.5 h-8 w-8 inline-flex items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/25 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)] shrink-0"
                           >
-                            <Maximize2 className="h-4 w-4" />
+                            <Maximize2 className="h-4.5 w-4.5" />
                           </button>
                         )}
 
