@@ -26,6 +26,8 @@ export interface SliceCaptureRange {
   endSeconds?: number;
 }
 
+export type SlicePresetMode = 'random_full' | 'intro_highlight' | 'climax_even' | 'custom';
+
 export interface CaptureSlicesParams {
   src: string;
   streamType: 'hls' | 'mp4' | 'dash';
@@ -33,6 +35,7 @@ export interface CaptureSlicesParams {
   durationHintSeconds?: number;
   startIndex: number;
   range?: SliceCaptureRange;
+  presetMode?: SlicePresetMode;
   existingTimes?: number[];
   requestHeaders?: CapturedStreamHeaders;
   useProxy?: boolean;
@@ -87,6 +90,31 @@ export function parseSliceTimeInput(raw: string): number | null {
     return nums[0] * 60 + nums[1];
   }
   return nums[0] * 3600 + nums[1] * 60 + nums[2];
+}
+
+export function resolvePresetRange(
+  durationSeconds: number,
+  presetMode: SlicePresetMode
+): { startSeconds: number; endSeconds: number } {
+  const safeDur = Math.max(1, durationSeconds);
+  const edgePad = safeDur > 40 ? Math.min(8, safeDur * 0.02) : 0.5;
+  if (presetMode === 'intro_highlight') {
+    const end = Math.min(safeDur - 0.5, Math.max(Math.min(safeDur * 0.18, 420), Math.min(safeDur * 0.25, 45)));
+    return {
+      startSeconds: Math.min(edgePad, Math.max(0, end - 1)),
+      endSeconds: Math.max(1, end),
+    };
+  }
+  if (presetMode === 'climax_even') {
+    return {
+      startSeconds: safeDur * 0.18,
+      endSeconds: Math.max(safeDur * 0.18 + 1, safeDur * 0.92),
+    };
+  }
+  return {
+    startSeconds: edgePad,
+    endSeconds: Math.max(edgePad + 0.5, safeDur - edgePad),
+  };
 }
 
 /**
@@ -152,6 +180,64 @@ export function pickRandomSliceTimes(
   }
 
   return picked;
+}
+
+/**
+ * Picks timestamps according to the selected preset mode.
+ * - `climax_even`: evenly spaced across the core climax arc (18%–92%) with subtle jitter to avoid duplicates.
+ * - `intro_highlight`: random timestamps inside the opening highlight zone (first ~18%, capped cleanly).
+ * - `random_full` / `custom`: unsorted random timestamps across the requested range.
+ */
+export function pickSliceTimes(
+  durationSeconds: number,
+  rawCount: number,
+  options?: {
+    presetMode?: SlicePresetMode;
+    startSeconds?: number;
+    endSeconds?: number;
+    existingTimes?: number[];
+    rng?: () => number;
+  }
+): number[] {
+  const mode: SlicePresetMode = options?.presetMode || 'random_full';
+  const count = clampSliceBatchCount(rawCount);
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 1) return [];
+
+  const hasExplicitRange =
+    typeof options?.startSeconds === 'number' || typeof options?.endSeconds === 'number';
+  const presetRange = resolvePresetRange(durationSeconds, mode);
+  const start =
+    hasExplicitRange && typeof options?.startSeconds === 'number'
+      ? Math.max(0, Math.min(durationSeconds - 0.5, options.startSeconds))
+      : presetRange.startSeconds;
+  const end =
+    hasExplicitRange && typeof options?.endSeconds === 'number'
+      ? Math.max(start + 0.5, Math.min(durationSeconds - 0.25, options.endSeconds))
+      : Math.max(start + 0.5, presetRange.endSeconds);
+
+  if (mode === 'climax_even') {
+    const rng = options?.rng || Math.random;
+    const span = Math.max(0.5, end - start);
+    const step = span / count;
+    const existing = options?.existingTimes || [];
+    const results: number[] = [];
+    for (let i = 0; i < count; i++) {
+      const slotStart = start + i * step;
+      let candidate = slotStart + step * (0.2 + rng() * 0.6);
+      if (existing.some((t) => Math.abs(t - candidate) < Math.min(3, step * 0.2))) {
+        candidate = slotStart + step * (0.1 + rng() * 0.8);
+      }
+      results.push(Number(Math.max(start, Math.min(end, candidate)).toFixed(2)));
+    }
+    return results;
+  }
+
+  return pickRandomSliceTimes(durationSeconds, count, {
+    startSeconds: start,
+    endSeconds: end,
+    existingTimes: options?.existingTimes,
+    rng: options?.rng,
+  });
 }
 
 export function revokeSliceItems(items: VideoSliceItem[] | undefined): void {
@@ -225,7 +311,7 @@ function waitFrameDecoded(video: HTMLVideoElement, signal?: AbortSignal): Promis
           settled = true;
           resolve();
         }
-      }, 280);
+      }, 170);
       rvfc.call(video, () => {
         if (!settled) {
           settled = true;
@@ -236,7 +322,7 @@ function waitFrameDecoded(video: HTMLVideoElement, signal?: AbortSignal): Promis
       return;
     }
     window.requestAnimationFrame(() => {
-      window.setTimeout(resolve, 60);
+      window.setTimeout(resolve, 40);
     });
   });
 }
@@ -264,7 +350,8 @@ function exportCanvasLosslessPng(
 
 /**
  * Silently loads a decrypted HLS/MP4 stream into a detached muted video element,
- * seeks randomly across the requested time range, and exports lossless native-resolution PNG blobs.
+ * seeks using low-heat chronological scheduling over random/preset target timestamps,
+ * and exports lossless native-resolution PNG blobs.
  */
 export async function captureVideoFrameSlices(
   params: CaptureSlicesParams
@@ -281,7 +368,7 @@ export async function captureVideoFrameSlices(
   video.defaultMuted = true;
   video.volume = 0;
   video.playsInline = true;
-  video.preload = 'auto';
+  video.preload = 'metadata';
   video.crossOrigin = 'anonymous';
   video.setAttribute('playsinline', '');
   video.setAttribute('muted', '');
@@ -296,6 +383,7 @@ export async function captureVideoFrameSlices(
   document.body.appendChild(video);
 
   let hls: Hls | null = null;
+  let canvas: HTMLCanvasElement | null = null;
   let capturedCount = 0;
   let resolvedDuration = params.durationHintSeconds;
 
@@ -307,6 +395,15 @@ export async function captureVideoFrameSlices(
         // ignore
       }
       hls = null;
+    }
+    if (canvas) {
+      try {
+        canvas.width = 0;
+        canvas.height = 0;
+      } catch {
+        // ignore
+      }
+      canvas = null;
     }
     try {
       video.pause();
@@ -337,9 +434,13 @@ export async function captureVideoFrameSlices(
         enableWorker: false,
         lowLatencyMode: false,
         autoStartLoad: true,
-        maxBufferLength: 6,
-        maxMaxBufferLength: 10,
+        // Low-heat & low-bandwidth buffering: keep only a tiny window around each seek
+        maxBufferLength: 4,
+        maxMaxBufferLength: 8,
+        maxBufferSize: 6 * 1000 * 1000,
         backBufferLength: 0,
+        fragLoadingMaxRetry: 1,
+        manifestLoadingMaxRetry: 1,
         ...(CustomLoader
           ? {
               loader: CustomLoader as unknown as typeof Hls.DefaultConfig.loader,
@@ -357,7 +458,7 @@ export async function captureVideoFrameSlices(
           resolve(ok);
         };
         const onAbort = () => finish(false);
-        const timer = window.setTimeout(() => finish(false), 14000);
+        const timer = window.setTimeout(() => finish(false), 12000);
         signal?.addEventListener('abort', onAbort, { once: true });
 
         hls!.on(Hls.Events.MANIFEST_PARSED, () => finish(true));
@@ -377,11 +478,11 @@ export async function captureVideoFrameSlices(
       }
 
       if (video.readyState < 1) {
-        await waitForEvent(video, 'loadedmetadata', 9000, signal);
+        await waitForEvent(video, 'loadedmetadata', 8000, signal);
       }
     } else {
       video.src = src;
-      const metaOk = await waitForEvent(video, 'loadedmetadata', 12000, signal);
+      const metaOk = await waitForEvent(video, 'loadedmetadata', 11000, signal);
       if (!metaOk || signal?.aborted) {
         return {
           capturedCount: 0,
@@ -393,7 +494,7 @@ export async function captureVideoFrameSlices(
 
     // Some HLS streams report duration only after the first media fragment loads
     if (!Number.isFinite(video.duration) || video.duration <= 1) {
-      await sleepAbortable(600, signal);
+      await sleepAbortable(450, signal);
     }
     if (Number.isFinite(video.duration) && video.duration > 1) {
       resolvedDuration = video.duration;
@@ -409,13 +510,14 @@ export async function captureVideoFrameSlices(
 
     params.onDurationResolved?.(resolvedDuration);
 
-    const targets = pickRandomSliceTimes(resolvedDuration, count, {
+    const rawTargets = pickSliceTimes(resolvedDuration, count, {
+      presetMode: params.presetMode,
       startSeconds: params.range?.startSeconds,
       endSeconds: params.range?.endSeconds,
       existingTimes: params.existingTimes,
     });
 
-    if (targets.length === 0) {
+    if (rawTargets.length === 0) {
       return {
         capturedCount: 0,
         durationSeconds: resolvedDuration,
@@ -424,8 +526,11 @@ export async function captureVideoFrameSlices(
       };
     }
 
-    const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d');
+    // Sort internal seek schedule chronologically to reuse buffered HLS segments (faster + much cooler)
+    const decodeQueue = [...rawTargets].sort((a, b) => a - b);
+
+    canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: false });
     if (!ctx) {
       return {
         capturedCount: 0,
@@ -436,40 +541,68 @@ export async function captureVideoFrameSlices(
     }
 
     let taintedError = false;
+    let consecutiveMisses = 0;
 
-    for (let i = 0; i < targets.length; i++) {
+    for (let i = 0; i < decodeQueue.length; i++) {
       if (signal?.aborted) break;
-      const targetSec = targets[i];
-      const timeLabel = formatSliceTime(targetSec);
-      params.onProgress?.(i, targets.length, timeLabel);
 
-      // Jump directly to target timestamp and wait for decoded frame
-      const seekPromise = waitForEvent(video, 'seeked', 10000, signal);
+      // Throttle gracefully if tab is backgrounded to avoid wasting battery/heat
+      if (typeof document !== 'undefined' && document.hidden) {
+        await sleepAbortable(320, signal);
+        if (signal?.aborted) break;
+      }
+
+      const targetSec = decodeQueue[i];
+      const timeLabel = formatSliceTime(targetSec);
+      params.onProgress?.(i, decodeQueue.length, timeLabel);
+
+      const seekPromise = waitForEvent(video, 'seeked', 8500, signal);
       try {
         video.currentTime = targetSec;
       } catch {
+        consecutiveMisses += 1;
+        if (consecutiveMisses >= 3) break;
         continue;
       }
       const seekOk = await seekPromise;
       if (signal?.aborted) break;
-      if (!seekOk) continue;
+      if (!seekOk) {
+        consecutiveMisses += 1;
+        if (consecutiveMisses >= 3) break;
+        continue;
+      }
 
       if (video.readyState < 2) {
-        await waitForEvent(video, 'canplay', 6000, signal);
+        await waitForEvent(video, 'canplay', 4500, signal);
         if (signal?.aborted) break;
       }
       await waitFrameDecoded(video, signal);
       if (signal?.aborted) break;
 
+      // Pause immediately so the hardware decoder cools down during PNG compression
+      try {
+        video.pause();
+      } catch {
+        // ignore
+      }
+
       const w = video.videoWidth;
       const h = video.videoHeight;
-      if (!w || !h) continue;
+      if (!w || !h) {
+        consecutiveMisses += 1;
+        continue;
+      }
 
+      consecutiveMisses = 0;
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
       }
       ctx.drawImage(video, 0, 0, w, h);
+
+      // Cooperative yield keeps scrolling and touch gestures jank-free
+      await sleepAbortable(0, signal);
+      if (signal?.aborted) break;
 
       const exported = await exportCanvasLosslessPng(canvas);
       if (!exported) {
@@ -491,7 +624,12 @@ export async function captureVideoFrameSlices(
         blobSizeBytes: exported.size,
         capturedAt: Date.now(),
       };
-      params.onSlice(slice, i + 1, targets.length);
+      params.onSlice(slice, i + 1, decodeQueue.length);
+
+      // Short thermal breather between frames keeps mobile CPU cool
+      if (i < decodeQueue.length - 1) {
+        await sleepAbortable(65, signal);
+      }
     }
 
     if (taintedError && capturedCount === 0) {

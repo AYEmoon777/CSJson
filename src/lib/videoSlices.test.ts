@@ -6,6 +6,7 @@ import {
   formatSliceTime,
   parseSliceTimeInput,
   pickRandomSliceTimes,
+  pickSliceTimes,
 } from './videoSlices';
 
 test('clampSliceBatchCount enforces 1..20 bounds safely', () => {
@@ -64,5 +65,22 @@ test('pickRandomSliceTimes avoids crowding existing captured timestamps when spa
   assert.equal(next.length, 3);
   for (const t of next) {
     assert.ok(t >= 50 && t <= 950);
+  }
+});
+
+test('pickSliceTimes supports intro_highlight, random_full, and climax_even presets', () => {
+  const intro = pickSliceTimes(1000, 5, { presetMode: 'intro_highlight' });
+  assert.equal(intro.length, 5);
+  for (const t of intro) {
+    assert.ok(t >= 0 && t <= 190, `intro timestamp ${t} should stay inside opening zone`);
+  }
+
+  const climax = pickSliceTimes(1000, 5, { presetMode: 'climax_even' });
+  assert.equal(climax.length, 5);
+  for (const t of climax) {
+    assert.ok(t >= 175 && t <= 925, `climax timestamp ${t} should stay in 18%..92% arc`);
+  }
+  for (let i = 1; i < climax.length; i++) {
+    assert.ok(climax[i] > climax[i - 1], 'climax_even should distribute monotonically across slots');
   }
 });

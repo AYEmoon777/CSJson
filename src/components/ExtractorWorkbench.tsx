@@ -122,13 +122,22 @@ import { SeriesEpisodePanel } from './SeriesEpisodePanel';
 import { SiteCheckBadges } from './SiteCheckBadges';
 import { SliceLightboxModal } from './SliceLightboxModal';
 import { PannableCoverImage, SmartPosterImage } from './SmartPosterImage';
+import { VideoPreviewReel } from './VideoPreviewReel';
 import { VideoSliceStrip } from './VideoSliceStrip';
 import { getNativeHttpClient } from '../lib/hlsNativeBridge';
+import {
+  generateVideoPreviewReel,
+  revokePreviewReel,
+  type GeneratedPreviewReel,
+  type PreviewGenerationProgress,
+  type PreviewMode,
+} from '../lib/videoPreview';
 import {
   captureVideoFrameSlices,
   revokeSliceItems,
   SLICE_INITIAL_COUNT,
   type SliceCaptureRange,
+  type SlicePresetMode,
   type VideoSliceItem,
 } from '../lib/videoSlices';
 import { matchEpisodeLocation, mergeSeriesCatalogs } from '../lib/seriesTemplate';
@@ -435,6 +444,23 @@ export function ExtractorWorkbench({
   const autoSliceTimerRef = useRef<number | null>(null);
   const autoStartedSliceKeysRef = useRef<Set<string>>(new Set());
 
+  // Smart highlight stitched preview reels keyed by siteId::detailUrl::streamUrl
+  const [previewReelStore, setPreviewReelStore] = useState<
+    Record<
+      string,
+      {
+        reel: GeneratedPreviewReel | null;
+        error?: string | null;
+      }
+    >
+  >({});
+  const [previewReelActiveKey, setPreviewReelActiveKey] = useState<string | null>(null);
+  const [previewReelProgress, setPreviewReelProgress] =
+    useState<PreviewGenerationProgress | null>(null);
+  const previewReelStoreRef = useRef(previewReelStore);
+  previewReelStoreRef.current = previewReelStore;
+  const previewReelAbortRef = useRef<AbortController | null>(null);
+
   // Ephemeral session cache: remembers clicked videos' posters and verified routes until app exit
   const [videoPlaybackCache, setVideoPlaybackCache] = useState<Record<string, CachedVideoPlayback>>({});
   const [selectedVideoUrl, setSelectedVideoUrl] = useState<string | null>(null);
@@ -553,8 +579,15 @@ export function ExtractorWorkbench({
         sliceAbortRef.current.abort();
         sliceAbortRef.current = null;
       }
+      if (previewReelAbortRef.current) {
+        previewReelAbortRef.current.abort();
+        previewReelAbortRef.current = null;
+      }
       Object.values(sliceStoreRef.current).forEach((entry) => {
         revokeSliceItems(entry.items);
+      });
+      Object.values(previewReelStoreRef.current).forEach((entry) => {
+        revokePreviewReel(entry.reel);
       });
     };
   }, []);
@@ -1896,13 +1929,142 @@ export function ExtractorWorkbench({
     setSliceLightbox((cur) => (cur?.key === key ? null : cur));
   };
 
+  const handleStopPreviewReel = () => {
+    if (previewReelAbortRef.current) {
+      previewReelAbortRef.current.abort();
+      previewReelAbortRef.current = null;
+    }
+    setPreviewReelActiveKey(null);
+    setPreviewReelProgress(null);
+  };
+
+  const handleClearPreviewReel = (key: string) => {
+    if (previewReelActiveKey === key) {
+      handleStopPreviewReel();
+    }
+    setPreviewReelStore((prev) => {
+      const target = prev[key];
+      if (!target) return prev;
+      revokePreviewReel(target.reel);
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
+  const startPreviewReelGeneration = async (
+    site: ExtractedSiteProfile,
+    pv: PlaybackVerificationSummary,
+    route: VerifiedStreamRoute,
+    originalRouteIdx: number,
+    mode: PreviewMode,
+    targetTotalSeconds: number
+  ) => {
+    if (route.streamType !== 'hls' && route.streamType !== 'mp4') return;
+    const key = buildSliceKey(site.id, pv.testedDetailUrl || '', route.streamUrl);
+
+    if (previewReelAbortRef.current) {
+      previewReelAbortRef.current.abort();
+      previewReelAbortRef.current = null;
+    }
+    // Pause background slicing while stitching preview to avoid mobile heat/CPU contention
+    if (sliceAbortRef.current) {
+      sliceAbortRef.current.abort();
+      sliceAbortRef.current = null;
+      setSliceActiveKey(null);
+      setSliceProgress(null);
+    }
+
+    const controller = new AbortController();
+    previewReelAbortRef.current = controller;
+    setPreviewReelActiveKey(key);
+    setPreviewReelProgress({
+      stage: 'analyzing',
+      percent: 3,
+      text: '正在准备视频流...',
+    });
+    setPreviewReelStore((prev) => {
+      if (prev[key]?.reel) revokePreviewReel(prev[key].reel);
+      return { ...prev, [key]: { reel: null, error: null } };
+    });
+
+    const pageUrl = pv.testedDetailUrl || route.embedUrl || site.mainUrl || undefined;
+    const normalizedHeaders: CapturedStreamHeaders | undefined = pageUrl
+      ? {
+          ...(route.capturedHeaders || {}),
+          ...resolveBestBrowserStreamHeaders(
+            {
+              url: route.streamUrl,
+              referer: route.capturedHeaders?.referer,
+              origin: route.capturedHeaders?.origin,
+            },
+            pageUrl,
+            route.capturedHeaders?.userAgent
+          ),
+        }
+      : route.capturedHeaders;
+
+    const useNativeDirect = Boolean(getNativeHttpClient()) && route.streamType === 'hls';
+    let captureSrc = route.streamUrl;
+
+    if (!useNativeDirect) {
+      let activeToken = mediaProxyToken;
+      if (!activeToken) {
+        activeToken = await ensureMediaProxySession(
+          pv.routes.map((r) => r.capturedHeaders || {}),
+          isSiteProxyEnabled(site)
+        );
+        if (controller.signal.aborted) return;
+        if (activeToken) {
+          setMediaProxyToken(activeToken);
+        }
+      }
+      captureSrc = buildMediaProxyUrl(route.streamUrl, activeToken, originalRouteIdx);
+    }
+
+    const result = await generateVideoPreviewReel({
+      src: captureSrc,
+      streamType: route.streamType,
+      mode,
+      targetTotalSeconds,
+      durationHintSeconds: sliceStoreRef.current[key]?.durationSeconds ?? route.durationSeconds,
+      requestHeaders: normalizedHeaders,
+      useProxy: isSiteProxyEnabled(site),
+      signal: controller.signal,
+      onProgress: (prog) => {
+        if (!controller.signal.aborted) setPreviewReelProgress(prog);
+      },
+    });
+
+    if (previewReelAbortRef.current === controller) {
+      previewReelAbortRef.current = null;
+      setPreviewReelActiveKey((cur) => (cur === key ? null : cur));
+      setPreviewReelProgress(null);
+    }
+
+    if ('aborted' in result) return;
+    if ('error' in result) {
+      setPreviewReelStore((prev) => ({
+        ...prev,
+        [key]: { reel: null, error: result.error },
+      }));
+      return;
+    }
+
+    setPreviewReelStore((prev) => {
+      if (prev[key]?.reel) revokePreviewReel(prev[key].reel);
+      return { ...prev, [key]: { reel: result, error: null } };
+    });
+  };
+
   const startSliceCapture = async (
     site: ExtractedSiteProfile,
     pv: PlaybackVerificationSummary,
     route: VerifiedStreamRoute,
     originalRouteIdx: number,
     count: number,
-    range?: SliceCaptureRange
+    range?: SliceCaptureRange,
+    presetMode?: SlicePresetMode
   ) => {
     if (route.streamType !== 'hls' && route.streamType !== 'mp4') return;
     const key = buildSliceKey(site.id, pv.testedDetailUrl || '', route.streamUrl);
@@ -1979,6 +2141,7 @@ export function ExtractorWorkbench({
       durationHintSeconds: existingEntry?.durationSeconds ?? route.durationSeconds,
       startIndex: existingItems.length,
       range,
+      presetMode,
       existingTimes: existingItems.map((it) => it.timeSeconds),
       requestHeaders: normalizedHeaders,
       useProxy: isSiteProxyEnabled(site),
@@ -5762,7 +5925,7 @@ export function ExtractorWorkbench({
                       const isLongDescription = description.length > 140;
 
                       return (
-                        <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-3 text-xs min-w-0 overflow-hidden">
+                        <div className="rounded-lg border-y sm:border border-slate-200 bg-white px-1.5 py-2.5 sm:p-3 space-y-2.5 text-xs min-w-0 overflow-hidden">
                           {/* Video Detail Card: adaptive wide poster + full-width readable title & metadata (never squished on mobile) */}
                           <div className="space-y-3">
                             <div className="flex flex-row items-start gap-3">
@@ -6287,7 +6450,7 @@ export function ExtractorWorkbench({
                               .sort((a, b) => a - b)[0];
 
                             return (
-                              <div className="rounded-lg border border-slate-200/90 bg-slate-50/70 p-2.5 space-y-2.5 min-w-0 overflow-hidden">
+                              <div className="border-t border-slate-200/80 pt-2.5 space-y-2 min-w-0 overflow-hidden">
                                 {/* Light timing summary header + batch re-probe */}
                                 <div className="flex items-center justify-between gap-1.5 text-[11px] text-slate-600 min-w-0">
                                   <div className="flex flex-wrap items-center gap-1.5 min-w-0">
@@ -6380,13 +6543,13 @@ export function ExtractorWorkbench({
                                   })}
                                 </div>
 
-                                {/* Active route card below numbered row (soft light styling) */}
+                                {/* Active route section — flat divider instead of nested box */}
                                 <div
                                   data-testid={`active-route-card-${safeTabIdx + 1}`}
-                                  className={`rounded-md border p-2.5 space-y-2 transition-colors min-w-0 overflow-hidden bg-white ${
+                                  className={`border-t pt-2 space-y-2 transition-colors min-w-0 overflow-hidden ${
                                     isActivePlaying
-                                      ? 'border-blue-400 ring-1 ring-blue-100'
-                                      : 'border-slate-200/90'
+                                      ? 'border-blue-400'
+                                      : 'border-slate-200/70'
                                   }`}
                                 >
                                   <div className="min-w-0 flex flex-wrap items-center gap-1.5">
@@ -6712,37 +6875,84 @@ export function ExtractorWorkbench({
                                       );
                                       const sEntry = sliceStore[sKey];
                                       const sActive = sliceActiveKey === sKey;
+                                      const rEntry = previewReelStore[sKey];
+                                      const rActive = previewReelActiveKey === sKey;
+                                      const sbSrc =
+                                        Boolean(getNativeHttpClient()) && route.streamType === 'hls'
+                                          ? route.streamUrl
+                                          : buildMediaProxyUrl(route.streamUrl, mediaProxyToken, originalIdx);
+                                      const routeHeaders = {
+                                        ...(route.capturedHeaders || {}),
+                                        ...resolveBestBrowserStreamHeaders(
+                                          {
+                                            url: route.streamUrl,
+                                            referer: route.capturedHeaders?.referer,
+                                            origin: route.capturedHeaders?.origin,
+                                          },
+                                          pv.testedDetailUrl || route.embedUrl || selectedSite.mainUrl || '',
+                                          route.capturedHeaders?.userAgent
+                                        ),
+                                      };
                                       return (
-                                        <VideoSliceStrip
-                                          slices={sEntry?.items || []}
-                                          isCapturing={sActive}
-                                          progress={sActive ? sliceProgress : null}
-                                          error={sEntry?.error}
-                                          durationSeconds={sEntry?.durationSeconds ?? route.durationSeconds}
-                                          onCaptureMore={(count, range) => {
-                                            autoStartedSliceKeysRef.current.add(sKey);
-                                            void startSliceCapture(
-                                              selectedSite,
-                                              pv,
-                                              route,
-                                              originalIdx,
-                                              count,
-                                              range
-                                            );
-                                          }}
-                                          onStop={handleStopSlices}
-                                          onClear={() => handleClearSlices(sKey)}
-                                          onOpenLightbox={(idx) =>
-                                            setSliceLightbox({
-                                              key: sKey,
-                                              index: idx,
-                                              title: `${pv.testedTitle || selectedSite.name || '影片'} · ${route.serverLabel}`,
-                                              pv,
-                                              route,
-                                              originalIdx,
-                                            })
-                                          }
-                                        />
+                                        <>
+                                          <VideoSliceStrip
+                                            slices={sEntry?.items || []}
+                                            isCapturing={sActive}
+                                            progress={sActive ? sliceProgress : null}
+                                            error={sEntry?.error}
+                                            durationSeconds={sEntry?.durationSeconds ?? route.durationSeconds}
+                                            onCaptureMore={(count, range, mode) => {
+                                              autoStartedSliceKeysRef.current.add(sKey);
+                                              void startSliceCapture(
+                                                selectedSite,
+                                                pv,
+                                                route,
+                                                originalIdx,
+                                                count,
+                                                range,
+                                                mode
+                                              );
+                                            }}
+                                            onStop={handleStopSlices}
+                                            onClear={() => handleClearSlices(sKey)}
+                                            onOpenLightbox={(idx) =>
+                                              setSliceLightbox({
+                                                key: sKey,
+                                                index: idx,
+                                                title: `${pv.testedTitle || selectedSite.name || '影片'} · ${route.serverLabel}`,
+                                                pv,
+                                                route,
+                                                originalIdx,
+                                              })
+                                            }
+                                          />
+                                          <VideoPreviewReel
+                                            streamSrc={sbSrc}
+                                            streamType={route.streamType}
+                                            requestHeaders={routeHeaders}
+                                            useProxy={isSiteProxyEnabled(selectedSite)}
+                                            reel={rEntry?.reel || null}
+                                            isGenerating={rActive}
+                                            progress={rActive ? previewReelProgress : null}
+                                            error={rEntry?.error}
+                                            title={`${pv.testedTitle || selectedSite.name || '影片'} · ${route.serverLabel}`}
+                                            onGenerate={(mode, targetSec) => {
+                                              void startPreviewReelGeneration(
+                                                selectedSite,
+                                                pv,
+                                                route,
+                                                originalIdx,
+                                                mode,
+                                                targetSec
+                                              );
+                                            }}
+                                            onStop={handleStopPreviewReel}
+                                            onClear={() => handleClearPreviewReel(sKey)}
+                                            onJumpToTime={(sec) => {
+                                              void handleOpenPreview(pv, route, originalIdx, sec);
+                                            }}
+                                          />
+                                        </>
                                       );
                                     })()}
                                 </div>

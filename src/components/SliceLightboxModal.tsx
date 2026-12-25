@@ -44,6 +44,10 @@ export function SliceLightboxModal({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [forceLandscape, setForceLandscape] = useState(false);
   const [viewportSize, setViewportSize] = useState({ w: 1, h: 1 });
+  const [dragOffsetX, setDragOffsetX] = useState(0);
+  const [isGestureActive, setIsGestureActive] = useState(false);
+  const [slideAnim, setSlideAnim] = useState<'none' | 'from-right' | 'from-left'>('none');
+  const slideAnimTimerRef = useRef<number | null>(null);
 
   const gestureRef = useRef<{
     swipeStartX: number;
@@ -77,17 +81,32 @@ export function SliceLightboxModal({
     setPan({ x: 0, y: 0 });
   }, []);
 
+  const triggerSlideAnim = useCallback((dir: 'from-right' | 'from-left') => {
+    if (slideAnimTimerRef.current !== null) {
+      window.clearTimeout(slideAnimTimerRef.current);
+    }
+    setSlideAnim(dir);
+    slideAnimTimerRef.current = window.setTimeout(() => {
+      slideAnimTimerRef.current = null;
+      setSlideAnim('none');
+    }, 280);
+  }, []);
+
   const goPrev = useCallback(() => {
     if (slices.length <= 1) return;
     resetZoom();
+    setDragOffsetX(0);
     setCurrentIdx((i) => (i > 0 ? i - 1 : slices.length - 1));
-  }, [slices.length, resetZoom]);
+    triggerSlideAnim('from-left');
+  }, [slices.length, resetZoom, triggerSlideAnim]);
 
   const goNext = useCallback(() => {
     if (slices.length <= 1) return;
     resetZoom();
+    setDragOffsetX(0);
     setCurrentIdx((i) => (i < slices.length - 1 ? i + 1 : 0));
-  }, [slices.length, resetZoom]);
+    triggerSlideAnim('from-right');
+  }, [slices.length, resetZoom, triggerSlideAnim]);
 
   useEffect(() => {
     const updateSize = () => {
@@ -139,6 +158,9 @@ export function SliceLightboxModal({
 
   useEffect(() => {
     return () => {
+      if (slideAnimTimerRef.current !== null) {
+        window.clearTimeout(slideAnimTimerRef.current);
+      }
       const ori = screen.orientation as ScreenOrientation & { unlock?: () => void };
       try {
         ori?.unlock?.();
@@ -225,6 +247,16 @@ export function SliceLightboxModal({
         forceLandscape ? 'overflow-hidden' : ''
       }`}
     >
+      <style>{`
+        @keyframes sfSliceInRight {
+          from { opacity: 0.4; transform: translate3d(38px, 0, 0) scale(0.985); }
+          to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+        }
+        @keyframes sfSliceInLeft {
+          from { opacity: 0.4; transform: translate3d(-38px, 0, 0) scale(0.985); }
+          to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+        }
+      `}</style>
       {/* Top Bar */}
       <div className="relative z-20 flex items-center justify-between gap-2 px-3 py-2.5 bg-gradient-to-b from-black/80 to-transparent">
         <div className="min-w-0 flex items-center gap-2 text-xs">
@@ -298,6 +330,8 @@ export function SliceLightboxModal({
             g.pinchStartDist = Math.hypot(dx, dy);
             g.pinchStartZoom = zoom;
             g.activeMode = 'pinch';
+            setIsGestureActive(true);
+            setDragOffsetX(0);
             return;
           }
           if (e.touches.length === 1) {
@@ -305,6 +339,8 @@ export function SliceLightboxModal({
             const now = Date.now();
             if (now - g.lastTapAt < 280) {
               g.lastTapAt = 0;
+              setIsGestureActive(false);
+              setDragOffsetX(0);
               if (zoom > 1.05) {
                 resetZoom();
               } else {
@@ -320,10 +356,12 @@ export function SliceLightboxModal({
               g.panStartY = t.clientY;
               g.initialPanX = pan.x;
               g.initialPanY = pan.y;
+              setIsGestureActive(true);
             } else {
               g.activeMode = 'swipe';
               g.swipeStartX = t.clientX;
               g.swipeStartY = t.clientY;
+              setIsGestureActive(true);
             }
           }
         }}
@@ -342,20 +380,34 @@ export function SliceLightboxModal({
               x: g.initialPanX + (t.clientX - g.panStartX),
               y: g.initialPanY + (t.clientY - g.panStartY),
             });
+          } else if (g.activeMode === 'swipe' && e.touches.length === 1 && slices.length > 1) {
+            const t = e.touches[0];
+            const dx = t.clientX - g.swipeStartX;
+            const dy = t.clientY - g.swipeStartY;
+            if (Math.abs(dx) > Math.abs(dy) * 0.8) {
+              setDragOffsetX(clamp(dx * 0.72, -160, 160));
+            }
           }
         }}
         onTouchEnd={(e) => {
           const g = gestureRef.current;
+          setIsGestureActive(false);
           if (g.activeMode === 'swipe' && e.changedTouches.length === 1) {
             const t = e.changedTouches[0];
             const dx = t.clientX - g.swipeStartX;
             const dy = t.clientY - g.swipeStartY;
-            if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+            setDragOffsetX(0);
+            if (Math.abs(dx) > 42 && Math.abs(dx) > Math.abs(dy) * 1.15) {
               if (dx < 0) goNext();
               else goPrev();
             }
           }
           g.activeMode = 'none';
+        }}
+        onTouchCancel={() => {
+          gestureRef.current.activeMode = 'none';
+          setIsGestureActive(false);
+          setDragOffsetX(0);
         }}
         onPointerDown={(e) => {
           if (e.pointerType !== 'mouse' || e.button !== 0 || zoom <= 1.05) return;
@@ -365,6 +417,7 @@ export function SliceLightboxModal({
           g.panStartY = e.clientY;
           g.initialPanX = pan.x;
           g.initialPanY = pan.y;
+          setIsGestureActive(true);
         }}
         onPointerMove={(e) => {
           if (e.pointerType !== 'mouse') return;
@@ -378,6 +431,7 @@ export function SliceLightboxModal({
         onPointerUp={(e) => {
           if (e.pointerType === 'mouse') {
             gestureRef.current.activeMode = 'none';
+            setIsGestureActive(false);
           }
         }}
         onWheel={(e) => {
@@ -393,11 +447,23 @@ export function SliceLightboxModal({
         }}
       >
         <div
-          className="flex items-center justify-center w-full h-full will-change-transform"
+          key={current.id}
+          className={`flex items-center justify-center w-full h-full will-change-transform ${
+            isGestureActive
+              ? 'transition-none'
+              : 'transition-[transform,opacity] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]'
+          }`}
           style={{
+            opacity: dragOffsetX !== 0 ? Math.max(0.55, 1 - Math.abs(dragOffsetX) / 260) : 1,
             transform: forceLandscape
-              ? `rotate(90deg) scale(${zoom}) translate3d(${pan.x}px, ${pan.y}px, 0)`
-              : `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+              ? `rotate(90deg) scale(${zoom}) translate3d(${pan.x}px, ${pan.y + dragOffsetX}px, 0)`
+              : `translate3d(${pan.x + dragOffsetX}px, ${pan.y}px, 0) scale(${zoom})`,
+            animation:
+              slideAnim === 'from-right'
+                ? 'sfSliceInRight 260ms cubic-bezier(0.22, 1, 0.36, 1)'
+                : slideAnim === 'from-left'
+                  ? 'sfSliceInLeft 260ms cubic-bezier(0.22, 1, 0.36, 1)'
+                  : undefined,
           }}
         >
           <img
