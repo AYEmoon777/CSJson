@@ -7,6 +7,7 @@ import { RepoStudio } from './components/RepoStudio';
 import { AndroidImportGuide } from './components/AndroidImportGuide';
 import { UpdatePromptModal } from './components/UpdatePromptModal';
 import { BackupRestoreModal } from './components/BackupRestoreModal';
+import { ProxySettingsModal } from './components/ProxySettingsModal';
 import {
   BUILD_APP_VERSION,
   BUILD_APP_VERSION_CODE,
@@ -39,7 +40,19 @@ import {
   type UnifiedRestoreMode,
 } from './lib/fullBackup';
 import type { RepoImportMode } from './lib/repoImporter';
-import { clearEphemeralHostSession } from './lib/nativeBrowser';
+import {
+  clearEphemeralHostSession,
+  configureNativeProxy,
+  proxyAwareFetch,
+} from './lib/nativeBrowser';
+import {
+  collectDirectHostList,
+  formatProxyEndpointLabel,
+  isSiteProxyEnabled,
+  loadProxyConfig,
+  setActiveProxyConfig,
+  type Socks5ProxyConfig,
+} from './lib/proxyConfig';
 import {
   hydrateSiteProfileFromMemory,
   loadSiteMemoryRecords,
@@ -62,6 +75,18 @@ import type {
   RepoWorkspace,
   SiteMemoryRecord,
 } from './types/cloudstream';
+
+if (typeof globalThis !== 'undefined') {
+  (globalThis as { __sfProxyFetch?: typeof fetch }).__sfProxyFetch = (input, init) => {
+    const target =
+      typeof input === 'string' || input instanceof URL
+        ? input
+        : input instanceof Request
+          ? input.url
+          : String(input);
+    return proxyAwareFetch(target, init, true);
+  };
+}
 
 export default function App() {
   const [initialState] = useState(() => loadInitialWorkspaces());
@@ -110,6 +135,10 @@ export default function App() {
   const [isRestoringBackup, setIsRestoringBackup] = useState(false);
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Global SOCKS5 proxy & per-site split-routing state
+  const [proxyConfig, setProxyConfig] = useState<Socks5ProxyConfig>(() => loadProxyConfig());
+  const [proxyModalOpen, setProxyModalOpen] = useState(false);
+
   const activeWorkspace = useMemo(
     () => workspaces.find((w) => w.id === activeWorkspaceId) || workspaces[0],
     [workspaces, activeWorkspaceId]
@@ -127,6 +156,17 @@ export default function App() {
   useEffect(() => {
     saveSiteMemoryRecords(siteMemoryRecords);
   }, [siteMemoryRecords]);
+
+  // Keep Android native ProxyRouter & WebView split-routing rules in sync whenever config or sites change
+  const directHostsSignature = useMemo(() => {
+    const hosts = collectDirectHostList(workspaces);
+    return hosts.join(',');
+  }, [workspaces]);
+
+  useEffect(() => {
+    const directHosts = directHostsSignature ? directHostsSignature.split(',') : [];
+    void configureNativeProxy(proxyConfig, directHosts);
+  }, [proxyConfig, directHostsSignature]);
 
   useEffect(() => {
     if (!sites.some((s) => s.id === selectedSiteId)) {
@@ -367,6 +407,56 @@ export default function App() {
       }
       return { ...ws, sites: next };
     });
+  }
+
+  function handleSaveProxyConfig(next: Socks5ProxyConfig) {
+    const saved = setActiveProxyConfig(next);
+    setProxyConfig(saved);
+    if (saved.enabled) {
+      showNotice(`已开启 SOCKS5 代理（${formatProxyEndpointLabel(saved)}），各站点可独立切换代理/直连`);
+    } else {
+      showNotice('已关闭 SOCKS5 代理，全部请求恢复软件默认网络路由');
+    }
+  }
+
+  function handleToggleSiteProxy(siteId: string) {
+    const target = activeWorkspace.sites.find((s) => s.id === siteId);
+    if (!target) return;
+    const nextUseProxy = !isSiteProxyEnabled(target);
+    updateActiveWorkspace((ws) => ({
+      ...ws,
+      sites: ws.sites.map((item) =>
+        item.id === siteId ? { ...item, useProxy: nextUseProxy } : item
+      ),
+    }));
+    setSiteMemoryRecords((prev) =>
+      prev.map((rec) =>
+        rec.mainUrl === target.mainUrl ? { ...rec, useProxy: nextUseProxy } : rec
+      )
+    );
+    showNotice(
+      `「${target.name}」已切换为${nextUseProxy ? '走 SOCKS5 代理网络' : '走软件默认直连路由'}`
+    );
+  }
+
+  function handleBulkSetWorkspaceProxy(useProxy: boolean) {
+    updateActiveWorkspace((ws) => ({
+      ...ws,
+      sites: ws.sites.map((item) => ({ ...item, useProxy })),
+    }));
+    const workspaceOrigins = new Set(activeWorkspace.sites.map((s) => s.mainUrl));
+    if (workspaceOrigins.size > 0) {
+      setSiteMemoryRecords((prev) =>
+        prev.map((rec) =>
+          workspaceOrigins.has(rec.mainUrl) ? { ...rec, useProxy } : rec
+        )
+      );
+    }
+    showNotice(
+      `已将仓库「${activeWorkspace.label}」全部 ${activeWorkspace.sites.length} 个站点设为${
+        useProxy ? '走 SOCKS5 代理' : '默认直连路由'
+      }`
+    );
   }
 
   function handleMemorizeSite(site: ExtractedSiteProfile) {
@@ -677,6 +767,8 @@ export default function App() {
         totalSiteCount={totalNonEmptySites}
         memoryCount={siteMemoryRecords.length}
         hasAppUpdate={updateCheckResult?.status === 'update_available'}
+        proxyConfig={proxyConfig}
+        onOpenProxySettings={() => setProxyModalOpen(true)}
         onExportBackup={() => void handleExportFullBackup()}
         onOpenRestore={handleOpenRestorePicker}
         isExporting={isExportingBackup}
@@ -762,6 +854,9 @@ export default function App() {
             onMemorizeSite={handleMemorizeSite}
             onSyncSiteMemorySearch={handleSyncSiteMemorySearch}
             onGoToMemory={() => setActiveTab('memory')}
+            globalProxyEnabled={proxyConfig.enabled}
+            onToggleSiteProxy={handleToggleSiteProxy}
+            onOpenProxySettings={() => setProxyModalOpen(true)}
           />
         )}
 
@@ -778,6 +873,7 @@ export default function App() {
             onRunAutoVerify={handleRunAutoVerifyFromMemory}
             onDeleteRecord={handleDeleteMemoryRecord}
             onGoToExtractor={() => setActiveTab('extractor')}
+            globalProxyEnabled={proxyConfig.enabled}
           />
         )}
 
@@ -851,6 +947,17 @@ export default function App() {
         activeWorkspaceLabel={activeWorkspace.label}
         onClose={() => setRestoreModalState(null)}
         onConfirm={handleConfirmBackupRestore}
+      />
+
+      <ProxySettingsModal
+        open={proxyModalOpen}
+        config={proxyConfig}
+        workspaceLabel={activeWorkspace.label}
+        proxySiteCount={sites.filter((s) => isSiteProxyEnabled(s)).length}
+        directSiteCount={sites.filter((s) => !isSiteProxyEnabled(s)).length}
+        onClose={() => setProxyModalOpen(false)}
+        onSave={handleSaveProxyConfig}
+        onBulkSetWorkspaceProxy={handleBulkSetWorkspaceProxy}
       />
 
       <footer className="border-t border-slate-200 bg-white">

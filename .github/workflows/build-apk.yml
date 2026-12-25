@@ -251,10 +251,11 @@ jobs:
                 const media3Deps = [
                   "    implementation \"com.google.guava:guava:32.1.3-android\"",
                   "    implementation \"androidx.media3:media3-exoplayer:1.3.1\"",
-                  "    implementation \"androidx.media3:media3-exoplayer-hls:1.3.1\""
+                  "    implementation \"androidx.media3:media3-exoplayer-hls:1.3.1\"",
+                  "    implementation \"androidx.webkit:webkit:1.9.0\""
                 ].join("\n");
                 gradle = gradle.replace(/dependencies\s*\{/, `dependencies {\n${media3Deps}`);
-                console.log("Injected Media3 ExoPlayer 1.3.1 + HLS dependencies into android/app/build.gradle");
+                console.log("Injected Media3 ExoPlayer 1.3.1 + HLS + AndroidX WebKit dependencies into android/app/build.gradle");
               }
               if (fs.existsSync("android/app/libs/sherpa-onnx.aar") && !gradle.includes("sherpa-onnx.aar")) {
                 const sherpaDeps = [

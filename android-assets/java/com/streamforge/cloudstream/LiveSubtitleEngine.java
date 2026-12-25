@@ -196,10 +196,14 @@ public class LiveSubtitleEngine {
     private static final int TRANSLATE_CACHE_SIZE = 160;
 
     // VAD speech segmenter thresholds for Sherpa-ONNX & Cloud modes
-    private static final int PRE_ROLL_BYTES = (BYTES_PER_SEC * 260) / 1000; // 260ms pre-roll
-    private static final int MIN_SPEECH_BYTES = (BYTES_PER_SEC * 900) / 1000; // 0.9s minimum
-    private static final int MAX_SPEECH_BYTES = (BYTES_PER_SEC * 36) / 10; // 3.6s max chunk
-    private static final long PAUSE_FLUSH_MS = 460L;
+    // Tuned for low-latency long dialogues: split early at natural breath dips after 1.25s, hard cap 2.2s
+    private static final int PRE_ROLL_BYTES = (BYTES_PER_SEC * 200) / 1000; // 200ms pre-roll
+    private static final int MIN_SPEECH_BYTES = (BYTES_PER_SEC * 720) / 1000; // 0.72s minimum
+    private static final int SOFT_SPLIT_BYTES = (BYTES_PER_SEC * 1250) / 1000; // 1.25s soft-split gate
+    private static final int MAX_SPEECH_BYTES = (BYTES_PER_SEC * 22) / 10; // 2.2s max chunk (was 3.6s)
+    private static final long PAUSE_FLUSH_MS = 310L; // crisp sentence end flush (was 460ms)
+    private static final long SOFT_DIP_FLUSH_MS = 110L; // natural mid-sentence breath dip split
+    private static final double SOFT_DIP_RMS = CHUNK_SPEECH_RMS * 1.28;
 
     // 3-tier free public Gradio cloud ASR cascade (zero API key, zero backend needed)
     private static final String[] FREE_CLOUD_HOSTS = new String[]{
@@ -230,7 +234,7 @@ public class LiveSubtitleEngine {
     private final TapAudioProcessor audioProcessor = new TapAudioProcessor();
     private final TapAudioProcessor lookAheadAudioProcessor = new TapAudioProcessor();
     private final ArrayBlockingQueue<PcmFrame> pcmQueue = new ArrayBlockingQueue<>(PCM_QUEUE_CAPACITY);
-    private final ArrayBlockingQueue<SpeechChunk> speechChunkQueue = new ArrayBlockingQueue<>(4);
+    private final ArrayBlockingQueue<SpeechChunk> speechChunkQueue = new ArrayBlockingQueue<>(8);
     private final ArrayList<SubtitleCue> cueQueue = new ArrayList<>(48);
     private final AtomicInteger translateSeq = new AtomicInteger(0);
     private final AtomicInteger chunkGen = new AtomicInteger(0);
@@ -250,7 +254,7 @@ public class LiveSubtitleEngine {
     private volatile boolean released = false;
     private volatile boolean lookAheadActive = false;
     private volatile int measuredLatencyMs = 0;
-    private volatile int targetLeadMs = 4200;
+    private volatile int targetLeadMs = 4800;
     private volatile long directCueStartWallMs = 0L;
     private volatile long directCueDurationMs = 2000L;
     private volatile float[] directCueEnergyCurve = null;
@@ -275,6 +279,7 @@ public class LiveSubtitleEngine {
     private Thread pipeWriterThread;
     private Thread vadCollectorThread;
     private Thread chunkWorkerThread;
+    private Thread[] cloudWorkerThreads;
     private ExecutorService translateExecutor;
     private Runnable restartRunnable;
 
@@ -556,7 +561,7 @@ public class LiveSubtitleEngine {
 
     private synchronized void ensureTranslateExecutor() {
         if (translateExecutor == null || translateExecutor.isShutdown()) {
-            translateExecutor = Executors.newSingleThreadExecutor();
+            translateExecutor = Executors.newFixedThreadPool(2);
         }
     }
 
@@ -713,47 +718,54 @@ public class LiveSubtitleEngine {
         startVadCollectorThread(gen);
 
         final String endpoint = cloudEndpoint;
-        Thread worker = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                while (enabled && !released && gen == sessionGeneration) {
-                    SpeechChunk chunk = takeNextSpeechChunk(gen);
-                    if (chunk == null || gen != sessionGeneration || !enabled || released) continue;
-                    int activeChunkGen = chunkGen.get();
-                    long reqStartMs = System.currentTimeMillis();
-                    CloudResult res = useFreeCloud
-                            ? transcribeViaFreeCloudCascade(chunk.pcm)
-                            : postCloudTranscribe(endpoint, chunk.pcm, lastJaText);
-                    if (gen != sessionGeneration || !enabled || released || activeChunkGen != chunkGen.get()) {
-                        continue;
-                    }
-                    if (res == null) {
-                        currentStatus = useFreeCloud
-                                ? "免费云端通道暂忙，正在自动重试（也可点「本地」下载离线模型）"
-                                : "自建云端字幕接口暂不可达，请检查后端地址或一键切回免费云端";
-                        dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
-                        sleepQuietly(useFreeCloud ? 2400L : 1800L);
-                        continue;
-                    }
-                    if (res.error != null && !res.error.isEmpty()) {
-                        currentStatus = res.error;
-                        dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
-                        sleepQuietly(2500L);
-                        continue;
-                    }
-                    if (res.tierLabel != null && !res.tierLabel.isEmpty()) {
-                        currentEngineLabel = res.tierLabel;
-                    }
-                    if (!res.ja.isEmpty() || !res.zh.isEmpty()) {
-                        processRecognizedChunk(chunk, res.ja, res.zh, reqStartMs, currentEngineLabel);
+        int workerCount = 2;
+        Thread[] workers = new Thread[workerCount];
+        for (int w = 0; w < workerCount; w++) {
+            final int workerIdx = w;
+            Thread worker = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    while (enabled && !released && gen == sessionGeneration) {
+                        SpeechChunk chunk = takeNextSpeechChunk(gen);
+                        if (chunk == null || gen != sessionGeneration || !enabled || released) continue;
+                        int activeChunkGen = chunkGen.get();
+                        long reqStartMs = System.currentTimeMillis();
+                        CloudResult res = useFreeCloud
+                                ? transcribeViaFreeCloudCascade(chunk.pcm)
+                                : postCloudTranscribe(endpoint, chunk.pcm, lastJaText);
+                        if (gen != sessionGeneration || !enabled || released || activeChunkGen != chunkGen.get()) {
+                            continue;
+                        }
+                        if (res == null) {
+                            currentStatus = useFreeCloud
+                                    ? "免费云端通道暂忙，正在自动重试（也可点「本地」下载离线模型）"
+                                    : "自建云端字幕接口暂不可达，请检查后端地址或一键切回免费云端";
+                            dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
+                            sleepQuietly(useFreeCloud ? 2200L : 1600L);
+                            continue;
+                        }
+                        if (res.error != null && !res.error.isEmpty()) {
+                            currentStatus = res.error;
+                            dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
+                            sleepQuietly(2400L);
+                            continue;
+                        }
+                        if (res.tierLabel != null && !res.tierLabel.isEmpty()) {
+                            currentEngineLabel = res.tierLabel;
+                        }
+                        if (!res.ja.isEmpty() || !res.zh.isEmpty()) {
+                            processRecognizedChunk(chunk, res.ja, res.zh, reqStartMs, currentEngineLabel);
+                        }
                     }
                 }
-            }
-        }, "sf-subtitle-cloud-worker");
-        worker.setDaemon(true);
-        worker.setPriority(Thread.NORM_PRIORITY - 1);
-        chunkWorkerThread = worker;
-        worker.start();
+            }, "sf-subtitle-cloud-worker-" + workerIdx);
+            worker.setDaemon(true);
+            worker.setPriority(Thread.NORM_PRIORITY - 1);
+            workers[w] = worker;
+            worker.start();
+        }
+        cloudWorkerThreads = workers;
+        chunkWorkerThread = workers[0];
     }
 
     private void processRecognizedChunk(
@@ -767,42 +779,58 @@ public class LiveSubtitleEngine {
         String cleanZh = SherpaLocalRecognizer.stripSubtitlePunctuation(zh);
         if (cleanJa.isEmpty() && cleanZh.isEmpty()) return;
 
-        int chunkDurMs = Math.max(900, (int) (((long) chunk.pcm.length * 1000L) / BYTES_PER_SEC));
+        int chunkDurMs = Math.max(700, (int) (((long) chunk.pcm.length * 1000L) / BYTES_PER_SEC));
 
         if (lookAheadActive && chunk.startMediaMs >= 0L) {
+            boolean needsAsyncTranslate = false;
             if (cleanZh.isEmpty() && !cleanJa.isEmpty()) {
                 String cached = translationCache.get(cleanJa);
                 if (cached != null) {
                     cleanZh = cached;
                 } else {
-                    String translated = translateJaToZh(cleanJa);
-                    if (translated != null && !translated.isEmpty()) {
-                        cleanZh = translated;
-                        translationCache.put(cleanJa, cleanZh);
-                    }
+                    needsAsyncTranslate = true;
                 }
             } else if (!cleanJa.isEmpty() && !cleanZh.isEmpty()) {
                 translationCache.put(cleanJa, cleanZh);
             }
 
-            int totalRttMs = (int) Math.max(180L, Math.min(12000L, System.currentTimeMillis() - reqStartMs));
-            int prevLat = measuredLatencyMs;
-            int nextLat = prevLat > 0 ? Math.round(prevLat * 0.6f + totalRttMs * 0.4f) : totalRttMs;
-            measuredLatencyMs = nextLat;
-            int nextLead = computeOptimalLeadMs(nextLat, chunkDurMs, targetLeadMs);
-            targetLeadMs = nextLead;
-
             long startMs = chunk.startMediaMs;
-            long endMs = Math.max(startMs + 750L, chunk.endMediaMs > startMs ? chunk.endMediaMs : (startMs + chunkDurMs));
-            SubtitleCue cue = new SubtitleCue(startMs, endMs, cleanJa, cleanZh, chunk.energyCurve, engineLabel);
+            long endMs = Math.max(startMs + 700L, chunk.endMediaMs > startMs ? chunk.endMediaMs : (startMs + chunkDurMs));
+            final SubtitleCue cue = new SubtitleCue(startMs, endMs, cleanJa, cleanZh, chunk.energyCurve, engineLabel);
             enqueueSubtitleCue(cue);
             currentStatus = "";
             if (!cleanJa.isEmpty()) lastJaText = cleanJa;
             if (!cleanZh.isEmpty()) lastZhText = cleanZh;
 
-            SyncListener sl = syncListener;
-            if (sl != null) {
-                sl.onSyncCueReady(startMs, endMs, nextLat, nextLead);
+            if (needsAsyncTranslate) {
+                // Non-blocking translation: ASR worker immediately starts the next speech chunk
+                // while the 2-thread translation pool fills `cue.zh` well before the playhead arrives.
+                ensureTranslateExecutor();
+                final String jaToTranslate = cleanJa;
+                final long startRef = reqStartMs;
+                final int chunkDurRef = chunkDurMs;
+                final int genSnap = chunkGen.get();
+                ExecutorService exec = translateExecutor;
+                if (exec != null && !exec.isShutdown()) {
+                    exec.submit(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!enabled || released || genSnap != chunkGen.get()) return;
+                            String translated = translateJaToZh(jaToTranslate);
+                            if (!enabled || released || genSnap != chunkGen.get()) return;
+                            if (translated != null && !translated.isEmpty()) {
+                                cue.zh = translated;
+                                translationCache.put(jaToTranslate, translated);
+                                lastZhText = translated;
+                            }
+                            recordLookAheadLatencyAndNotify(cue.startMs, cue.endMs, startRef, chunkDurRef);
+                        }
+                    });
+                } else {
+                    recordLookAheadLatencyAndNotify(startMs, endMs, reqStartMs, chunkDurMs);
+                }
+            } else {
+                recordLookAheadLatencyAndNotify(startMs, endMs, reqStartMs, chunkDurMs);
             }
             return;
         }
@@ -828,6 +856,20 @@ public class LiveSubtitleEngine {
             handleRecognizedJapanese(cleanJa, true);
         } else {
             dispatchUpdate(lastJaText, lastZhText, true, "", engineLabel);
+        }
+    }
+
+    private void recordLookAheadLatencyAndNotify(long startMs, long endMs, long reqStartMs, int chunkDurMs) {
+        int totalRttMs = (int) Math.max(180L, Math.min(12000L, System.currentTimeMillis() - reqStartMs));
+        int prevLat = measuredLatencyMs;
+        int nextLat = prevLat > 0 ? Math.round(prevLat * 0.6f + totalRttMs * 0.4f) : totalRttMs;
+        measuredLatencyMs = nextLat;
+        int nextLead = computeOptimalLeadMs(nextLat, chunkDurMs, targetLeadMs);
+        targetLeadMs = nextLead;
+
+        SyncListener sl = syncListener;
+        if (sl != null) {
+            sl.onSyncCueReady(startMs, endMs, nextLat, nextLead);
         }
     }
 
@@ -857,6 +899,7 @@ public class LiveSubtitleEngine {
                 ArrayList<Double> speechRmsList = new ArrayList<>(128);
                 long lastVoiceAt = 0L;
                 long speechStartAt = 0L;
+                long softDipStartAt = 0L;
                 long speechStartMediaMs = -1L;
                 long speechEndMediaMs = -1L;
                 int seenChunkGen = chunkGen.get();
@@ -870,12 +913,13 @@ public class LiveSubtitleEngine {
                         speechRmsList.clear();
                         lastVoiceAt = 0L;
                         speechStartAt = 0L;
+                        softDipStartAt = 0L;
                         speechStartMediaMs = -1L;
                         speechEndMediaMs = -1L;
                     }
                     PcmFrame frame;
                     try {
-                        frame = pcmQueue.poll(80, TimeUnit.MILLISECONDS);
+                        frame = pcmQueue.poll(60, TimeUnit.MILLISECONDS);
                     } catch (InterruptedException ignored) {
                         break;
                     }
@@ -899,6 +943,7 @@ public class LiveSubtitleEngine {
                                 }
                                 preRoll.reset();
                                 speechStartAt = now;
+                                softDipStartAt = 0L;
                                 speechStartMediaMs = frame.mediaPosMs >= 0L
                                         ? Math.max(0L, frame.mediaPosMs - preDurMs)
                                         : -1L;
@@ -909,7 +954,13 @@ public class LiveSubtitleEngine {
                                 speechEndMediaMs = frame.mediaPosMs + frameDurMs;
                             }
                             lastVoiceAt = now;
+                            if (frame.rms < SOFT_DIP_RMS) {
+                                if (softDipStartAt == 0L) softDipStartAt = now;
+                            } else {
+                                softDipStartAt = 0L;
+                            }
                         } else if (speechBuf.size() > 0) {
+                            if (softDipStartAt == 0L) softDipStartAt = now;
                             if (now - lastVoiceAt < PAUSE_FLUSH_MS) {
                                 speechBuf.write(frame.pcm, 0, frame.pcm.length);
                                 speechRmsList.add(frame.rms);
@@ -931,14 +982,17 @@ public class LiveSubtitleEngine {
                     boolean enoughAndPaused = buffered >= MIN_SPEECH_BYTES
                             && lastVoiceAt > 0L
                             && (now - lastVoiceAt >= PAUSE_FLUSH_MS);
+                    boolean softBreathSplit = buffered >= SOFT_SPLIT_BYTES
+                            && softDipStartAt > 0L
+                            && (now - softDipStartAt >= SOFT_DIP_FLUSH_MS);
                     boolean reachedMax = buffered >= MAX_SPEECH_BYTES
-                            || (speechStartAt > 0L && buffered >= MIN_SPEECH_BYTES && (now - speechStartAt >= 3700L));
+                            || (speechStartAt > 0L && buffered >= MIN_SPEECH_BYTES && (now - speechStartAt >= 2350L));
                     boolean staleTail = buffered > 0
                             && buffered < MIN_SPEECH_BYTES
                             && lastVoiceAt > 0L
-                            && (now - lastVoiceAt >= 1200L);
+                            && (now - lastVoiceAt >= 1000L);
 
-                    if (enoughAndPaused || reachedMax) {
+                    if (enoughAndPaused || softBreathSplit || reachedMax) {
                         byte[] readyChunk = speechBuf.toByteArray();
                         long durMs = Math.max(500L, ((long) readyChunk.length * 1000L) / BYTES_PER_SEC);
                         long chunkStart = speechStartMediaMs;
@@ -950,15 +1004,17 @@ public class LiveSubtitleEngine {
                         speechRmsList.clear();
                         lastVoiceAt = 0L;
                         speechStartAt = 0L;
+                        softDipStartAt = 0L;
                         speechStartMediaMs = -1L;
                         speechEndMediaMs = -1L;
                         publishSpeechChunk(new SpeechChunk(readyChunk, chunkStart, chunkEnd, curve));
                     } else if (staleTail) {
-                        // Discard very short noise spikes (<0.9s) so we never burn CPU/API on clicks or sighs
+                        // Discard very short noise spikes (<0.72s) so we never burn CPU/API on clicks or sighs
                         speechBuf.reset();
                         speechRmsList.clear();
                         lastVoiceAt = 0L;
                         speechStartAt = 0L;
+                        softDipStartAt = 0L;
                         speechStartMediaMs = -1L;
                         speechEndMediaMs = -1L;
                     }
@@ -995,12 +1051,13 @@ public class LiveSubtitleEngine {
     }
 
     public static int computeOptimalLeadMs(int measuredRttMs, int chunkDurationMs, int prevLeadMs) {
-        int safeRtt = Math.max(200, Math.min(12000, measuredRttMs));
-        int safeChunk = Math.max(900, Math.min(3500, chunkDurationMs));
-        int rawTarget = safeChunk + safeRtt + 650;
-        int clamped = Math.max(3000, Math.min(8200, rawTarget));
+        int safeRtt = Math.max(200, Math.min(10000, measuredRttMs));
+        // Always reserve headroom for a full continuous dialogue clause (~2.1s) so long lines never arrive late
+        int safeChunk = Math.max(2100, Math.min(2600, chunkDurationMs));
+        int rawTarget = safeChunk + (int) PAUSE_FLUSH_MS + safeRtt + 750;
+        int clamped = Math.max(3200, Math.min(8200, rawTarget));
         if (prevLeadMs > 0) {
-            return Math.max(3000, Math.min(8200, Math.round(prevLeadMs * 0.65f + clamped * 0.35f)));
+            return Math.max(3200, Math.min(8200, Math.round(prevLeadMs * 0.65f + clamped * 0.35f)));
         }
         return clamped;
     }
@@ -1088,19 +1145,32 @@ public class LiveSubtitleEngine {
 
         if (lookAheadActive) {
             SubtitleCue chosen = null;
-            long holdAfterMs = 520L;
+            long preDisplayLeadMs = 220L;
+            long handoffLeadMs = 120L;
+            long holdAfterMs = 580L;
             synchronized (cueQueue) {
                 // Prune cues far behind current playhead
                 while (!cueQueue.isEmpty() && cueQueue.get(0).endMs < mainPlayPosMs - 15000L) {
                     cueQueue.remove(0);
                 }
+                // 1) Prefer a cue actively speaking right now, seamlessly handing off 120ms before the next cue begins
                 for (int i = 0; i < cueQueue.size(); i++) {
                     SubtitleCue c = cueQueue.get(i);
-                    if (mainPlayPosMs >= c.startMs - 80L && mainPlayPosMs <= c.endMs) {
+                    if (mainPlayPosMs >= c.startMs - handoffLeadMs && mainPlayPosMs <= c.endMs) {
                         chosen = c;
-                        break;
                     }
                 }
+                // 2) Otherwise pre-display an upcoming cue 220ms early so the eye scans it before the first syllable
+                if (chosen == null) {
+                    for (int i = 0; i < cueQueue.size(); i++) {
+                        SubtitleCue c = cueQueue.get(i);
+                        if (mainPlayPosMs >= c.startMs - preDisplayLeadMs && mainPlayPosMs <= c.endMs) {
+                            chosen = c;
+                            break;
+                        }
+                    }
+                }
+                // 3) Otherwise gently hold the just-finished cue during natural pauses for comfortable reading
                 if (chosen == null) {
                     for (int i = cueQueue.size() - 1; i >= 0; i--) {
                         SubtitleCue c = cueQueue.get(i);
@@ -1113,10 +1183,10 @@ public class LiveSubtitleEngine {
             }
             if (chosen == null) {
                 return new ActiveSubtitleFrame(
-                        "", "", 0L, 0L, 0, -1, 0f, 0f, false, true, currentStatus, currentEngineLabel
+                        "", "", 0L, 0L, 0, -1, 0f, 0f, false, true, "", currentEngineLabel
                 );
             }
-            float dur = (float) Math.max(500L, chosen.endMs - chosen.startMs);
+            float dur = (float) Math.max(450L, chosen.endMs - chosen.startMs);
             float normT = Math.max(0f, Math.min(1f, (float) (mainPlayPosMs - chosen.startMs) / dur));
             return buildKaraokeFrame(
                     chosen.ja,
@@ -1449,6 +1519,15 @@ public class LiveSubtitleEngine {
         if (worker != null) {
             worker.interrupt();
         }
+        Thread[] cloudWorkers = cloudWorkerThreads;
+        cloudWorkerThreads = null;
+        if (cloudWorkers != null) {
+            for (Thread cw : cloudWorkers) {
+                if (cw != null) {
+                    cw.interrupt();
+                }
+            }
+        }
         if (pipeWriteFd != null) {
             try {
                 pipeWriteFd.close();
@@ -1706,7 +1785,7 @@ public class LiveSubtitleEngine {
             byte[] reqBytes = reqObj.toString().getBytes(StandardCharsets.UTF_8);
 
             URL callUrl = new URL(host + "/gradio_api/call/" + endpointName);
-            callConn = (HttpURLConnection) callUrl.openConnection();
+            callConn = ProxyRouter.openConnection(callUrl, true);
             callConn.setConnectTimeout(5000);
             callConn.setReadTimeout(8000);
             callConn.setRequestMethod("POST");
@@ -1744,7 +1823,7 @@ public class LiveSubtitleEngine {
         HttpURLConnection sseConn = null;
         try {
             URL sseUrl = new URL(host + "/gradio_api/call/" + endpointName + "/" + eventId);
-            sseConn = (HttpURLConnection) sseUrl.openConnection();
+            sseConn = ProxyRouter.openConnection(sseUrl, true);
             sseConn.setConnectTimeout(5000);
             sseConn.setReadTimeout(14000);
             sseConn.setRequestMethod("GET");
@@ -1809,7 +1888,7 @@ public class LiveSubtitleEngine {
             byte[] footerPart = ("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8);
 
             URL url = new URL(host + "/gradio_api/upload");
-            conn = (HttpURLConnection) url.openConnection();
+            conn = ProxyRouter.openConnection(url, true);
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(8000);
             conn.setRequestMethod("POST");
@@ -1876,7 +1955,7 @@ public class LiveSubtitleEngine {
             byte[] bodyBytes = payload.toString().getBytes(StandardCharsets.UTF_8);
 
             URL url = new URL(endpoint);
-            conn = (HttpURLConnection) url.openConnection();
+            conn = ProxyRouter.openConnection(url, true);
             conn.setConnectTimeout(6000);
             conn.setReadTimeout(12000);
             conn.setRequestMethod("POST");
@@ -1955,7 +2034,7 @@ public class LiveSubtitleEngine {
         try {
             String q = URLEncoder.encode(jaText, "UTF-8");
             URL url = new URL("https://translate.googleapis.com/translate_a/single?client=gtx&sl=ja&tl=zh-CN&dt=t&q=" + q);
-            conn = (HttpURLConnection) url.openConnection();
+            conn = ProxyRouter.openConnection(url, true);
             conn.setConnectTimeout(3500);
             conn.setReadTimeout(4500);
             conn.setRequestMethod("GET");
@@ -1987,7 +2066,7 @@ public class LiveSubtitleEngine {
         try {
             String q = URLEncoder.encode(jaText, "UTF-8");
             URL url = new URL("https://api.mymemory.translated.net/get?q=" + q + "&langpair=ja|zh-CN");
-            conn = (HttpURLConnection) url.openConnection();
+            conn = ProxyRouter.openConnection(url, true);
             conn.setConnectTimeout(3500);
             conn.setReadTimeout(4500);
             conn.setRequestMethod("GET");

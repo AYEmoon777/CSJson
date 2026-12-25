@@ -1,4 +1,4 @@
-import { Check, FolderSearch, Play } from 'lucide-react';
+import { Check, FolderSearch, Globe, Play, Route } from 'lucide-react';
 
 export interface SiteCheckBadgesProps {
   /** Check 1: Search directory sniffed & verified */
@@ -14,12 +14,19 @@ export interface SiteCheckBadgesProps {
   /** Optional tooltip details */
   searchHint?: string;
   playbackHint?: string;
+  /** Only render the proxy/direct color-block badge when the global SOCKS5 proxy switch is ON */
+  globalProxyEnabled?: boolean;
+  /** Per-site routing preference (default true = use SOCKS5 proxy when global switch is ON) */
+  useProxy?: boolean;
+  /** Optional click handler to 1-tap toggle this site between SOCKS5 proxy and default direct route */
+  onToggleProxy?: () => void;
 }
 
 /**
- * Two visually distinct, high-contrast Check indicators:
+ * High-contrast Check & Route indicators:
  * 1) Sky-blue Search Directory Check (目录✓)
  * 2) Emerald-green Playable Stream Check (播放✓)
+ * 3) Violet/Slate SOCKS5 Proxy Route Badge (代理 / 直连) — ONLY rendered when globalProxyEnabled is true
  */
 export function SiteCheckBadges({
   searchVerified,
@@ -29,9 +36,13 @@ export function SiteCheckBadges({
   size = 'sm',
   searchHint,
   playbackHint,
+  globalProxyEnabled = false,
+  useProxy = true,
+  onToggleProxy,
 }: SiteCheckBadgesProps) {
   const isCompact = size === 'sm';
   const bothVerified = searchVerified && playbackVerified;
+  const siteUsesProxy = useProxy !== false;
 
   const searchTitle = searchVerified
     ? `目录已嗅探并实测可用${searchHint ? `：${searchHint}` : ''}${fromMemory ? '（历史记忆）' : ''}`
@@ -43,12 +54,60 @@ export function SiteCheckBadges({
       ? '仅捕获到样片/短片或疑似广告，暂未捕获正片'
       : '尚未解密出实测可播的正片链接';
 
+  const proxyTitle = siteUsesProxy
+    ? onToggleProxy
+      ? '当前站点走 SOCKS5 代理网络（点击切换为默认直连）'
+      : '当前站点配置为走 SOCKS5 代理网络'
+    : onToggleProxy
+      ? '当前站点走软件默认网络路由（点击切换为走代理）'
+      : '当前站点配置为走软件默认网络路由';
+
   const badgeBase = isCompact
     ? 'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold leading-none border transition-colors whitespace-nowrap shrink-0'
     : 'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold leading-none border transition-colors whitespace-nowrap shrink-0';
 
   const circleBase = isCompact ? 'w-3.5 h-3.5' : 'w-4 h-4';
   const checkIcon = isCompact ? 'w-2.5 h-2.5 stroke-[3.2]' : 'w-2.5 h-2.5 stroke-[3.2]';
+  const routeCircleIcon = isCompact ? 'w-2.5 h-2.5 stroke-[2.4]' : 'w-2.5 h-2.5 stroke-[2.4]';
+
+  const proxyBadgeClass = `${badgeBase} ${
+    siteUsesProxy
+      ? 'bg-violet-100 text-violet-900 border-violet-300'
+      : 'bg-slate-100 text-slate-600 border-slate-300'
+  } ${
+    onToggleProxy
+      ? siteUsesProxy
+        ? 'cursor-pointer hover:bg-violet-200/80 active:scale-[0.97]'
+        : 'cursor-pointer hover:bg-slate-200/80 active:scale-[0.97]'
+      : ''
+  }`;
+
+  const proxyBadgeInner = (
+    <>
+      {siteUsesProxy ? (
+        <span
+          className={`inline-flex items-center justify-center ${circleBase} rounded-full bg-violet-600 text-white shrink-0`}
+        >
+          <Globe className={routeCircleIcon} aria-hidden="true" />
+        </span>
+      ) : (
+        <span
+          className={`inline-flex items-center justify-center ${circleBase} rounded-full bg-slate-400 text-white shrink-0`}
+        >
+          <Route className={routeCircleIcon} aria-hidden="true" />
+        </span>
+      )}
+      <span>
+        {isCompact
+          ? siteUsesProxy
+            ? '代理'
+            : '直连'
+          : siteUsesProxy
+            ? '代理通道'
+            : '默认直连'}
+      </span>
+    </>
+  );
 
   return (
     <div
@@ -56,7 +115,7 @@ export function SiteCheckBadges({
       data-testid="site-check-badges"
       aria-label={`验证状态：${searchVerified ? '目录已通过' : '目录待验证'}，${
         playbackVerified ? '播放已解密' : playbackTrailerOnly ? '仅捕获样片' : '播放待解密'
-      }`}
+      }${globalProxyEnabled ? `，网络：${siteUsesProxy ? '走代理' : '默认直连'}` : ''}`}
     >
       {/* Check 1: Search Directory Verified (Distinct Sky-Blue Solid Check) */}
       <span
@@ -120,6 +179,34 @@ export function SiteCheckBadges({
                 : '待解密播放'}
         </span>
       </span>
+
+      {/* Route Badge 3: SOCKS5 Proxy / Direct (Distinct Violet / Slate, ONLY when global proxy is ON) */}
+      {globalProxyEnabled &&
+        (onToggleProxy ? (
+          <button
+            type="button"
+            title={proxyTitle}
+            aria-pressed={siteUsesProxy}
+            data-check="proxy"
+            data-proxy-enabled={siteUsesProxy ? 'true' : 'false'}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleProxy();
+            }}
+            className={proxyBadgeClass}
+          >
+            {proxyBadgeInner}
+          </button>
+        ) : (
+          <span
+            title={proxyTitle}
+            data-check="proxy"
+            data-proxy-enabled={siteUsesProxy ? 'true' : 'false'}
+            className={proxyBadgeClass}
+          >
+            {proxyBadgeInner}
+          </span>
+        ))}
 
       {/* Distinct completion pill when both checks pass */}
       {bothVerified && (

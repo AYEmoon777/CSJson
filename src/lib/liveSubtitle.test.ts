@@ -116,16 +116,20 @@ describe('liveSubtitle utilities', () => {
     assert.ok(afterPause.charProgress - beforePause.charProgress < 1.5, 'Karaoke should hold during silence');
     assert.equal(atEnd.litCount, Array.from('大丈夫、ちょっと待って').length);
 
-    // Timestamped cue picker selects exact active cue and respects natural hold tail
+    // Timestamped cue picker pre-displays cues 220ms early, hands off smoothly, and respects natural hold tail
     const cues = [
       { id: 'c1', startMs: 10000, endMs: 12200, ja: 'おはよう', zh: '早上好' },
       { id: 'c2', startMs: 13500, endMs: 15800, ja: '元気ですか', zh: '你好吗' },
+      { id: 'c3', startMs: 15850, endMs: 17900, ja: '今日はいい天気ですね', zh: '今天天气真好' },
     ];
     assert.equal(pickActiveSubtitleCue(cues, 9500), null);
+    assert.equal(pickActiveSubtitleCue(cues, 9820)?.id, 'c1'); // 180ms early eye-scan reveal
     assert.equal(pickActiveSubtitleCue(cues, 10000)?.id, 'c1');
-    assert.equal(pickActiveSubtitleCue(cues, 12500)?.id, 'c1'); // within 480ms tail hold
-    assert.equal(pickActiveSubtitleCue(cues, 13000), null); // cleared cleanly before c2
+    assert.equal(pickActiveSubtitleCue(cues, 12500)?.id, 'c1'); // within 560ms tail hold
+    assert.equal(pickActiveSubtitleCue(cues, 13000), null); // cleared cleanly before c2 pre-display window
+    assert.equal(pickActiveSubtitleCue(cues, 13320)?.id, 'c2'); // pre-displayed 180ms before c2 onset
     assert.equal(pickActiveSubtitleCue(cues, 14000)?.id, 'c2');
+    assert.equal(pickActiveSubtitleCue(cues, 15750)?.id, 'c3'); // seamless 100ms early handoff on back-to-back lines
   });
 
   it('auto-routes Android 11/12 vs Android 13+ with free cloud ready out of the box', () => {

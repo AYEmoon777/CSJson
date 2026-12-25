@@ -54,10 +54,13 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.InflaterInputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -121,6 +124,7 @@ public class NativeBrowserPlugin extends Plugin {
     @Override
     public void load() {
         super.load();
+        ProxyRouter.init(getContext());
         mainHandler.postDelayed(new Runnable() {
             @Override
             public void run() {
@@ -667,6 +671,8 @@ public class NativeBrowserPlugin extends Plugin {
         boolean autoCaptureHtml = call.getBoolean("autoCaptureHtml", false);
         boolean verifyOnly = call.getBoolean("verifyOnly", false);
         boolean autoCloseOnStream = call.getBoolean("autoCloseOnStream", false);
+        boolean useProxy = call.getBoolean("useProxy", true);
+        ProxyRouter.ensureWebViewPolicyForUrl(getContext(), url, useProxy);
 
         Intent intent = new Intent(getContext(), InAppBrowserActivity.class);
         intent.putExtra(InAppBrowserActivity.EXTRA_URL, url);
@@ -704,6 +710,8 @@ public class NativeBrowserPlugin extends Plugin {
         final int requestedTimeout = call.getInt("timeoutMs", 14000);
         final int silentTimeoutMs = Math.max(5000, Math.min(25000, requestedTimeout));
         final String chosenUa = "desktop".equalsIgnoreCase(uaMode) ? DESKTOP_UA : MOBILE_UA;
+        final boolean useProxy = call.getBoolean("useProxy", true);
+        ProxyRouter.ensureWebViewPolicyForUrl(getContext(), targetUrl, useProxy);
 
         final Activity activity = getActivity();
         if (activity == null || activity.isFinishing()) {
@@ -983,6 +991,8 @@ public class NativeBrowserPlugin extends Plugin {
         final String referer = sanitizeHeaderValue(call.getString("referer", ""));
         final int requestedTimeout = call.getInt("timeoutMs", 12000);
         final int timeoutMs = Math.max(4000, Math.min(22000, requestedTimeout));
+        final boolean useProxy = call.getBoolean("useProxy", true);
+        ProxyRouter.ensureWebViewPolicyForUrl(getContext(), targetUrl, useProxy);
 
         final Activity activity = getActivity();
         if (activity == null || activity.isFinishing()) {
@@ -1312,6 +1322,8 @@ public class NativeBrowserPlugin extends Plugin {
         final String referer = sanitizeHeaderValue(call.getString("referer", ""));
         final int requestedTimeout = call.getInt("timeoutMs", 12500);
         final int timeoutMs = Math.max(5000, Math.min(20000, requestedTimeout));
+        final boolean useProxy = call.getBoolean("useProxy", true);
+        ProxyRouter.ensureWebViewPolicyForUrl(getContext(), targetUrl, useProxy);
 
         final Activity activity = getActivity();
         if (activity == null || activity.isFinishing()) {
@@ -2289,7 +2301,7 @@ public class NativeBrowserPlugin extends Plugin {
                         if (!isTrustedGitHubDownloadUrl(currentUrl)) {
                             throw new Exception("重定向地址不在受信任的 GitHub 域名范围内");
                         }
-                        conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+                        conn = ProxyRouter.openConnection(new URL(currentUrl), true);
                         conn.setInstanceFollowRedirects(false);
                         conn.setConnectTimeout(15000);
                         conn.setReadTimeout(30000);
@@ -2767,6 +2779,7 @@ public class NativeBrowserPlugin extends Plugin {
                 svc.putExtra(FloatingPipService.EXTRA_WIDTH_DP, Math.max(164, Math.min(480, call.getInt("widthDp", 250))));
                 String reqMode = call.getString("mode", FloatingPipService.MODE_OVERLAY);
                 svc.putExtra(FloatingPipService.EXTRA_MODE, reqMode);
+                svc.putExtra(FloatingPipService.EXTRA_USE_PROXY, call.getBoolean("useProxy", true));
 
                 if (call.hasOption("width") && call.hasOption("height")) {
                     double cssX = call.getDouble("x", 0.0);
@@ -2907,6 +2920,259 @@ public class NativeBrowserPlugin extends Plugin {
                 }
             }
         }, "sf-plugin-wv-fetch");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    @PluginMethod
+    public void configureProxy(final PluginCall call) {
+        final Context ctx = getContext();
+        boolean enabled = call.getBoolean("enabled", false);
+        String host = call.getString("host", "127.0.0.1");
+        int port = call.getInt("port", 10808);
+        String username = call.getString("username", "");
+        String password = call.getString("password", "");
+        List<String> directHosts = new ArrayList<>();
+        JSArray arr = call.getArray("directHosts");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                String h = arr.optString(i, "").trim();
+                if (!h.isEmpty()) directHosts.add(h);
+            }
+        }
+        ProxyRouter.configure(ctx, enabled, host, port, username, password, directHosts);
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        ret.put("enabled", ProxyRouter.isEnabled());
+        ret.put("host", ProxyRouter.getHost());
+        ret.put("port", ProxyRouter.getPort());
+        ret.put("directHostCount", directHosts.size());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getProxyConfig(final PluginCall call) {
+        ProxyRouter.init(getContext());
+        JSObject ret = new JSObject();
+        ret.put("enabled", ProxyRouter.isEnabled());
+        ret.put("host", ProxyRouter.getHost());
+        ret.put("port", ProxyRouter.getPort());
+        ret.put("username", ProxyRouter.getUsername());
+        JSArray hostsArr = new JSArray();
+        for (String h : ProxyRouter.getDirectHostsCopy()) {
+            hostsArr.put(h);
+        }
+        ret.put("directHosts", hostsArr);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void testProxy(final PluginCall call) {
+        final String host = call.getString("host", ProxyRouter.getHost());
+        final int port = call.getInt("port", ProxyRouter.getPort());
+        final String username = call.getString("username", "");
+        final String password = call.getString("password", "");
+        final int timeoutMs = Math.max(1500, Math.min(12000, call.getInt("timeoutMs", 5000)));
+
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                ProxyRouter.TestResult res = ProxyRouter.testSocks5Handshake(
+                        host, port, username, password, timeoutMs);
+                JSObject ret = new JSObject();
+                ret.put("ok", res.ok);
+                ret.put("latencyMs", res.latencyMs);
+                ret.put("message", res.message);
+                if (res.authMethod != null) {
+                    ret.put("authMethod", res.authMethod);
+                }
+                call.resolve(ret);
+            }
+        }, "sf-proxy-test");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    @PluginMethod
+    public void proxyHttpRequest(final PluginCall call) {
+        final String targetUrl = call.getString("url", "").trim();
+        if (!isAllowedHttpUrl(targetUrl)) {
+            call.reject("Only http/https URLs are allowed");
+            return;
+        }
+        final String method = call.getString("method", "GET").trim().toUpperCase(Locale.ROOT);
+        final boolean useProxy = call.getBoolean("useProxy", true);
+        final String responseType = call.getString("responseType", "text");
+        final int connectTimeout = Math.max(2000, Math.min(30000, call.getInt("connectTimeout", 10000)));
+        final int readTimeout = Math.max(2000, Math.min(35000, call.getInt("readTimeout", 15000)));
+        final boolean followRedirects = call.getBoolean("followRedirects", true);
+        final String bodyData = call.getString("data", null);
+        final JSObject headersObj = call.getObject("headers");
+
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                HttpURLConnection conn = null;
+                try {
+                    String currentUrl = targetUrl;
+                    String currentMethod = method;
+                    String currentBody = bodyData;
+                    Map<String, String> reqHeaders = new LinkedHashMap<>();
+                    if (headersObj != null) {
+                        java.util.Iterator<String> keys = headersObj.keys();
+                        while (keys.hasNext()) {
+                            String k = keys.next();
+                            String v = headersObj.optString(k, "");
+                            if (k != null && !k.trim().isEmpty() && v != null) {
+                                reqHeaders.put(k.trim(), sanitizeHeaderValue(v));
+                            }
+                        }
+                    }
+
+                    int redirects = 0;
+                    int statusCode = 0;
+                    while (true) {
+                        URL parsed = new URL(currentUrl);
+                        conn = ProxyRouter.openConnection(parsed, useProxy);
+                        conn.setInstanceFollowRedirects(false);
+                        conn.setConnectTimeout(connectTimeout);
+                        conn.setReadTimeout(readTimeout);
+                        conn.setRequestMethod(currentMethod);
+                        conn.setRequestProperty("Accept-Encoding", "gzip, deflate");
+
+                        for (Map.Entry<String, String> entry : reqHeaders.entrySet()) {
+                            conn.setRequestProperty(entry.getKey(), entry.getValue());
+                        }
+
+                        if (currentBody != null && !"GET".equals(currentMethod) && !"HEAD".equals(currentMethod)) {
+                            byte[] outBytes = currentBody.getBytes(StandardCharsets.UTF_8);
+                            conn.setDoOutput(true);
+                            conn.setFixedLengthStreamingMode(outBytes.length);
+                            OutputStream os = conn.getOutputStream();
+                            try {
+                                os.write(outBytes);
+                                os.flush();
+                            } finally {
+                                os.close();
+                            }
+                        }
+
+                        statusCode = conn.getResponseCode();
+                        if (followRedirects
+                                && (statusCode == 301 || statusCode == 302 || statusCode == 303
+                                || statusCode == 307 || statusCode == 308)
+                                && redirects < 6) {
+                            String loc = conn.getHeaderField("Location");
+                            conn.disconnect();
+                            conn = null;
+                            if (loc == null || loc.trim().isEmpty()) {
+                                break;
+                            }
+                            URL nextParsed = new URL(parsed, loc.trim());
+                            if (!isAllowedHttpUrl(nextParsed.toString())) {
+                                break;
+                            }
+                            if (!parsed.getHost().equalsIgnoreCase(nextParsed.getHost())) {
+                                List<String> toRemove = new ArrayList<>();
+                                for (String k : reqHeaders.keySet()) {
+                                    if ("authorization".equalsIgnoreCase(k) || "cookie".equalsIgnoreCase(k)) {
+                                        toRemove.add(k);
+                                    }
+                                }
+                                for (String k : toRemove) reqHeaders.remove(k);
+                            }
+                            if (statusCode == 303 || ((statusCode == 301 || statusCode == 302) && "POST".equals(currentMethod))) {
+                                currentMethod = "GET";
+                                currentBody = null;
+                            }
+                            currentUrl = nextParsed.toString();
+                            redirects++;
+                            continue;
+                        }
+                        break;
+                    }
+
+                    JSObject respHeaders = new JSObject();
+                    Map<String, List<String>> headerFields = conn != null ? conn.getHeaderFields() : null;
+                    if (headerFields != null) {
+                        for (Map.Entry<String, List<String>> entry : headerFields.entrySet()) {
+                            String k = entry.getKey();
+                            if (k == null || entry.getValue() == null || entry.getValue().isEmpty()) continue;
+                            if ("set-cookie".equalsIgnoreCase(k)) {
+                                StringBuilder joined = new StringBuilder();
+                                for (int i = 0; i < entry.getValue().size(); i++) {
+                                    if (i > 0) joined.append(", ");
+                                    joined.append(entry.getValue().get(i));
+                                }
+                                respHeaders.put(k, joined.toString());
+                            } else {
+                                respHeaders.put(k, entry.getValue().get(entry.getValue().size() - 1));
+                            }
+                        }
+                    }
+
+                    byte[] bodyBytes = new byte[0];
+                    if (conn != null && !"HEAD".equals(currentMethod) && statusCode != 204 && statusCode != 304) {
+                        InputStream rawIn = null;
+                        try {
+                            rawIn = (statusCode >= 200 && statusCode < 400)
+                                    ? conn.getInputStream()
+                                    : conn.getErrorStream();
+                            if (rawIn != null) {
+                                String encoding = conn.getContentEncoding();
+                                InputStream decodedIn = rawIn;
+                                if (encoding != null && encoding.toLowerCase(Locale.ROOT).contains("gzip")) {
+                                    decodedIn = new GZIPInputStream(rawIn);
+                                } else if (encoding != null && encoding.toLowerCase(Locale.ROOT).contains("deflate")) {
+                                    decodedIn = new InflaterInputStream(rawIn);
+                                }
+                                ByteArrayOutputStream baos = new ByteArrayOutputStream(8192);
+                                byte[] buf = new byte[16384];
+                                int maxBytes = 8 * 1024 * 1024;
+                                int total = 0;
+                                int n;
+                                while ((n = decodedIn.read(buf)) != -1) {
+                                    if (total + n > maxBytes) {
+                                        baos.write(buf, 0, Math.max(0, maxBytes - total));
+                                        break;
+                                    }
+                                    baos.write(buf, 0, n);
+                                    total += n;
+                                }
+                                bodyBytes = baos.toByteArray();
+                                decodedIn.close();
+                            }
+                        } catch (Exception ignored) {
+                            if (rawIn != null) {
+                                try {
+                                    rawIn.close();
+                                } catch (Exception ignored2) {}
+                            }
+                        }
+                    }
+
+                    JSObject ret = new JSObject();
+                    ret.put("status", statusCode);
+                    ret.put("url", currentUrl);
+                    ret.put("headers", respHeaders);
+                    ret.put("proxied", ProxyRouter.shouldProxy(useProxy));
+                    if ("arraybuffer".equalsIgnoreCase(responseType) || "blob".equalsIgnoreCase(responseType)) {
+                        ret.put("data", bodyBytes.length > 0 ? Base64.encodeToString(bodyBytes, Base64.NO_WRAP) : "");
+                    } else {
+                        ret.put("data", bodyBytes.length > 0 ? new String(bodyBytes, StandardCharsets.UTF_8) : "");
+                    }
+                    call.resolve(ret);
+                } catch (Throwable t) {
+                    call.reject(t.getMessage() != null ? t.getMessage() : "proxyHttpRequest failed");
+                } finally {
+                    if (conn != null) {
+                        try {
+                            conn.disconnect();
+                        } catch (Exception ignored) {}
+                    }
+                }
+            }
+        }, "sf-proxy-http");
         worker.setDaemon(true);
         worker.start();
     }

@@ -57,6 +57,7 @@ import { isTrustedOAuthOrigin } from '../lib/oauthOrigin';
 import { KeystoreGeneratorCard } from './KeystoreGeneratorCard';
 import { AppUpdateCard } from './AppUpdateCard';
 import type { AppUpdateCheckResult, AppVersionInfo } from '../lib/appUpdater';
+import { proxyAwareFetch } from '../lib/nativeBrowser';
 
 const STORAGE_REPO_NAME_KEY = 'cloudstream_forge_github_repo_name_v1';
 const STORAGE_DIRECT_TOKEN_KEY = 'cloudstream_forge_gh_token_v1';
@@ -330,13 +331,14 @@ export function AndroidImportGuide({
           setBuildStatus(status);
           return;
         }
-        const resp = await fetch(
+        const resp = await proxyAwareFetch(
           apiUrl(
             `/api/github/build-status?owner=${encodeURIComponent(
               target.owner
             )}&repo=${encodeURIComponent(target.repoName)}`
           ),
-          { credentials: 'include' }
+          { credentials: 'include' },
+          true
         );
         const contentType = (resp.headers.get('content-type') || '').toLowerCase();
         if (!contentType.includes('application/json')) {
@@ -529,10 +531,14 @@ export function AndroidImportGuide({
     let offline = false;
     let networkError = false;
     try {
-      const response = await fetch(apiUrl('/api/auth/status'), {
-        credentials: 'include',
-        cache: 'no-store',
-      });
+      const response = await proxyAwareFetch(
+        apiUrl('/api/auth/status'),
+        {
+          credentials: 'include',
+          cache: 'no-store',
+        },
+        true
+      );
       const contentType = (response.headers.get('content-type') || '').toLowerCase();
       if (!response.ok || !contentType.includes('application/json')) {
         offline = true;
@@ -691,9 +697,13 @@ export function AndroidImportGuide({
     setConnecting(true);
 
     try {
-      const response = await fetch(apiUrl('/api/auth/url'), {
-        credentials: 'include',
-      });
+      const response = await proxyAwareFetch(
+        apiUrl('/api/auth/url'),
+        {
+          credentials: 'include',
+        },
+        true
+      );
       const data = (await response.json().catch(() => ({}))) as {
         url?: string;
         error?: string;
@@ -752,12 +762,16 @@ export function AndroidImportGuide({
     try {
       let started: GitHubDeviceStartResult & { clientId: string };
       if (mode === 'web') {
-        const resp = await fetch(apiUrl('/api/auth/device/start'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify({ clientId: resolvedClientId }),
-        });
+        const resp = await proxyAwareFetch(
+          apiUrl('/api/auth/device/start'),
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            body: JSON.stringify({ clientId: resolvedClientId }),
+          },
+          true
+        );
         const data = (await resp.json().catch(() => ({}))) as Partial<GitHubDeviceStartResult> & {
           clientId?: string;
           error?: string;
@@ -797,15 +811,19 @@ export function AndroidImportGuide({
       const pollOnce = async () => {
         try {
           if (mode === 'web') {
-            const resp = await fetch(apiUrl('/api/auth/device/poll'), {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              credentials: 'include',
-              body: JSON.stringify({
-                clientId: started.clientId,
-                deviceCode: started.deviceCode,
-              }),
-            });
+            const resp = await proxyAwareFetch(
+              apiUrl('/api/auth/device/poll'),
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
+                body: JSON.stringify({
+                  clientId: started.clientId,
+                  deviceCode: started.deviceCode,
+                }),
+              },
+              true
+            );
             const data = (await resp.json().catch(() => ({}))) as {
               status?: string;
               interval?: number;
@@ -898,12 +916,16 @@ export function AndroidImportGuide({
     setVerifyingToken(true);
     try {
       if (!backendOffline) {
-        const resp = await fetch(apiUrl('/api/auth/token'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify({ token: trimmed }),
-        });
+        const resp = await proxyAwareFetch(
+          apiUrl('/api/auth/token'),
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            body: JSON.stringify({ token: trimmed }),
+          },
+          true
+        );
         const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
         if (!resp.ok || !data.ok) {
           throw new Error(data.error || 'GitHub 令牌验证失败');
@@ -952,10 +974,14 @@ export function AndroidImportGuide({
       return;
     }
     try {
-      await fetch(apiUrl('/api/auth/logout'), {
-        method: 'POST',
-        credentials: 'include',
-      });
+      await proxyAwareFetch(
+        apiUrl('/api/auth/logout'),
+        {
+          method: 'POST',
+          credentials: 'include',
+        },
+        true
+      );
     } finally {
       await refreshAuthStatus();
     }
@@ -1045,17 +1071,21 @@ export function AndroidImportGuide({
         }
       }
 
-      const response = await fetch(apiUrl('/api/github/sync'), {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          repoName: nameCheck.repoName,
-          config,
-          sites,
-          includeKotlinProviders,
-        }),
-      });
+      const response = await proxyAwareFetch(
+        apiUrl('/api/github/sync'),
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            repoName: nameCheck.repoName,
+            config,
+            sites,
+            includeKotlinProviders,
+          }),
+        },
+        true
+      );
       const data = (await response.json().catch(() => ({}))) as GitHubSyncResult & {
         error?: string;
       };
@@ -1093,11 +1123,15 @@ export function AndroidImportGuide({
 
     setIsPublishing(true);
     try {
-      const response = await fetch(apiUrl('/api/hosted'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ repoJson, pluginsJson, sourcesJson }),
-      });
+      const response = await proxyAwareFetch(
+        apiUrl('/api/hosted'),
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ repoJson, pluginsJson, sourcesJson }),
+        },
+        true
+      );
       const contentType = (response.headers.get('content-type') || '').toLowerCase();
       if (!contentType.includes('application/json')) {
         setPublishError(

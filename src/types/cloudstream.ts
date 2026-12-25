@@ -308,6 +308,8 @@ export interface ExtractedSiteProfile {
   homePageUrl?: string;
   /** When true, locks searchUrlTemplate so keyword changes, re-sniffing, and memory/auto-pipeline never overwrite it */
   searchTemplateLocked?: boolean;
+  /** Whether this site routes through the global SOCKS5 proxy when global proxy is ON (defaults to true) */
+  useProxy?: boolean;
   dynamicPlayer?: DynamicPlayerConfig;
 }
 
@@ -361,6 +363,7 @@ export interface CloudStreamSourceRule {
   searchConfig?: SearchRuleConfig;
   homePageUrl?: string;
   searchTemplateLocked?: boolean;
+  useProxy?: boolean;
   dynamicPlayer?: DynamicPlayerConfig;
   verifiedPlayable?: boolean;
   playbackSummary?: string;
@@ -501,6 +504,7 @@ export interface SiteMemoryRecord {
   searchConfig?: SearchRuleConfig;
   homePageUrl?: string;
   searchTemplateLocked?: boolean;
+  useProxy?: boolean;
   selectors: ExtractedSelectors;
   categories: CategoryEntry[];
   streamHints: StreamHints;

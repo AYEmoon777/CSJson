@@ -10,6 +10,11 @@ import type {
 
 const GITHUB_API_BASE = 'https://api.github.com';
 
+function defaultGitHubFetch(): typeof fetch {
+  const hook = (globalThis as { __sfProxyFetch?: typeof fetch }).__sfProxyFetch;
+  return typeof hook === 'function' ? hook : fetch;
+}
+
 export const GITHUB_CREATE_TOKEN_URL =
   'https://github.com/settings/tokens/new?scopes=public_repo,workflow&description=CloudStreamForge';
 
@@ -192,7 +197,7 @@ export async function refreshGitHubOAuthToken(params: {
   clientSecret?: string;
   fetchImpl?: typeof fetch;
 }): Promise<GitHubRefreshTokenResult> {
-  const { clientId, refreshToken, clientSecret, fetchImpl = fetch } = params;
+  const { clientId, refreshToken, clientSecret, fetchImpl = defaultGitHubFetch() } = params;
   const cleanClientId = clientId.trim();
   const cleanRefreshToken = normalizeGitHubToken(refreshToken);
   if (!cleanClientId || !cleanRefreshToken) {
@@ -340,7 +345,7 @@ export function getTokenFormatHint(raw: string): string | null {
 
 export async function verifyGitHubToken(
   rawToken: string,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = defaultGitHubFetch()
 ): Promise<GitHubUserInfo> {
   const token = normalizeGitHubToken(rawToken);
   if (!token) {
@@ -394,7 +399,7 @@ export async function startGitHubDeviceFlow(params: {
   clientId: string;
   fetchImpl?: typeof fetch;
 }): Promise<GitHubDeviceStartResult> {
-  const { clientId: rawId, fetchImpl = fetch } = params;
+  const { clientId: rawId, fetchImpl = defaultGitHubFetch() } = params;
   const clientId = rawId.trim();
   if (!clientId) {
     throw new Error('请输入 GitHub OAuth App 的 Client ID（例如 Ov23...）');
@@ -450,7 +455,7 @@ export async function pollGitHubDeviceFlowDirect(params: {
   deviceCode: string;
   fetchImpl?: typeof fetch;
 }): Promise<GitHubDevicePollResult> {
-  const { clientId, deviceCode, fetchImpl = fetch } = params;
+  const { clientId, deviceCode, fetchImpl = defaultGitHubFetch() } = params;
   const resp = await fetchImpl(GITHUB_OAUTH_TOKEN_URL, {
     method: 'POST',
     headers: {
@@ -521,7 +526,7 @@ export async function fetchExistingPluginVersions(params: {
   branch: string;
   fetchImpl?: typeof fetch;
 }): Promise<Record<string, number>> {
-  const { token, owner, repoName, branch, fetchImpl = fetch } = params;
+  const { token, owner, repoName, branch, fetchImpl = defaultGitHubFetch() } = params;
   const versions: Record<string, number> = {};
   const refsToCheck = Array.from(new Set(['builds', branch]));
 
@@ -571,7 +576,7 @@ export async function fetchExistingModuleHashes(params: {
   ref?: string;
   fetchImpl?: typeof fetch;
 }): Promise<ModuleHashesManifest | null> {
-  const { token, owner, repoName, ref = 'builds', fetchImpl = fetch } = params;
+  const { token, owner, repoName, ref = 'builds', fetchImpl = defaultGitHubFetch() } = params;
   try {
     const resp = await fetchImpl(
       `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(
@@ -617,7 +622,7 @@ export async function commitFilesAtomically(params: {
   onProgress?: (current: number, total: number, filePath: string) => void;
   fetchImpl?: typeof fetch;
 }): Promise<AtomicCommitOutcome> {
-  const { token, owner, repoName, branch, files, message, onProgress, fetchImpl = fetch } = params;
+  const { token, owner, repoName, branch, files, message, onProgress, fetchImpl = defaultGitHubFetch() } = params;
   const baseApi = `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(
     repoName
   )}`;
@@ -714,7 +719,7 @@ export async function syncToGitHubDirect(params: {
     sites,
     includeKotlinProviders,
     onProgress,
-    fetchImpl = fetch,
+    fetchImpl = defaultGitHubFetch(),
   } = params;
 
   const token = rawToken.trim();
@@ -977,7 +982,7 @@ export async function fetchGitHubBuildStatus(params: {
   token?: string;
   fetchImpl?: typeof fetch;
 }): Promise<GitHubBuildStatus> {
-  const { owner, repoName, token, fetchImpl = fetch } = params;
+  const { owner, repoName, token, fetchImpl = defaultGitHubFetch() } = params;
   const headers: Record<string, string> = token?.trim()
     ? directGitHubHeaders(token)
     : {

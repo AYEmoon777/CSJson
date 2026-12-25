@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Film } from 'lucide-react';
-import { getEphemeralHostSession } from '../lib/nativeBrowser';
+import {
+  getEphemeralHostSession,
+  isNativeProxyHttpAvailable,
+  nativeProxyHttpRequest,
+} from '../lib/nativeBrowser';
+import { shouldUseProxyForRequest } from '../lib/proxyConfig';
 
 interface CapacitorHttpPosterResponse {
   status: number;
@@ -33,6 +38,7 @@ interface SmartPosterImageProps {
   src?: string;
   alt: string;
   siteUrl?: string;
+  useProxy?: boolean;
   className?: string;
   fallbackClassName?: string;
   showLabel?: boolean;
@@ -51,6 +57,7 @@ export function SmartPosterImage({
   src,
   alt,
   siteUrl,
+  useProxy,
   className = 'block w-full h-auto object-contain',
   fallbackClassName = 'flex aspect-[4/3] w-full flex-col items-center justify-center gap-1 px-2 text-slate-400 bg-slate-100',
   showLabel = true,
@@ -113,17 +120,30 @@ export function SmartPosterImage({
       ...(session?.cookies ? { Cookie: session.cookies } : {}),
     };
 
-    nativeHttp
-      .get({
-        url: cleanSrc,
-        headers,
-        connectTimeout: 5000,
-        readTimeout: 5000,
-        responseType: 'arraybuffer',
-      })
+    const useSocks5 = shouldUseProxyForRequest(useProxy);
+    const requestPromise =
+      useSocks5 && isNativeProxyHttpAvailable()
+        ? nativeProxyHttpRequest({
+            url: cleanSrc,
+            method: 'GET',
+            headers,
+            connectTimeout: 5000,
+            readTimeout: 5000,
+            responseType: 'arraybuffer',
+            useProxy: true,
+          })
+        : nativeHttp.get({
+            url: cleanSrc,
+            headers,
+            connectTimeout: 5000,
+            readTimeout: 5000,
+            responseType: 'arraybuffer',
+          });
+
+    requestPromise
       .then((res) => {
         if (cancelled) return;
-        if (res.status < 200 || res.status >= 400 || typeof res.data !== 'string' || !res.data) {
+        if (!res || res.status < 200 || res.status >= 400 || typeof res.data !== 'string' || !res.data) {
           setStage('failed');
           onGiveUp?.();
           return;
@@ -155,7 +175,7 @@ export function SmartPosterImage({
     return () => {
       cancelled = true;
     };
-  }, [stage, cleanSrc, dataUrl, siteUrl, onGiveUp]);
+  }, [stage, cleanSrc, dataUrl, siteUrl, useProxy, onGiveUp]);
 
   if (!cleanSrc || stage === 'failed') {
     return (
@@ -208,6 +228,7 @@ interface PannableCoverImageProps {
   src?: string;
   alt: string;
   siteUrl?: string;
+  useProxy?: boolean;
   disabled?: boolean;
   onTap?: () => void;
   overlay?: ReactNode;
@@ -222,6 +243,7 @@ export function PannableCoverImage({
   src,
   alt,
   siteUrl,
+  useProxy,
   disabled,
   onTap,
   overlay,
@@ -333,6 +355,7 @@ export function PannableCoverImage({
             src={src}
             alt={alt}
             siteUrl={siteUrl}
+            useProxy={useProxy}
             className="block h-full w-auto max-w-none pointer-events-none select-none"
             fallbackClassName="flex h-full w-full flex-col items-center justify-center gap-1 px-2 text-slate-400 bg-slate-100"
             onImageLoad={() => {

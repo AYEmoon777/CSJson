@@ -127,6 +127,7 @@ import {
   isSiteSearchVerified,
   normalizeSiteHost,
 } from '../lib/siteMemory';
+import { buildProxyRequestHeaders, isSiteProxyEnabled } from '../lib/proxyConfig';
 import {
   clampSearchPageSize,
   createAsyncVerifyPool,
@@ -186,6 +187,9 @@ interface ExtractorWorkbenchProps {
   onMemorizeSite?: (site: ExtractedSiteProfile) => void;
   onSyncSiteMemorySearch?: (site: ExtractedSiteProfile) => void;
   onGoToMemory?: () => void;
+  globalProxyEnabled?: boolean;
+  onToggleSiteProxy?: (siteId: string) => void;
+  onOpenProxySettings?: () => void;
 }
 
 type InputMode = 'auto' | 'url' | 'html';
@@ -221,6 +225,8 @@ export function ExtractorWorkbench({
   onMemorizeSite,
   onSyncSiteMemorySearch,
   onGoToMemory,
+  globalProxyEnabled = false,
+  onToggleSiteProxy,
 }: ExtractorWorkbenchProps) {
   const [newCatName, setNewCatName] = useState('');
   const [newCatPath, setNewCatPath] = useState('');
@@ -250,6 +256,25 @@ export function ExtractorWorkbench({
       setInputMode('auto');
     }
   }, [pendingAutoRun?.triggerId, pendingAutoRun?.url]);
+
+  const selectedSiteProxyFlag = sites.find((s) => s.id === selectedSiteId)?.useProxy;
+  useEffect(() => {
+    // Invalidate cached media-proxy tokens whenever global or per-site proxy policy changes
+    setMediaProxyToken(undefined);
+    setVideoPlaybackCache((prev) => {
+      let changed = false;
+      const next: Record<string, CachedVideoPlayback> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (v.mediaProxyToken && (!selectedSiteId || v.siteId === selectedSiteId)) {
+          changed = true;
+          next[k] = { ...v, mediaProxyToken: undefined };
+        } else {
+          next[k] = v;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [globalProxyEnabled, selectedSiteProxyFlag, selectedSiteId]);
   const [isFetchingHtml, setIsFetchingHtml] = useState(false);
   const [htmlHint, setHtmlHint] = useState<string | null>(null);
   const [copiedBookmarklet, setCopiedBookmarklet] = useState(false);
@@ -672,6 +697,7 @@ export function ExtractorWorkbench({
           customCookie,
           customReferer,
           customUserAgent,
+          useProxy: isSiteProxyEnabled(selectedSite),
         }),
         42000,
         '按自定义首页入口抓取超时（42秒），请检查网络或改用内置浏览器抓源码'
@@ -763,6 +789,7 @@ export function ExtractorWorkbench({
           customCookie,
           customReferer,
           customUserAgent,
+          useProxy: isSiteProxyEnabled(selectedSite),
         }),
         30000,
         '自动嗅探搜索目录超时（30秒），已自动停止'
@@ -822,6 +849,7 @@ export function ExtractorWorkbench({
           customCookie,
           customReferer,
           customUserAgent,
+          useProxy: isSiteProxyEnabled(selectedSite),
         }),
         34000,
         '搜索接口实测超时（34秒），已自动停止'
@@ -1070,7 +1098,10 @@ export function ExtractorWorkbench({
                   },
                 }
               : route;
-          const probed = await probeStreamLatencySmart(probeCandidate);
+          const probed = await probeStreamLatencySmart(
+            probeCandidate,
+            isSiteProxyEnabled(selectedSite)
+          );
           return mergeProbedRouteResult(route, probed);
         })
       );
@@ -1253,6 +1284,7 @@ export function ExtractorWorkbench({
                 cookie: sniffCookie,
                 referer: resolveSiteHomeUrl(siteSnapshot),
                 timeoutMs: SILENT_SNIFF_TEMPLATE_DEFAULTS.timeoutMs,
+                useProxy: isSiteProxyEnabled(siteSnapshot),
               });
               const rawRoutes = buildSilentSniffRoutes(sniffRes, item.url, {
                 fallbackUserAgent: customUserAgent.trim() || undefined,
@@ -1268,7 +1300,10 @@ export function ExtractorWorkbench({
 
               const probedRoutes = await Promise.all(
                 rawRoutes.map(async (route) => {
-                  const probed = await probeStreamLatencySmart(route);
+                  const probed = await probeStreamLatencySmart(
+                    route,
+                    isSiteProxyEnabled(siteSnapshot)
+                  );
                   return mergeSilentSniffProbeRoute(route, probed);
                 })
               );
@@ -1461,6 +1496,7 @@ export function ExtractorWorkbench({
               customCookie,
               customReferer,
               customUserAgent,
+              useProxy: isSiteProxyEnabled(siteSnapshot),
             }
           ),
           45000,
@@ -1639,6 +1675,7 @@ export function ExtractorWorkbench({
           ua: 'mobile',
           useExactUrl: Boolean(candidateDetail),
           forceFresh: true,
+          useProxy: isSiteProxyEnabled(selectedSite),
         });
         ok = Boolean(solved.solved);
       } else {
@@ -1647,6 +1684,7 @@ export function ExtractorWorkbench({
           ua: 'mobile',
           forceFresh: true,
           verifyOnly: true,
+          useProxy: isSiteProxyEnabled(selectedSite),
         });
         ok = Boolean(res);
       }
@@ -1699,7 +1737,8 @@ export function ExtractorWorkbench({
     let activeToken = mediaProxyToken;
     if (!activeToken) {
       activeToken = await ensureMediaProxySession(
-        pv.routes.map((r) => r.capturedHeaders || {})
+        pv.routes.map((r) => r.capturedHeaders || {}),
+        isSiteProxyEnabled(selectedSite)
       );
       if (activeToken) {
         setMediaProxyToken(activeToken);
@@ -1895,11 +1934,14 @@ export function ExtractorWorkbench({
 
     setIsExtracting(true);
     try {
+      const singleMatchedSite =
+        validUrls.length === 1 ? findExistingSiteByRootDomain(validUrls[0]) : null;
       const data = await withUiTimeout(
         extractUrlsSmart(validUrls, includeDetailProbe, {
           customCookie,
           customReferer,
           customUserAgent,
+          useProxy: singleMatchedSite ? isSiteProxyEnabled(singleMatchedSite) : true,
         }),
         42000,
         '自动提取耗时过长已超时（42秒），请检查站点网络或改用源码提取'
@@ -2009,9 +2051,15 @@ export function ExtractorWorkbench({
 
       setIsExtracting(true);
       try {
+        const curlMatchedSite = findExistingSiteByRootDomain(parsedCurl.url);
         const resp = await fetch(apiUrl('/api/fetch-html'), {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...buildProxyRequestHeaders(
+              curlMatchedSite ? isSiteProxyEnabled(curlMatchedSite) : true
+            ),
+          },
           body: JSON.stringify({
             url: parsedCurl.url,
             customCookie: parsedCurl.cookie || customCookie || undefined,
@@ -2113,9 +2161,15 @@ export function ExtractorWorkbench({
 
     setIsFetchingHtml(true);
     try {
+      const targetMatchedSite = findExistingSiteByRootDomain(target);
       const resp = await fetch(apiUrl('/api/fetch-html'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...buildProxyRequestHeaders(
+            targetMatchedSite ? isSiteProxyEnabled(targetMatchedSite) : true
+          ),
+        },
         body: JSON.stringify({
           url: target,
           customCookie: customCookie.trim() || undefined,
@@ -2393,6 +2447,9 @@ export function ExtractorWorkbench({
           ua: 'mobile',
           verifyOnly: effectiveVerifyOnly,
           autoCloseOnStream: effectiveAutoCloseOnStream,
+          useProxy: existingForTarget
+            ? isSiteProxyEnabled(existingForTarget)
+            : isSiteProxyEnabled(selectedSite),
         });
         if (res) {
           const capture: InAppBrowserCapture = {
@@ -2479,6 +2536,7 @@ export function ExtractorWorkbench({
           autoCloseOnPass: true,
           autoCaptureHtml: true,
           verifyOnly: true,
+          useProxy: isSiteProxyEnabled(selectedSite),
         });
         if (!res) return;
         const notes = syncBrowserSessionEphemeral({
@@ -3435,10 +3493,17 @@ export function ExtractorWorkbench({
                             }
                             className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600 shrink-0"
                           />
-                          <button
-                            type="button"
+                          <div
+                            role="button"
+                            tabIndex={0}
                             onClick={() => onSelectSite(site.id)}
-                            className="flex-1 min-w-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                onSelectSite(site.id);
+                              }
+                            }}
+                            className="flex-1 min-w-0 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
                           >
                             <div className="flex items-center justify-between gap-2">
                               <span
@@ -3478,9 +3543,16 @@ export function ExtractorWorkbench({
                                     ? site.playbackVerification.bestStreamType.toUpperCase()
                                     : undefined
                                 }
+                                globalProxyEnabled={globalProxyEnabled}
+                                useProxy={isSiteProxyEnabled(site)}
+                                onToggleProxy={
+                                  onToggleSiteProxy
+                                    ? () => onToggleSiteProxy(site.id)
+                                    : undefined
+                                }
                               />
                             </div>
-                          </button>
+                          </div>
                           <button
                             type="button"
                             onClick={() => {
@@ -3547,6 +3619,13 @@ export function ExtractorWorkbench({
                         playbackHint={
                           selectedSite.playbackVerification?.bestStreamType
                             ? selectedSite.playbackVerification.bestStreamType.toUpperCase()
+                            : undefined
+                        }
+                        globalProxyEnabled={globalProxyEnabled}
+                        useProxy={isSiteProxyEnabled(selectedSite)}
+                        onToggleProxy={
+                          onToggleSiteProxy
+                            ? () => onToggleSiteProxy(selectedSite.id)
                             : undefined
                         }
                       />
@@ -4144,6 +4223,13 @@ export function ExtractorWorkbench({
                             fromMemory={Boolean(exactMem && (!isSitePlayableVerified(selectedSite) || !isSiteSearchVerified(selectedSite)))}
                             size="sm"
                             searchHint={selectedSite.searchUrlTemplate || undefined}
+                            globalProxyEnabled={globalProxyEnabled}
+                            useProxy={isSiteProxyEnabled(selectedSite)}
+                            onToggleProxy={
+                              onToggleSiteProxy
+                                ? () => onToggleSiteProxy(selectedSite.id)
+                                : undefined
+                            }
                           />
                         );
                       })()}
@@ -4734,6 +4820,7 @@ export function ExtractorWorkbench({
                                         src={displayPoster}
                                         alt={item.title}
                                         siteUrl={selectedSite?.mainUrl}
+                                        useProxy={isSiteProxyEnabled(selectedSite)}
                                         onTap={triggerCardAction}
                                         overlay={
                                           <>
@@ -4989,6 +5076,13 @@ export function ExtractorWorkbench({
                               playbackVerified={playOk}
                               playbackTrailerOnly={!playOk && isSitePlaybackTrailerOnly(selectedSite)}
                               size="sm"
+                              globalProxyEnabled={globalProxyEnabled}
+                              useProxy={isSiteProxyEnabled(selectedSite)}
+                              onToggleProxy={
+                                onToggleSiteProxy
+                                  ? () => onToggleSiteProxy(selectedSite.id)
+                                  : undefined
+                              }
                             />
                           );
                         })()}
@@ -5210,6 +5304,7 @@ export function ExtractorWorkbench({
                                     src={thumbSrc}
                                     alt={entry.title}
                                     siteUrl={selectedSite.mainUrl}
+                                    useProxy={isSiteProxyEnabled(selectedSite)}
                                     showLabel={false}
                                     className="h-full w-full object-cover"
                                     fallbackClassName="flex h-full w-full items-center justify-center bg-slate-100 text-slate-400"
@@ -5294,6 +5389,7 @@ export function ExtractorWorkbench({
                                   src={activePoster}
                                   alt={pv.testedTitle || '影片封面'}
                                   siteUrl={selectedSite.mainUrl}
+                                  useProxy={isSiteProxyEnabled(selectedSite)}
                                   className="block w-full h-auto object-contain"
                                 />
                               </div>
@@ -6170,6 +6266,8 @@ export function ExtractorWorkbench({
                         requestHeaders={previewRoute.requestHeaders}
                         embedUrl={previewRoute.embedUrl}
                         pageUrl={previewRoute.pageUrl}
+                        useProxy={isSiteProxyEnabled(selectedSite)}
+                        globalProxyEnabled={globalProxyEnabled}
                         onOpenEmbed={() => {
                           const targetPage =
                             previewRoute.embedUrl &&
@@ -6557,6 +6655,10 @@ export function ExtractorWorkbench({
           customCookie={customCookie}
           customReferer={customReferer}
           customUserAgent={customUserAgent}
+          useProxy={(() => {
+            const matched = findExistingSiteByRootDomain(browserUrl);
+            return matched ? isSiteProxyEnabled(matched) : isSiteProxyEnabled(selectedSite);
+          })()}
           verifyOnly={browserVerifyOnly}
           onClose={() => {
             pendingAutoBrowserCbRef.current = null;

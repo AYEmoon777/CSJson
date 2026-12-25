@@ -412,7 +412,7 @@ public final class SherpaLocalRecognizer {
         String current = initialUrl;
         for (int hops = 0; hops < 6; hops++) {
             URL u = new URL(current);
-            HttpURLConnection conn = (HttpURLConnection) u.openConnection();
+            HttpURLConnection conn = ProxyRouter.openConnection(u, true);
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(12000);
             conn.setReadTimeout(25000);

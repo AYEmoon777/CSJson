@@ -355,6 +355,11 @@ export function buildMemoryRecordFromSite(
       ? { homePageUrl: site.homePageUrl || existing?.homePageUrl }
       : {}),
     ...(site.searchTemplateLocked ? { searchTemplateLocked: true } : {}),
+    ...(site.useProxy !== undefined
+      ? { useProxy: site.useProxy }
+      : existing?.useProxy !== undefined
+        ? { useProxy: existing.useProxy }
+        : {}),
     selectors: { ...site.selectors },
     categories: (site.categories && site.categories.length > 0
       ? site.categories
@@ -532,6 +537,11 @@ export function applyMemoryRecipeToSite(
     dynamicPlayer: site.dynamicPlayer || memory.dynamicPlayer,
     requiresWebView:
       site.requiresWebView !== undefined ? site.requiresWebView : memory.requiresWebView,
+    ...(site.useProxy !== undefined
+      ? { useProxy: site.useProxy }
+      : memory.useProxy !== undefined
+        ? { useProxy: memory.useProxy }
+        : {}),
     streamHints: {
       hasM3u8: Boolean(site.streamHints?.hasM3u8 || memory.streamHints?.hasM3u8),
       hasMp4: Boolean(site.streamHints?.hasMp4 || memory.streamHints?.hasMp4),
@@ -555,6 +565,7 @@ export function hydrateSiteProfileFromMemory(memory: SiteMemoryRecord): Extracte
     mainUrl: memory.mainUrl,
     ...(memory.homePageUrl ? { homePageUrl: memory.homePageUrl } : {}),
     ...(memory.searchTemplateLocked ? { searchTemplateLocked: true } : {}),
+    ...(typeof memory.useProxy === 'boolean' ? { useProxy: memory.useProxy } : {}),
     description: memory.description,
     language: memory.language || 'zh',
     iconUrl: memory.iconUrl || '',
@@ -807,6 +818,7 @@ export function sanitizeImportedRecord(raw: unknown): SiteMemoryRecord | null {
       ? { homePageUrl: obj.homePageUrl.trim().slice(0, 500) }
       : {}),
     ...(obj.searchTemplateLocked === true ? { searchTemplateLocked: true } : {}),
+    ...(typeof obj.useProxy === 'boolean' ? { useProxy: obj.useProxy } : {}),
     selectors: sanitizeSelectors(obj.selectors),
     categories: sanitizeCategories(obj.categories),
     streamHints,

@@ -34,13 +34,19 @@ import {
   isNativeAutoChallengeAvailable,
   isNativePageHtmlAvailable,
   isNativePlaybackSniffAvailable,
+  isNativeProxyHttpAvailable,
   markEphemeralHostSessionExpired,
+  nativeProxyHttpRequest,
   sniffNativePlayback,
   solveNativeChallenge,
   stripEphemeralAntiBotCookies,
   updateHostSessionExpiryFromHeaders,
   warmNativeAdblockSession,
 } from './nativeBrowser';
+import {
+  buildProxyRequestHeaders,
+  shouldUseProxyForRequest,
+} from './proxyConfig';
 import { apiUrl } from './api';
 import type {
   BatchExtractResponse,
@@ -116,12 +122,22 @@ async function fetchWithTimeout(
   url: string,
   init: RequestInit,
   timeoutMs: number,
-  timeoutMessage: string
+  timeoutMessage: string,
+  useProxy: boolean = true
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const proxyHeaders = buildProxyRequestHeaders(useProxy);
+  let mergedHeaders = init.headers;
+  if (Object.keys(proxyHeaders).length > 0) {
+    const h = new Headers(init.headers);
+    for (const [k, v] of Object.entries(proxyHeaders)) {
+      h.set(k, v);
+    }
+    mergedHeaders = h;
+  }
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    return await fetch(url, { ...init, headers: mergedHeaders, signal: controller.signal });
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
       throw new Error(timeoutMessage);
@@ -156,6 +172,7 @@ export interface OptionalExtractHeaders {
   customCookie?: string;
   customReferer?: string;
   customUserAgent?: string;
+  useProxy?: boolean;
 }
 
 const MOBILE_UA =
@@ -272,9 +289,11 @@ async function fetchDirectly(
 
   const cap = getCapacitorBridge();
   const nativeHttp = cap?.Plugins?.CapacitorHttp;
+  const siteUseProxy = extraHeaders?.useProxy !== false;
+  const routeViaNativeSocks = shouldUseProxyForRequest(siteUseProxy) && isNativeProxyHttpAvailable();
 
-  // Prefer Capacitor's native Android HTTP plugin when running inside the APK (no CORS restrictions)
-  if (isNativeAndroidApp() && nativeHttp) {
+  // Prefer native Android HTTP when running inside the APK (no CORS restrictions)
+  if (isNativeAndroidApp() && (nativeHttp || routeViaNativeSocks)) {
     if (hasFormBody) {
       // Capacitor 6 Android CapacitorHttp expects a plain JS object when Content-Type is application/x-www-form-urlencoded
       headers['Content-Type'] = 'application/x-www-form-urlencoded';
@@ -290,12 +309,34 @@ async function fetchDirectly(
 
     let res: CapacitorHttpResponse;
     try {
-      res =
-        method === 'POST' && nativeHttp.post
-          ? await nativeHttp.post(reqOpts)
-          : method === 'POST' && nativeHttp.request
-            ? await nativeHttp.request({ ...reqOpts, method: 'POST' })
-            : await nativeHttp.get(reqOpts);
+      if (routeViaNativeSocks) {
+        const proxied = await nativeProxyHttpRequest({
+          url: targetUrl,
+          method,
+          headers,
+          ...(encodedBody !== undefined ? { data: encodedBody } : {}),
+          connectTimeout: timeoutMs,
+          readTimeout: timeoutMs,
+          responseType: 'text',
+          useProxy: true,
+        });
+        if (!proxied) throw new Error('原生 SOCKS5 代理请求不可用');
+        res = {
+          status: proxied.status,
+          url: proxied.url,
+          data: proxied.data,
+          headers: proxied.headers,
+        };
+      } else if (nativeHttp) {
+        res =
+          method === 'POST' && nativeHttp.post
+            ? await nativeHttp.post(reqOpts)
+            : method === 'POST' && nativeHttp.request
+              ? await nativeHttp.request({ ...reqOpts, method: 'POST' })
+              : await nativeHttp.get(reqOpts);
+      } else {
+        throw new Error('原生网络通道不可用');
+      }
     } catch (nativeErr) {
       const errMsg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr || '');
       const isTlsOrTransportErr =
@@ -315,6 +356,7 @@ async function fetchDirectly(
           cookie: headers['Cookie'],
           referer: headers['Referer'],
           timeoutMs: Math.max(timeoutMs, 13000),
+          useProxy: siteUseProxy,
         });
         if (hl?.ok && hl.html) {
           return {
@@ -352,6 +394,7 @@ async function fetchDirectly(
         cookie: headers['Cookie'],
         referer: headers['Referer'],
         timeoutMs: Math.max(timeoutMs, 12000),
+        useProxy: siteUseProxy,
       });
       if (hl?.ok && hl.html && !isAntiBotChallengeHtml(hl.html)) {
         return {
@@ -376,6 +419,7 @@ async function fetchDirectly(
         url: targetUrl,
         ua: 'mobile',
         forceFresh: hadCookie,
+        useProxy: siteUseProxy,
       });
       if (solved.solved) {
         return fetchDirectly(targetUrl, opts, extraHeaders, retryCount + 1);
@@ -529,7 +573,8 @@ export async function extractUrlsSmart(
         body: JSON.stringify(payload),
       },
       38000,
-      '自动提取服务响应超时（38秒），已自动停止'
+      '自动提取服务响应超时（38秒），已自动停止',
+      requestHeaders?.useProxy !== false
     );
 
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
@@ -590,6 +635,12 @@ export async function testSiteSearchSmart(
   const endpoint = apiUrl('/api/test-search');
   const hasExplicitBackend = /^https?:\/\//i.test(endpoint);
 
+  const effectiveUseProxy = requestHeaders?.useProxy ?? (site.useProxy !== false);
+  const effectiveRequestHeaders: OptionalExtractHeaders = {
+    ...requestHeaders,
+    useProxy: effectiveUseProxy,
+  };
+
   const runOnDevice = async (): Promise<LiveSearchTestResult> => {
     const initialCookies: Record<string, string> = {};
     try {
@@ -601,7 +652,7 @@ export async function testSiteSearchSmart(
       // ignore invalid mainUrl
     }
     const { fetcher: gatedFetch } = wrapFetcherWithCookieGate(
-      (url: string, opts?: PipelineFetchOptions) => fetchDirectly(url, opts, requestHeaders),
+      (url: string, opts?: PipelineFetchOptions) => fetchDirectly(url, opts, effectiveRequestHeaders),
       initialCookies
     );
     const searchFetcher: GenericSearchFetcher = async (url, opts) => {
@@ -646,7 +697,8 @@ export async function testSiteSearchSmart(
         body: JSON.stringify(payload),
       },
       32000,
-      '搜索实测请求超时（32秒），已自动停止'
+      '搜索实测请求超时（32秒），已自动停止',
+      effectiveUseProxy
     );
     const contentType = (resp.headers.get('content-type') || '').toLowerCase();
     if (!contentType.includes('application/json')) {
@@ -721,6 +773,12 @@ export async function sniffSearchDirectoriesSmart(
   const endpoint = apiUrl('/api/sniff-search');
   const hasExplicitBackend = /^https?:\/\//i.test(endpoint);
 
+  const effectiveUseProxy = requestHeaders?.useProxy ?? (site.useProxy !== false);
+  const effectiveRequestHeaders: OptionalExtractHeaders = {
+    ...requestHeaders,
+    useProxy: effectiveUseProxy,
+  };
+
   const runOnDevice = async (): Promise<SniffSearchDirectoriesResult> => {
     const initialCookies: Record<string, string> = {};
     try {
@@ -732,7 +790,7 @@ export async function sniffSearchDirectoriesSmart(
       // ignore invalid mainUrl
     }
     const { fetcher: gatedFetch } = wrapFetcherWithCookieGate(
-      (url: string, opts?: PipelineFetchOptions) => fetchDirectly(url, opts, requestHeaders),
+      (url: string, opts?: PipelineFetchOptions) => fetchDirectly(url, opts, effectiveRequestHeaders),
       initialCookies
     );
     const searchFetcher: GenericSearchFetcher = async (url, opts) => {
@@ -778,7 +836,8 @@ export async function sniffSearchDirectoriesSmart(
         body: JSON.stringify(payload),
       },
       28000,
-      '自动嗅探搜索目录超时（28秒），已自动停止'
+      '自动嗅探搜索目录超时（28秒），已自动停止',
+      effectiveUseProxy
     );
     const contentType = (resp.headers.get('content-type') || '').toLowerCase();
     if (!contentType.includes('application/json')) {
@@ -824,7 +883,8 @@ export function buildMediaProxyUrl(
  * so persisted playbackVerification routes retain their captured Referer/Origin/Cookie across reloads.
  */
 export async function ensureMediaProxySession(
-  routes: CapturedStreamHeaders[]
+  routes: CapturedStreamHeaders[],
+  useProxy: boolean = true
 ): Promise<string | undefined> {
   const endpoint = apiUrl('/api/media-proxy/session');
   const hasExplicitBackend = /^https?:\/\//i.test(endpoint);
@@ -834,7 +894,10 @@ export async function ensureMediaProxySession(
   try {
     const resp = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...buildProxyRequestHeaders(useProxy),
+      },
       body: JSON.stringify({ routes }),
     });
     if (!resp.ok) return undefined;
@@ -908,6 +971,8 @@ export async function verifySitePlaybackSmart(
   const endpoint = apiUrl('/api/verify-playback');
   const hasExplicitBackend = /^https?:\/\//i.test(endpoint);
 
+  const effectiveUseProxy = requestHeaders?.useProxy ?? (site.useProxy !== false);
+
   const runOnDevice = async (): Promise<SmartVerifyPlaybackResult> => {
     const challengeAttemptedHosts = new Set<string>();
     const onDeviceFetcher: VerifierFetcher = async (targetUrl, reqOpts) => {
@@ -916,6 +981,8 @@ export async function verifySitePlaybackSmart(
       ): Promise<import('./playbackVerifier').VerifierFetchResponse | null> => {
         const cap = getCapacitorBridge();
         const nativeHttp = cap?.Plugins?.CapacitorHttp;
+        const routeViaNativeSocks =
+          shouldUseProxyForRequest(effectiveUseProxy) && isNativeProxyHttpAvailable();
         const method = reqOpts?.method || 'GET';
         const timeoutMs = reqOpts?.timeoutMs ?? 8000;
         const hasJsonBody = Boolean(method === 'POST' && reqOpts?.jsonBody !== undefined);
@@ -938,7 +1005,7 @@ export async function verifySitePlaybackSmart(
           'User-Agent': effectiveUa,
           ...(mergedCookie ? { Cookie: mergedCookie } : {}),
         };
-        if (isNativeAndroidApp() && nativeHttp) {
+        if (isNativeAndroidApp() && (nativeHttp || routeViaNativeSocks)) {
           if (hasJsonBody) {
             headers['Content-Type'] = 'application/json';
           } else if (hasBody) {
@@ -947,23 +1014,50 @@ export async function verifySitePlaybackSmart(
           const wantBinary = Boolean(reqOpts?.maxBytes && reqOpts.maxBytes <= 131072);
           let res: CapacitorHttpResponse;
           try {
-            res =
-              method === 'POST' && nativeHttp.post
-                ? await nativeHttp.post({
-                    url: targetUrl,
-                    headers,
-                    data: hasJsonBody ? reqOpts?.jsonBody : reqOpts?.body,
-                    connectTimeout: timeoutMs,
-                    readTimeout: timeoutMs,
-                    responseType: 'text',
-                  })
-                : await nativeHttp.get({
-                    url: targetUrl,
-                    headers,
-                    connectTimeout: timeoutMs,
-                    readTimeout: timeoutMs,
-                    responseType: wantBinary ? 'arraybuffer' : 'text',
-                  });
+            if (routeViaNativeSocks) {
+              const serializedBody = hasJsonBody
+                ? JSON.stringify(reqOpts?.jsonBody)
+                : hasBody && reqOpts?.body
+                  ? new URLSearchParams(reqOpts.body).toString()
+                  : undefined;
+              const proxied = await nativeProxyHttpRequest({
+                url: targetUrl,
+                method,
+                headers,
+                ...(serializedBody !== undefined ? { data: serializedBody } : {}),
+                connectTimeout: timeoutMs,
+                readTimeout: timeoutMs,
+                responseType: wantBinary ? 'arraybuffer' : 'text',
+                useProxy: true,
+              });
+              if (!proxied) throw new Error('原生 SOCKS5 代理请求不可用');
+              res = {
+                status: proxied.status,
+                url: proxied.url,
+                data: proxied.data,
+                headers: proxied.headers,
+              };
+            } else if (nativeHttp) {
+              res =
+                method === 'POST' && nativeHttp.post
+                  ? await nativeHttp.post({
+                      url: targetUrl,
+                      headers,
+                      data: hasJsonBody ? reqOpts?.jsonBody : reqOpts?.body,
+                      connectTimeout: timeoutMs,
+                      readTimeout: timeoutMs,
+                      responseType: 'text',
+                    })
+                  : await nativeHttp.get({
+                      url: targetUrl,
+                      headers,
+                      connectTimeout: timeoutMs,
+                      readTimeout: timeoutMs,
+                      responseType: wantBinary ? 'arraybuffer' : 'text',
+                    });
+            } else {
+              throw new Error('原生网络通道不可用');
+            }
           } catch (nativeErr) {
             const errMsg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr || '');
             const isTlsOrTransportErr =
@@ -984,6 +1078,7 @@ export async function verifySitePlaybackSmart(
                 cookie: headers['Cookie'],
                 referer: headers['Referer'],
                 timeoutMs: Math.max(timeoutMs, 13000),
+                useProxy: effectiveUseProxy,
               });
               if (hl?.ok && hl.html) {
                 return {
@@ -1202,6 +1297,7 @@ export async function verifySitePlaybackSmart(
                 cookie: mergedPlayCookie,
                 referer: requestHeaders?.customReferer || `${site.mainUrl}/`,
                 timeoutMs: SILENT_SNIFF_TEMPLATE_DEFAULTS.timeoutMs,
+                useProxy: effectiveUseProxy,
               }),
           }
         : {}),
@@ -1239,7 +1335,8 @@ export async function verifySitePlaybackSmart(
         body: JSON.stringify(payload),
       },
       42000,
-      '播放解密与分片检验超时（42秒），已自动停止'
+      '播放解密与分片检验超时（42秒），已自动停止',
+      effectiveUseProxy
     );
     const contentType = (resp.headers.get('content-type') || '').toLowerCase();
     if (!contentType.includes('application/json')) {
@@ -1280,7 +1377,8 @@ export function extractHtmlLocally(url: string, html: string): ExtractedSiteProf
  * and rolling live-window / ad status (works via direct CapacitorHttp on Android or `/api/probe-stream` on Web).
  */
 export async function probeStreamLatencySmart(
-  route: VerifiedStreamRoute
+  route: VerifiedStreamRoute,
+  useProxy: boolean = true
 ): Promise<VerifiedStreamRoute> {
   const endpoint = apiUrl('/api/probe-stream');
   const hasExplicitBackend = /^https?:\/\//i.test(endpoint);
@@ -1316,9 +1414,11 @@ export async function probeStreamLatencySmart(
         const timeoutMs = reqOpts?.timeoutMs ?? 4500;
         const cap = getCapacitorBridge();
         const nativeHttp = cap?.Plugins?.CapacitorHttp;
+        const routeViaNativeSocks =
+          shouldUseProxyForRequest(useProxy) && isNativeProxyHttpAvailable();
         const wantBinary = Boolean(reqOpts?.maxBytes && reqOpts.maxBytes <= 131072);
 
-        if (isNativeAndroidApp() && nativeHttp) {
+        if (isNativeAndroidApp() && (nativeHttp || routeViaNativeSocks)) {
           const hostSession = getEphemeralHostSession(targetUrl);
           const effectiveUa =
             reqOpts?.headers?.['User-Agent'] ||
@@ -1334,13 +1434,35 @@ export async function probeStreamLatencySmart(
           if (!headers['Cookie'] && hostSession?.cookies) {
             headers['Cookie'] = hostSession.cookies;
           }
-          const nativeRes = await nativeHttp.get({
-            url: targetUrl,
-            headers,
-            connectTimeout: timeoutMs,
-            readTimeout: timeoutMs,
-            responseType: wantBinary ? 'arraybuffer' : 'text',
-          });
+          let nativeRes: CapacitorHttpResponse;
+          if (routeViaNativeSocks) {
+            const proxied = await nativeProxyHttpRequest({
+              url: targetUrl,
+              method: 'GET',
+              headers,
+              connectTimeout: timeoutMs,
+              readTimeout: timeoutMs,
+              responseType: wantBinary ? 'arraybuffer' : 'text',
+              useProxy: true,
+            });
+            if (!proxied) throw new Error('原生 SOCKS5 代理测速不可用');
+            nativeRes = {
+              status: proxied.status,
+              url: proxied.url,
+              data: proxied.data,
+              headers: proxied.headers,
+            };
+          } else if (nativeHttp) {
+            nativeRes = await nativeHttp.get({
+              url: targetUrl,
+              headers,
+              connectTimeout: timeoutMs,
+              readTimeout: timeoutMs,
+              responseType: wantBinary ? 'arraybuffer' : 'text',
+            });
+          } else {
+            throw new Error('原生测速通道不可用');
+          }
           const ct = getHeaderCI(nativeRes.headers, 'content-type').toLowerCase();
           const cr = getHeaderCI(nativeRes.headers, 'content-range');
           const crTotal = cr.match(/\/(\d+)\s*$/)?.[1];
@@ -1454,7 +1576,8 @@ export async function probeStreamLatencySmart(
         }),
       },
       10000,
-      '直链测速超时'
+      '直链测速超时',
+      useProxy
     );
     const ct = (resp.headers.get('content-type') || '').toLowerCase();
     if (!ct.includes('application/json') || !resp.ok) {

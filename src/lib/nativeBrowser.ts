@@ -6,6 +6,13 @@ import {
   SYSTEM_PLAYER_CHOOSER_PKG,
   type ExternalPlayerApp,
 } from './externalPlayer.ts';
+import {
+  buildProxyRequestHeaders,
+  shouldUseProxyForRequest,
+  type ProxyTestResult,
+  type Socks5ProxyConfig,
+} from './proxyConfig.ts';
+import { apiUrl } from './api.ts';
 
 export interface CapturedBrowserStream {
   url: string;
@@ -72,6 +79,7 @@ interface NativeBrowserPluginInterface {
     autoCaptureHtml?: boolean;
     verifyOnly?: boolean;
     autoCloseOnStream?: boolean;
+    useProxy?: boolean;
   }): Promise<NativeBrowserResult | null>;
   solveChallenge?: (options: {
     url: string;
@@ -81,6 +89,7 @@ interface NativeBrowserPluginInterface {
     forceFresh?: boolean;
     silentOnly?: boolean;
     minDwellMs?: number;
+    useProxy?: boolean;
   }) => Promise<NativeChallengeSolveResult | null>;
   clearHostCookies?: (options: { url: string }) => Promise<void>;
   fetchPageHtml?: (options: {
@@ -89,6 +98,7 @@ interface NativeBrowserPluginInterface {
     cookie?: string;
     referer?: string;
     timeoutMs?: number;
+    useProxy?: boolean;
   }) => Promise<NativePageHtmlResult | null>;
   sniffPlayback?: (options: {
     url: string;
@@ -96,6 +106,7 @@ interface NativeBrowserPluginInterface {
     cookie?: string;
     referer?: string;
     timeoutMs?: number;
+    useProxy?: boolean;
   }) => Promise<{
     used?: boolean;
     available?: boolean;
@@ -309,6 +320,7 @@ interface NativeBrowserPluginInterface {
     widthDp?: number;
     warmup?: boolean;
     mode?: 'docked' | 'overlay';
+    useProxy?: boolean;
     x?: number;
     y?: number;
     width?: number;
@@ -321,6 +333,44 @@ interface NativeBrowserPluginInterface {
     started?: boolean;
     needsPermission?: boolean;
     canDrawOverlays?: boolean;
+  } | null>;
+  configureProxy?: (options: {
+    enabled: boolean;
+    host: string;
+    port: number;
+    username?: string;
+    password?: string;
+    directHosts?: string[];
+  }) => Promise<{
+    ok?: boolean;
+    enabled?: boolean;
+    host?: string;
+    port?: number;
+    directHostCount?: number;
+  } | null>;
+  testProxy?: (options: {
+    host: string;
+    port: number;
+    username?: string;
+    password?: string;
+    timeoutMs?: number;
+  }) => Promise<ProxyTestResult | null>;
+  proxyHttpRequest?: (options: {
+    url: string;
+    method?: string;
+    headers?: Record<string, string>;
+    data?: string;
+    responseType?: 'text' | 'arraybuffer';
+    connectTimeout?: number;
+    readTimeout?: number;
+    followRedirects?: boolean;
+    useProxy?: boolean;
+  }) => Promise<{
+    status: number;
+    url?: string;
+    headers?: Record<string, string>;
+    data?: string;
+    proxied?: boolean;
   } | null>;
   stopFloatingPip?: () => Promise<{
     stopped?: boolean;
@@ -694,6 +744,7 @@ export async function openNativeBrowser(options: {
   autoCaptureHtml?: boolean;
   verifyOnly?: boolean;
   autoCloseOnStream?: boolean;
+  useProxy?: boolean;
 }): Promise<NativeBrowserResult | null> {
   const plugin = getNativeBrowserPlugin();
   if (!plugin) return null;
@@ -708,6 +759,7 @@ export async function openNativeBrowser(options: {
     ...(options.autoCaptureHtml ? { autoCaptureHtml: true } : {}),
     ...(options.verifyOnly ? { verifyOnly: true } : {}),
     ...(options.autoCloseOnStream ? { autoCloseOnStream: true } : {}),
+    useProxy: options.useProxy !== false,
   });
   if (!result || !result.url) return null;
   if (result.cookies || result.userAgent) {
@@ -755,6 +807,7 @@ export async function solveNativeChallenge(options: {
   timeoutMs?: number;
   useExactUrl?: boolean;
   forceFresh?: boolean;
+  useProxy?: boolean;
 }): Promise<NativeChallengeSolveResult> {
   const plugin = getNativeBrowserPlugin();
   if (!plugin || typeof plugin.solveChallenge !== 'function') {
@@ -791,6 +844,7 @@ export async function solveNativeChallenge(options: {
       ua: options.ua || 'mobile',
       timeoutMs: options.timeoutMs ?? 14000,
       ...(options.forceFresh ? { forceFresh: true } : {}),
+      useProxy: options.useProxy !== false,
     });
     if (res?.solved) {
       saveEphemeralHostSession(res.url || challengeUrl, res.cookies, res.userAgent);
@@ -887,6 +941,7 @@ export async function fetchNativePageHtml(options: {
   cookie?: string;
   referer?: string;
   timeoutMs?: number;
+  useProxy?: boolean;
 }): Promise<NativePageHtmlResult | null> {
   const plugin = getNativeBrowserPlugin();
   if (!plugin || typeof plugin.fetchPageHtml !== 'function') {
@@ -899,6 +954,7 @@ export async function fetchNativePageHtml(options: {
       ...(options.cookie ? { cookie: options.cookie } : {}),
       ...(options.referer ? { referer: options.referer } : {}),
       timeoutMs: options.timeoutMs ?? 12000,
+      useProxy: options.useProxy !== false,
     });
     if (res?.ok && (res.cookies || res.userAgent)) {
       saveEphemeralHostSession(
@@ -926,6 +982,7 @@ export async function sniffNativePlayback(
     cookie?: string;
     referer?: string;
     timeoutMs?: number;
+    useProxy?: boolean;
   }
 ): Promise<BrowserSniffResult> {
   const plugin = getNativeBrowserPlugin();
@@ -946,6 +1003,7 @@ export async function sniffNativePlayback(
       ...(options?.cookie ? { cookie: options.cookie } : {}),
       ...(options?.referer ? { referer: options.referer } : {}),
       timeoutMs: options?.timeoutMs ?? 10500,
+      useProxy: options?.useProxy !== false,
     });
     if (!res) {
       return {
@@ -1630,6 +1688,7 @@ export async function startNativeFloatingPip(options: {
   warmup?: boolean;
   mode?: 'docked' | 'overlay';
   dockRect?: NativeDockRect;
+  useProxy?: boolean;
 }): Promise<NativeFloatingPipResult> {
   const trimmedUrl = (options.url || '').trim();
   try {
@@ -1677,6 +1736,7 @@ export async function startNativeFloatingPip(options: {
       warmup: Boolean(options.warmup),
       ...(options.mode ? { mode: options.mode } : {}),
       ...(options.dockRect ? options.dockRect : {}),
+      useProxy: options.useProxy !== false,
     });
     return {
       started: Boolean(res?.started),
@@ -1708,5 +1768,215 @@ export async function stopNativeFloatingPip(): Promise<{ muted?: boolean; positi
     return {};
   }
 }
+
+export async function configureNativeProxy(
+  config: Socks5ProxyConfig,
+  directHosts: string[] = []
+): Promise<boolean> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.configureProxy !== 'function') return false;
+  try {
+    const res = await plugin.configureProxy({
+      enabled: Boolean(config.enabled),
+      host: config.host,
+      port: config.port,
+      username: config.username || '',
+      password: config.password || '',
+      directHosts,
+    });
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function testSocks5ProxySmart(config: Socks5ProxyConfig): Promise<ProxyTestResult> {
+  const plugin = getNativeBrowserPlugin();
+  if (plugin && typeof plugin.testProxy === 'function') {
+    try {
+      const res = await plugin.testProxy({
+        host: config.host,
+        port: config.port,
+        username: config.username || '',
+        password: config.password || '',
+        timeoutMs: 5000,
+      });
+      if (res) return res;
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : '代理测试失败',
+      };
+    }
+  }
+
+  if (typeof window !== 'undefined' && Boolean((window as CapacitorWindow).Capacitor?.isNativePlatform?.())) {
+    return {
+      ok: false,
+      message: '当前 APK 版本暂不支持原生代理测速，请更新至最新安装包',
+    };
+  }
+
+  try {
+    const resp = await fetch(apiUrl('/api/proxy/test'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        host: config.host,
+        port: config.port,
+        username: config.username || '',
+        password: config.password || '',
+      }),
+    });
+    const data = (await resp.json().catch(() => null)) as ProxyTestResult | null;
+    if (data && typeof data.ok === 'boolean') {
+      return data;
+    }
+    return { ok: false, message: `代理测试服务异常 (HTTP ${resp.status})` };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : '无法连接到代理测试接口',
+    };
+  }
+}
+
+export function isNativeProxyHttpAvailable(): boolean {
+  const plugin = getNativeBrowserPlugin();
+  return Boolean(plugin && typeof plugin.proxyHttpRequest === 'function');
+}
+
+export async function nativeProxyHttpRequest(options: {
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  data?: string;
+  responseType?: 'text' | 'arraybuffer';
+  connectTimeout?: number;
+  readTimeout?: number;
+  followRedirects?: boolean;
+  useProxy?: boolean;
+}): Promise<{
+  status: number;
+  url?: string;
+  headers?: Record<string, string>;
+  data: string;
+  proxied?: boolean;
+} | null> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.proxyHttpRequest !== 'function') return null;
+  const res = await plugin.proxyHttpRequest({
+    url: options.url,
+    method: options.method || 'GET',
+    ...(options.headers ? { headers: options.headers } : {}),
+    ...(options.data !== undefined ? { data: options.data } : {}),
+    responseType: options.responseType || 'text',
+    connectTimeout: options.connectTimeout ?? 10000,
+    readTimeout: options.readTimeout ?? 15000,
+    followRedirects: options.followRedirects !== false,
+    useProxy: options.useProxy !== false,
+  });
+  if (!res) return null;
+  return {
+    status: res.status,
+    url: res.url,
+    headers: res.headers || {},
+    data: typeof res.data === 'string' ? res.data : '',
+    proxied: res.proxied,
+  };
+}
+
+function isExternalHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const h = parsed.hostname.toLowerCase();
+    return h !== 'localhost' && h !== '127.0.0.1' && h !== '::1';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Drop-in proxy-aware fetch helper:
+ * - On Android APK with global SOCKS5 enabled and useProxy=true: routes external HTTPS/HTTP
+ *   requests through NativeBrowser.proxyHttpRequest (ProxyRouter SOCKS5 tunnel).
+ * - On Web or `/api/*` backend requests: attaches X-StreamForge-Proxy header when proxy applies.
+ */
+export async function proxyAwareFetch(
+  input: string | URL,
+  init?: RequestInit,
+  useProxy: boolean = true
+): Promise<Response> {
+  const urlStr = typeof input === 'string' ? input : input.toString();
+  const effectiveProxy = shouldUseProxyForRequest(useProxy);
+
+  if (effectiveProxy && isExternalHttpUrl(urlStr) && isNativeProxyHttpAvailable()) {
+    const reqHeaders: Record<string, string> = {};
+    if (init?.headers) {
+      if (init.headers instanceof Headers) {
+        init.headers.forEach((val, key) => {
+          reqHeaders[key] = val;
+        });
+      } else if (Array.isArray(init.headers)) {
+        for (const [k, v] of init.headers) reqHeaders[k] = v;
+      } else {
+        for (const [k, v] of Object.entries(init.headers)) {
+          if (v !== undefined) reqHeaders[k] = String(v);
+        }
+      }
+    }
+    let bodyStr: string | undefined;
+    if (typeof init?.body === 'string') {
+      bodyStr = init.body;
+    } else if (init?.body instanceof URLSearchParams) {
+      bodyStr = init.body.toString();
+    }
+    const nativeRes = await nativeProxyHttpRequest({
+      url: urlStr,
+      method: (init?.method || 'GET').toUpperCase(),
+      headers: reqHeaders,
+      ...(bodyStr !== undefined ? { data: bodyStr } : {}),
+      responseType: 'text',
+      followRedirects: init?.redirect !== 'manual',
+      useProxy: true,
+    });
+    if (nativeRes) {
+      const respHeaders = new Headers();
+      if (nativeRes.headers) {
+        for (const [k, v] of Object.entries(nativeRes.headers)) {
+          try {
+            respHeaders.set(k, String(v));
+          } catch {
+            // ignore invalid header names
+          }
+        }
+      }
+      const noBody = nativeRes.status === 204 || nativeRes.status === 304;
+      const response = new Response(noBody ? null : nativeRes.data, {
+        status: nativeRes.status || 200,
+        headers: respHeaders,
+      });
+      if (nativeRes.url) {
+        Object.defineProperty(response, 'url', { value: nativeRes.url, configurable: true });
+      }
+      return response;
+    }
+  }
+
+  const proxyHeaders = buildProxyRequestHeaders(useProxy);
+  if (Object.keys(proxyHeaders).length === 0) {
+    return fetch(urlStr, init);
+  }
+  const mergedHeaders = new Headers(init?.headers);
+  for (const [k, v] of Object.entries(proxyHeaders)) {
+    mergedHeaders.set(k, v);
+  }
+  return fetch(urlStr, {
+    ...init,
+    headers: mergedHeaders,
+  });
+}
+
 
 

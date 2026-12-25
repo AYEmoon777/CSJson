@@ -1,3 +1,5 @@
+import { proxyAwareFetch } from './nativeBrowser';
+
 export type SubtitleDisplayMode = 'bilingual' | 'zh' | 'ja';
 export type SubtitleFontSize = 'sm' | 'md' | 'lg';
 export type SubtitleEnginePref = 'auto' | 'local' | 'cloud';
@@ -282,13 +284,14 @@ export function computeOptimalSyncLeadMs(
   prevLeadMs?: number
 ): number {
   const safeRtt = Number.isFinite(measuredAsrRttMs) ? Math.max(250, Math.min(6000, measuredAsrRttMs)) : 1200;
-  const safeChunk = Number.isFinite(chunkDurationMs) ? Math.max(900, Math.min(3400, chunkDurationMs)) : 2100;
-  // Lead must cover: chunk capture + pause flush (~430ms) + cloud RTT + safety margin (~550ms)
-  const rawTarget = Math.round(safeChunk + 430 + safeRtt + 550);
-  const clamped = Math.max(3000, Math.min(8200, rawTarget));
+  // Always reserve headroom for a full continuous dialogue clause (~2.1s) so long lines never arrive late
+  const safeChunk = Number.isFinite(chunkDurationMs) ? Math.max(2100, Math.min(2600, chunkDurationMs)) : 2100;
+  // Lead covers: clause capture + crisp pause flush (~300ms) + cloud RTT + render/eye-scan margin (~750ms)
+  const rawTarget = Math.round(safeChunk + 300 + safeRtt + 750);
+  const clamped = Math.max(3200, Math.min(8200, rawTarget));
   if (typeof prevLeadMs === 'number' && Number.isFinite(prevLeadMs) && prevLeadMs > 0) {
     // Smooth EMA so occasional network spikes don't jerk the look-ahead window
-    return Math.round(Math.max(3000, Math.min(8200, prevLeadMs * 0.65 + clamped * 0.35)));
+    return Math.round(Math.max(3200, Math.min(8200, prevLeadMs * 0.65 + clamped * 0.35)));
   }
   return clamped;
 }
@@ -419,33 +422,45 @@ export function computeJapaneseKaraokeState(
 
 /**
  * Picks the exact timestamped subtitle cue for the current video playback position (ms).
- * Holds a finished cue gently for `holdAfterMs` (default 480ms) if the next cue has not begun.
+ * Pre-displays an upcoming cue 220ms before speech onset so the viewer's eye scans it
+ * comfortably before the first syllable, seamlessly hands off 120ms ahead on back-to-back
+ * lines, and gently holds finished cues for `holdAfterMs` during natural pauses.
  */
 export function pickActiveSubtitleCue(
   cues: SubtitleSyncCue[],
   playPosMs: number,
-  holdAfterMs = 480
+  holdAfterMs = 560,
+  preDisplayLeadMs = 220
 ): SubtitleSyncCue | null {
   if (!cues || cues.length === 0 || !Number.isFinite(playPosMs)) return null;
+  const handoffLeadMs = Math.min(120, preDisplayLeadMs);
+
+  // 1) Active speaking cue (with crisp 120ms handoff to the next back-to-back cue)
   let active: SubtitleSyncCue | null = null;
   for (let i = 0; i < cues.length; i++) {
     const c = cues[i];
-    if (playPosMs >= c.startMs - 80 && playPosMs <= c.endMs) {
+    if (playPosMs >= c.startMs - handoffLeadMs && playPosMs <= c.endMs) {
       active = c;
     }
   }
   if (active) return active;
 
-  // Check for a recently completed cue still within natural hold tail (as long as next cue hasn't started)
-  let recent: SubtitleSyncCue | null = null;
+  // 2) Pre-display upcoming cue 220ms early when no earlier cue is speaking
+  for (let i = 0; i < cues.length; i++) {
+    const c = cues[i];
+    if (playPosMs >= c.startMs - preDisplayLeadMs && playPosMs <= c.endMs) {
+      return c;
+    }
+  }
+
+  // 3) Check for a recently completed cue still within natural hold tail
   for (let i = cues.length - 1; i >= 0; i--) {
     const c = cues[i];
     if (playPosMs > c.endMs && playPosMs <= c.endMs + holdAfterMs) {
-      recent = c;
-      break;
+      return c;
     }
   }
-  return recent;
+  return null;
 }
 
 export function computeFloatRms(samples: Float32Array): number {
@@ -667,7 +682,7 @@ export function startWebVideoSubtitleTap(
   let shadowSyncInterval: number | null = null;
   let rafId: number | null = null;
 
-  let targetLeadMs = 4200;
+  let targetLeadMs = 4800;
   let measuredLatencyMs = 0;
   let cueQueue: SubtitleSyncCue[] = [];
   let lastDispatchedCueId = '';
@@ -680,7 +695,8 @@ export function startWebVideoSubtitleTap(
   let speechEndMediaMs = 0;
   let speechStartedAtWall = 0;
   let lastVoiceAtWall = 0;
-  let inFlight = false;
+  let softDipStartWall = 0;
+  let inFlightCount = 0;
   let lastContextJa = '';
   let nonZeroSeen = false;
   let playingSilentFrames = 0;
@@ -688,13 +704,17 @@ export function startWebVideoSubtitleTap(
 
   const TARGET_RATE = 16000;
   const VAD_THRESHOLD = 0.008;
-  const MIN_SPEECH_SAMPLES = Math.round(TARGET_RATE * 0.95);
-  const MAX_SPEECH_SAMPLES = Math.round(TARGET_RATE * 2.9);
-  const PAUSE_FLUSH_MS = 430;
+  const SOFT_DIP_THRESHOLD = VAD_THRESHOLD * 1.35;
+  const MIN_SPEECH_SAMPLES = Math.round(TARGET_RATE * 0.72);
+  const SOFT_SPLIT_SAMPLES = Math.round(TARGET_RATE * 1.25);
+  const MAX_SPEECH_SAMPLES = Math.round(TARGET_RATE * 2.1);
+  const PAUSE_FLUSH_MS = 300;
+  const SOFT_DIP_FLUSH_MS = 110;
+  const MAX_CONCURRENT_REQUESTS = 2;
 
   const emitSyncState = () => {
     callbacks.onSyncState?.({
-      buffering: syncBuffering,
+      buffering: false,
       leadMs: targetLeadMs,
       measuredLatencyMs,
       lookAheadActive,
@@ -709,10 +729,10 @@ export function startWebVideoSubtitleTap(
     speechEndMediaMs = 0;
     speechStartedAtWall = 0;
     lastVoiceAtWall = 0;
+    softDipStartWall = 0;
   };
 
   const finishSyncPrebuffer = () => {
-    if (!syncBuffering) return;
     syncBuffering = false;
     if (prebufferDeadlineTimer !== null) {
       window.clearTimeout(prebufferDeadlineTimer);
@@ -732,27 +752,17 @@ export function startWebVideoSubtitleTap(
     lastDispatchedCueId = '';
     clearBuffers();
     const safeSec = Math.max(0, fromSec);
+    // Silent background look-ahead catch-up: never pause main playback or flash intermittent sync prompts
+    syncBuffering = false;
+    pausedMainForSync = false;
     try {
       shadowVideo.currentTime = safeSec;
+      shadowVideo.playbackRate = 1.26;
       void shadowVideo.play().catch(() => {});
     } catch {
       // ignore seek before ready
     }
-    if (!video.paused && !video.ended) {
-      pausedMainForSync = true;
-      video.pause();
-    }
-    syncBuffering = true;
     emitSyncState();
-    callbacks.onStatus('正在校准云端音画同步（预缓冲即将播放的语音）...', '智能同步云端');
-    if (prebufferDeadlineTimer !== null) {
-      window.clearTimeout(prebufferDeadlineTimer);
-    }
-    // Never stall long during silent intros: resume automatically after max 3.8s
-    prebufferDeadlineTimer = window.setTimeout(() => {
-      prebufferDeadlineTimer = null;
-      finishSyncPrebuffer();
-    }, 3800);
   };
 
   const flushToServer = async (
@@ -761,8 +771,10 @@ export function startWebVideoSubtitleTap(
     capturedEndMs: number,
     capturedRms: number[]
   ) => {
-    if (stopped || inFlight || speechSamples < Math.round(TARGET_RATE * 0.6)) {
-      clearBuffers();
+    if (stopped || inFlightCount >= MAX_CONCURRENT_REQUESTS || speechSamples < Math.round(TARGET_RATE * 0.55)) {
+      if (speechSamples < Math.round(TARGET_RATE * 0.55)) {
+        clearBuffers();
+      }
       return;
     }
     const merged = new Int16Array(speechSamples);
@@ -771,24 +783,28 @@ export function startWebVideoSubtitleTap(
       merged.set(chunk, offset);
       offset += chunk.length;
     }
-    const chunkDurationMs = Math.max(700, Math.round((merged.length * 1000) / TARGET_RATE));
+    const chunkDurationMs = Math.max(650, Math.round((merged.length * 1000) / TARGET_RATE));
     const genAtSend = seekGeneration;
     clearBuffers();
 
-    inFlight = true;
+    inFlightCount++;
     const reqStartedAt = Date.now();
     try {
       const wavBytes = encodePcm16ToWavBytes(merged, TARGET_RATE);
       const audioBase64 = bytesToBase64(wavBytes);
-      const resp = await fetch(endpointUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          audioBase64,
-          mimeType: 'audio/wav',
-          prevContext: lastContextJa,
-        }),
-      });
+      const resp = await proxyAwareFetch(
+        endpointUrl,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            audioBase64,
+            mimeType: 'audio/wav',
+            prevContext: lastContextJa,
+          }),
+        },
+        true
+      );
       if (stopped || genAtSend !== seekGeneration) return;
       const data = (await resp.json().catch(() => ({}))) as {
         ja?: string;
@@ -872,7 +888,7 @@ export function startWebVideoSubtitleTap(
         callbacks.onStatus('字幕接口暂不可达（请在网络畅通环境或 Android 客户端使用）');
       }
     } finally {
-      inFlight = false;
+      inFlightCount = Math.max(0, inFlightCount - 1);
     }
   };
 
@@ -907,6 +923,7 @@ export function startWebVideoSubtitleTap(
       if (rms >= VAD_THRESHOLD) {
         if (speechSamples === 0) {
           speechStartedAtWall = now;
+          softDipStartWall = 0;
           speechStartMediaMs = Math.max(0, Math.round(mediaNowMs - frameDurMs));
         }
         lastVoiceAtWall = now;
@@ -915,7 +932,13 @@ export function startWebVideoSubtitleTap(
         const pcm16 = downsampleFloat32ToInt16(input, inputRate, TARGET_RATE);
         speechChunks.push(pcm16);
         speechSamples += pcm16.length;
+        if (rms < SOFT_DIP_THRESHOLD) {
+          if (softDipStartWall === 0) softDipStartWall = now;
+        } else {
+          softDipStartWall = 0;
+        }
       } else if (speechSamples > 0) {
+        if (softDipStartWall === 0) softDipStartWall = now;
         if (now - lastVoiceAtWall < PAUSE_FLUSH_MS) {
           speechRmsFrames.push(rms);
           const pcm16 = downsampleFloat32ToInt16(input, inputRate, TARGET_RATE);
@@ -926,12 +949,14 @@ export function startWebVideoSubtitleTap(
 
       const enoughSpeechAndPaused =
         speechSamples >= MIN_SPEECH_SAMPLES && lastVoiceAtWall > 0 && now - lastVoiceAtWall >= PAUSE_FLUSH_MS;
+      const softBreathSplit =
+        speechSamples >= SOFT_SPLIT_SAMPLES && softDipStartWall > 0 && now - softDipStartWall >= SOFT_DIP_FLUSH_MS;
       const reachedMaxChunk =
-        speechSamples >= MAX_SPEECH_SAMPLES || (speechStartedAtWall > 0 && now - speechStartedAtWall >= 3100);
+        speechSamples >= MAX_SPEECH_SAMPLES || (speechStartedAtWall > 0 && speechSamples >= MIN_SPEECH_SAMPLES && now - speechStartedAtWall >= 2250);
 
-      if ((enoughSpeechAndPaused || reachedMaxChunk) && !inFlight) {
+      if ((enoughSpeechAndPaused || softBreathSplit || reachedMaxChunk) && inFlightCount < MAX_CONCURRENT_REQUESTS) {
         const sMs = speechStartMediaMs;
-        const eMs = Math.max(sMs + 700, speechEndMediaMs);
+        const eMs = Math.max(sMs + 650, speechEndMediaMs);
         const rmsCopy = speechRmsFrames.slice();
         void flushToServer(tapVideo, sMs, eMs, rmsCopy);
       }
@@ -947,7 +972,7 @@ export function startWebVideoSubtitleTap(
     if (stopped) return;
     if (lookAheadActive) {
       const playMs = Math.round(video.currentTime * 1000);
-      const cue = pickActiveSubtitleCue(cueQueue, playMs, 480);
+      const cue = pickActiveSubtitleCue(cueQueue, playMs, 560, 220);
       if (cue) {
         const dur = Math.max(300, cue.endMs - cue.startMs);
         const normT = Math.max(0, Math.min(1, (playMs - cue.startMs) / dur));
@@ -1051,32 +1076,40 @@ export function startWebVideoSubtitleTap(
         video.addEventListener('seeked', onMainSeeked);
 
         // Drift-lock controller keeps shadow video steadily `targetLeadMs` ahead of visible video
+        // using gentle 1.26x catch-up without pausing main playback or skipping dialogue audio
         shadowSyncInterval = window.setInterval(() => {
           if (stopped || !shadowVideo || !lookAheadActive) return;
           const mainMs = video.currentTime * 1000;
           const shadowMs = shadowVideo.currentTime * 1000;
           const lead = shadowMs - mainMs;
 
-          if (syncBuffering && lead >= targetLeadMs) {
-            finishSyncPrebuffer();
-            return;
-          }
           if (video.paused && !pausedMainForSync) {
-            if (lead >= targetLeadMs + 1400 && !shadowVideo.paused) {
+            if (lead >= targetLeadMs + 1200 && !shadowVideo.paused) {
+              shadowVideo.playbackRate = 1.0;
               shadowVideo.pause();
             }
             return;
           }
-          if (lead > targetLeadMs + 1600) {
-            if (!shadowVideo.paused) shadowVideo.pause();
-          } else if (lead < targetLeadMs - 400) {
-            if (lead < -500) {
-              try {
-                shadowVideo.currentTime = Math.max(0, (mainMs + 400) / 1000);
-              } catch {
-                // ignore
+          if (lead < -1800 || lead > targetLeadMs + 4200) {
+            try {
+              shadowVideo.currentTime = Math.max(0, (mainMs + Math.min(1800, targetLeadMs)) / 1000);
+              shadowVideo.playbackRate = 1.26;
+              if (shadowVideo.paused && !shadowVideo.ended) {
+                void shadowVideo.play().catch(() => {});
               }
+            } catch {
+              // ignore
             }
+          } else if (lead > targetLeadMs + 1100) {
+            shadowVideo.playbackRate = 1.0;
+            if (!shadowVideo.paused) shadowVideo.pause();
+          } else if (lead < targetLeadMs - 350) {
+            shadowVideo.playbackRate = 1.26;
+            if (shadowVideo.paused && !shadowVideo.ended) {
+              void shadowVideo.play().catch(() => {});
+            }
+          } else {
+            shadowVideo.playbackRate = 1.0;
             if (shadowVideo.paused && !shadowVideo.ended) {
               void shadowVideo.play().catch(() => {});
             }

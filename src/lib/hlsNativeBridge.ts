@@ -7,10 +7,13 @@ import type {
 } from 'hls.js';
 import type { CapturedStreamHeaders } from '../types/cloudstream';
 import {
+  isNativeProxyHttpAvailable,
   isNativeWebViewFetchAvailable,
+  nativeProxyHttpRequest,
   nativeWebViewFetch,
   type NativeWebViewFetchResult,
 } from './nativeBrowser.ts';
+import { shouldUseProxyForRequest } from './proxyConfig.ts';
 
 export interface NativeHttpGetOptions {
   url: string;
@@ -43,8 +46,32 @@ export type WebViewRelayFetchFn = (options: {
 const DEFAULT_NATIVE_HLS_UA =
   'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
 
-export function getNativeHttpClient(): NativeHttpClient | null {
+export function getNativeHttpClient(useProxy: boolean = true): NativeHttpClient | null {
   if (typeof window === 'undefined') return null;
+  if (shouldUseProxyForRequest(useProxy) && isNativeProxyHttpAvailable()) {
+    return {
+      get: async (options: NativeHttpGetOptions): Promise<NativeHttpResponse> => {
+        const res = await nativeProxyHttpRequest({
+          url: options.url,
+          method: 'GET',
+          headers: options.headers,
+          connectTimeout: options.connectTimeout ?? 10000,
+          readTimeout: options.readTimeout ?? 15000,
+          responseType: options.responseType === 'arraybuffer' ? 'arraybuffer' : 'text',
+          useProxy: true,
+        });
+        if (!res) {
+          throw new Error('原生 SOCKS5 代理请求失败');
+        }
+        return {
+          status: res.status,
+          url: res.url,
+          data: res.data,
+          headers: res.headers,
+        };
+      },
+    };
+  }
   const win = window as unknown as {
     Capacitor?: {
       isNativePlatform?: () => boolean;
@@ -232,10 +259,12 @@ export function createCapacitorHlsLoaderClass(
   options?: {
     webViewFetchOverride?: WebViewRelayFetchFn;
     onRelayActivated?: () => void;
+    useProxy?: boolean;
   }
 ): new (config: unknown) => Loader<LoaderContext> {
   // Remember hosts that require Chromium WebView relay across playlists & segments for this player session
   const webViewRelayHosts = new Set<string>();
+  const siteUseProxy = options?.useProxy !== false;
 
   const resolveWebViewFetch = (): WebViewRelayFetchFn | null => {
     if (options?.webViewFetchOverride) return options.webViewFetchOverride;
@@ -281,7 +310,7 @@ export function createCapacitorHlsLoaderClass(
       config: LoaderConfiguration,
       callbacks: LoaderCallbacks<LoaderContext>
     ): void {
-      const nativeHttp = clientOverride || getNativeHttpClient();
+      const nativeHttp = clientOverride || getNativeHttpClient(siteUseProxy);
       if (!nativeHttp) {
         callbacks.onError(
           { code: 0, text: '未检测到原生 CapacitorHttp 插件' },

@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { apiUrl } from '../lib/api';
 import type { CapturedBrowserStream } from '../lib/nativeBrowser';
+import { buildProxyRequestHeaders } from '../lib/proxyConfig';
 
 type UaMode = 'mobile' | 'desktop';
 type ViewportPreset = 'responsive' | 'mobile' | 'tablet';
@@ -41,6 +42,7 @@ interface InAppBrowserProps {
   customCookie?: string;
   customReferer?: string;
   customUserAgent?: string;
+  useProxy?: boolean;
   verifyOnly?: boolean;
   onClose: () => void;
   onVerifyDone?: () => void;
@@ -68,6 +70,7 @@ export function InAppBrowser({
   customCookie,
   customReferer,
   customUserAgent,
+  useProxy,
   verifyOnly = false,
   onClose,
   onVerifyDone,
@@ -269,7 +272,10 @@ export function InAppBrowser({
       // Fallback: fetch current URL via backend /api/fetch-html with matching UA profile
       const resp = await fetch(apiUrl('/api/fetch-html'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...buildProxyRequestHeaders(useProxy),
+        },
         body: JSON.stringify({
           url: currentUrl,
           profile: uaMode,
@@ -312,7 +318,7 @@ export function InAppBrowser({
     } finally {
       setIsCapturing(false);
     }
-  }, [currentUrl, customCookie, customReferer, customUserAgent, engineMode, pageTitle, uaMode]);
+  }, [currentUrl, customCookie, customReferer, customUserAgent, engineMode, pageTitle, uaMode, useProxy]);
 
   async function handleCopySource() {
     if (verifyOnly) return;

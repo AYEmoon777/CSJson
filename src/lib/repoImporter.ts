@@ -447,6 +447,7 @@ export function sanitizeImportedSite(raw: unknown, index: number): ExtractedSite
       ? { homePageUrl: safeHttpUrl(obj.homePageUrl, '').slice(0, 500) }
       : {}),
     ...(obj.searchTemplateLocked === true ? { searchTemplateLocked: true } : {}),
+    ...(typeof obj.useProxy === 'boolean' ? { useProxy: obj.useProxy } : {}),
     ...(dynamicPlayer ? { dynamicPlayer } : {}),
   };
 }
@@ -524,6 +525,7 @@ function siteFromLegacyRule(
       ? { extractionStrategy: rule.extractionStrategy.trim().slice(0, 120) }
       : {}),
     ...(rule.requiresWebView ? { requiresWebView: true } : {}),
+    ...(typeof rule.useProxy === 'boolean' ? { useProxy: rule.useProxy } : {}),
     ...(searchConfig ? { searchConfig } : {}),
     ...(dynamicPlayer ? { dynamicPlayer } : {}),
     ...(playbackVerification ? { playbackVerification } : {}),

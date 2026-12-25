@@ -26,6 +26,7 @@ interface SiteMemoryViewProps {
   onRunAutoVerify: (record: SiteMemoryRecord) => void;
   onDeleteRecord: (id: string) => void;
   onGoToExtractor: () => void;
+  globalProxyEnabled?: boolean;
 }
 
 function formatShortTime(iso: string): string {
@@ -50,6 +51,7 @@ export function SiteMemoryView({
   onRunAutoVerify,
   onDeleteRecord,
   onGoToExtractor,
+  globalProxyEnabled = false,
 }: SiteMemoryViewProps) {
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'both' | 'playback_only'>('all');
@@ -250,6 +252,8 @@ export function SiteMemoryView({
                         searchVerified={Boolean(rec.searchVerified || rec.searchConfig?.verified)}
                         playbackVerified={rec.playbackVerified !== false}
                         size="md"
+                        globalProxyEnabled={globalProxyEnabled}
+                        useProxy={rec.useProxy !== false}
                         searchHint={rec.searchUrlTemplate || undefined}
                         playbackHint={
                           rec.bestStreamType

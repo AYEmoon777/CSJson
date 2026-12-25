@@ -151,6 +151,7 @@ public class FloatingPipService extends Service {
     public static final String EXTRA_DOCK_OFFSET_Y = "extra_dock_offset_y";
     public static final String EXTRA_DOCK_RADIUS_DP = "extra_dock_radius_dp";
     public static final String EXTRA_DOCK_VISIBLE = "extra_dock_visible";
+    public static final String EXTRA_USE_PROXY = "extra_use_proxy";
 
     private static final String CHANNEL_ID = "floating_pip_channel";
     private static final int NOTIFICATION_ID = 43021;
@@ -572,6 +573,7 @@ public class FloatingPipService extends Service {
     private ExoPlayer shadowSubtitlePlayer;
     private String lastPlayUrl = "";
     private boolean lastPlayIsHls = false;
+    private volatile boolean currentUseProxy = true;
     private boolean subtitleSyncPrebuffering = false;
     private boolean resumeMainAfterSync = false;
     private long syncPrebufferStartedAtMs = 0L;
@@ -814,6 +816,9 @@ public class FloatingPipService extends Service {
         int requestedWidthDp = intent.getIntExtra(EXTRA_WIDTH_DP, 250);
         String requestedMode = intent.getStringExtra(EXTRA_MODE);
         boolean startDocked = MODE_DOCKED.equals(requestedMode);
+        boolean nextUseProxy = intent.getBooleanExtra(EXTRA_USE_PROXY, true);
+        ProxyRouter.init(this);
+        ProxyRouter.ensureWebViewPolicyForUrl(this, nextUrl, nextUseProxy);
 
         if (intent.hasExtra(EXTRA_DOCK_W) && intent.getIntExtra(EXTRA_DOCK_W, 0) > 0) {
             dockX = intent.getIntExtra(EXTRA_DOCK_X, 0);
@@ -826,10 +831,11 @@ public class FloatingPipService extends Service {
             dockVisible = intent.getBooleanExtra(EXTRA_DOCK_VISIBLE, true);
         }
 
-        // If the exact same stream is already alive, DO NOT reload — just update mode/state!
-        boolean sameStreamAlive = sRunning && exoPlayer != null && nextUrl.equals(currentUrl) && sLastError.isEmpty();
+        // If the exact same stream is already alive with the same proxy policy, DO NOT reload — just update mode/state!
+        boolean sameStreamAlive = sRunning && exoPlayer != null && nextUrl.equals(currentUrl) && currentUseProxy == nextUseProxy && sLastError.isEmpty();
 
         currentUrl = nextUrl;
+        currentUseProxy = nextUseProxy;
         sCurrentUrl = nextUrl;
         currentStreamType = nextStreamType;
         currentTitle = nextTitle;
@@ -2141,7 +2147,7 @@ public class FloatingPipService extends Service {
 
                 boolean isCrossOrigin = !streamHost.isEmpty() && !refHost.isEmpty() && !streamHost.equals(refHost);
 
-                conn = (HttpURLConnection) url.openConnection();
+                conn = ProxyRouter.openConnection(url, currentUseProxy);
                 conn.setInstanceFollowRedirects(false);
                 conn.setConnectTimeout(10000);
                 conn.setReadTimeout(15000);
@@ -2910,8 +2916,8 @@ public class FloatingPipService extends Service {
         subtitleContainer.setGravity(Gravity.CENTER_HORIZONTAL);
         subtitleContainer.setClickable(false);
         subtitleContainer.setFocusable(false);
-        subtitleContainer.setBackground(roundedBg(Color.parseColor("#B8020617"), Color.parseColor("#2EFFFFFF"), 8));
-        subtitleContainer.setPadding(dp(10), dp(4), dp(10), dp(5));
+        subtitleContainer.setBackground(roundedBg(Color.parseColor("#C4020617"), Color.parseColor("#26FFFFFF"), 9));
+        subtitleContainer.setPadding(dp(12), dp(5), dp(12), dp(6));
         subtitleContainer.setVisibility(View.GONE);
         subtitleContainer.setAlpha(0f);
 
@@ -2920,8 +2926,9 @@ public class FloatingPipService extends Service {
         subtitleZhView.setTypeface(Typeface.DEFAULT_BOLD);
         subtitleZhView.setGravity(Gravity.CENTER);
         subtitleZhView.setMaxLines(2);
+        subtitleZhView.setLineSpacing(0f, 1.12f);
         subtitleZhView.setEllipsize(TextUtils.TruncateAt.END);
-        subtitleZhView.setShadowLayer(4f, 0f, 1.5f, Color.parseColor("#E6000000"));
+        subtitleZhView.setShadowLayer(4.5f, 0f, 1.5f, Color.parseColor("#EB000000"));
         subtitleContainer.addView(subtitleZhView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -2929,11 +2936,12 @@ public class FloatingPipService extends Service {
         subtitleJaView.setTextColor(Color.parseColor("#CBD5E1"));
         subtitleJaView.setGravity(Gravity.CENTER);
         subtitleJaView.setMaxLines(2);
+        subtitleJaView.setLineSpacing(0f, 1.10f);
         subtitleJaView.setEllipsize(TextUtils.TruncateAt.END);
-        subtitleJaView.setShadowLayer(3f, 0f, 1f, Color.parseColor("#CC000000"));
+        subtitleJaView.setShadowLayer(3.5f, 0f, 1f, Color.parseColor("#D9000000"));
         LinearLayout.LayoutParams jaLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        jaLp.topMargin = dp(1);
+        jaLp.topMargin = dp(2);
         subtitleContainer.addView(subtitleJaView, jaLp);
 
         FrameLayout.LayoutParams subParams = new FrameLayout.LayoutParams(
@@ -3706,6 +3714,7 @@ public class FloatingPipService extends Service {
             }
             try {
                 shadowSubtitlePlayer.seekTo(mainPos);
+                shadowSubtitlePlayer.setPlaybackSpeed(1.28f);
                 shadowSubtitlePlayer.setPlayWhenReady(true);
             } catch (Exception ignored) {
             }
@@ -3825,23 +3834,19 @@ public class FloatingPipService extends Service {
 
     private void beginNativeSyncPrebuffer(long targetPosMs) {
         if (exoPlayer == null || !sSubtitleEnabled || !sSubtitleSyncEnabled) return;
-        boolean shouldResume = false;
-        try {
-            shouldResume = exoPlayer.isPlaying() || exoPlayer.getPlayWhenReady();
-        } catch (Exception ignored) {
-        }
-        resumeMainAfterSync = shouldResume;
-        subtitleSyncPrebuffering = true;
-        sSubtitleSyncBuffering = true;
+        // Silent background look-ahead catch-up: never freeze main playback or pop up disruptive sync prompts.
+        resumeMainAfterSync = false;
+        subtitleSyncPrebuffering = false;
+        sSubtitleSyncBuffering = false;
         syncPrebufferStartedAtMs = System.currentTimeMillis();
         syncPrebufferTargetPosMs = Math.max(0L, targetPosMs);
-        if (shouldResume) {
+        if (shadowSubtitlePlayer != null) {
             try {
-                exoPlayer.pause();
+                shadowSubtitlePlayer.setPlaybackSpeed(1.28f);
+                shadowSubtitlePlayer.setPlayWhenReady(true);
             } catch (Exception ignored) {
             }
         }
-        renderNativeSubtitleOverlay();
     }
 
     private void finishNativeSyncPrebuffer(boolean resumeIfNeeded) {
@@ -3871,6 +3876,7 @@ public class FloatingPipService extends Service {
         if (shadowSubtitlePlayer != null && canUseLookAheadSync()) {
             try {
                 shadowSubtitlePlayer.seekTo(Math.max(0L, targetMs));
+                shadowSubtitlePlayer.setPlaybackSpeed(1.28f);
                 shadowSubtitlePlayer.setPlayWhenReady(true);
                 beginNativeSyncPrebuffer(targetMs);
             } catch (Exception ignored) {
@@ -3933,29 +3939,42 @@ public class FloatingPipService extends Service {
         if (!mainPlaying) {
             // Pause shadow once lead window is filled so paused videos never waste cloud quota
             try {
-                shadowSubtitlePlayer.setPlayWhenReady(leadMs < targetLead - 300L);
+                boolean needFill = leadMs < targetLead - 250L;
+                shadowSubtitlePlayer.setPlaybackSpeed(needFill ? 1.25f : 1.0f);
+                shadowSubtitlePlayer.setPlayWhenReady(needFill);
             } catch (Exception ignored) {
             }
             return;
         }
 
-        if (leadMs < targetLead - 1900L || leadMs > targetLead + 3400L) {
-            long desired = mainPos + targetLead;
+        if (leadMs < -1800L || leadMs > targetLead + 4200L) {
+            // Only hard-seek shadow after real drift/recovery; keep target close so no dialogue is skipped
+            long desired = mainPos + Math.min(1800L, targetLead);
             if (dur > 0L && dur != C.TIME_UNSET) {
                 desired = Math.min(Math.max(0L, dur - 500L), desired);
             }
             try {
                 shadowSubtitlePlayer.seekTo(Math.max(0L, desired));
+                shadowSubtitlePlayer.setPlaybackSpeed(1.28f);
                 shadowSubtitlePlayer.setPlayWhenReady(true);
             } catch (Exception ignored) {
             }
-        } else if (leadMs > targetLead + 850L) {
+        } else if (leadMs < targetLead - 350L) {
+            // Smooth silent 1.28x catch-up builds look-ahead headroom without skipping a single word
             try {
+                shadowSubtitlePlayer.setPlaybackSpeed(1.28f);
+                shadowSubtitlePlayer.setPlayWhenReady(true);
+            } catch (Exception ignored) {
+            }
+        } else if (leadMs > targetLead + 950L) {
+            try {
+                shadowSubtitlePlayer.setPlaybackSpeed(1.0f);
                 shadowSubtitlePlayer.setPlayWhenReady(false);
             } catch (Exception ignored) {
             }
         } else {
             try {
+                shadowSubtitlePlayer.setPlaybackSpeed(1.0f);
                 shadowSubtitlePlayer.setPlayWhenReady(true);
             } catch (Exception ignored) {
             }
@@ -4005,8 +4024,7 @@ public class FloatingPipService extends Service {
                 || !frame.zh.equals(lastRenderedZh)
                 || frame.litCount != lastRenderedLit
                 || frame.activeCharIndex != lastRenderedActive
-                || sSubtitleKaraokeEnabled != lastRenderedKaraoke
-                || subtitleSyncPrebuffering;
+                || sSubtitleKaraokeEnabled != lastRenderedKaraoke;
         if (visualChanged) {
             lastRenderedJa = frame.ja;
             lastRenderedZh = frame.zh;
@@ -4060,32 +4078,13 @@ public class FloatingPipService extends Service {
             return;
         }
 
-        if (subtitleSyncPrebuffering) {
-            subtitleZhView.setVisibility(View.GONE);
-            subtitleJaView.setText("正在校准音画同步 · 即将零延迟跟读...");
-            subtitleJaView.setTextColor(Color.parseColor("#FDE68A"));
-            subtitleJaView.setVisibility(View.VISIBLE);
-            showSubtitleContainerAnimated();
-            return;
-        }
-
         String ja = frame != null ? frame.ja.trim() : "";
         String zh = frame != null ? frame.zh.trim() : "";
-        String status = (frame != null && !frame.statusText.isEmpty())
-                ? frame.statusText.trim()
-                : (sSubtitleStatus != null ? sSubtitleStatus.trim() : "");
         String mode = sSubtitleMode != null ? sSubtitleMode : "bilingual";
 
         boolean hasSpeech = !ja.isEmpty() || !zh.isEmpty();
         if (!hasSpeech) {
-            if (!status.isEmpty()) {
-                subtitleZhView.setVisibility(View.GONE);
-                subtitleJaView.setText(status);
-                subtitleJaView.setTextColor(Color.parseColor("#93C5FD"));
-                subtitleJaView.setVisibility(View.VISIBLE);
-                showSubtitleContainerAnimated();
-                return;
-            }
+            // Keep the subtitle area 100% clean during silent gaps — never flash intermittent sync/status prompts
             subtitleContainer.animate().cancel();
             subtitleContainer.setAlpha(0f);
             subtitleContainer.setVisibility(View.GONE);
@@ -4168,20 +4167,9 @@ public class FloatingPipService extends Service {
         }
         if (subtitleContainer == null || subtitleZhView == null || subtitleJaView == null) return;
         mainHandler.removeCallbacks(hideSubtitleRunnable);
-        if (!sSubtitleEnabled) {
-            subtitleContainer.animate().cancel();
-            subtitleContainer.setAlpha(0f);
-            subtitleContainer.setVisibility(View.GONE);
-            return;
-        }
-        String status = sSubtitleStatus != null ? sSubtitleStatus.trim() : "";
-        if (!status.isEmpty()) {
-            subtitleZhView.setVisibility(View.GONE);
-            subtitleJaView.setText(status);
-            subtitleJaView.setTextColor(Color.parseColor("#93C5FD"));
-            subtitleJaView.setVisibility(View.VISIBLE);
-            showSubtitleContainerAnimated();
-        }
+        subtitleContainer.animate().cancel();
+        subtitleContainer.setAlpha(0f);
+        subtitleContainer.setVisibility(View.GONE);
     }
 
     private void showSubtitleContainerAnimated() {
@@ -4189,7 +4177,7 @@ public class FloatingPipService extends Service {
         subtitleContainer.animate().cancel();
         if (subtitleContainer.getVisibility() != View.VISIBLE || subtitleContainer.getAlpha() < 0.95f) {
             subtitleContainer.setVisibility(View.VISIBLE);
-            subtitleContainer.animate().alpha(1f).setDuration(140L).start();
+            subtitleContainer.animate().alpha(1f).setDuration(55L).start();
         }
     }
 

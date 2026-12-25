@@ -1,4 +1,4 @@
-import { getNativeAppInfo } from './nativeBrowser';
+import { getNativeAppInfo, proxyAwareFetch } from './nativeBrowser';
 
 export const APP_UPDATE_REPO_STORAGE_KEY = 'cloudstream_forge_update_repo_v1';
 export const APP_UPDATE_AUTO_CHECK_KEY = 'cloudstream_forge_auto_update_check_v1';
@@ -316,7 +316,7 @@ export async function checkGitHubAppUpdate(options?: {
     };
   }
 
-  const fetchImpl = options?.fetchImpl || fetch;
+  const fetchImpl = options?.fetchImpl || ((input: RequestInfo | URL, init?: RequestInit) => proxyAwareFetch(typeof input === 'string' || input instanceof URL ? input : input.url, init, true));
   const controller = new AbortController();
   const timer = globalThis.setTimeout(() => controller.abort(), options?.timeoutMs ?? 10000);
 

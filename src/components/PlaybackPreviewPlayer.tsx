@@ -58,11 +58,11 @@ import {
   isNativeFloatingPipAvailable,
   isNativeSeamlessDockAvailable,
   manageNativeSubtitleModel,
+  proxyAwareFetch,
   revealNativeFloatingPip,
   setNativeFloatingPipMode,
   setNativeFloatingPipMuted,
   setNativeFloatingPipSubtitle,
-  skipNativeSubtitleSyncWait,
   startNativeFloatingPip,
   stopNativeFloatingPip,
   updateNativeFloatingPipBounds,
@@ -87,6 +87,8 @@ interface PlaybackPreviewPlayerProps {
   requestHeaders?: CapturedStreamHeaders;
   embedUrl?: string;
   pageUrl?: string;
+  useProxy?: boolean;
+  globalProxyEnabled?: boolean;
   onOpenEmbed?: () => void;
   onClose: () => void;
 }
@@ -136,6 +138,8 @@ export function PlaybackPreviewPlayer({
   requestHeaders,
   embedUrl,
   pageUrl,
+  useProxy = true,
+  globalProxyEnabled = false,
   onOpenEmbed,
   onClose,
 }: PlaybackPreviewPlayerProps) {
@@ -185,8 +189,7 @@ export function PlaybackPreviewPlayer({
   const [subtitleKaraokeEnabled, setSubtitleKaraokeEnabled] = useState<boolean>(
     () => loadSubtitlePrefs().karaokeEnabled
   );
-  const [subtitleSyncBuffering, setSubtitleSyncBuffering] = useState(false);
-  const [subtitleSyncLeadMs, setSubtitleSyncLeadMs] = useState(4200);
+  const [subtitleSyncLeadMs, setSubtitleSyncLeadMs] = useState(4800);
   const [subtitleMeasuredLatencyMs, setSubtitleMeasuredLatencyMs] = useState(0);
   const [webKaraokeState, setWebKaraokeState] = useState<KaraokeProgressState | null>(null);
   const [subtitleActiveEngine, setSubtitleActiveEngine] = useState<SubtitleActiveEngine>('none');
@@ -443,6 +446,7 @@ export function PlaybackPreviewPlayer({
         widthDp,
         mode: 'docked',
         dockRect: rect,
+        useProxy,
       });
       if (cancelled) return;
       if (res.needsPermission) {
@@ -535,11 +539,6 @@ export function PlaybackPreviewPlayer({
           return next;
         });
       }
-      if (typeof st.subtitleSyncBuffering === 'boolean') {
-        setSubtitleSyncBuffering((prev) =>
-          prev === st.subtitleSyncBuffering ? prev : st.subtitleSyncBuffering!
-        );
-      }
       if (typeof st.subtitleSyncLeadMs === 'number' && st.subtitleSyncLeadMs > 0) {
         setSubtitleSyncLeadMs((prev) =>
           prev === st.subtitleSyncLeadMs ? prev : st.subtitleSyncLeadMs!
@@ -609,7 +608,7 @@ export function PlaybackPreviewPlayer({
       void stopNativeFloatingPip();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [useSingleNativeEngine, displayStreamUrl, streamType, retryNonce]);
+  }, [useSingleNativeEngine, displayStreamUrl, streamType, retryNonce, useProxy]);
 
   // Keep docked native ExoPlayer glued pixel-perfectly on scroll / resize / layout changes
   useEffect(() => {
@@ -651,6 +650,7 @@ export function PlaybackPreviewPlayer({
       const CustomLoader = useCapacitorLoader
         ? createCapacitorHlsLoaderClass(requestHeaders, undefined, {
             onRelayActivated: () => setUsingWebViewRelay(true),
+            useProxy,
           })
         : undefined;
       hls = new Hls({
@@ -740,7 +740,7 @@ export function PlaybackPreviewPlayer({
         video.load();
       }
     };
-  }, [src, streamType, useCapacitorLoader, requestHeaders, nativeSeamlessDockAvailable, nativeOverlayPerm, retryNonce]);
+  }, [src, streamType, useCapacitorLoader, requestHeaders, nativeSeamlessDockAvailable, nativeOverlayPerm, retryNonce, useProxy]);
 
   // Sync mute, play/pause, intrinsic aspect ratio, and system PiP state from <video>
   useEffect(() => {
@@ -1079,7 +1079,6 @@ export function PlaybackPreviewPlayer({
       setSubtitleStatus('');
       setSubtitleEngine('');
       setSubtitleActiveEngine('none');
-      setSubtitleSyncBuffering(false);
       setWebKaraokeState(null);
       setSubtitleVisible(false);
     }
@@ -1101,7 +1100,6 @@ export function PlaybackPreviewPlayer({
     if (useSingleNativeEngine || isPhoneOverlayActive || !subtitleEnabled) {
       webSubtitleTapRef.current?.stop();
       webSubtitleTapRef.current = null;
-      setSubtitleSyncBuffering(false);
       setWebKaraokeState(null);
       return;
     }
@@ -1143,12 +1141,13 @@ export function PlaybackPreviewPlayer({
         onKaraokeTick: (tick) => {
           if (tick.visible && (tick.ja || tick.zh)) {
             setWebKaraokeState(tick.karaoke);
+            setSubtitleVisible(true);
           } else {
             setWebKaraokeState(null);
+            setSubtitleVisible(false);
           }
         },
         onSyncState: (st) => {
-          setSubtitleSyncBuffering(st.buffering);
           if (st.leadMs > 0) setSubtitleSyncLeadMs(st.leadMs);
           if (st.measuredLatencyMs >= 0) setSubtitleMeasuredLatencyMs(st.measuredLatencyMs);
         },
@@ -1159,7 +1158,7 @@ export function PlaybackPreviewPlayer({
         attachShadowMedia: (shadowVideo) => {
           if (streamType === 'hls' && Hls.isSupported()) {
             const CustomLoader = useCapacitorLoader
-              ? createCapacitorHlsLoaderClass(requestHeaders)
+              ? createCapacitorHlsLoaderClass(requestHeaders, undefined, { useProxy })
               : undefined;
             const shadowHls = new Hls({
               enableWorker: false,
@@ -1199,7 +1198,6 @@ export function PlaybackPreviewPlayer({
       video.removeEventListener('seeking', onSeeking);
       controller.stop();
       webSubtitleTapRef.current = null;
-      setSubtitleSyncBuffering(false);
       setWebKaraokeState(null);
     };
   }, [
@@ -1211,6 +1209,7 @@ export function PlaybackPreviewPlayer({
     streamType,
     useCapacitorLoader,
     requestHeaders,
+    useProxy,
   ]);
 
   // Cancel any in-flight warm-up and exit system PiP cleanly on unmount
@@ -1245,21 +1244,11 @@ export function PlaybackPreviewPlayer({
         setSubtitleJa('');
         setSubtitleZh('');
         setSubtitleStatus('');
-        setSubtitleSyncBuffering(false);
         setWebKaraokeState(null);
         setSubtitleVisible(false);
       }
       return next;
     });
-  }
-
-  function handleSkipSyncWait() {
-    setSubtitleSyncBuffering(false);
-    if (useSingleNativeEngine || isPhoneOverlayActive) {
-      void skipNativeSubtitleSyncWait();
-    } else {
-      webSubtitleTapRef.current?.skipSyncWait();
-    }
   }
 
   function renderKaraokeJapanese(text: string, jaOnly: boolean) {
@@ -1360,12 +1349,16 @@ export function PlaybackPreviewPlayer({
     try {
       const ctrl = new AbortController();
       const timer = window.setTimeout(() => ctrl.abort(), 6500);
-      const resp = await fetch(`${candidate}/api/subtitle/translate-ja`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: 'テスト' }),
-        signal: ctrl.signal,
-      });
+      const resp = await proxyAwareFetch(
+        `${candidate}/api/subtitle/translate-ja`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: 'テスト' }),
+          signal: ctrl.signal,
+        },
+        true
+      );
       window.clearTimeout(timer);
       const elapsed = Date.now() - t0;
       if (!resp.ok) {
@@ -1620,6 +1613,7 @@ export function PlaybackPreviewPlayer({
         startPositionMs,
         widthDp,
         warmup: true,
+        useProxy,
       });
 
       if (attemptId !== warmupAttemptIdRef.current) return;
@@ -2000,6 +1994,18 @@ export function PlaybackPreviewPlayer({
                     原生请求
                   </span>
                 )}
+                {globalProxyEnabled && (
+                  <span
+                    title={useProxy ? '当前播放通道：SOCKS5 代理' : '当前播放通道：默认直连'}
+                    className={`inline-flex px-1.5 py-0.5 rounded border text-[10px] font-medium shrink-0 ${
+                      useProxy
+                        ? 'bg-violet-500/20 text-violet-200 border-violet-400/40'
+                        : 'bg-slate-700/80 text-slate-300 border-slate-600'
+                    }`}
+                  >
+                    {useProxy ? '代理' : '直连'}
+                  </span>
+                )}
               </>
             )}
           </div>
@@ -2332,73 +2338,52 @@ export function PlaybackPreviewPlayer({
               subtitleEnabled &&
               !isPhoneOverlayActive &&
               !isSystemPip &&
-              (subtitleSyncBuffering ||
-                (subtitleVisible && (subtitleZh || subtitleJa)) ||
-                (!subtitleZh && !subtitleJa && subtitleStatus)) && (
+              subtitleVisible &&
+              (subtitleZh || subtitleJa) && (
                 <div
                   data-testid="web-live-subtitle-overlay"
-                  className={`pointer-events-none absolute inset-x-2.5 flex justify-center z-10 transition-opacity duration-200 ${
+                  className={`pointer-events-none absolute inset-x-2.5 flex justify-center z-10 transition-opacity duration-75 ${
                     isFloating ? 'bottom-3' : 'bottom-11'
                   }`}
                 >
-                  <div className="max-w-[94%] rounded-lg bg-slate-950/82 backdrop-blur-md border border-white/15 px-3 py-1.5 text-center shadow-xl">
-                    {subtitleSyncBuffering ? (
-                      <div className="pointer-events-auto inline-flex items-center gap-2 text-[11px] text-amber-200 leading-snug">
-                        <Loader2 className="h-3 w-3 animate-spin text-amber-300 shrink-0" />
-                        <span>正在校准音画同步 · 即将零延迟跟读</span>
-                        <button
-                          type="button"
-                          onClick={handleSkipSyncWait}
-                          className="rounded bg-white/10 hover:bg-white/20 border border-white/15 px-1.5 py-0.5 text-[10px] font-medium text-white transition-colors"
-                        >
-                          跳过
-                        </button>
+                  <div className="max-w-[92%] rounded-lg bg-slate-950/84 backdrop-blur-[3px] border border-white/12 px-3 py-1.5 text-center shadow-xl">
+                    {(subtitleMode === 'bilingual' || subtitleMode === 'zh') && (subtitleZh || subtitleJa) && (
+                      <div
+                        className={`font-semibold text-white leading-[1.35] tracking-[0.02em] drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)] ${
+                          subtitleFontSize === 'sm'
+                            ? 'text-xs'
+                            : subtitleFontSize === 'lg'
+                              ? 'text-base'
+                              : 'text-sm'
+                        }`}
+                      >
+                        {subtitleZh || subtitleJa}
                       </div>
-                    ) : subtitleZh || subtitleJa ? (
-                      <>
-                        {(subtitleMode === 'bilingual' || subtitleMode === 'zh') && (subtitleZh || subtitleJa) && (
-                          <div
-                            className={`font-semibold text-white leading-snug tracking-[0.02em] drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)] ${
-                              subtitleFontSize === 'sm'
-                                ? 'text-xs'
-                                : subtitleFontSize === 'lg'
-                                  ? 'text-base'
-                                  : 'text-sm'
-                            }`}
-                          >
-                            {subtitleZh || subtitleJa}
-                          </div>
-                        )}
-                        {subtitleMode === 'bilingual' && subtitleJa && (
-                          <div
-                            className={`text-slate-200/90 leading-snug tracking-[0.015em] mt-0.5 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)] ${
-                              subtitleFontSize === 'sm'
-                                ? 'text-[10px]'
-                                : subtitleFontSize === 'lg'
-                                  ? 'text-xs'
-                                  : 'text-[11px]'
-                            }`}
-                          >
-                            {renderKaraokeJapanese(subtitleJa, false)}
-                          </div>
-                        )}
-                        {subtitleMode === 'ja' && (subtitleJa || subtitleZh) && (
-                          <div
-                            className={`font-semibold text-white leading-snug tracking-[0.02em] drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)] ${
-                              subtitleFontSize === 'sm'
-                                ? 'text-xs'
-                                : subtitleFontSize === 'lg'
-                                  ? 'text-base'
-                                  : 'text-sm'
-                            }`}
-                          >
-                            {subtitleJa ? renderKaraokeJapanese(subtitleJa, true) : subtitleZh}
-                          </div>
-                        )}
-                      </>
-                    ) : (
-                      <div className="text-[11px] text-sky-200/95 leading-snug">
-                        {subtitleStatus}
+                    )}
+                    {subtitleMode === 'bilingual' && subtitleJa && (
+                      <div
+                        className={`text-slate-200/90 leading-[1.32] tracking-[0.015em] mt-0.5 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)] ${
+                          subtitleFontSize === 'sm'
+                            ? 'text-[10px]'
+                            : subtitleFontSize === 'lg'
+                              ? 'text-xs'
+                              : 'text-[11px]'
+                        }`}
+                      >
+                        {renderKaraokeJapanese(subtitleJa, false)}
+                      </div>
+                    )}
+                    {subtitleMode === 'ja' && (subtitleJa || subtitleZh) && (
+                      <div
+                        className={`font-semibold text-white leading-[1.35] tracking-[0.02em] drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)] ${
+                          subtitleFontSize === 'sm'
+                            ? 'text-xs'
+                            : subtitleFontSize === 'lg'
+                              ? 'text-base'
+                              : 'text-sm'
+                        }`}
+                      >
+                        {subtitleJa ? renderKaraokeJapanese(subtitleJa, true) : subtitleZh}
                       </div>
                     )}
                   </div>
@@ -2627,11 +2612,21 @@ export function PlaybackPreviewPlayer({
                       {nativeAndroidSdk >= 33 ? `${plan.osTag} 智能` : `${plan.osTag} 兼容`}
                     </span>
                   )}
-                  {(subtitleStatus || (subtitleModelState.downloading && subtitleModelState.status)) && (
-                    <span className="text-[10px] text-slate-400 truncate">
-                      · {subtitleModelState.downloading ? subtitleModelState.status : subtitleStatus}
-                    </span>
-                  )}
+                  {(() => {
+                    const rawNotice = subtitleModelState.downloading
+                      ? subtitleModelState.status
+                      : subtitleStatus;
+                    // Suppress routine listening/calibration chatter so the toolbar stays calm & unobtrusive
+                    const isRoutineSyncChatter =
+                      !subtitleModelState.downloading &&
+                      /(监听|校准|预缓冲|正在实时识别)/.test(rawNotice || '');
+                    if (!rawNotice || isRoutineSyncChatter) return null;
+                    return (
+                      <span className="text-[10px] text-slate-400 truncate">
+                        · {rawNotice}
+                      </span>
+                    );
+                  })()}
                 </div>
 
                 <div className="flex items-center gap-1 shrink-0">
@@ -2731,31 +2726,17 @@ export function PlaybackPreviewPlayer({
                     onClick={() => setSubtitleSyncEnabled((v) => !v)}
                     title={
                       subtitleSyncEnabled
-                        ? `智能音画同步已开启（自动超前预读 ${(subtitleSyncLeadMs / 1000).toFixed(1)}s${subtitleMeasuredLatencyMs > 0 ? ` · 实测延迟 ${subtitleMeasuredLatencyMs}ms` : ''}）`
-                        : '开启智能音画同步（预读校准延迟，让云端/本地字幕与语音毫秒对齐）'
+                        ? `智能音画同步已开启（后台静默预读 ${(subtitleSyncLeadMs / 1000).toFixed(1)}s${subtitleMeasuredLatencyMs > 0 ? ` · 实测延迟 ${subtitleMeasuredLatencyMs}ms` : ''}）`
+                        : '开启智能音画同步（后台静默预读，让云端/本地字幕与语音精准对齐）'
                     }
                     className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-medium transition-colors ${
                       subtitleSyncEnabled
-                        ? subtitleSyncBuffering
-                          ? 'bg-amber-500/25 border-amber-400/45 text-amber-100'
-                          : 'bg-amber-500/15 border-amber-400/35 text-amber-200 hover:bg-amber-500/25'
+                        ? 'bg-amber-500/15 border-amber-400/35 text-amber-200 hover:bg-amber-500/25'
                         : 'bg-slate-800/90 border-white/10 text-slate-400 hover:text-white'
                     }`}
                   >
-                    {subtitleSyncBuffering ? (
-                      <Loader2 className="h-2.5 w-2.5 animate-spin shrink-0" />
-                    ) : (
-                      <Timer className="h-2.5 w-2.5 shrink-0" />
-                    )}
-                    <span>
-                      {subtitleSyncEnabled
-                        ? subtitleSyncBuffering
-                          ? '校准中'
-                          : subtitleMeasuredLatencyMs > 0
-                            ? `同步 ${(subtitleSyncLeadMs / 1000).toFixed(1)}s`
-                            : '音画同步'
-                        : '原速直出'}
-                    </span>
+                    <Timer className="h-2.5 w-2.5 shrink-0" />
+                    <span>{subtitleSyncEnabled ? '音画同步' : '原速直出'}</span>
                   </button>
 
                   <button
@@ -2814,28 +2795,6 @@ export function PlaybackPreviewPlayer({
                   </button>
                 </div>
               </div>
-
-              {/* Active Sync Pre-Buffer Calibration Strip (visible & tappable on both Android docked & Web) */}
-              {subtitleSyncBuffering && (
-                <div
-                  data-testid="subtitle-sync-buffering-strip"
-                  className="flex items-center justify-between gap-2 rounded-lg bg-amber-950/70 border border-amber-400/30 px-2.5 py-1.5 text-[10.5px] text-amber-100"
-                >
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <Loader2 className="h-3 w-3 animate-spin text-amber-300 shrink-0" />
-                    <span className="truncate">
-                      正在超前预读音频并测算云端延迟，校准完成后自动续播（零延迟同步）
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleSkipSyncWait}
-                    className="rounded-md bg-amber-500/25 hover:bg-amber-500/35 border border-amber-300/40 px-2 py-0.5 text-[10px] font-medium text-amber-50 transition-colors shrink-0"
-                  >
-                    跳过等待
-                  </button>
-                </div>
-              )}
 
               {/* Collapsible 1-Tap Cloud Settings Panel (works on Android 11/12, Android 13+, and Web) */}
               {showCloudSettings && (

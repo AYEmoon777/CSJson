@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
@@ -32,6 +33,16 @@ import {
   type GenericSearchFetcher,
 } from './src/lib/searchEngine.ts';
 import { isPrivateIp, validatePublicUrl } from './src/lib/ssrf.ts';
+import {
+  PROXY_REQUEST_HEADER,
+  validateProxyHostPort,
+  type Socks5ProxyConfig,
+} from './src/lib/proxyConfig.ts';
+import {
+  extractProxyFromRequestHeaders,
+  fetchWithOptionalSocks5,
+  testSocks5Connectivity,
+} from './src/lib/socks5Fetch.ts';
 import { SAMPLE_SITE_FIXTURES } from './src/lib/sampleFixtures.ts';
 import { buildCloudStreamDeepLink } from './src/lib/cloudstream.ts';
 import {
@@ -196,7 +207,7 @@ async function translateJapaneseViaFreeGtx(jaText: string): Promise<string> {
     const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=ja&tl=zh-CN&dt=t&q=${encodeURIComponent(
       jaText
     )}`;
-    const resp = await fetch(url, {
+    const resp = await serverFetch(url, {
       signal: controller.signal,
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
@@ -289,14 +300,56 @@ const PUBLIC_DNS_CACHE_TTL_MS = 30_000;
 const PUBLIC_DNS_CACHE_MAX = 256;
 const publicDnsCache = new Map<string, number>();
 
-async function assertResolvedPublicHost(url: URL): Promise<void> {
+const requestProxyContext = new AsyncLocalStorage<Socks5ProxyConfig | null>();
+
+function getActiveRequestProxy(): Socks5ProxyConfig | null {
+  return requestProxyContext.getStore() ?? null;
+}
+
+async function serverFetch(
+  input: string | URL,
+  init?: RequestInit,
+  overrideProxy?: Socks5ProxyConfig | null
+): Promise<Response> {
+  const urlStr = typeof input === 'string' ? input : input.toString();
+  const activeProxy = overrideProxy !== undefined ? overrideProxy : getActiveRequestProxy();
+  if (!activeProxy || !activeProxy.enabled) {
+    return fetch(urlStr, init);
+  }
+  return fetchWithOptionalSocks5(urlStr, init, activeProxy, {
+    validateRedirectUrl: (nextUrl) => {
+      const check = validatePublicUrl(nextUrl);
+      if (!check.ok) {
+        throw new Error(check.error || '重定向目标地址不允许访问');
+      }
+    },
+  });
+}
+
+async function assertResolvedPublicHost(url: URL, overrideProxy?: Socks5ProxyConfig | null): Promise<void> {
   const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   const cachedAt = publicDnsCache.get(host);
   if (cachedAt && Date.now() - cachedAt < PUBLIC_DNS_CACHE_TTL_MS) {
     return;
   }
-  const records = await dns.lookup(host, { all: true, verbatim: true });
+  const activeProxy = overrideProxy !== undefined ? overrideProxy : getActiveRequestProxy();
+  let records: Array<{ address: string }>;
+  try {
+    records = await dns.lookup(host, { all: true, verbatim: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (
+      activeProxy?.enabled &&
+      (code === 'ENOTFOUND' || code === 'EAI_AGAIN' || code === 'ENODATA' || code === 'SERVFAIL')
+    ) {
+      // Allow SOCKS5 remote DNS (ATYP=0x03) when local DNS cannot resolve the blocked domain,
+      // since validatePublicUrl already rejected loopback/private/metadata/local hostnames.
+      return;
+    }
+    throw err;
+  }
   if (!records || records.length === 0) {
+    if (activeProxy?.enabled) return;
     throw new Error('域名 DNS 解析失败');
   }
   for (const rec of records) {
@@ -405,7 +458,7 @@ async function safeFetchHtml(
           }
           requestBody = new URLSearchParams(options.body).toString();
         }
-        const response = await fetch(validation.url.toString(), {
+        const response = await serverFetch(validation.url.toString(), {
           method: httpMethod,
           redirect: 'manual',
           signal: controller.signal,
@@ -622,6 +675,7 @@ const MAX_MEDIA_PROXY_SESSIONS = 100;
 interface MediaProxySession {
   createdAt: number;
   routes: CapturedStreamHeaders[];
+  proxyConfig?: Socks5ProxyConfig | null;
 }
 
 const mediaProxySessions = new Map<string, MediaProxySession>();
@@ -639,19 +693,29 @@ function issueMediaProxyToken(routes: CapturedStreamHeaders[]): string {
     mediaProxySessions.delete(oldest);
   }
   const token = crypto.randomBytes(16).toString('hex');
-  mediaProxySessions.set(token, { createdAt: now, routes });
+  mediaProxySessions.set(token, {
+    createdAt: now,
+    routes,
+    proxyConfig: getActiveRequestProxy(),
+  });
   return token;
 }
 
-function getMediaProxyHeaders(token: string | undefined, routeIdx: number): CapturedStreamHeaders | undefined {
-  if (!token) return undefined;
+function getMediaProxySessionInfo(
+  token: string | undefined,
+  routeIdx: number
+): { headers?: CapturedStreamHeaders; proxyConfig?: Socks5ProxyConfig | null } {
+  if (!token) return {};
   const session = mediaProxySessions.get(token);
-  if (!session) return undefined;
+  if (!session) return {};
   if (Date.now() - session.createdAt > MEDIA_PROXY_SESSION_TTL_MS) {
     mediaProxySessions.delete(token);
-    return undefined;
+    return {};
   }
-  return session.routes[routeIdx] || session.routes[0];
+  return {
+    headers: session.routes[routeIdx] || session.routes[0],
+    proxyConfig: session.proxyConfig ?? null,
+  };
 }
 
 async function readResponseBytesBounded(
@@ -758,7 +822,7 @@ function createServerVerifierFetcher(baseOpts?: {
           requestBody = new URLSearchParams(opts.body).toString();
         }
 
-        const response = await fetch(validation.url.toString(), {
+        const response = await serverFetch(validation.url.toString(), {
           method,
           redirect: 'manual',
           signal: controller.signal,
@@ -952,6 +1016,7 @@ async function ensureFreshServerSession(
         clientId: refreshClientId,
         refreshToken: session.refreshToken,
         clientSecret: refreshClientId === envClientId ? envClientSecret : undefined,
+        fetchImpl: serverFetch as typeof fetch,
       });
       const nextTokenExpiresAt =
         typeof refreshed.expiresIn === 'number'
@@ -1005,7 +1070,7 @@ async function waitForGitHubBranchReady(
     repoName
   )}/git/ref/heads/${encodeURIComponent(branch)}`;
   for (let attempt = 0; attempt < 4; attempt++) {
-    const resp = await fetch(url, { headers: githubHeaders(accessToken) });
+    const resp = await serverFetch(url, { headers: githubHeaders(accessToken) });
     if (resp.ok) return;
     await sleep(500);
   }
@@ -1032,7 +1097,7 @@ async function upsertGitHubFile(params: {
 
   for (let attempt = 0; attempt < 2; attempt++) {
     let existingSha: string | undefined;
-    const getResp = await fetch(`${endpoint}?ref=${encodeURIComponent(branch)}`, {
+    const getResp = await serverFetch(`${endpoint}?ref=${encodeURIComponent(branch)}`, {
       headers: githubHeaders(accessToken),
     });
 
@@ -1044,7 +1109,7 @@ async function upsertGitHubFile(params: {
       throw new Error(`读取文件 ${filePath} 失败 (HTTP ${getResp.status}) ${errBody.slice(0, 120)}`);
     }
 
-    const putResp = await fetch(endpoint, {
+    const putResp = await serverFetch(endpoint, {
       method: 'PUT',
       headers: {
         ...githubHeaders(accessToken),
@@ -1094,18 +1159,39 @@ async function createServer(): Promise<void> {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
+      res.setHeader('Access-Control-Allow-Headers', `Content-Type, Range, ${PROXY_REQUEST_HEADER}`);
       res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Type');
       if (req.method === 'OPTIONS') {
         res.status(204).end();
         return;
       }
     }
-    next();
+    const proxyCfg = extractProxyFromRequestHeaders(req.headers);
+    requestProxyContext.run(proxyCfg, next);
   });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  app.post('/api/proxy/test', async (req, res) => {
+    const host = typeof req.body?.host === 'string' ? req.body.host : '';
+    const port = req.body?.port;
+    const username = typeof req.body?.username === 'string' ? req.body.username : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const validated = validateProxyHostPort(host, port);
+    if (!validated.ok) {
+      res.status(400).json({ ok: false, message: validated.error });
+      return;
+    }
+    const result = await testSocks5Connectivity({
+      enabled: true,
+      host: validated.host,
+      port: validated.port,
+      username: username.trim().slice(0, 128),
+      password: password.slice(0, 128),
+    });
+    res.json(result);
   });
 
   app.get('/api/app-icon', (req, res) => {
@@ -1196,7 +1282,7 @@ async function createServer(): Promise<void> {
     }
 
     try {
-      const tokenResp = await fetch(GITHUB_TOKEN_URL, {
+      const tokenResp = await serverFetch(GITHUB_TOKEN_URL, {
         method: 'POST',
         headers: {
           Accept: 'application/json',
@@ -1221,7 +1307,7 @@ async function createServer(): Promise<void> {
         throw new Error(tokenData.error_description || tokenData.error || 'GitHub 令牌交换失败');
       }
 
-      const userResp = await fetch(`${GITHUB_API_BASE}/user`, {
+      const userResp = await serverFetch(`${GITHUB_API_BASE}/user`, {
         headers: githubHeaders(tokenData.access_token),
       });
       if (!userResp.ok) {
@@ -1284,7 +1370,10 @@ async function createServer(): Promise<void> {
       return;
     }
     try {
-      const started = await startGitHubDeviceFlow({ clientId });
+      const started = await startGitHubDeviceFlow({
+        clientId,
+        fetchImpl: serverFetch as typeof fetch,
+      });
       res.json({ ...started, clientId });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '无法启动 GitHub 快捷授权';
@@ -1308,7 +1397,7 @@ async function createServer(): Promise<void> {
     }
 
     try {
-      const tokenResp = await fetch(GITHUB_TOKEN_URL, {
+      const tokenResp = await serverFetch(GITHUB_TOKEN_URL, {
         method: 'POST',
         headers: {
           Accept: 'application/json',
@@ -1330,7 +1419,10 @@ async function createServer(): Promise<void> {
       };
 
       if (tokenData.access_token) {
-        const userInfo = await verifyGitHubToken(tokenData.access_token);
+        const userInfo = await verifyGitHubToken(
+          tokenData.access_token,
+          serverFetch as typeof fetch
+        );
         const sessionId = crypto.randomBytes(16).toString('hex');
         const tokenExpiresAt =
           typeof tokenData.expires_in === 'number' && Number.isFinite(tokenData.expires_in)
@@ -1393,7 +1485,7 @@ async function createServer(): Promise<void> {
     }
 
     try {
-      const userInfo = await verifyGitHubToken(token);
+      const userInfo = await verifyGitHubToken(token, serverFetch as typeof fetch);
       const sessionId = crypto.randomBytes(16).toString('hex');
       const cookieValue = saveSession(sessionId, token, userInfo);
       setSessionCookie(res, cookieValue);
@@ -1476,7 +1568,7 @@ async function createServer(): Promise<void> {
       let branch = 'main';
       let createdNewRepo = false;
 
-      let repoCheckResp = await fetch(
+      let repoCheckResp = await serverFetch(
         `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}`,
         { headers: githubHeaders(accessToken) }
       );
@@ -1486,7 +1578,7 @@ async function createServer(): Promise<void> {
         if (refreshedSession) {
           session = refreshedSession;
           accessToken = refreshedSession.accessToken;
-          repoCheckResp = await fetch(
+          repoCheckResp = await serverFetch(
             `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}`,
             { headers: githubHeaders(accessToken) }
           );
@@ -1513,7 +1605,7 @@ async function createServer(): Promise<void> {
         }
         branch = existingRepo.default_branch || 'main';
       } else if (repoCheckResp.status === 404) {
-        const createResp = await fetch(`${GITHUB_API_BASE}/user/repos`, {
+        const createResp = await serverFetch(`${GITHUB_API_BASE}/user/repos`, {
           method: 'POST',
           headers: {
             ...githubHeaders(accessToken),
@@ -1564,6 +1656,7 @@ async function createServer(): Promise<void> {
               owner,
               repoName,
               branch,
+              fetchImpl: serverFetch as typeof fetch,
             }),
             includeKotlinProviders
               ? fetchExistingModuleHashes({
@@ -1571,6 +1664,7 @@ async function createServer(): Promise<void> {
                   owner,
                   repoName,
                   ref: 'builds',
+                  fetchImpl: serverFetch as typeof fetch,
                 })
               : Promise.resolve(null),
             includeKotlinProviders
@@ -1579,6 +1673,7 @@ async function createServer(): Promise<void> {
                   owner,
                   repoName,
                   ref: branch,
+                  fetchImpl: serverFetch as typeof fetch,
                 })
               : Promise.resolve(null),
           ]);
@@ -1631,6 +1726,7 @@ async function createServer(): Promise<void> {
         branch,
         files: prepared.files,
         message: `Sync ${enabledSites.length} CloudStream provider(s) via CloudStream Source Forge (${commitTime})`,
+        fetchImpl: serverFetch as typeof fetch,
       }).catch(() => 'failed' as const);
 
       if (atomicOutcome === 'unchanged') {
@@ -1725,6 +1821,7 @@ async function createServer(): Promise<void> {
         owner: rawOwner,
         repoName: repoCheck.repoName,
         token: session?.accessToken,
+        fetchImpl: serverFetch as typeof fetch,
       });
       res.json(status);
     } catch (err) {
@@ -2482,7 +2579,9 @@ async function createServer(): Promise<void> {
       return;
     }
 
-    const storedHeaders = getMediaProxyHeaders(token, routeIdx);
+    const sessionInfo = getMediaProxySessionInfo(token, routeIdx);
+    const storedHeaders = sessionInfo.headers;
+    const mediaProxyConfig = sessionInfo.proxyConfig ?? getActiveRequestProxy();
     const rangeHeader =
       typeof req.headers['range'] === 'string' && /^bytes=\d+-\d*$/i.test(req.headers['range'])
         ? req.headers['range']
@@ -2497,7 +2596,7 @@ async function createServer(): Promise<void> {
       }
 
       try {
-        await assertResolvedPublicHost(validation.url);
+        await assertResolvedPublicHost(validation.url, mediaProxyConfig);
       } catch (err) {
         res.status(403).json({ error: err instanceof Error ? err.message : 'DNS 安全校验未通过' });
         return;
@@ -2518,23 +2617,31 @@ async function createServer(): Promise<void> {
           return h;
         };
 
-        let upstream = await fetch(validation.url.toString(), {
-          method: 'GET',
-          redirect: 'manual',
-          signal: controller.signal,
-          headers: buildReqHeaders(true),
-        });
+        let upstream = await serverFetch(
+          validation.url.toString(),
+          {
+            method: 'GET',
+            redirect: 'manual',
+            signal: controller.signal,
+            headers: buildReqHeaders(true),
+          },
+          mediaProxyConfig
+        );
 
         if (
           (upstream.status === 400 || upstream.status === 403) &&
           (storedHeaders?.referer || storedHeaders?.origin)
         ) {
-          upstream = await fetch(validation.url.toString(), {
-            method: 'GET',
-            redirect: 'manual',
-            signal: controller.signal,
-            headers: buildReqHeaders(false),
-          });
+          upstream = await serverFetch(
+            validation.url.toString(),
+            {
+              method: 'GET',
+              redirect: 'manual',
+              signal: controller.signal,
+              headers: buildReqHeaders(false),
+            },
+            mediaProxyConfig
+          );
         }
 
         if (upstream.status >= 300 && upstream.status < 400) {
@@ -2636,11 +2743,20 @@ async function createServer(): Promise<void> {
   const transcribeViaFreeSenseVoiceCpu = async (audioBase64: string): Promise<string> => {
     const host = 'https://funaudiollm-sensevoice.hf.space';
     const wavBytes = Buffer.from(audioBase64, 'base64');
-    const form = new FormData();
-    form.append('files', new Blob([wavBytes], { type: 'audio/wav' }), 'chunk.wav');
+    const boundary = `----StreamForgeWav${Date.now()}`;
+    const headerPart = Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="files"; filename="chunk.wav"\r\nContent-Type: audio/wav\r\n\r\n`,
+      'utf8'
+    );
+    const footerPart = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+    const multipartBody = Buffer.concat([headerPart, wavBytes, footerPart]);
 
     const upResp = await withServerTimeout(
-      fetch(`${host}/gradio_api/upload`, { method: 'POST', body: form }),
+      serverFetch(`${host}/gradio_api/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+        body: multipartBody,
+      }),
       8000,
       '免费云端音频上传超时'
     );
@@ -2650,7 +2766,7 @@ async function createServer(): Promise<void> {
     if (!remotePath) throw new Error('免费云端未返回音频路径');
 
     const callResp = await withServerTimeout(
-      fetch(`${host}/gradio_api/call/recognize_cpu`, {
+      serverFetch(`${host}/gradio_api/call/recognize_cpu`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2673,7 +2789,7 @@ async function createServer(): Promise<void> {
     if (!callJson.event_id) throw new Error('免费云端未返回任务编号');
 
     const sseResp = await withServerTimeout(
-      fetch(`${host}/gradio_api/call/recognize_cpu/${callJson.event_id}`, {
+      serverFetch(`${host}/gradio_api/call/recognize_cpu/${callJson.event_id}`, {
         headers: { Accept: 'text/event-stream' },
       }),
       13000,
