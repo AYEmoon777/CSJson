@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { TopBar, type WorkspaceTab } from './components/TopBar';
 import { RepoSwitcherBar } from './components/RepoSwitcherBar';
 import { ExtractorWorkbench } from './components/ExtractorWorkbench';
@@ -68,6 +68,7 @@ import {
   saveWatchHistory,
   serializeWatchHistoryExport,
   shouldAutoResumeViaSniff,
+  updateWatchHistoryTags,
   updateWatchProgress,
   upsertWatchHistory,
   WATCH_HISTORY_EXPORT_FORMAT,
@@ -168,13 +169,125 @@ export default function App() {
     initialSeekSeconds: number;
     attemptedFallback: boolean;
     manualExpandedOnOtherTab?: boolean;
+    pinnedFloating?: boolean;
+    inlineHeightPx?: number;
   } | null>(null);
   const historyResumeTokenRef = useRef(0);
+  const mainContentRef = useRef<HTMLElement | null>(null);
+  const historySlotRef = useRef<{ id: string; el: HTMLDivElement | null }>({ id: '', el: null });
+  const historySlotObserverRef = useRef<ResizeObserver | null>(null);
+  const [historySlotTick, setHistorySlotTick] = useState(0);
+  const [historySlotRect, setHistorySlotRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+  } | null>(null);
+
+  const measureHistorySlotRect = useCallback(() => {
+    const mainEl = mainContentRef.current;
+    const slotEl = historySlotRef.current.el;
+    if (!mainEl || !slotEl || !slotEl.isConnected) {
+      setHistorySlotRect((prev) => (prev === null ? prev : null));
+      return;
+    }
+    const m = mainEl.getBoundingClientRect();
+    const s = slotEl.getBoundingClientRect();
+    if (s.width <= 10 || s.height <= 10) {
+      setHistorySlotRect((prev) => (prev === null ? prev : null));
+      return;
+    }
+    const next = {
+      left: Math.round(s.left - m.left),
+      top: Math.round(s.top - m.top),
+      width: Math.round(s.width),
+    };
+    setHistorySlotRect((prev) =>
+      prev && prev.left === next.left && prev.top === next.top && prev.width === next.width
+        ? prev
+        : next
+    );
+  }, []);
+
+  const handleRegisterInlineSlot = useCallback(
+    (itemId: string, el: HTMLDivElement | null) => {
+      if (el) {
+        if (historySlotRef.current.id === itemId && historySlotRef.current.el === el) {
+          return;
+        }
+        historySlotRef.current = { id: itemId, el };
+        measureHistorySlotRect();
+        setHistorySlotTick((t) => t + 1);
+      } else if (historySlotRef.current.id === itemId && historySlotRef.current.el !== null) {
+        historySlotRef.current = { id: '', el: null };
+        setHistorySlotRect(null);
+        setHistorySlotTick((t) => t + 1);
+      }
+    },
+    [measureHistorySlotRect]
+  );
+
+  // Track exact history card slot bounds relative to <main> so absolute docking scrolls at native 60/120fps
+  useLayoutEffect(() => {
+    if (activeTab !== 'history' || !historyPlayerState || historyPlayerState.pinnedFloating) {
+      historySlotObserverRef.current?.disconnect();
+      historySlotObserverRef.current = null;
+      return;
+    }
+    const slotEl = historySlotRef.current.el;
+    const mainEl = mainContentRef.current;
+    if (!slotEl || !mainEl) {
+      setHistorySlotRect(null);
+      return;
+    }
+    measureHistorySlotRect();
+    const onResize = () => measureHistorySlotRect();
+    window.addEventListener('resize', onResize, { passive: true });
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measureHistorySlotRect) : null;
+    if (ro) {
+      ro.observe(slotEl);
+      ro.observe(mainEl);
+    }
+    historySlotObserverRef.current = ro;
+    const t = window.setTimeout(measureHistorySlotRect, 80);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.clearTimeout(t);
+      ro?.disconnect();
+      historySlotObserverRef.current = null;
+    };
+  }, [
+    activeTab,
+    historyPlayerState?.historyId,
+    historyPlayerState?.pinnedFloating,
+    historyPlayerState?.inlineHeightPx,
+    historySlotTick,
+    measureHistorySlotRect,
+  ]);
+
+  // Preserve scroll position per tab when switching views
+  const scrollYByTabRef = useRef<Partial<Record<WorkspaceTab, number>>>({});
+  const handleSelectTab = useCallback(
+    (nextTab: WorkspaceTab) => {
+      if (nextTab === activeTab) return;
+      scrollYByTabRef.current[activeTab] = window.scrollY;
+      setActiveTab(nextTab);
+    },
+    [activeTab]
+  );
+
+  useLayoutEffect(() => {
+    const targetY = scrollYByTabRef.current[activeTab] ?? 0;
+    const raf = window.requestAnimationFrame(() => {
+      window.scrollTo({ top: targetY, behavior: 'auto' });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [activeTab]);
 
   // Whenever the user switches to a different tab, smoothly float the persistent player
   useEffect(() => {
     setHistoryPlayerState((prev) => {
       if (!prev) return prev;
+      if (prev.pinnedFloating) return prev;
       if (activeTab !== prev.originTab && prev.manualExpandedOnOtherTab) {
         return { ...prev, manualExpandedOnOtherTab: false };
       }
@@ -689,6 +802,10 @@ export default function App() {
     showNotice('已清空全部观看历史与封面缓存（已保留各站点 Cookie）');
   }
 
+  function handleUpdateWatchHistoryTags(id: string, tags: string[]) {
+    setWatchHistory((prev) => updateWatchHistoryTags(prev, id, tags));
+  }
+
   function handleHistoryPosterResolved(id: string, posterUrl: string) {
     setWatchHistory((prev) => {
       const idx = prev.findIndex((i) => i.id === id);
@@ -792,6 +909,7 @@ export default function App() {
       initialSeekSeconds: Math.max(0, session.initialSeekSeconds || 0),
       attemptedFallback: false,
       manualExpandedOnOtherTab: false,
+      pinnedFloating: false,
     });
   }
 
@@ -837,6 +955,7 @@ export default function App() {
       initialSeekSeconds: params.initialSeekSeconds,
       attemptedFallback: params.attemptedFallback,
       manualExpandedOnOtherTab: false,
+      pinnedFloating: false,
     });
   }
 
@@ -1411,7 +1530,7 @@ export default function App() {
 
       <TopBar
         activeTab={activeTab}
-        onSelectTab={setActiveTab}
+        onSelectTab={handleSelectTab}
         nonEmptyRepoCount={nonEmptyWorkspaces.length}
         totalSiteCount={totalNonEmptySites}
         historyCount={watchHistory.length}
@@ -1443,7 +1562,7 @@ export default function App() {
         </div>
       )}
 
-      <main className="flex-1 w-full max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-7">
+      <main ref={mainContentRef} className="relative flex-1 w-full max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-7">
         {updateCheckResult?.status === 'update_available' &&
           updateCheckResult.latest &&
           !updateModalOpen &&
@@ -1488,13 +1607,40 @@ export default function App() {
         />
 
         {historyPlayerState && (() => {
-          const isAwayFromOriginTab =
-            activeTab !== historyPlayerState.originTab &&
-            !historyPlayerState.manualExpandedOnOtherTab;
           const activeHistoryId =
             historyPlayerState.historyId || historyPlayerState.item?.id;
+          const wantsHistorySlot =
+            activeTab === 'history' &&
+            historyPlayerState.originTab === 'history' &&
+            Boolean(activeHistoryId) &&
+            !historyPlayerState.pinnedFloating;
+          const isHistorySlotVisible =
+            wantsHistorySlot &&
+            historySlotRect !== null &&
+            historySlotRef.current.id === activeHistoryId;
+          const isAwayOrPinnedFloat =
+            Boolean(historyPlayerState.pinnedFloating) ||
+            (activeTab !== historyPlayerState.originTab &&
+              !historyPlayerState.manualExpandedOnOtherTab) ||
+            (wantsHistorySlot && !isHistorySlotVisible);
+
+          const wrapperClass = isAwayOrPinnedFloat
+            ? 'h-0 overflow-visible'
+            : isHistorySlotVisible
+              ? 'absolute z-20'
+              : 'mb-4 scroll-mt-4';
+
+          const wrapperStyle =
+            !isAwayOrPinnedFloat && isHistorySlotVisible && historySlotRect
+              ? {
+                  left: `${historySlotRect.left}px`,
+                  top: `${historySlotRect.top}px`,
+                  width: `${historySlotRect.width}px`,
+                }
+              : undefined;
+
           return (
-            <div className={isAwayFromOriginTab ? 'h-0 overflow-visible' : 'mb-4 scroll-mt-4'}>
+            <div className={wrapperClass} style={wrapperStyle}>
               <PlaybackPreviewPlayer
                 src={historyPlayerState.src}
                 rawUrl={historyPlayerState.rawUrl}
@@ -1506,10 +1652,35 @@ export default function App() {
                 useProxy={historyPlayerState.useProxy}
                 globalProxyEnabled={proxyConfig.enabled}
                 initialSeekSeconds={historyPlayerState.initialSeekSeconds}
-                forceFloating={isAwayFromOriginTab}
+                forceFloating={isAwayOrPinnedFloat}
+                pinnedFloating={Boolean(historyPlayerState.pinnedFloating)}
+                dockSyncKey={
+                  !isAwayOrPinnedFloat && isHistorySlotVisible && historySlotRect
+                    ? `${activeHistoryId || ''}:${historySlotRect.left}:${historySlotRect.top}:${historySlotRect.width}`
+                    : undefined
+                }
+                onFloatingChange={(floating, source) => {
+                  if (source !== 'user') return;
+                  setHistoryPlayerState((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          pinnedFloating: floating,
+                          ...(floating ? {} : { manualExpandedOnOtherTab: activeTab !== prev.originTab }),
+                        }
+                      : prev
+                  );
+                }}
+                onInlineHeightChange={(heightPx) => {
+                  setHistoryPlayerState((prev) => {
+                    if (!prev || prev.pinnedFloating) return prev;
+                    if (prev.inlineHeightPx === heightPx) return prev;
+                    return { ...prev, inlineHeightPx: heightPx };
+                  });
+                }}
                 onExitAutoFloating={() => {
                   setHistoryPlayerState((prev) =>
-                    prev ? { ...prev, manualExpandedOnOtherTab: true } : prev
+                    prev ? { ...prev, manualExpandedOnOtherTab: true, pinnedFloating: false } : prev
                   );
                 }}
                 onPlaybackReady={({ durationSeconds, videoWidth, videoHeight }) => {
@@ -1569,7 +1740,8 @@ export default function App() {
           );
         })()}
 
-        {activeTab === 'extractor' && (
+        {/* Keep ExtractorWorkbench mounted continuously so search inputs, results, caches, and scroll state never reset on tab switches */}
+        <div className={activeTab === 'extractor' ? '' : 'hidden'} aria-hidden={activeTab !== 'extractor'}>
           <ExtractorWorkbench
             sites={sites}
             selectedSiteId={selectedSiteId}
@@ -1577,7 +1749,7 @@ export default function App() {
             onAddSites={handleAddSites}
             onUpdateSite={handleUpdateSite}
             onDeleteSite={handleDeleteSite}
-            onGoToRepo={() => setActiveTab('repo')}
+            onGoToRepo={() => handleSelectTab('repo')}
             otherWorkspaces={otherWorkspaces}
             onTransferSite={handleTransferSite}
             memoryRecords={siteMemoryRecords}
@@ -1585,7 +1757,7 @@ export default function App() {
             onConsumePendingAutoRun={() => setPendingAutoRun(null)}
             onMemorizeSite={handleMemorizeSite}
             onSyncSiteMemorySearch={handleSyncSiteMemorySearch}
-            onGoToMemory={() => setActiveTab('memory')}
+            onGoToMemory={() => handleSelectTab('memory')}
             globalProxyEnabled={proxyConfig.enabled}
             onToggleSiteProxy={handleToggleSiteProxy}
             onOpenProxySettings={() => setProxyModalOpen(true)}
@@ -1596,23 +1768,33 @@ export default function App() {
             onConsumePendingHistoryInspect={() => setPendingHistoryInspect(null)}
             onOpenGlobalPlayer={handleOpenGlobalPlayer}
           />
-        )}
+        </div>
 
         {activeTab === 'history' && (
           <WatchHistoryView
             items={watchHistory}
             globalProxyEnabled={proxyConfig.enabled}
             activePlayingId={historyPlayerState?.historyId || historyPlayerState?.item?.id || null}
+            activeInlineSlotId={
+              historyPlayerState &&
+              historyPlayerState.originTab === 'history' &&
+              !historyPlayerState.pinnedFloating
+                ? historyPlayerState.historyId || historyPlayerState.item?.id || null
+                : null
+            }
+            activeInlineSlotHeight={historyPlayerState?.inlineHeightPx || null}
+            onRegisterInlineSlot={handleRegisterInlineSlot}
             resumeStatus={historyResumeStatus}
             posterSyncVersionByHost={posterSyncVersionByHost}
             onResumePlay={(item, opts) => void handleResumeWatchHistory(item, opts)}
             onOpenInWorkbench={handleOpenHistoryInWorkbench}
             onOpenInBrowser={(url, useProxy) => void handleOpenHistoryInBrowser(url, useProxy)}
             onPosterResolved={handleHistoryPosterResolved}
+            onUpdateTags={handleUpdateWatchHistoryTags}
             onExportHistory={() => void handleExportWatchHistory()}
             onDeleteItem={handleDeleteWatchHistoryItem}
             onClearAll={handleClearWatchHistory}
-            onGoToExtractor={() => setActiveTab('extractor')}
+            onGoToExtractor={() => handleSelectTab('extractor')}
           />
         )}
 
@@ -1628,7 +1810,7 @@ export default function App() {
             onApplyToWorkspace={handleApplyMemoryToWorkspace}
             onRunAutoVerify={handleRunAutoVerifyFromMemory}
             onDeleteRecord={handleDeleteMemoryRecord}
-            onGoToExtractor={() => setActiveTab('extractor')}
+            onGoToExtractor={() => handleSelectTab('extractor')}
             globalProxyEnabled={proxyConfig.enabled}
             unsyncedVerifiedCount={unsyncedVerifiedCount}
             onSyncVerifiedSites={handleSyncVerifiedSites}
@@ -1648,7 +1830,7 @@ export default function App() {
             onImportRepoFile={(file) => void handlePickBackupFile(file)}
             isImportingRepo={isRestoringBackup}
             isExporting={isExporting}
-            onGoToAndroid={() => setActiveTab('android')}
+            onGoToAndroid={() => handleSelectTab('android')}
             onNotify={(msg) => showNotice(msg, true)}
           />
         )}

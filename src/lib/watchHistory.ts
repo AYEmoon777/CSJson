@@ -1,5 +1,128 @@
-export type WatchHistoryFilter = 'all' | 'in_progress' | 'completed' | 'series';
+export type WatchHistoryFilter = 'all' | 'in_progress' | 'completed';
 export type WatchHistoryLayout = 'large' | 'grid';
+export type WatchHistoryTagMatchMode = 'all' | 'any';
+
+export const WATCH_HISTORY_TAG_COLORS_KEY = 'cloudstream_forge_watch_history_tag_colors_v1';
+export const MAX_TAGS_PER_HISTORY_ITEM = 8;
+export const DEFAULT_HISTORY_PRESET_TAGS = [
+  '电影',
+  '剧集',
+  '动漫',
+  '综艺',
+  '纪录',
+  '收藏',
+  '精彩',
+  '待看',
+];
+
+export interface WatchHistoryTagColorToken {
+  id: string;
+  badge: string;
+  pill: string;
+  pillActive: string;
+  dot: string;
+}
+
+export const WATCH_HISTORY_TAG_PALETTE: WatchHistoryTagColorToken[] = [
+  {
+    id: 'rose',
+    badge: 'bg-rose-500/95 text-white',
+    pill: 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100',
+    pillActive: 'bg-rose-600 text-white border-rose-600 shadow-xs',
+    dot: 'bg-rose-500',
+  },
+  {
+    id: 'blue',
+    badge: 'bg-blue-600/95 text-white',
+    pill: 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100',
+    pillActive: 'bg-blue-600 text-white border-blue-600 shadow-xs',
+    dot: 'bg-blue-500',
+  },
+  {
+    id: 'emerald',
+    badge: 'bg-emerald-600/95 text-white',
+    pill: 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100',
+    pillActive: 'bg-emerald-600 text-white border-emerald-600 shadow-xs',
+    dot: 'bg-emerald-500',
+  },
+  {
+    id: 'amber',
+    badge: 'bg-amber-500/95 text-slate-950',
+    pill: 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100',
+    pillActive: 'bg-amber-500 text-slate-950 border-amber-500 shadow-xs',
+    dot: 'bg-amber-500',
+  },
+  {
+    id: 'violet',
+    badge: 'bg-violet-600/95 text-white',
+    pill: 'bg-violet-50 text-violet-700 border-violet-200 hover:bg-violet-100',
+    pillActive: 'bg-violet-600 text-white border-violet-600 shadow-xs',
+    dot: 'bg-violet-500',
+  },
+  {
+    id: 'cyan',
+    badge: 'bg-cyan-600/95 text-white',
+    pill: 'bg-cyan-50 text-cyan-700 border-cyan-200 hover:bg-cyan-100',
+    pillActive: 'bg-cyan-600 text-white border-cyan-600 shadow-xs',
+    dot: 'bg-cyan-500',
+  },
+  {
+    id: 'orange',
+    badge: 'bg-orange-500/95 text-white',
+    pill: 'bg-orange-50 text-orange-700 border-orange-200 hover:bg-orange-100',
+    pillActive: 'bg-orange-500 text-white border-orange-500 shadow-xs',
+    dot: 'bg-orange-500',
+  },
+  {
+    id: 'pink',
+    badge: 'bg-pink-500/95 text-white',
+    pill: 'bg-pink-50 text-pink-700 border-pink-200 hover:bg-pink-100',
+    pillActive: 'bg-pink-500 text-white border-pink-500 shadow-xs',
+    dot: 'bg-pink-500',
+  },
+  {
+    id: 'teal',
+    badge: 'bg-teal-600/95 text-white',
+    pill: 'bg-teal-50 text-teal-700 border-teal-200 hover:bg-teal-100',
+    pillActive: 'bg-teal-600 text-white border-teal-600 shadow-xs',
+    dot: 'bg-teal-500',
+  },
+  {
+    id: 'indigo',
+    badge: 'bg-indigo-600/95 text-white',
+    pill: 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100',
+    pillActive: 'bg-indigo-600 text-white border-indigo-600 shadow-xs',
+    dot: 'bg-indigo-500',
+  },
+  {
+    id: 'lime',
+    badge: 'bg-lime-600/95 text-white',
+    pill: 'bg-lime-50 text-lime-800 border-lime-200 hover:bg-lime-100',
+    pillActive: 'bg-lime-600 text-white border-lime-600 shadow-xs',
+    dot: 'bg-lime-500',
+  },
+  {
+    id: 'fuchsia',
+    badge: 'bg-fuchsia-600/95 text-white',
+    pill: 'bg-fuchsia-50 text-fuchsia-700 border-fuchsia-200 hover:bg-fuchsia-100',
+    pillActive: 'bg-fuchsia-600 text-white border-fuchsia-600 shadow-xs',
+    dot: 'bg-fuchsia-500',
+  },
+  {
+    id: 'sky',
+    badge: 'bg-sky-600/95 text-white',
+    pill: 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100',
+    pillActive: 'bg-sky-600 text-white border-sky-600 shadow-xs',
+    dot: 'bg-sky-500',
+  },
+  {
+    id: 'slate',
+    badge: 'bg-slate-600/95 text-white',
+    pill: 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200',
+    pillActive: 'bg-slate-700 text-white border-slate-700 shadow-xs',
+    dot: 'bg-slate-500',
+  },
+];
 
 export interface WatchHistoryItem {
   id: string;
@@ -32,6 +155,7 @@ export interface WatchHistoryItem {
   watchCount: number;
   firstWatchedAt: string;
   lastWatchedAt: string;
+  tags?: string[];
   notes?: string[];
 }
 
@@ -62,6 +186,7 @@ export interface WatchHistoryUpsertInput {
   currentTimeSeconds?: number;
   durationSeconds?: number;
   incrementWatchCount?: boolean;
+  tags?: string[];
   notes?: string[];
   nowIso?: string;
 }
@@ -172,6 +297,182 @@ function mergeUniqueNotes(existing?: string[], incoming?: string[]): string[] | 
   return merged.length > 0 ? merged : undefined;
 }
 
+export function normalizeTagName(tag: string): string {
+  return (tag || '').trim().replace(/\s+/g, ' ').slice(0, 16);
+}
+
+export function normalizeTagKey(tag: string): string {
+  return normalizeTagName(tag).toLowerCase();
+}
+
+export function mergeUniqueTags(existing?: string[], incoming?: string[]): string[] | undefined {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of [...(existing || []), ...(incoming || [])]) {
+    if (typeof raw !== 'string') continue;
+    const clean = normalizeTagName(raw);
+    const key = clean.toLowerCase();
+    if (!clean || seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= MAX_TAGS_PER_HISTORY_ITEM) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function hashTagString(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.abs(h >>> 0);
+}
+
+export function loadTagColorMap(): Record<string, number> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(WATCH_HISTORY_TAG_COLORS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const clean: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'number' && Number.isInteger(v) && v >= 0 && v < WATCH_HISTORY_TAG_PALETTE.length) {
+        clean[k.toLowerCase()] = v;
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+export function saveTagColorMap(colorMap: Record<string, number>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(WATCH_HISTORY_TAG_COLORS_KEY, JSON.stringify(colorMap));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+/**
+ * Assigns a persistent, deterministic color index for a tag name:
+ * - Same tag name ALWAYS resolves to the exact same color.
+ * - Different tag names prefer distinct unused colors from the palette.
+ */
+export function resolveTagColorIndex(
+  tagName: string,
+  colorMap: Record<string, number>
+): { index: number; updatedMap: Record<string, number>; changed: boolean } {
+  const key = normalizeTagKey(tagName);
+  if (!key) return { index: 0, updatedMap: colorMap, changed: false };
+  const existing = colorMap[key];
+  if (typeof existing === 'number' && existing >= 0 && existing < WATCH_HISTORY_TAG_PALETTE.length) {
+    return { index: existing, updatedMap: colorMap, changed: false };
+  }
+  const used = new Set(Object.values(colorMap));
+  const total = WATCH_HISTORY_TAG_PALETTE.length;
+  const start = hashTagString(key) % total;
+  let chosen = start;
+  for (let offset = 0; offset < total; offset++) {
+    const candidate = (start + offset) % total;
+    if (!used.has(candidate)) {
+      chosen = candidate;
+      break;
+    }
+  }
+  return {
+    index: chosen,
+    updatedMap: { ...colorMap, [key]: chosen },
+    changed: true,
+  };
+}
+
+export function getTagColorToken(
+  tagName: string,
+  colorMap: Record<string, number> = {}
+): WatchHistoryTagColorToken {
+  const key = normalizeTagKey(tagName);
+  const existing = key ? colorMap[key] : undefined;
+  const idx =
+    typeof existing === 'number' && existing >= 0 && existing < WATCH_HISTORY_TAG_PALETTE.length
+      ? existing
+      : hashTagString(key || 'tag') % WATCH_HISTORY_TAG_PALETTE.length;
+  return WATCH_HISTORY_TAG_PALETTE[idx];
+}
+
+export function getHistoryItemSiteKey(item: Pick<WatchHistoryItem, 'siteUrl' | 'detailUrl' | 'pageUrl' | 'siteName'>): string {
+  const candidate = item.siteUrl || item.detailUrl || item.pageUrl || '';
+  if (candidate) {
+    try {
+      return new URL(candidate).hostname.replace(/^www\./i, '').toLowerCase();
+    } catch {
+      // fall through
+    }
+  }
+  return (item.siteName || 'unknown').trim().toLowerCase();
+}
+
+export function getHistoryItemSiteLabel(item: Pick<WatchHistoryItem, 'siteUrl' | 'detailUrl' | 'pageUrl' | 'siteName'>): string {
+  if (item.siteName && item.siteName.trim()) return item.siteName.trim();
+  const key = getHistoryItemSiteKey(item);
+  return key === 'unknown' ? '未知站点' : key;
+}
+
+export function collectHistorySites(
+  items: WatchHistoryItem[]
+): Array<{ key: string; label: string; count: number }> {
+  const map = new Map<string, { key: string; label: string; count: number }>();
+  for (const item of items) {
+    const key = getHistoryItemSiteKey(item);
+    const label = getHistoryItemSiteLabel(item);
+    const prev = map.get(key);
+    if (prev) {
+      prev.count += 1;
+    } else {
+      map.set(key, { key, label, count: 1 });
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+}
+
+export function collectHistoryTags(
+  items: WatchHistoryItem[]
+): Array<{ tag: string; key: string; count: number }> {
+  const map = new Map<string, { tag: string; key: string; count: number }>();
+  for (const item of items) {
+    const seenInItem = new Set<string>();
+    for (const raw of item.tags || []) {
+      const clean = normalizeTagName(raw);
+      const key = clean.toLowerCase();
+      if (!clean || seenInItem.has(key)) continue;
+      seenInItem.add(key);
+      const prev = map.get(key);
+      if (prev) {
+        prev.count += 1;
+      } else {
+        map.set(key, { tag: clean, key, count: 1 });
+      }
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+}
+
+export function updateWatchHistoryTags(
+  items: WatchHistoryItem[],
+  id: string,
+  tags: string[]
+): WatchHistoryItem[] {
+  const idx = items.findIndex((item) => item.id === id);
+  if (idx < 0) return items;
+  const normalized = mergeUniqueTags(tags);
+  const copy = items.slice();
+  copy[idx] = { ...copy[idx], tags: normalized };
+  return copy;
+}
+
 function sanitizeHistoryItem(raw: WatchHistoryItem): WatchHistoryItem {
   const metrics = computeProgressMetrics(raw.currentTimeSeconds, raw.durationSeconds);
   return {
@@ -183,6 +484,7 @@ function sanitizeHistoryItem(raw: WatchHistoryItem): WatchHistoryItem {
     progressRatio: metrics.progressRatio,
     completed: metrics.completed,
     watchCount: Math.max(1, Math.floor(raw.watchCount || 1)),
+    tags: mergeUniqueTags(Array.isArray(raw.tags) ? raw.tags : undefined),
     notes: mergeUniqueNotes(raw.notes),
   };
 }
@@ -251,6 +553,7 @@ export function upsertWatchHistory(
       : 1,
     firstWatchedAt: existing?.firstWatchedAt || nowIso,
     lastWatchedAt: nowIso,
+    tags: mergeUniqueTags(existing?.tags, input.tags),
     notes: mergeUniqueNotes(existing?.notes, input.notes),
   };
 
@@ -330,13 +633,34 @@ export function removeWatchHistoryItem(
 export function filterWatchHistory(
   items: WatchHistoryItem[],
   query: string,
-  filter: WatchHistoryFilter
+  filter: WatchHistoryFilter,
+  options?: {
+    siteKey?: string;
+    selectedTags?: string[];
+    tagMatchMode?: WatchHistoryTagMatchMode;
+  }
 ): WatchHistoryItem[] {
   const q = (query || '').trim().toLowerCase();
+  const siteFilter = (options?.siteKey || '').trim().toLowerCase();
+  const selectedTagKeys = Array.from(
+    new Set((options?.selectedTags || []).map((t) => normalizeTagKey(t)).filter(Boolean))
+  );
+  const tagMode = options?.tagMatchMode || 'all';
+
   return items.filter((item) => {
     if (filter === 'in_progress' && item.completed) return false;
     if (filter === 'completed' && !item.completed) return false;
-    if (filter === 'series' && !item.isSeries && !item.episodeLabel) return false;
+    if (siteFilter && siteFilter !== 'all' && getHistoryItemSiteKey(item) !== siteFilter) {
+      return false;
+    }
+    if (selectedTagKeys.length > 0) {
+      const itemTagKeys = new Set((item.tags || []).map((t) => normalizeTagKey(t)).filter(Boolean));
+      const matched =
+        tagMode === 'any'
+          ? selectedTagKeys.some((k) => itemTagKeys.has(k))
+          : selectedTagKeys.every((k) => itemTagKeys.has(k));
+      if (!matched) return false;
+    }
     if (!q) return true;
     const hay = [
       item.title,
@@ -347,6 +671,7 @@ export function filterWatchHistory(
       item.lineName,
       item.serverLabel,
       item.resolutionLabel,
+      ...(item.tags || []),
     ]
       .filter(Boolean)
       .join(' ')
@@ -499,6 +824,7 @@ export interface WatchHistoryExportItem {
   watchCount: number;
   firstWatchedAt: string;
   lastWatchedAt: string;
+  tags?: string[];
   notes?: string[];
 }
 
@@ -549,6 +875,7 @@ export function buildWatchHistoryExportPayload(
       watchCount: Math.max(1, Math.floor(item.watchCount || 1)),
       firstWatchedAt: item.firstWatchedAt || nowIso,
       lastWatchedAt: item.lastWatchedAt || nowIso,
+      ...(item.tags && item.tags.length > 0 ? { tags: item.tags.slice(0, MAX_TAGS_PER_HISTORY_ITEM) } : {}),
       ...(item.notes && item.notes.length > 0 ? { notes: item.notes.slice(0, 8) } : {}),
     };
   });
@@ -626,6 +953,7 @@ export function parseWatchHistoryImportText(rawText: string):
         watchCount: Math.max(1, Math.floor(raw.watchCount || 1)),
         firstWatchedAt: sanitizeOptionalString(raw.firstWatchedAt) || new Date().toISOString(),
         lastWatchedAt: sanitizeOptionalString(raw.lastWatchedAt) || new Date().toISOString(),
+        tags: mergeUniqueTags(Array.isArray(raw.tags) ? raw.tags : undefined),
         notes: mergeUniqueNotes(Array.isArray(raw.notes) ? raw.notes : undefined),
       });
     }
@@ -666,9 +994,10 @@ export function mergeWatchHistoryItems(
     byId.set(inc.id, {
       ...older,
       ...newer,
-      // Preserve any already-resolved posterUrl or streamUrl on merge
+      // Preserve any already-resolved posterUrl or streamUrl on merge, and combine manual tags
       posterUrl: newer.posterUrl || older.posterUrl,
       streamUrl: newer.streamUrl || older.streamUrl,
+      tags: mergeUniqueTags(prev.tags, inc.tags),
       watchCount: Math.max(prev.watchCount, inc.watchCount),
     });
   }

@@ -94,6 +94,10 @@ interface PlaybackPreviewPlayerProps {
   globalProxyEnabled?: boolean;
   initialSeekSeconds?: number;
   forceFloating?: boolean;
+  pinnedFloating?: boolean;
+  onFloatingChange?: (floating: boolean, source: 'user' | 'auto') => void;
+  onInlineHeightChange?: (heightPx: number) => void;
+  dockSyncKey?: string;
   onExitAutoFloating?: () => void;
   onPlaybackProgress?: (info: {
     currentTimeSeconds: number;
@@ -160,6 +164,10 @@ export function PlaybackPreviewPlayer({
   globalProxyEnabled = false,
   initialSeekSeconds,
   forceFloating,
+  pinnedFloating = false,
+  onFloatingChange,
+  onInlineHeightChange,
+  dockSyncKey,
   onExitAutoFloating,
   onPlaybackProgress,
   onPlaybackReady,
@@ -257,6 +265,9 @@ export function PlaybackPreviewPlayer({
   const suppressNativeMuteEchoRef = useRef(false);
   const nativeDockedStartedRef = useRef(false);
   const boundsRafRef = useRef<number | null>(null);
+  const syncBurstRafRef = useRef<number | null>(null);
+  const lastSentDockKeyRef = useRef<string>('');
+  const lastReportedInlineHRef = useRef(0);
   const nativeSeekingRef = useRef(false);
   const lastPlayedPosMsRef = useRef(0);
   const lastStreamKeyRef = useRef('');
@@ -372,16 +383,52 @@ export function PlaybackPreviewPlayer({
     };
   }, [isFloating]);
 
+  const pushDockedBoundsNow = useCallback(
+    (force = false) => {
+      if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current || !nativeDockedStartedRef.current) {
+        return;
+      }
+      const rect = computeDockRect();
+      const key = `${rect.x},${rect.y},${rect.width},${rect.height},${rect.fullHeight},${rect.offsetY},${rect.visible ? 1 : 0}`;
+      if (!force && key === lastSentDockKeyRef.current) return;
+      lastSentDockKeyRef.current = key;
+      updateNativeFloatingPipBounds(rect);
+    },
+    [useSingleNativeEngine, computeDockRect]
+  );
+
   const scheduleDockedBoundsSync = useCallback(() => {
     if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current) return;
     if (boundsRafRef.current !== null) return;
     boundsRafRef.current = window.requestAnimationFrame(() => {
       boundsRafRef.current = null;
-      if (!isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
-        updateNativeFloatingPipBounds(computeDockRect());
-      }
+      pushDockedBoundsNow(false);
     });
-  }, [useSingleNativeEngine, computeDockRect]);
+  }, [useSingleNativeEngine, pushDockedBoundsNow]);
+
+  // Runs a tight rAF bounds-sync loop during mode switches so native ExoPlayer stays locked to the card frame
+  const syncDockedBoundsBurst = useCallback(
+    (durationMs = 280) => {
+      if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current) return;
+      if (syncBurstRafRef.current !== null) {
+        window.cancelAnimationFrame(syncBurstRafRef.current);
+        syncBurstRafRef.current = null;
+      }
+      const endAt = performance.now() + durationMs;
+      let first = true;
+      const tick = () => {
+        pushDockedBoundsNow(first);
+        first = false;
+        if (performance.now() < endAt && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
+          syncBurstRafRef.current = window.requestAnimationFrame(tick);
+        } else {
+          syncBurstRafRef.current = null;
+        }
+      };
+      syncBurstRafRef.current = window.requestAnimationFrame(tick);
+    },
+    [useSingleNativeEngine, pushDockedBoundsNow]
+  );
 
   const getHeaderHeight = useCallback(() => {
     const h = headerRef.current?.offsetHeight || PIP_DEFAULT_HEADER_HEIGHT;
@@ -1054,33 +1101,54 @@ export function PlaybackPreviewPlayer({
     []
   );
 
-  // Sync cross-tab auto-floating ONLY on transitions so manual PiP toggle always works freely
+  // Sync cross-tab auto-floating ONLY on transitions AND never override user-pinned 应用内悬浮
   useEffect(() => {
     const prevForced = prevForceFloatingRef.current;
     prevForceFloatingRef.current = forceFloating;
     if (forceFloating === true && prevForced !== true) {
-      if (cardRef.current) {
-        flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
-      }
       if (isFullscreen) {
         setIsFullscreen(false);
         setOrientationMode('auto');
         applyOrientationPreference('auto');
       }
       setIsFloating(true);
-      if (useSingleNativeEngine) {
-        window.setTimeout(() => scheduleDockedBoundsSync(), 260);
-      }
+      syncDockedBoundsBurst(280);
     } else if (forceFloating === false && prevForced === true) {
-      if (cardRef.current) {
-        flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
+      if (pinnedFloating) {
+        // User explicitly chose mode 2 (应用内悬浮) — keep floating across all tab switches
+        return;
       }
       setIsFloating(false);
-      if (useSingleNativeEngine) {
-        window.setTimeout(() => scheduleDockedBoundsSync(), 260);
-      }
+      syncDockedBoundsBurst(280);
     }
-  }, [forceFloating, isFullscreen, useSingleNativeEngine, scheduleDockedBoundsSync, applyOrientationPreference]);
+  }, [forceFloating, pinnedFloating, isFullscreen, syncDockedBoundsBurst, applyOrientationPreference]);
+
+  // Measure and report inline card height so history card slots stay pixel-matched with zero overlap
+  useEffect(() => {
+    if (!onInlineHeightChange || isFloating || isFullscreen) return;
+    const el = cardRef.current;
+    if (!el) return;
+    const report = () => {
+      const h = Math.ceil(el.getBoundingClientRect().height);
+      if (h > 40 && Math.abs(h - lastReportedInlineHRef.current) >= 1) {
+        lastReportedInlineHRef.current = h;
+        onInlineHeightChange(h);
+      }
+    };
+    report();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(report) : null;
+    ro?.observe(el);
+    return () => ro?.disconnect();
+  }, [onInlineHeightChange, isFloating, isFullscreen, status, errorMsg, videoDims.w, videoDims.h, useSingleNativeEngine]);
+
+  // Immediately re-sync native ExoPlayer when inline dock slot position moves (e.g., switching history cards)
+  useLayoutEffect(() => {
+    if (!dockSyncKey || !useSingleNativeEngine || isFloating || isFullscreen || isPhoneOverlayActive) {
+      return;
+    }
+    lastSentDockKeyRef.current = '';
+    syncDockedBoundsBurst(200);
+  }, [dockSyncKey, useSingleNativeEngine, isFloating, isFullscreen, isPhoneOverlayActive, syncDockedBoundsBurst]);
 
   // Refit strict aspect-ratio fullscreen box on resize / gravity-sensor rotation
   useEffect(() => {
@@ -1164,10 +1232,9 @@ export function PlaybackPreviewPlayer({
     };
   }, [isFullscreen]);
 
-  // Apply or clear floating PiP geometry with smooth FLIP glide animation whenever mode toggles
+  // Apply or clear floating PiP geometry cleanly with frame-locked native ExoPlayer sync
   useLayoutEffect(() => {
     const el = cardRef.current;
-    const prevRect = flipPrevRectRef.current;
     flipPrevRectRef.current = null;
 
     if (!isFloating || isFullscreen) {
@@ -1181,40 +1248,25 @@ export function PlaybackPreviewPlayer({
       applyFloatingRect(nextRect);
     }
 
-    if (el && prevRect && typeof el.animate === 'function') {
-      const nextDom = el.getBoundingClientRect();
-      if (nextDom.width > 10 && nextDom.height > 10 && prevRect.width > 10 && prevRect.height > 10) {
-        const dx = prevRect.left - nextDom.left;
-        const dy = prevRect.top - nextDom.top;
-        const sx = prevRect.width / nextDom.width;
-        const sy = prevRect.height / nextDom.height;
-        if (Math.abs(dx) > 4 || Math.abs(dy) > 4 || Math.abs(sx - 1) > 0.04) {
-          try {
-            el.animate(
-              [
-                {
-                  transformOrigin: 'top left',
-                  transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`,
-                  opacity: 0.92,
-                },
-                {
-                  transformOrigin: 'top left',
-                  transform: 'translate(0px, 0px) scale(1, 1)',
-                  opacity: 1,
-                },
-              ],
-              {
-                duration: 240,
-                easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
-              }
-            );
-          } catch {
-            // ignore Web Animations API errors on legacy WebViews
-          }
-        }
+    if (useSingleNativeEngine) {
+      // Zero transform animation on native ExoPlayer so SurfaceView NEVER lags behind the card frame
+      lastSentDockKeyRef.current = '';
+      syncDockedBoundsBurst(260);
+      return;
+    }
+
+    // Lightweight non-stretching fade settle on Web <video> for crisp stutter-free switching
+    if (el && typeof el.animate === 'function') {
+      try {
+        el.animate([{ opacity: 0.88 }, { opacity: 1 }], {
+          duration: 130,
+          easing: 'ease-out',
+        });
+      } catch {
+        // ignore Web Animations API restrictions
       }
     }
-  }, [isFloating, isFullscreen, applyFloatingRect, clearFloatingStyles, getHeaderHeight]);
+  }, [isFloating, isFullscreen, useSingleNativeEngine, applyFloatingRect, clearFloatingStyles, getHeaderHeight, syncDockedBoundsBurst]);
 
   // Keep floating PiP safely inside viewport on window resize / rotation
   useEffect(() => {
@@ -1542,6 +1594,10 @@ export function PlaybackPreviewPlayer({
         window.clearTimeout(tapSeekDebounceRef.current);
         tapSeekDebounceRef.current = null;
       }
+      if (syncBurstRafRef.current !== null) {
+        window.cancelAnimationFrame(syncBurstRafRef.current);
+        syncBurstRafRef.current = null;
+      }
       if (
         typeof document !== 'undefined' &&
         document.pictureInPictureElement === videoRef.current
@@ -1851,11 +1907,9 @@ export function PlaybackPreviewPlayer({
         void document.exitFullscreen?.().catch(() => {});
       }
     }
-    if (cardRef.current) {
-      flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
-    }
     const enteringFloat = !isFloating;
     setIsFloating(enteringFloat);
+    onFloatingChange?.(enteringFloat, 'user');
     if (!enteringFloat && forceFloating) {
       onExitAutoFloating?.();
     }
@@ -1863,10 +1917,15 @@ export function PlaybackPreviewPlayer({
       isPhoneOverlayActiveRef.current = false;
       setIsPhoneOverlayActive(false);
       window.requestAnimationFrame(() => {
-        void setNativeFloatingPipMode({ mode: 'docked', dockRect: computeDockRect() });
+        window.requestAnimationFrame(() => {
+          lastSentDockKeyRef.current = '';
+          void setNativeFloatingPipMode({ mode: 'docked', dockRect: computeDockRect() });
+          syncDockedBoundsBurst(280);
+        });
       });
     } else if (useSingleNativeEngine) {
-      window.setTimeout(() => scheduleDockedBoundsSync(), 260);
+      lastSentDockKeyRef.current = '';
+      syncDockedBoundsBurst(280);
     }
   }
 
@@ -1879,14 +1938,17 @@ export function PlaybackPreviewPlayer({
       isPhoneOverlayActiveRef.current = false;
       setIsPhoneOverlayActive(false);
       if (isFloating) {
-        if (cardRef.current) {
-          flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
-        }
         setResizeIndicator(null);
         setIsFloating(false);
       }
+      onFloatingChange?.(false, 'user');
+      onExitAutoFloating?.();
       window.requestAnimationFrame(() => {
-        void setNativeFloatingPipMode({ mode: 'docked', dockRect: computeDockRect() });
+        window.requestAnimationFrame(() => {
+          lastSentDockKeyRef.current = '';
+          void setNativeFloatingPipMode({ mode: 'docked', dockRect: computeDockRect() });
+          syncDockedBoundsBurst(280);
+        });
       });
       return;
     }
@@ -1913,15 +1975,15 @@ export function PlaybackPreviewPlayer({
         void document.exitFullscreen?.().catch(() => {});
       }
     }
-    if (isFloating) {
-      if (cardRef.current) {
-        flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
-      }
-      setResizeIndicator(null);
-      setIsFloating(false);
-      if (forceFloating) {
-        onExitAutoFloating?.();
-      }
+    setResizeIndicator(null);
+    setIsFloating(false);
+    onFloatingChange?.(false, 'user');
+    if (forceFloating) {
+      onExitAutoFloating?.();
+    }
+    if (useSingleNativeEngine) {
+      lastSentDockKeyRef.current = '';
+      syncDockedBoundsBurst(280);
     }
   }
 
@@ -1968,7 +2030,13 @@ export function PlaybackPreviewPlayer({
       if (isPhoneOverlayActive) {
         isPhoneOverlayActiveRef.current = false;
         setIsPhoneOverlayActive(false);
-        void setNativeFloatingPipMode({ mode: 'docked', dockRect: computeDockRect() });
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => {
+            lastSentDockKeyRef.current = '';
+            void setNativeFloatingPipMode({ mode: 'docked', dockRect: computeDockRect() });
+            syncDockedBoundsBurst(280);
+          });
+        });
       } else {
         const preferredW = loadPreferredPipWidth();
         const overlayWidthDp = Math.max(180, Math.min(340, Math.round(preferredW ?? 250)));
@@ -1976,10 +2044,8 @@ export function PlaybackPreviewPlayer({
         setIsPhoneOverlayActive(true);
         void setNativeFloatingPipMode({ mode: 'overlay', overlayWidthDp });
         if (isFloating) {
-          if (cardRef.current) {
-            flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
-          }
           setIsFloating(false);
+          onFloatingChange?.(false, 'user');
         }
       }
       return;
@@ -2579,8 +2645,8 @@ export function PlaybackPreviewPlayer({
                   type="button"
                   data-testid="preview-pip-btn"
                   onClick={handleToggleFloatingPip}
-                  aria-label={isFloating ? '退出页内小窗' : '页内悬浮小窗'}
-                  title={isFloating ? '退出页内悬浮 (P)' : '页内悬浮小窗 (P)'}
+                  aria-label={isFloating ? '退出应用内悬浮' : '应用内悬浮小窗'}
+                  title={isFloating ? '退出应用内悬浮 (P)' : '应用内悬浮小窗（切换任何页签不中断）(P)'}
                   className={`h-6 w-6 inline-flex items-center justify-center rounded-md transition-all duration-150 ${
                     isFloating
                       ? 'bg-sky-500 text-white shadow-sm shadow-sky-500/40'

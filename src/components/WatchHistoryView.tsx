@@ -12,24 +12,36 @@ import {
   LayoutList,
   Loader2,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
   ShieldCheck,
+  Tag,
   Trash2,
   X,
 } from 'lucide-react';
 import {
+  collectHistorySites,
+  collectHistoryTags,
+  DEFAULT_HISTORY_PRESET_TAGS,
   extractPosterUrlFromHtml,
   filterWatchHistory,
   formatHistoryTime,
   formatRelativeWatchTime,
   getResumeTargetPageUrl,
+  getTagColorToken,
+  loadTagColorMap,
   loadWatchHistoryLayout,
+  normalizeTagKey,
+  normalizeTagName,
+  resolveTagColorIndex,
+  saveTagColorMap,
   saveWatchHistoryLayout,
   type WatchHistoryFilter,
   type WatchHistoryItem,
   type WatchHistoryLayout,
+  type WatchHistoryTagMatchMode,
 } from '../lib/watchHistory';
 import {
   deleteCachedPoster,
@@ -59,6 +71,9 @@ interface WatchHistoryViewProps {
   items: WatchHistoryItem[];
   globalProxyEnabled?: boolean;
   activePlayingId?: string | null;
+  activeInlineSlotId?: string | null;
+  activeInlineSlotHeight?: number | null;
+  onRegisterInlineSlot?: (itemId: string, el: HTMLDivElement | null) => void;
   resumeStatus?: WatchHistoryResumeStatus | null;
   posterSyncVersionByHost?: Record<string, number>;
   onResumePlay: (
@@ -68,6 +83,7 @@ interface WatchHistoryViewProps {
   onOpenInWorkbench: (item: WatchHistoryItem) => void;
   onOpenInBrowser: (url: string, useProxy?: boolean) => void;
   onPosterResolved?: (id: string, posterUrl: string) => void;
+  onUpdateTags?: (id: string, tags: string[]) => void;
   onExportHistory?: () => void;
   onDeleteItem: (id: string) => void;
   onClearAll: () => void;
@@ -78,7 +94,6 @@ const FILTER_OPTIONS: { id: WatchHistoryFilter; label: string }[] = [
   { id: 'all', label: '全部' },
   { id: 'in_progress', label: '未看完' },
   { id: 'completed', label: '已看完' },
-  { id: 'series', label: '剧集' },
 ];
 
 // Track in-flight poster fetches & last failed sync stamp so scrolling never spams requests,
@@ -389,12 +404,16 @@ export function WatchHistoryView({
   items,
   globalProxyEnabled = false,
   activePlayingId = null,
+  activeInlineSlotId = null,
+  activeInlineSlotHeight = null,
+  onRegisterInlineSlot,
   resumeStatus = null,
   posterSyncVersionByHost = {},
   onResumePlay,
   onOpenInWorkbench,
   onOpenInBrowser,
   onPosterResolved,
+  onUpdateTags,
   onExportHistory,
   onDeleteItem,
   onClearAll,
@@ -402,6 +421,11 @@ export function WatchHistoryView({
 }: WatchHistoryViewProps) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<WatchHistoryFilter>('all');
+  const [siteFilter, setSiteFilter] = useState<string>('all');
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const [tagMatchMode, setTagMatchMode] = useState<WatchHistoryTagMatchMode>('all');
+  const [tagColorMap, setTagColorMap] = useState<Record<string, number>>(() => loadTagColorMap());
+  const [customTagDraft, setCustomTagDraft] = useState('');
   const [layout, setLayout] = useState<WatchHistoryLayout>(() => loadWatchHistoryLayout());
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [sheetMounted, setSheetMounted] = useState(false);
@@ -442,9 +466,49 @@ export function WatchHistoryView({
     return `${liveCookieRev}:${catalogRev}`;
   };
 
+  const siteOptions = useMemo(() => collectHistorySites(items), [items]);
+  const allTagOptions = useMemo(() => collectHistoryTags(items), [items]);
+
+  // Ensure every existing tag has a persistent deterministic color slot
+  useEffect(() => {
+    let curMap = tagColorMap;
+    let anyChanged = false;
+    for (const entry of allTagOptions) {
+      const res = resolveTagColorIndex(entry.tag, curMap);
+      if (res.changed) {
+        curMap = res.updatedMap;
+        anyChanged = true;
+      }
+    }
+    if (anyChanged) {
+      setTagColorMap(curMap);
+      saveTagColorMap(curMap);
+    }
+  }, [allTagOptions, tagColorMap]);
+
+  // Drop selected tags/site filters gracefully if deleted
+  useEffect(() => {
+    if (siteFilter !== 'all' && !siteOptions.some((s) => s.key === siteFilter)) {
+      setSiteFilter('all');
+    }
+  }, [siteFilter, siteOptions]);
+
+  useEffect(() => {
+    const liveKeys = new Set(allTagOptions.map((t) => t.key));
+    setSelectedTags((prev) => {
+      const next = prev.filter((k) => liveKeys.has(normalizeTagKey(k)));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [allTagOptions]);
+
   const filteredItems = useMemo(
-    () => filterWatchHistory(items, query, filter),
-    [items, query, filter]
+    () =>
+      filterWatchHistory(items, query, filter, {
+        siteKey: siteFilter,
+        selectedTags,
+        tagMatchMode,
+      }),
+    [items, query, filter, siteFilter, selectedTags, tagMatchMode]
   );
 
   const counts = useMemo(
@@ -452,10 +516,81 @@ export function WatchHistoryView({
       all: items.length,
       in_progress: items.filter((i) => !i.completed).length,
       completed: items.filter((i) => i.completed).length,
-      series: items.filter((i) => Boolean(i.isSeries || i.episodeLabel)).length,
     }),
     [items]
   );
+
+  const quickTagCandidates = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const existing of allTagOptions) {
+      if (!seen.has(existing.key)) {
+        seen.add(existing.key);
+        list.push(existing.tag);
+      }
+    }
+    for (const preset of DEFAULT_HISTORY_PRESET_TAGS) {
+      const key = normalizeTagKey(preset);
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push(preset);
+      }
+    }
+    return list;
+  }, [allTagOptions]);
+
+  function ensureTagColor(tagName: string) {
+    setTagColorMap((prev) => {
+      const res = resolveTagColorIndex(tagName, prev);
+      if (res.changed) {
+        saveTagColorMap(res.updatedMap);
+        return res.updatedMap;
+      }
+      return prev;
+    });
+  }
+
+  function handleToggleTagOnItem(item: WatchHistoryItem, rawTag: string) {
+    if (!onUpdateTags) return;
+    const clean = normalizeTagName(rawTag);
+    if (!clean) return;
+    const key = normalizeTagKey(clean);
+    const current = item.tags || [];
+    const exists = current.some((t) => normalizeTagKey(t) === key);
+    if (exists) {
+      onUpdateTags(
+        item.id,
+        current.filter((t) => normalizeTagKey(t) !== key)
+      );
+      return;
+    }
+    ensureTagColor(clean);
+    onUpdateTags(item.id, [...current, clean]);
+  }
+
+  function handleAddCustomTag(item: WatchHistoryItem) {
+    const clean = normalizeTagName(customTagDraft);
+    if (!clean || !onUpdateTags) return;
+    const key = normalizeTagKey(clean);
+    const current = item.tags || [];
+    ensureTagColor(clean);
+    if (!current.some((t) => normalizeTagKey(t) === key)) {
+      onUpdateTags(item.id, [...current, clean]);
+    }
+    setCustomTagDraft('');
+  }
+
+  function handleToggleFilterTag(tag: string) {
+    const key = normalizeTagKey(tag);
+    setSelectedTags((prev) =>
+      prev.some((t) => normalizeTagKey(t) === key)
+        ? prev.filter((t) => normalizeTagKey(t) !== key)
+        : [...prev, tag]
+    );
+  }
+
+  const hasActiveFilters =
+    Boolean(query.trim()) || filter !== 'all' || siteFilter !== 'all' || selectedTags.length > 0;
 
   const expandedItem = useMemo(() => {
     if (!expandedId) return sheetItemSnapshot;
@@ -701,60 +836,163 @@ export function WatchHistoryView({
           </div>
         </div>
 
-        {/* Search & Filter Row */}
+        {/* Search, Progress, Site Source & Multi-Select Tag Filters */}
         {items.length > 0 && (
-          <div className="mt-2.5 pt-2.5 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center gap-2">
-            <div className="relative flex-1 min-w-0">
-              <Search
-                className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                aria-hidden="true"
-              />
-              <input
-                type="search"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索标题、站点、集数或链接..."
-                className="w-full h-8 pl-8 pr-8 rounded-lg border border-slate-200 bg-slate-50/70 focus:bg-white text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/25 focus:border-blue-500 transition-colors"
-              />
-              {query && (
-                <button
-                  type="button"
-                  onClick={() => setQuery('')}
-                  aria-label="清空搜索词"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </div>
-
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 sm:pb-0">
-              {FILTER_OPTIONS.map((opt) => {
-                const active = filter === opt.id;
-                const count = counts[opt.id];
-                return (
+          <div className="mt-2.5 pt-2.5 border-t border-slate-100 space-y-2">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+              <div className="relative flex-1 min-w-0">
+                <Search
+                  className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="搜索标题、站点、标签或链接..."
+                  className="w-full h-8 pl-8 pr-8 rounded-lg border border-slate-200 bg-slate-50/70 focus:bg-white text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/25 focus:border-blue-500 transition-colors"
+                />
+                {query && (
                   <button
-                    key={opt.id}
                     type="button"
-                    onClick={() => setFilter(opt.id)}
-                    className={`inline-flex items-center gap-1 h-8 px-2.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 border transition-colors ${
-                      active
-                        ? 'border-blue-600 bg-blue-600 text-white'
-                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-                    }`}
+                    onClick={() => setQuery('')}
+                    aria-label="清空搜索词"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700"
                   >
-                    <span>{opt.label}</span>
-                    <span
-                      className={`font-mono tabular-nums text-[10px] ${
-                        active ? 'text-blue-100' : 'text-slate-400'
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 sm:pb-0">
+                {FILTER_OPTIONS.map((opt) => {
+                  const active = filter === opt.id;
+                  const count = counts[opt.id];
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setFilter(opt.id)}
+                      className={`inline-flex items-center gap-1 h-8 px-2.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 border transition-colors ${
+                        active
+                          ? 'border-blue-600 bg-blue-600 text-white'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
                       }`}
                     >
-                      {count}
-                    </span>
+                      <span>{opt.label}</span>
+                      <span
+                        className={`font-mono tabular-nums text-[10px] ${
+                          active ? 'text-blue-100' : 'text-slate-400'
+                        }`}
+                      >
+                        {count}
+                      </span>
+                    </button>
+                  );
+                })}
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuery('');
+                      setFilter('all');
+                      setSiteFilter('all');
+                      setSelectedTags([]);
+                    }}
+                    className="h-8 px-2 rounded-lg text-[11px] font-medium text-slate-500 hover:text-slate-900 hover:bg-slate-100 whitespace-nowrap shrink-0 transition-colors"
+                  >
+                    重置
                   </button>
-                );
-              })}
+                )}
+              </div>
             </div>
+
+            {/* Site Source Quick Tabs */}
+            {siteOptions.length > 0 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                <span className="text-[10px] font-medium text-slate-400 shrink-0 mr-0.5">来源</span>
+                <button
+                  type="button"
+                  onClick={() => setSiteFilter('all')}
+                  className={`inline-flex items-center gap-1 h-6 px-2 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 border transition-colors ${
+                    siteFilter === 'all'
+                      ? 'border-slate-800 bg-slate-800 text-white'
+                      : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  全部站点
+                </button>
+                {siteOptions.map((site) => {
+                  const active = siteFilter === site.key;
+                  return (
+                    <button
+                      key={site.key}
+                      type="button"
+                      onClick={() => setSiteFilter(active ? 'all' : site.key)}
+                      className={`inline-flex items-center gap-1 h-6 px-2 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 border transition-colors ${
+                        active
+                          ? 'border-slate-800 bg-slate-800 text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <span className="max-w-[120px] truncate">{site.label}</span>
+                      <span
+                        className={`font-mono tabular-nums text-[9.5px] ${
+                          active ? 'text-slate-300' : 'text-slate-400'
+                        }`}
+                      >
+                        {site.count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Multi-select Custom Colored Tag Filters */}
+            {allTagOptions.length > 0 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                <span className="inline-flex items-center gap-0.5 text-[10px] font-medium text-slate-400 shrink-0 mr-0.5">
+                  <Tag className="w-2.5 h-2.5" aria-hidden="true" />
+                  标签
+                </span>
+                {selectedTags.length >= 2 && (
+                  <button
+                    type="button"
+                    onClick={() => setTagMatchMode((m) => (m === 'all' ? 'any' : 'all'))}
+                    title="切换多标签筛选规则"
+                    className="h-6 px-1.5 rounded-md border border-slate-200 bg-slate-100 text-[10px] font-medium text-slate-700 hover:bg-slate-200 whitespace-nowrap shrink-0 transition-colors"
+                  >
+                    {tagMatchMode === 'all' ? '全部匹配' : '任一匹配'}
+                  </button>
+                )}
+                {allTagOptions.map((entry) => {
+                  const active = selectedTags.some((t) => normalizeTagKey(t) === entry.key);
+                  const token = getTagColorToken(entry.tag, tagColorMap);
+                  return (
+                    <button
+                      key={entry.key}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => handleToggleFilterTag(entry.tag)}
+                      className={`inline-flex items-center gap-1 h-6 px-2 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 border transition-all ${
+                        active ? token.pillActive : token.pill
+                      }`}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          active ? 'bg-white/90' : token.dot
+                        }`}
+                      />
+                      <span>{entry.tag}</span>
+                      <span className={`font-mono tabular-nums text-[9.5px] ${active ? 'text-white/80' : 'opacity-60'}`}>
+                        {entry.count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -787,6 +1025,8 @@ export function WatchHistoryView({
             onClick={() => {
               setQuery('');
               setFilter('all');
+              setSiteFilter('all');
+              setSelectedTags([]);
             }}
             className="mt-3 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
@@ -839,7 +1079,21 @@ export function WatchHistoryView({
                       : 'border-slate-200 hover:shadow-sm'
                 }`}
               >
-                {/* Large Poster Cover with slim bottom-edge progress bar & double-tap resume */}
+                {/* Play directly inside this card's cover slot when active inline; otherwise show large poster cover */}
+                {activeInlineSlotId === item.id ? (
+                  <div
+                    ref={(el) => onRegisterInlineSlot?.(item.id, el)}
+                    data-history-inline-slot={item.id}
+                    className={`relative w-full bg-slate-950 ${
+                      activeInlineSlotHeight
+                        ? ''
+                        : layout === 'large'
+                          ? 'aspect-[16/10]'
+                          : 'aspect-[4/3]'
+                    }`}
+                    style={activeInlineSlotHeight ? { height: `${activeInlineSlotHeight}px` } : undefined}
+                  />
+                ) : (
                 <div
                   role="button"
                   tabIndex={0}
@@ -897,8 +1151,8 @@ export function WatchHistoryView({
                     />
                   </div>
 
-                  {/* Subtle top-left meta badges */}
-                  <div className="pointer-events-none absolute top-2 left-2 z-[2] flex items-center gap-1 flex-wrap">
+                  {/* Subtle top-left meta & manual colored category badges */}
+                  <div className="pointer-events-none absolute top-2 left-2 right-2 z-[2] flex items-center gap-1 flex-wrap">
                     {isNowPlaying && (
                       <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500 text-[10px] font-semibold text-white leading-none shadow-xs">
                         <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
@@ -920,6 +1174,17 @@ export function WatchHistoryView({
                         需验证
                       </span>
                     )}
+                    {(item.tags || []).map((tag) => {
+                      const token = getTagColorToken(tag, tagColorMap);
+                      return (
+                        <span
+                          key={normalizeTagKey(tag)}
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold leading-none shadow-xs ${token.badge}`}
+                        >
+                          {tag}
+                        </span>
+                      );
+                    })}
                   </div>
 
                   {/* Micro watched-time badge tucked cleanly above bottom-right edge */}
@@ -994,6 +1259,7 @@ export function WatchHistoryView({
                     />
                   </div>
                 </div>
+                )}
 
                 {/* Simple title row below cover + inline collapse/expand chevron on the right */}
                 <div className="px-3 py-2 flex items-center gap-2">
@@ -1219,7 +1485,92 @@ export function WatchHistoryView({
                   </div>
                 </div>
 
-                {/* 3. Single Borderless Tonal Meta Panel (no nested box clutter) */}
+                {/* 3. Manual Colored Category Tag Editor */}
+                <div className="rounded-xl bg-slate-50/75 border border-slate-100 px-3 py-2.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-500">
+                      <Tag className="w-3 h-3 text-slate-400" aria-hidden="true" />
+                      分类标签
+                    </span>
+                    <span className="text-[10px] text-slate-400">同名称自动同色 · 显示在封面左上角</span>
+                  </div>
+
+                  {/* Attached tags on this item */}
+                  {(expandedItem.tags || []).length > 0 && (
+                    <div className="flex items-center flex-wrap gap-1.5">
+                      {(expandedItem.tags || []).map((tag) => {
+                        const token = getTagColorToken(tag, tagColorMap);
+                        return (
+                          <span
+                            key={normalizeTagKey(tag)}
+                            className={`inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-md text-[11px] font-semibold border ${token.pillActive}`}
+                          >
+                            <span>{tag}</span>
+                            <button
+                              type="button"
+                              aria-label={`移除标签 ${tag}`}
+                              onClick={() => handleToggleTagOnItem(expandedItem, tag)}
+                              className="w-3.5 h-3.5 rounded-full inline-flex items-center justify-center hover:bg-black/15 transition-colors"
+                            >
+                              <X className="w-2.5 h-2.5" />
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Quick-pick presets & previously used custom tags */}
+                  <div className="flex items-center flex-wrap gap-1">
+                    {quickTagCandidates.map((tag) => {
+                      const key = normalizeTagKey(tag);
+                      const attached = (expandedItem.tags || []).some(
+                        (t) => normalizeTagKey(t) === key
+                      );
+                      if (attached) return null;
+                      const token = getTagColorToken(tag, tagColorMap);
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => handleToggleTagOnItem(expandedItem, tag)}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] font-medium border transition-colors ${token.pill}`}
+                        >
+                          <span className={`w-1.5 h-1.5 rounded-full ${token.dot}`} />
+                          <span>{tag}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Custom tag input */}
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      handleAddCustomTag(expandedItem);
+                    }}
+                    className="flex items-center gap-1.5 pt-0.5"
+                  >
+                    <input
+                      type="text"
+                      value={customTagDraft}
+                      onChange={(e) => setCustomTagDraft(e.target.value)}
+                      maxLength={16}
+                      placeholder="输入自定义标签名..."
+                      className="flex-1 min-w-0 h-7 px-2.5 rounded-lg border border-slate-200 bg-white text-[11px] text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/25 focus:border-blue-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!customTagDraft.trim()}
+                      className="inline-flex items-center gap-0.5 h-7 px-2.5 rounded-lg bg-slate-800 text-white text-[11px] font-medium hover:bg-slate-900 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
+                    >
+                      <Plus className="w-3 h-3" aria-hidden="true" />
+                      <span>添加</span>
+                    </button>
+                  </form>
+                </div>
+
+                {/* 4. Single Borderless Tonal Meta Panel (no nested box clutter) */}
                 <div className="rounded-xl bg-slate-50/90 border border-slate-100 px-3 py-2 grid grid-cols-2 gap-x-4 gap-y-2 text-[11px]">
                   <div className="min-w-0">
                     <div className="text-[10px] text-slate-400">来源站点</div>
@@ -1252,7 +1603,7 @@ export function WatchHistoryView({
                   )}
                 </div>
 
-                {/* 4. Grouped Single-Row Links (compact horizontal scroll + crisp actions) */}
+                {/* 5. Grouped Single-Row Links (compact horizontal scroll + crisp actions) */}
                 {links.length > 0 && (
                   <div className="rounded-xl border border-slate-200/80 divide-y divide-slate-100 bg-white overflow-hidden">
                     {links.map((lk) => (

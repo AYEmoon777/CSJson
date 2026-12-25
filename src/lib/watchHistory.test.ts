@@ -2,13 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildWatchHistoryKey,
+  collectHistorySites,
+  collectHistoryTags,
   computeProgressMetrics,
   filterWatchHistory,
   formatHistoryTime,
   formatRelativeWatchTime,
   getResumeTargetPageUrl,
+  getTagColorToken,
   removeWatchHistoryItem,
+  resolveTagColorIndex,
   shouldAutoResumeViaSniff,
+  updateWatchHistoryTags,
   updateWatchProgress,
   upsertWatchHistory,
   type WatchHistoryItem,
@@ -100,31 +105,68 @@ test('updateWatchProgress protects saved timestamp from transient 0s reset and m
   assert.equal(Number((afterSeek[0].progressRatio * 100).toFixed(1)), 33.3);
 });
 
-test('filterWatchHistory and removeWatchHistoryItem work cleanly across modes', () => {
+test('filterWatchHistory supports progress, site source, multi-tag AND/OR, keyword, and removal', () => {
   let items: WatchHistoryItem[] = [];
   items = upsertWatchHistory(items, {
     title: '电影一',
-    detailUrl: 'https://s.example.com/m/1',
+    siteName: 'SiteA',
+    siteUrl: 'https://www.alpha.example.com',
+    detailUrl: 'https://www.alpha.example.com/m/1',
     currentTimeSeconds: 30,
     durationSeconds: 1000,
+    tags: ['日漫', '收藏'],
   }).items;
   items = upsertWatchHistory(items, {
     title: '剧集二',
-    detailUrl: 'https://s.example.com/d/2',
+    siteName: 'SiteB',
+    siteUrl: 'https://beta.example.com',
+    detailUrl: 'https://beta.example.com/d/2',
     isSeries: true,
     episodeLabel: '第05集',
     currentTimeSeconds: 990,
     durationSeconds: 1000,
+    tags: ['日漫', '高清'],
   }).items;
 
   assert.equal(filterWatchHistory(items, '', 'in_progress').length, 1);
   assert.equal(filterWatchHistory(items, '', 'completed').length, 1);
-  assert.equal(filterWatchHistory(items, '', 'series').length, 1);
+  assert.equal(filterWatchHistory(items, '', 'all', { siteKey: 'alpha.example.com' }).length, 1);
+  assert.equal(filterWatchHistory(items, '', 'all', { siteKey: 'beta.example.com' }).length, 1);
+  assert.equal(filterWatchHistory(items, '', 'all', { selectedTags: ['日漫'] }).length, 2);
+  assert.equal(filterWatchHistory(items, '', 'all', { selectedTags: ['日漫', '收藏'], tagMatchMode: 'all' }).length, 1);
+  assert.equal(filterWatchHistory(items, '', 'all', { selectedTags: ['收藏', '高清'], tagMatchMode: 'any' }).length, 2);
+  assert.equal(filterWatchHistory(items, '高清', 'all').length, 1);
   assert.equal(filterWatchHistory(items, '第05', 'all').length, 1);
+
+  const sites = collectHistorySites(items);
+  assert.equal(sites.length, 2);
+  const tagCounts = collectHistoryTags(items);
+  assert.equal(tagCounts.find((t) => t.tag === '日漫')?.count, 2);
+
+  const updated = updateWatchHistoryTags(items, items[0].id, ['自定义', '自定义', ' 4K ']);
+  assert.deepEqual(updated[0].tags, ['自定义', '4K']);
 
   const removed = removeWatchHistoryItem(items, items[0].id);
   assert.equal(removed.length, 1);
   assert.equal(removed[0].title, '电影一');
+});
+
+test('resolveTagColorIndex keeps same tag name identical and assigns distinct colors to different tags', () => {
+  let colorMap: Record<string, number> = {};
+  const first = resolveTagColorIndex('Anime', colorMap);
+  colorMap = first.updatedMap;
+  const sameLower = resolveTagColorIndex('anime', colorMap);
+  assert.equal(sameLower.index, first.index);
+  assert.equal(sameLower.changed, false);
+
+  const seen = new Set<number>([first.index]);
+  for (const name of ['电影', '纪录片', '收藏', '待补', '高清', '4K', '经典']) {
+    const res = resolveTagColorIndex(name, colorMap);
+    colorMap = res.updatedMap;
+    assert.equal(seen.has(res.index), false, `expected distinct color for tag ${name}`);
+    seen.add(res.index);
+  }
+  assert.equal(getTagColorToken('Anime', colorMap).id, getTagColorToken('ANIME', colorMap).id);
 });
 
 test('formatting helpers and smart resume detection behave as expected', () => {
@@ -180,6 +222,7 @@ test('export excludes cover images and video streams; import + merge restores cl
     streamType: 'hls',
     currentTimeSeconds: 320,
     durationSeconds: 1200,
+    tags: ['科幻', '高分'],
     nowIso: '2026-12-25T05:00:00.000Z',
   }).items;
 
@@ -200,6 +243,7 @@ test('export excludes cover images and video streams; import + merge restores cl
   assert.equal(parsed.items.length, 1);
   assert.equal(parsed.items[0].currentTimeSeconds, 320);
   assert.equal(parsed.items[0].posterUrl, undefined);
+  assert.deepEqual(parsed.items[0].tags, ['科幻', '高分']);
 
   const existingWithPoster = upsertWatchHistory([], {
     title: '轻量化导出测试',
@@ -207,6 +251,7 @@ test('export excludes cover images and video streams; import + merge restores cl
     posterUrl: 'https://img.example.com/poster42.jpg',
     currentTimeSeconds: 100,
     durationSeconds: 1200,
+    tags: ['收藏'],
     nowIso: '2026-12-25T04:00:00.000Z',
   }).items;
 
@@ -214,6 +259,7 @@ test('export excludes cover images and video streams; import + merge restores cl
   assert.equal(merged.length, 1);
   assert.equal(merged[0].currentTimeSeconds, 320);
   assert.equal(merged[0].posterUrl, 'https://img.example.com/poster42.jpg');
+  assert.deepEqual(merged[0].tags, ['收藏', '科幻', '高分']);
 
   const html = `
     <html><head>
