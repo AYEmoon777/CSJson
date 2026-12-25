@@ -4,9 +4,11 @@ import {
   buildEncodedSearchUrl,
   buildQuerySlugCandidates,
   extractJsCookieGate,
+  extractLoginUrlFromResponse,
   extractSuggestedKeywordPool,
   inferDetailUrlPatternFromSamples,
   isDynamicCodeSlugHref,
+  isSearchLoginRequired,
   liveSearchSite,
   matchesSearchQuery,
   parseRssSearchItems,
@@ -1436,6 +1438,95 @@ test('dynamic sharded code slugs work across mixed directory prefixes and reject
     keywords.some((kw) => /login|account|your|copyright|reserved|register|password|隐私|版权/i.test(kw)),
     false
   );
+});
+
+test('isSearchLoginRequired detects HTTP 401, login redirects, JSON auth errors, and HTML login walls without false positives', () => {
+  assert.equal(isSearchLoginRequired('', 'https://demo.example.com/search?q=a', 401), true);
+  assert.equal(isSearchLoginRequired('<html></html>', 'https://demo.example.com/member/login?next=/search', 200), true);
+  assert.equal(
+    isSearchLoginRequired(JSON.stringify({ code: 401, msg: '请先登录' }), 'https://demo.example.com/api/search', 200),
+    true
+  );
+  assert.equal(
+    isSearchLoginRequired(JSON.stringify({ code: 403, message: 'Login required to search' }), 'https://demo.example.com/api/search', 200),
+    true
+  );
+  assert.equal(
+    isSearchLoginRequired('<html><title>会员登录</title><form><input type="password" /></form></html>', 'https://demo.example.com/search', 200),
+    true
+  );
+  assert.equal(
+    isSearchLoginRequired('<div>请先登录后搜索内容</div>', 'https://demo.example.com/search', 200),
+    true
+  );
+  assert.equal(
+    isSearchLoginRequired(
+      '<html><title>搜索结果</title><nav><a href="/login">登录</a></nav><div class="video-item"><a href="/v/1">Demo Movie</a></div></html>',
+      'https://demo.example.com/search?q=demo',
+      200
+    ),
+    false
+  );
+  assert.equal(
+    extractLoginUrlFromResponse(
+      '<a href="/auth/login?from=search">登录</a>',
+      'https://demo.example.com/search?q=demo',
+      'https://demo.example.com'
+    ),
+    'https://demo.example.com/auth/login?from=search'
+  );
+});
+
+test('liveSearchSite returns loginRequired and loginUrl immediately when search endpoint asks for login', async () => {
+  const site: ExtractedSiteProfile = {
+    id: 'test-login-site',
+    enabled: true,
+    sourceMode: 'live',
+    name: 'Login Gate Site',
+    internalName: 'LoginGateSite',
+    mainUrl: 'https://demo-login.example.com',
+    description: '',
+    language: 'zh',
+    iconUrl: '',
+    tvTypes: ['Movie'],
+    cmsType: 'SPA / 现代前端站点',
+    searchUrlTemplate: '/api/video/search?keyword={query}',
+    searchConfig: { method: 'GET', responseType: 'json', verified: false },
+    selectors: {
+      listItem: '.video-item',
+      title: 'a',
+      link: 'a@href',
+      poster: 'img',
+      posterAttr: 'src',
+      badge: '',
+      episodeItem: '',
+      playerIframe: 'iframe',
+    },
+    categories: [],
+    sampleItems: [],
+    streamHints: { hasM3u8: true, hasMp4: false, iframeHosts: [], playerPattern: '' },
+    matchedCardCount: 0,
+    version: 1,
+    status: 1,
+    warnings: [],
+    extractedAt: new Date().toISOString(),
+  };
+
+  let calls = 0;
+  const fetcher: GenericSearchFetcher = async (url) => {
+    calls += 1;
+    return {
+      finalUrl: url,
+      status: 401,
+      body: JSON.stringify({ code: 401, msg: '请先登录后再搜索' }),
+    };
+  };
+
+  const res = await liveSearchSite(site, '测试片名', fetcher, { maxCandidates: 5 });
+  assert.equal(res.loginRequired, true);
+  assert.ok(res.loginUrl && res.loginUrl.includes('demo-login.example.com'));
+  assert.equal(res.items.length, 0);
+  assert.equal(calls, 1, 'should short-circuit fallback probing when primary endpoint requires login');
 });
 
 

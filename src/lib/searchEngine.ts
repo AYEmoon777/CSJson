@@ -71,6 +71,8 @@ export interface LiveSearchTestResult {
   discoveredConfig?: SearchRuleConfig;
   discoveredApiEndpoint?: string;
   captchaDetected?: boolean;
+  loginRequired?: boolean;
+  loginUrl?: string;
   trace: string[];
 }
 
@@ -209,6 +211,102 @@ export function isSearchCaptchaPage(rawText: string): boolean {
       strippedTurnstile
     );
   return hasMacVerify || hasCaptchaPrompt || hasThirdPartyCaptcha;
+}
+
+const LOGIN_REDIRECT_PATH_RE =
+  /\/(?:account\/|member\/|user\/|auth\/)?(?:login|signin|sign-in|log-in)(?:[/?#.]|$)/i;
+
+/**
+ * Detects whether a search response is gated behind account login
+ * (HTTP 401, redirect to /login, JSON auth-required error, or HTML login form/gate).
+ * Carefully avoids false positives on normal search pages that merely show a navbar "登录" link.
+ */
+export function isSearchLoginRequired(
+  rawText: string,
+  finalUrl?: string,
+  status?: number
+): boolean {
+  if (status === 401) return true;
+
+  if (finalUrl) {
+    try {
+      const parsed = new URL(finalUrl);
+      if (LOGIN_REDIRECT_PATH_RE.test(parsed.pathname)) return true;
+    } catch {
+      if (LOGIN_REDIRECT_PATH_RE.test(finalUrl)) return true;
+    }
+  }
+
+  const trimmed = (rawText || '').trim();
+  if (!trimmed) return false;
+
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const json = JSON.parse(trimmed) as Record<string, unknown>;
+      if (json && typeof json === 'object' && !Array.isArray(json)) {
+        const code = Number(json.code ?? json.status ?? json.errno ?? json.errCode);
+        const msg = String(
+          json.msg ?? json.message ?? json.error ?? json.detail ?? json.errMsg ?? ''
+        );
+        if (code === 401) return true;
+        if (
+          /(?:请先登录|需要登录|未登录|登录后|仅限会员|无权限|认证失败|登录过期|登录已失效|login\s*required|please\s*log\s*in|please\s*sign\s*in|sign\s*in\s*to|unauthorized|not\s*logged\s*in|token\s*(?:expired|invalid|missing))/i.test(
+            msg
+          )
+        ) {
+          return true;
+        }
+      }
+    } catch {
+      // ignore malformed json
+    }
+    return false;
+  }
+
+  const hasPasswordInput = /<input[^>]+type=["']password["']/i.test(trimmed);
+  const hasExplicitLoginPrompt =
+    /(?:请先登录后?(?:搜索|查看|使用|访问)|登录后才能搜索|仅限会员搜索|会员登录后|搜索功能需(?:要)?登录|需要登录才能|未登录[，,、\s]*(?:请先|无法)?登录|sign\s*in\s*to\s*search|log\s*in\s*to\s*search|please\s*log\s*in\s*to\s*(?:search|continue)|login\s*required|must\s*be\s*logged\s*in)/i.test(
+      trimmed
+    );
+  if (hasExplicitLoginPrompt) return true;
+
+  if (hasPasswordInput && trimmed.length < 45_000) {
+    const titleMatch = trimmed.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '';
+    if (/(?:登录|login|sign\s*in|会员|账号)/i.test(titleMatch)) return true;
+  }
+
+  return false;
+}
+
+/**
+ * Extracts a likely login page URL from a search redirect or HTML body so the app
+ * can send users straight to the site's login screen inside the in-app browser.
+ */
+export function extractLoginUrlFromResponse(
+  rawText: string,
+  finalUrl: string | undefined,
+  baseUrl: string
+): string | undefined {
+  if (finalUrl) {
+    try {
+      const parsed = new URL(finalUrl);
+      if (LOGIN_REDIRECT_PATH_RE.test(parsed.pathname)) {
+        return finalUrl;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const trimmed = (rawText || '').trim();
+  if (trimmed && !trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+    const match = trimmed.match(
+      /href=["']([^"']*\/(?:account\/|member\/|user\/|auth\/)?(?:login|signin|sign-in)(?:[/?#."']|$)[^"']*)["']/i
+    );
+    if (match?.[1]) {
+      return normalizeSafeUrl(match[1], baseUrl) || undefined;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -1563,6 +1661,8 @@ export function buildSearchCandidates(
     { template: '/vod-search-wd-{query}.html', method: 'GET', kind: 'html', label: '飞飞 CMS 搜索目录探测', source: 'universal' },
     { template: '/search.php?searchword={query}', method: 'GET', kind: 'html', label: '海洋 CMS 目录探测', source: 'universal' },
     { template: '/api/search?keyword={query}', method: 'GET', kind: 'json', label: '通用 /api/search JSON 探测', source: 'universal' },
+    { template: '/video/search?keyword={query}', method: 'GET', kind: 'html', label: '通用 /video/search 目录探测', source: 'universal' },
+    { template: '/api/video/search?keyword={query}', method: 'GET', kind: 'json', label: '通用 /api/video/search JSON 探测', source: 'universal' },
     { template: '/wp-json/wp/v2/posts?search={query}&per_page=20&_embed=1', method: 'GET', kind: 'json', label: 'WordPress JSON 探测', source: 'universal' },
     { template: '/search.php', method: 'POST', paramName: 'searchword', kind: 'html', label: 'POST /search.php 探测', source: 'universal' },
     { template: '/index.php/vod/search.html', method: 'POST', paramName: 'wd', kind: 'html', label: 'POST /vod/search 探测', source: 'universal' },
@@ -3310,6 +3410,9 @@ export async function liveSearchSite(
     }
   }
 
+  let loginRequiredDetected = false;
+  let detectedLoginUrl: string | undefined;
+
   let bestFallback: {
     candidate: SearchCandidate;
     parsed: ParsedSearchResult;
@@ -3400,6 +3503,22 @@ export async function liveSearchSite(
         continue;
       }
 
+      if (
+        parsed.items.length === 0 &&
+        isSearchLoginRequired(res.body, res.finalUrl || targetUrl, res.status)
+      ) {
+        loginRequiredDetected = true;
+        detectedLoginUrl =
+          detectedLoginUrl ||
+          extractLoginUrlFromResponse(res.body, res.finalUrl || targetUrl, profile.mainUrl) ||
+          targetUrl;
+        trace.push(`${candidate.label} 需要登录账号后才能搜索，请使用内置浏览器登录或粘贴登录态 Cookie`);
+        if (candidateIdx === 0 && candidate.source === 'current') {
+          break;
+        }
+        continue;
+      }
+
       if (candidate.kind !== 'json') {
         htmlRespondedOk = true;
       }
@@ -3461,6 +3580,11 @@ export async function liveSearchSite(
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '请求失败';
+      const isLoginErr = /\b401\b|unauthorized|需要登录|请先登录|login\s*required/i.test(msg);
+      if (isLoginErr) {
+        loginRequiredDetected = true;
+        detectedLoginUrl = detectedLoginUrl || targetUrl;
+      }
       const isAntiBotErr = /cloudflare|人机验证|反爬|cf_clearance|403|503|turnstile/i.test(msg);
       if (isAntiBotErr) {
         if (candidateIdx === 0 && candidate.source === 'current') {
@@ -3471,10 +3595,10 @@ export async function liveSearchSite(
       }
       trace.push(`${candidate.label} 跳过 (${msg.slice(0, 80)})`);
       if (
-        isAntiBotErr &&
+        (isAntiBotErr || isLoginErr) &&
         candidateIdx === 0 &&
         candidate.source === 'current' &&
-        Boolean(profile.searchConfig?.verified)
+        (Boolean(profile.searchConfig?.verified) || isLoginErr)
       ) {
         break;
       }
@@ -3493,11 +3617,11 @@ export async function liveSearchSite(
       trace.length === 1
   );
 
-  // Zero-CAPTCHA fallback: Direct Pinyin / Slug Detail URL + RSS Feed (skipped when search directory is locked)
+  // Zero-CAPTCHA fallback: Direct Pinyin / Slug Detail URL + RSS Feed (skipped when search directory is locked or requires login)
   const effectiveSlugPattern = slugDetailPattern || '/video/{slug}.html';
   const remainingForBypass = deadline - Date.now();
   const slugItems =
-    !isLocked && !timedOut && !primaryVerifiedCaptchaBlocked && remainingForBypass > 1500
+    !isLocked && !timedOut && !primaryVerifiedCaptchaBlocked && !loginRequiredDetected && remainingForBypass > 1500
       ? await Promise.race([
           probeDirectSlugSearch(
             effectiveSlugPattern,
@@ -3513,7 +3637,7 @@ export async function liveSearchSite(
       : [];
   const remainingForRss = deadline - Date.now();
   const rssRes =
-    !isLocked && !timedOut && !primaryVerifiedCaptchaBlocked && remainingForRss > 1200
+    !isLocked && !timedOut && !primaryVerifiedCaptchaBlocked && !loginRequiredDetected && remainingForRss > 1200
       ? await Promise.race([
           probeRssFeedSearch(query, profile.mainUrl, fetcher, Math.min(timeoutMs, 4500, remainingForRss)),
           new Promise<{ items: SampleVideoItem[]; feedPath: string }>((resolve) =>
@@ -3587,6 +3711,9 @@ export async function liveSearchSite(
     responseType: profile.searchConfig?.responseType || 'html',
     directMatchCount: 0,
     ...(captchaDetected ? { captchaDetected: true } : {}),
+    ...(loginRequiredDetected
+      ? { loginRequired: true, ...(detectedLoginUrl ? { loginUrl: detectedLoginUrl } : {}) }
+      : {}),
     trace,
   };
 }

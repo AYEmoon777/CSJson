@@ -2237,7 +2237,7 @@ async function createServer(): Promise<void> {
           referer: opts?.referer || `${site.mainUrl}/`,
           cookie: opts?.cookie,
         });
-        return { finalUrl: r.finalUrl, body: r.body };
+        return { finalUrl: r.finalUrl, body: r.body, status: r.status };
       };
       const result = await withServerTimeout(
         liveSearchSite(site, rawQuery, searchFetcher, {

@@ -3070,7 +3070,11 @@ export function ExtractorWorkbench({
     setBrowserUrl(target);
   }
 
-  async function handleOpenSearchInBrowser(targetUrl: string, query: string) {
+  async function handleOpenSearchInBrowser(
+    targetUrl: string,
+    query: string,
+    options?: { allowManualLogin?: boolean }
+  ) {
     if (!selectedSite) return;
     setSearchTestError(null);
     if (isNativeBrowserAvailable()) {
@@ -3078,8 +3082,9 @@ export function ExtractorWorkbench({
         const res = await openNativeBrowser({
           url: targetUrl,
           ua: 'mobile',
-          autoCloseOnPass: true,
-          autoCaptureHtml: true,
+          // When a site requires manual account login (e.g. uaa002.com), do NOT auto-close right after Cloudflare clears
+          autoCloseOnPass: !options?.allowManualLogin,
+          autoCaptureHtml: !options?.allowManualLogin,
           verifyOnly: true,
           useProxy: isSiteProxyEnabled(selectedSite),
         });
@@ -4824,6 +4829,24 @@ export function ExtractorWorkbench({
                       </div>
                     )}
 
+                    {customCookie.trim() && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded bg-emerald-50/90 border border-emerald-200/80 px-2 py-1 text-[10px] text-emerald-800">
+                        <span className="truncate">
+                          已加载当前会话临时登录 Cookie{customCookieHost ? `（${customCookieHost}）` : ''} · 仅内存有效
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCustomCookie('');
+                            setCustomCookieHost(null);
+                          }}
+                          className="shrink-0 font-medium text-emerald-700 hover:text-rose-600 hover:underline"
+                        >
+                          清除
+                        </button>
+                      </div>
+                    )}
+
                     <div className="flex flex-col sm:flex-row gap-2">
                       <div className="relative flex-1 min-w-0">
                         <input
@@ -5094,9 +5117,11 @@ export function ExtractorWorkbench({
                                 ? `实测通过：命中 ${searchTestResult.directMatchCount} 条匹配结果（共 ${searchTestResult.items.length} 条）`
                                 : searchTestResult.items.length > 0
                                   ? `返回 ${searchTestResult.items.length} 条候选，但未包含关键词「${searchTestResult.query}」`
-                                  : searchTestResult.captchaDetected
-                                    ? `搜索「${searchTestResult.query}」暂未通过 Cloudflare 自动检测（可能无需勾选），点下方用内置浏览器直接查看并抓回`
-                                    : `未搜到「${searchTestResult.query}」相关影片，可点“自动嗅探目录”或用内置浏览器直接查看`}
+                                  : searchTestResult.loginRequired
+                                    ? `该站点搜索需先登录账号${searchTestResult.captchaDetected ? '（且开启了 Cloudflare 验证）' : ''}，请登录捕获会话后自动重试`
+                                    : searchTestResult.captchaDetected
+                                      ? `搜索「${searchTestResult.query}」暂未通过 Cloudflare 自动检测（可能无需勾选），点下方用内置浏览器直接查看并抓回`
+                                      : `未搜到「${searchTestResult.query}」相关影片，可点“自动嗅探目录”或用内置浏览器直接查看`}
                             </span>
                             <span className="font-mono text-[11px] text-slate-500">
                               {searchTestResult.usedMethod} · {searchTestResult.responseType.toUpperCase()} ·{' '}
@@ -5113,29 +5138,89 @@ export function ExtractorWorkbench({
 
                         {searchTestResult.items.length === 0 && (
                           <div className="space-y-2 pt-1 border-t border-slate-100">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const targetUrl = buildEncodedSearchUrl(
-                                  selectedSite.searchUrlTemplate || '/?s={query}',
-                                  searchTestResult.query,
-                                  selectedSite.mainUrl
-                                );
-                                void handleOpenSearchInBrowser(targetUrl, searchTestResult.query);
-                              }}
-                              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[11px] font-medium text-white ${
-                                searchTestResult.captchaDetected
-                                  ? 'bg-amber-600 hover:bg-amber-700'
-                                  : 'bg-slate-800 hover:bg-slate-900'
-                              }`}
-                            >
-                              <Compass className="h-3.5 w-3.5" />
-                              <span>
-                                {searchTestResult.captchaDetected
-                                  ? '一键打开内置浏览器自动抓回并退出'
-                                  : '内置浏览器自动抓回搜索结果'}
-                              </span>
-                            </button>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {searchTestResult.loginRequired ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    data-testid="search-login-browser-btn"
+                                    onClick={() => {
+                                      const targetUrl =
+                                        searchTestResult.loginUrl ||
+                                        buildEncodedSearchUrl(
+                                          selectedSite.searchUrlTemplate || '/?s={query}',
+                                          searchTestResult.query,
+                                          selectedSite.mainUrl
+                                        );
+                                      void handleOpenSearchInBrowser(
+                                        targetUrl,
+                                        searchTestResult.query,
+                                        { allowManualLogin: true }
+                                      );
+                                    }}
+                                    className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 px-2.5 py-1.5 text-[11px] font-medium text-white"
+                                  >
+                                    <Lock className="h-3.5 w-3.5" />
+                                    <span>内置浏览器登录并重试搜索</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowAdvancedHeaders(true)}
+                                    className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white hover:bg-slate-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-700"
+                                  >
+                                    <span>手动粘贴登录 Cookie</span>
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const targetUrl = buildEncodedSearchUrl(
+                                      selectedSite.searchUrlTemplate || '/?s={query}',
+                                      searchTestResult.query,
+                                      selectedSite.mainUrl
+                                    );
+                                    void handleOpenSearchInBrowser(targetUrl, searchTestResult.query);
+                                  }}
+                                  className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[11px] font-medium text-white ${
+                                    searchTestResult.captchaDetected
+                                      ? 'bg-amber-600 hover:bg-amber-700'
+                                      : 'bg-slate-800 hover:bg-slate-900'
+                                  }`}
+                                >
+                                  <Compass className="h-3.5 w-3.5" />
+                                  <span>
+                                    {searchTestResult.captchaDetected
+                                      ? '一键打开内置浏览器自动抓回并退出'
+                                      : '内置浏览器自动抓回搜索结果'}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const targetUrl = buildEncodedSearchUrl(
+                                      selectedSite.searchUrlTemplate || '/?s={query}',
+                                      searchTestResult.query,
+                                      selectedSite.mainUrl
+                                    );
+                                    void handleOpenSearchInBrowser(targetUrl, searchTestResult.query, {
+                                      allowManualLogin: true,
+                                    });
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white hover:bg-slate-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-700"
+                                >
+                                  <Lock className="h-3 w-3 text-slate-500" />
+                                  <span>需登录？保持打开去登录</span>
+                                </button>
+                                </>
+                              )}
+                            </div>
+                            {searchTestResult.loginRequired && (
+                              <p className="text-[10px] text-slate-500">
+                                提示：如站内同时有 Cloudflare 检测，通过后页面会保持打开供你正常登录；完成后返回会自动带入临时会话 Cookie 重试搜索（不写入 JSON / GitHub）。
+                              </p>
+                            )}
                             {searchTestResult.trace.length > 0 && (
                               <div className="rounded bg-slate-50 border border-slate-200 px-2.5 py-1.5 text-[11px] text-slate-600 space-y-0.5 max-h-28 overflow-y-auto">
                                 {searchTestResult.trace.slice(0, 4).map((line, i) => (
