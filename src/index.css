@@ -7,6 +7,10 @@
 }
 
 @layer base {
+  html, body {
+    overscroll-behavior-y: none;
+  }
+
   html {
     font-family: var(--font-sans);
   }

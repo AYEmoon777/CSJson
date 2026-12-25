@@ -336,6 +336,12 @@ export default function App() {
       }
     };
 
+    const preventTouchScroll = (te: TouchEvent) => {
+      if (portraitPullDragRef.current?.active && te.cancelable) {
+        te.preventDefault();
+      }
+    };
+
     const cleanup = () => {
       if (moveRaf !== null) {
         window.cancelAnimationFrame(moveRaf);
@@ -345,6 +351,7 @@ export default function App() {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onEnd);
       window.removeEventListener('pointercancel', onEnd);
+      window.removeEventListener('touchmove', preventTouchScroll);
       detachTitlePullRef.current = null;
     };
 
@@ -373,6 +380,7 @@ export default function App() {
     window.addEventListener('pointermove', onMove, { passive: true });
     window.addEventListener('pointerup', onEnd, { passive: true });
     window.addEventListener('pointercancel', onEnd, { passive: true });
+    window.addEventListener('touchmove', preventTouchScroll, { passive: false });
     detachTitlePullRef.current = cleanup;
   }, []);
 
