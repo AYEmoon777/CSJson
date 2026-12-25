@@ -225,7 +225,10 @@ export default function App() {
     };
   }, [measureTopBarBottom, activeTab]);
 
-  // Direct DOM update on rAF so unified TitleInfoCard + History slides down & fades out at 60/120fps with zero React re-renders
+  const lastCompanionTopRef = useRef<number>(getTopBarBottomOffset() + 260);
+  const detachTitlePullRef = useRef<(() => void) | null>(null);
+
+  // Direct GPU DOM update on rAF — ZERO React re-renders and ZERO layout reflows during drag!
   const handleYoutubeCompanionStyle = useCallback(
     (style: {
       translateY: number;
@@ -235,13 +238,14 @@ export default function App() {
       progress: number;
     }) => {
       const panel = companionPanelRef.current;
-      if (panel) {
+      if (!panel) return;
+      if (Math.abs(lastCompanionTopRef.current - style.topPx) >= 1) {
+        lastCompanionTopRef.current = style.topPx;
         panel.style.top = `${style.topPx}px`;
-        panel.style.transform = `translate3d(0, ${style.translateY}px, 0) scale(1)`;
-        panel.style.opacity = String(style.opacity);
-        panel.style.pointerEvents = style.pointerEvents;
       }
-      setCompanionTopPx((prev) => (Math.abs(prev - style.topPx) >= 2 ? style.topPx : prev));
+      panel.style.transform = `translate3d(0, ${style.translateY.toFixed(1)}px, 0) scale(1)`;
+      panel.style.opacity = style.opacity.toFixed(3);
+      panel.style.pointerEvents = style.pointerEvents;
     },
     []
   );
@@ -250,13 +254,16 @@ export default function App() {
     (style: YoutubeCinemaBackdropStyle) => {
       const backdrop = cinemaBackdropRef.current;
       if (backdrop) {
-        backdrop.style.opacity = String(style.backdropOpacity);
+        backdrop.style.opacity = style.backdropOpacity.toFixed(3);
       }
       const panel = companionPanelRef.current;
       if (panel) {
-        panel.style.top = `${style.topPx}px`;
-        panel.style.transform = `translate3d(0, ${style.sheetTranslateY}px, 0) scale(${style.sheetScale})`;
-        panel.style.opacity = String(style.sheetOpacity);
+        if (Math.abs(lastCompanionTopRef.current - style.topPx) >= 1) {
+          lastCompanionTopRef.current = style.topPx;
+          panel.style.top = `${style.topPx}px`;
+        }
+        panel.style.transform = `translate3d(0, ${style.sheetTranslateY.toFixed(1)}px, 0) scale(${style.sheetScale.toFixed(4)})`;
+        panel.style.opacity = style.sheetOpacity.toFixed(3);
         panel.style.pointerEvents = style.sheetPointerEvents;
       }
       const topBarEl = document.querySelector<HTMLElement>('[data-app-topbar="true"]');
@@ -265,21 +272,22 @@ export default function App() {
           topBarEl.style.transform = '';
           topBarEl.style.opacity = '';
         } else {
-          topBarEl.style.transform = `translate3d(0, ${style.topCurtainOffset}px, 0)`;
-          topBarEl.style.opacity = String(Math.max(0, 1 - style.portraitProgress * 1.4));
+          topBarEl.style.transform = `translate3d(0, ${style.topCurtainOffset.toFixed(1)}px, 0)`;
+          topBarEl.style.opacity = Math.max(0, 1 - style.portraitProgress * 1.4).toFixed(3);
         }
       }
     },
     []
   );
 
-  // Pull-down gesture handlers on the attached VideoTitleInfoCard -> portrait fullscreen
+  // Window-level rAF-batched pull-down gesture on VideoTitleInfoCard -> portrait fullscreen
   const handleTitleCardPullStart = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest('button, input, [data-no-pull="true"]')) return;
+    const pointerId = e.pointerId;
     const now = performance.now();
     portraitPullDragRef.current = {
-      pointerId: e.pointerId,
+      pointerId,
       startX: e.clientX,
       startY: e.clientY,
       lastY: e.clientY,
@@ -287,47 +295,95 @@ export default function App() {
       vy: 0,
       active: false,
     };
-  }, []);
 
-  const handleTitleCardPullMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    const drag = portraitPullDragRef.current;
-    if (!drag || drag.pointerId !== e.pointerId) return;
-    const dx = e.clientX - drag.startX;
-    const dy = e.clientY - drag.startY;
-    if (!drag.active) {
-      if (dy > 8 && Math.abs(dy) > Math.abs(dx) * 1.15) {
-        drag.active = true;
-        try {
-          e.currentTarget.setPointerCapture(e.pointerId);
-        } catch {
-          // ignore
+    let moveRaf: number | null = null;
+    let latestEv: PointerEvent | null = null;
+
+    const applyMove = (ev: PointerEvent) => {
+      const drag = portraitPullDragRef.current;
+      if (!drag || drag.pointerId !== ev.pointerId) return;
+      const dx = ev.clientX - drag.startX;
+      const dy = ev.clientY - drag.startY;
+      if (!drag.active) {
+        if (dy > 6 && Math.abs(dy) >= Math.abs(dx) * 0.9) {
+          drag.active = true;
+        } else {
+          return;
         }
-      } else {
-        return;
       }
-    }
-    const now = performance.now();
-    const dt = Math.max(4, now - drag.lastTime);
-    const instVy = (e.clientY - drag.lastY) / dt;
-    drag.vy = drag.vy * 0.45 + instVy * 0.55;
-    drag.lastY = e.clientY;
-    drag.lastTime = now;
-    const range = Math.max(200, window.innerHeight * 0.34);
-    playerRef.current?.setPortraitPullProgress(Math.max(0, Math.min(1, dy / range)));
+      const t = performance.now();
+      const dt = Math.max(4, t - drag.lastTime);
+      const instVy = (ev.clientY - drag.lastY) / dt;
+      drag.vy = drag.vy * 0.45 + instVy * 0.55;
+      drag.lastY = ev.clientY;
+      drag.lastTime = t;
+      const range = Math.max(200, window.innerHeight * 0.34);
+      playerRef.current?.setPortraitPullProgress(Math.max(0, Math.min(1, dy / range)));
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      latestEv = ev;
+      if (moveRaf === null) {
+        moveRaf = window.requestAnimationFrame(() => {
+          moveRaf = null;
+          if (latestEv) {
+            const cur = latestEv;
+            latestEv = null;
+            applyMove(cur);
+          }
+        });
+      }
+    };
+
+    const cleanup = () => {
+      if (moveRaf !== null) {
+        window.cancelAnimationFrame(moveRaf);
+        moveRaf = null;
+      }
+      latestEv = null;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+      detachTitlePullRef.current = null;
+    };
+
+    const onEnd = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      if (moveRaf !== null) {
+        window.cancelAnimationFrame(moveRaf);
+        moveRaf = null;
+      }
+      if (latestEv) {
+        const last = latestEv;
+        latestEv = null;
+        applyMove(last);
+      }
+      const drag = portraitPullDragRef.current;
+      const wasActive = Boolean(drag?.active);
+      const vy = drag?.vy || 0;
+      portraitPullDragRef.current = null;
+      cleanup();
+      if (wasActive) {
+        playerRef.current?.releasePortraitPull(vy);
+      }
+    };
+
+    detachTitlePullRef.current?.();
+    window.addEventListener('pointermove', onMove, { passive: true });
+    window.addEventListener('pointerup', onEnd, { passive: true });
+    window.addEventListener('pointercancel', onEnd, { passive: true });
+    detachTitlePullRef.current = cleanup;
   }, []);
 
-  const handleTitleCardPullEnd = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    const drag = portraitPullDragRef.current;
-    if (!drag || drag.pointerId !== e.pointerId) return;
-    const wasActive = drag.active;
-    const vy = drag.vy;
-    portraitPullDragRef.current = null;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-    if (wasActive) {
-      playerRef.current?.releasePortraitPull(vy);
-    }
+  const handleTitleCardPullMove = useCallback(() => {}, []);
+  const handleTitleCardPullEnd = useCallback(() => {}, []);
+
+  useEffect(() => {
+    return () => {
+      detachTitlePullRef.current?.();
+      detachTitlePullRef.current = null;
+    };
   }, []);
 
   // Reset top bar transform cleanly when player closes
@@ -1616,7 +1672,7 @@ export default function App() {
           const histRes = parseWatchHistoryImportText(rawText);
           if (histRes.ok) {
             setWatchHistory((prev) => mergeWatchHistoryItems(prev, histRes.items, 'merge'));
-            setActiveTab('history');
+            setHistoryDrawerOpen(true);
             showNotice(
               `已合并恢复 ${histRes.items.length} 条观看历史，封面将在滑动浏览时自动加载并持久化`,
               true

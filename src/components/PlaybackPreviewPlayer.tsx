@@ -398,6 +398,13 @@ export const PlaybackPreviewPlayer = forwardRef<
   ytModeRef.current = youtubeMode;
   const miniProgressBarRef = useRef<HTMLDivElement | null>(null);
   const controlsHideTimerRef = useRef<number | null>(null);
+  const controlsVisibleRef = useRef(false);
+  const isDraggingRef = useRef(false);
+  const statusPollInFlightRef = useRef(false);
+  const pendingNativeRectRef = useRef<NativeDockRect | null>(null);
+  const nativeRectRafRef = useRef<number | null>(null);
+  const ytBaseRectRef = useRef<{ x: number; y: number; width: number; height: number } | null>(null);
+  const detachWindowDragRef = useRef<(() => void) | null>(null);
   const webSeekingRef = useRef(false);
   const portraitProgressRef = useRef(0);
   const portraitAnimRafRef = useRef<number | null>(null);
@@ -493,6 +500,28 @@ export const PlaybackPreviewPlayer = forwardRef<
     };
   }, [isFloating]);
 
+  // Coalesce native ExoPlayer bounds IPC to at most 1 call per animation frame (zero bridge flooding)
+  const flushNativeBoundsMath = useCallback(
+    (rect: NativeDockRect) => {
+      if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current || !nativeDockedStartedRef.current) {
+        return;
+      }
+      pendingNativeRectRef.current = rect;
+      if (nativeRectRafRef.current !== null) return;
+      nativeRectRafRef.current = window.requestAnimationFrame(() => {
+        nativeRectRafRef.current = null;
+        const r = pendingNativeRectRef.current;
+        pendingNativeRectRef.current = null;
+        if (!r || !nativeDockedStartedRef.current || isPhoneOverlayActiveRef.current) return;
+        const key = `${r.x},${r.y},${r.width},${r.height},${r.fullHeight},${r.offsetY},${r.visible ? 1 : 0}`;
+        if (key === lastSentDockKeyRef.current) return;
+        lastSentDockKeyRef.current = key;
+        updateNativeFloatingPipBounds(r);
+      });
+    },
+    [useSingleNativeEngine]
+  );
+
   const pushDockedBoundsNow = useCallback(
     (force = false) => {
       if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current || !nativeDockedStartedRef.current) {
@@ -508,7 +537,7 @@ export const PlaybackPreviewPlayer = forwardRef<
   );
 
   const scheduleDockedBoundsSync = useCallback(() => {
-    if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current) return;
+    if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current || isDraggingRef.current) return;
     if (boundsRafRef.current !== null) return;
     boundsRafRef.current = window.requestAnimationFrame(() => {
       boundsRafRef.current = null;
@@ -516,9 +545,9 @@ export const PlaybackPreviewPlayer = forwardRef<
     });
   }, [useSingleNativeEngine, pushDockedBoundsNow]);
 
-  // Runs a tight rAF bounds-sync loop during mode switches so native ExoPlayer stays locked to the card frame
+  // Runs a light rAF bounds-sync loop during mode switches so native ExoPlayer stays locked to the card frame
   const syncDockedBoundsBurst = useCallback(
-    (durationMs = 280) => {
+    (durationMs = 260) => {
       if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current) return;
       if (syncBurstRafRef.current !== null) {
         window.cancelAnimationFrame(syncBurstRafRef.current);
@@ -527,8 +556,10 @@ export const PlaybackPreviewPlayer = forwardRef<
       const endAt = performance.now() + durationMs;
       let first = true;
       const tick = () => {
-        pushDockedBoundsNow(first);
-        first = false;
+        if (!isDraggingRef.current) {
+          pushDockedBoundsNow(first);
+          first = false;
+        }
         if (performance.now() < endAt && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
           syncBurstRafRef.current = window.requestAnimationFrame(tick);
         } else {
@@ -542,7 +573,15 @@ export const PlaybackPreviewPlayer = forwardRef<
 
   const getHeaderHeight = useCallback(() => 0, []);
 
+  const updateMiniProgressBarDom = useCallback((ratio: number) => {
+    const bar = miniProgressBarRef.current;
+    if (!bar) return;
+    const clamped = Math.min(1, Math.max(0, Number.isFinite(ratio) ? ratio : 0));
+    bar.style.transform = `scaleX(${clamped.toFixed(4)})`;
+  }, []);
+
   const revealControlsBriefly = useCallback((durationMs = 2800) => {
+    controlsVisibleRef.current = true;
     setControlsVisible(true);
     if (controlsHideTimerRef.current !== null) {
       window.clearTimeout(controlsHideTimerRef.current);
@@ -552,6 +591,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       controlsHideTimerRef.current = window.setTimeout(() => {
         controlsHideTimerRef.current = null;
         if (!nativeSeekingRef.current && !webSeekingRef.current) {
+          controlsVisibleRef.current = false;
           setControlsVisible(false);
         }
       }, durationMs);
@@ -563,27 +603,36 @@ export const PlaybackPreviewPlayer = forwardRef<
       window.clearTimeout(controlsHideTimerRef.current);
       controlsHideTimerRef.current = null;
     }
+    controlsVisibleRef.current = false;
     setControlsVisible(false);
   }, []);
 
   const toggleControlsVisibility = useCallback(() => {
     setControlsVisible((prev) => {
       const next = !prev;
+      controlsVisibleRef.current = next;
       if (controlsHideTimerRef.current !== null) {
         window.clearTimeout(controlsHideTimerRef.current);
         controlsHideTimerRef.current = null;
       }
       if (next) {
+        // Sync latest time right when user taps to reveal overlay
+        if (useSingleNativeEngine) {
+          setNativePosMs(lastPlayedPosMsRef.current);
+        } else if (videoRef.current && Number.isFinite(videoRef.current.currentTime)) {
+          setWebPosSec(videoRef.current.currentTime);
+        }
         controlsHideTimerRef.current = window.setTimeout(() => {
           controlsHideTimerRef.current = null;
           if (!nativeSeekingRef.current && !webSeekingRef.current) {
+            controlsVisibleRef.current = false;
             setControlsVisible(false);
           }
         }, 2800);
       }
       return next;
     });
-  }, []);
+  }, [useSingleNativeEngine]);
 
   useEffect(() => {
     return () => {
@@ -593,6 +642,11 @@ export const PlaybackPreviewPlayer = forwardRef<
       if (portraitAnimRafRef.current !== null) {
         window.cancelAnimationFrame(portraitAnimRafRef.current);
       }
+      if (nativeRectRafRef.current !== null) {
+        window.cancelAnimationFrame(nativeRectRafRef.current);
+      }
+      detachWindowDragRef.current?.();
+      detachWindowDragRef.current = null;
     };
   }, []);
 
@@ -631,33 +685,141 @@ export const PlaybackPreviewPlayer = forwardRef<
     wrap.style.aspectRatio = String(ar);
   }, [isFullscreen]);
 
+  const resolveYoutubeTopOffset = useCallback(() => {
+    if (typeof ytTopOffsetRef.current === 'number' && ytTopOffsetRef.current > 0) {
+      return ytTopOffsetRef.current;
+    }
+    return getTopBarBottomOffset();
+  }, []);
+
+  // Sets the FIXED base layout box of cardRef in youtubeMode once; all drags & animations run purely on GPU transform!
+  const applyYoutubeBaseLayout = useCallback(() => {
+    if (!ytModeRef.current || isFullscreen) return null;
+    const viewport = getViewportSize();
+    const topBarBottom = resolveYoutubeTopOffset();
+    const ar = Number.isFinite(aspectRatioRef.current) && aspectRatioRef.current > 0
+      ? aspectRatioRef.current
+      : 16 / 9;
+    const exp = getYoutubeExpandedRect({
+      viewport,
+      aspectRatio: ar,
+      topBarBottom,
+      headerHeight: 0,
+    });
+    const base = {
+      x: exp.x,
+      y: exp.y,
+      width: exp.width,
+      height: exp.videoHeight,
+    };
+    ytBaseRectRef.current = base;
+
+    const el = cardRef.current;
+    if (el) {
+      el.style.left = `${base.x}px`;
+      el.style.top = `${base.y}px`;
+      el.style.width = `${base.width}px`;
+      el.style.height = `${base.height}px`;
+      el.style.transformOrigin = 'top left';
+      el.style.boxShadow = '';
+    }
+    const wrap = videoWrapRef.current;
+    if (wrap) {
+      wrap.style.width = '100%';
+      wrap.style.height = '100%';
+      wrap.style.aspectRatio = '';
+    }
+    return base;
+  }, [isFullscreen, resolveYoutubeTopOffset]);
+
+  // GPU-only positioning helper: moves & scales the fixed base box with ZERO layout reflow!
+  const applyGpuBoxTransform = useCallback(
+    (target: { x: number; y: number; width: number; height?: number; borderRadius?: number }) => {
+      const el = cardRef.current;
+      const base = ytBaseRectRef.current || applyYoutubeBaseLayout();
+      if (!el || !base || base.width <= 0 || base.height <= 0 || isFullscreen) return;
+
+      const scale = Math.max(0.2, target.width / base.width);
+      const tx = target.x - base.x;
+      const ty = target.y - base.y;
+      if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(scale)) return;
+
+      el.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(4)})`;
+      if (typeof target.borderRadius === 'number') {
+        const visualR = target.borderRadius > 0.2 ? target.borderRadius / scale : 0;
+        el.style.borderRadius = `${visualR.toFixed(1)}px`;
+      }
+
+      if (useSingleNativeEngine && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
+        const w = Math.max(0, Math.round(target.width));
+        const h = Math.max(0, Math.round(target.height ?? base.height * scale));
+        const vx = Math.round(target.x);
+        const vy = Math.round(target.y);
+        flushNativeBoundsMath({
+          x: vx,
+          y: vy,
+          width: w,
+          height: h,
+          fullHeight: h,
+          offsetY: 0,
+          radiusDp: Math.round(target.borderRadius || 0),
+          visible: w > 8 && h > 8,
+        });
+      }
+    },
+    [applyYoutubeBaseLayout, isFullscreen, useSingleNativeEngine, flushNativeBoundsMath]
+  );
+
   const applyFloatingRect = useCallback(
     (rect: PipRect) => {
       if (!Number.isFinite(rect.x) || !Number.isFinite(rect.y) || !Number.isFinite(rect.width)) {
         return;
       }
       pipRectRef.current = rect;
+      if (ytModeRef.current && !isFullscreen) {
+        const ar = aspectRatioRef.current || 16 / 9;
+        applyGpuBoxTransform({
+          x: rect.x,
+          y: rect.y,
+          width: rect.width,
+          height: rect.width / ar,
+          borderRadius: 14,
+        });
+        return;
+      }
       if (!cardRef.current) return;
       cardRef.current.style.left = `${rect.x}px`;
       cardRef.current.style.top = `${rect.y}px`;
       cardRef.current.style.width = `${rect.width}px`;
       cardRef.current.style.borderRadius = '12px';
       cardRef.current.style.transform = '';
-      applyAspectRatio();
       if (useSingleNativeEngine && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
-        updateNativeFloatingPipBounds(computeDockRect());
+        const ar = aspectRatioRef.current || 16 / 9;
+        const h = Math.round(rect.width / ar);
+        flushNativeBoundsMath({
+          x: Math.round(rect.x),
+          y: Math.round(rect.y),
+          width: Math.round(rect.width),
+          height: h,
+          fullHeight: h,
+          offsetY: 0,
+          radiusDp: 12,
+          visible: true,
+        });
       }
     },
-    [applyAspectRatio, useSingleNativeEngine, computeDockRect]
+    [isFullscreen, applyGpuBoxTransform, useSingleNativeEngine, flushNativeBoundsMath]
   );
 
   const clearFloatingStyles = useCallback(() => {
     if (!cardRef.current) return;
+    ytBaseRectRef.current = null;
     cardRef.current.style.left = '';
     cardRef.current.style.top = '';
     cardRef.current.style.width = '';
     cardRef.current.style.height = '';
     cardRef.current.style.transform = '';
+    cardRef.current.style.transformOrigin = '';
     cardRef.current.style.borderRadius = '';
     cardRef.current.style.boxShadow = '';
     cardRef.current.style.willChange = '';
@@ -682,13 +844,6 @@ export const PlaybackPreviewPlayer = forwardRef<
     }
   }, []);
 
-  const resolveYoutubeTopOffset = useCallback(() => {
-    if (typeof ytTopOffsetRef.current === 'number' && ytTopOffsetRef.current > 0) {
-      return ytTopOffsetRef.current;
-    }
-    return getTopBarBottomOffset();
-  }, []);
-
   const applyYoutubeFrame = useCallback(
     (progress: number, customMiniRect?: PipRect | null) => {
       const p = clamp01(progress);
@@ -696,6 +851,9 @@ export const PlaybackPreviewPlayer = forwardRef<
       const viewport = getViewportSize();
       const topBarBottom = resolveYoutubeTopOffset();
       const ar = aspectRatioRef.current || 16 / 9;
+      if (!ytBaseRectRef.current) {
+        applyYoutubeBaseLayout();
+      }
       const frame = computeYoutubeTransitionFrame({
         progress: p,
         viewport,
@@ -707,31 +865,14 @@ export const PlaybackPreviewPlayer = forwardRef<
         customMiniRect: customMiniRect ?? ytCustomMiniRectRef.current,
       });
 
-      const el = cardRef.current;
-      if (
-        el &&
-        !isFullscreen &&
-        Number.isFinite(frame.x) &&
-        Number.isFinite(frame.y) &&
-        Number.isFinite(frame.width)
-      ) {
-        el.style.left = `${frame.x}px`;
-        el.style.top = `${frame.y}px`;
-        el.style.width = `${frame.width}px`;
-        el.style.height = '';
-        el.style.transform = '';
-        el.style.borderRadius = `${frame.borderRadius}px`;
-        el.style.boxShadow =
-          frame.shadowOpacity > 0.02
-            ? `0 ${Math.round(6 + frame.shadowOpacity * 16)}px ${Math.round(14 + frame.shadowOpacity * 26)}px rgba(2, 6, 23, ${(0.35 + frame.shadowOpacity * 0.42).toFixed(3)})`
-            : 'none';
-      }
-
-      const wrap = videoWrapRef.current;
-      if (wrap && !isFullscreen && Number.isFinite(frame.videoHeight)) {
-        wrap.style.width = '';
-        wrap.style.height = `${frame.videoHeight}px`;
-        wrap.style.aspectRatio = String(ar);
+      if (!isFullscreen) {
+        applyGpuBoxTransform({
+          x: frame.x,
+          y: frame.y,
+          width: frame.width,
+          height: frame.videoHeight,
+          borderRadius: frame.borderRadius,
+        });
       }
 
       if (p >= 0.995) {
@@ -742,29 +883,25 @@ export const PlaybackPreviewPlayer = forwardRef<
         };
       }
 
-      const expRect = getYoutubeExpandedRect({
-        viewport,
-        aspectRatio: ar,
-        topBarBottom,
-        headerHeight: 0,
-      });
+      const expRect = ytBaseRectRef.current || {
+        x: frame.x,
+        y: topBarBottom,
+        width: frame.width,
+        height: frame.videoHeight,
+      };
       const companion = computeCompanionListMotion(p);
       ytCompanionStyleRef.current?.({
         translateY: companion.translateY,
         opacity: companion.opacity,
         pointerEvents: companion.pointerEvents,
-        topPx: Math.round(expRect.y + expRect.totalHeight),
+        topPx: Math.round(expRect.y + expRect.height),
         progress: p,
       });
-
-      if (useSingleNativeEngine && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
-        updateNativeFloatingPipBounds(computeDockRect());
-      }
     },
-    [isFullscreen, resolveYoutubeTopOffset, useSingleNativeEngine, computeDockRect]
+    [isFullscreen, resolveYoutubeTopOffset, applyYoutubeBaseLayout, applyGpuBoxTransform]
   );
 
-  // Pull-down from docked TitleInfoCard -> centered portrait fullscreen (zero React re-renders per frame)
+  // Pull-down from docked TitleInfoCard -> centered portrait fullscreen (pure GPU transform, zero reflow!)
   const applyPortraitFullscreenFrame = useCallback(
     (progress: number) => {
       const p = clamp01(progress);
@@ -772,42 +909,25 @@ export const PlaybackPreviewPlayer = forwardRef<
       const viewport = getViewportSize();
       const topBarBottom = resolveYoutubeTopOffset();
       const ar = aspectRatioRef.current || 16 / 9;
+      if (!ytBaseRectRef.current) {
+        applyYoutubeBaseLayout();
+      }
       const frame = computePortraitFullscreenFrame({
         progress: p,
         viewport,
         aspectRatio: ar,
         topBarBottom,
       });
-      const expRect = getYoutubeExpandedRect({
-        viewport,
-        aspectRatio: ar,
-        topBarBottom,
-        headerHeight: 0,
-      });
+      const base = ytBaseRectRef.current || { x: 0, y: topBarBottom, width: viewport.width, height: frame.height };
 
-      const el = cardRef.current;
-      if (
-        el &&
-        !isFullscreen &&
-        Number.isFinite(frame.x) &&
-        Number.isFinite(frame.y) &&
-        Number.isFinite(frame.width) &&
-        Number.isFinite(frame.height)
-      ) {
-        el.style.left = `${frame.x}px`;
-        el.style.top = `${frame.y}px`;
-        el.style.width = `${frame.width}px`;
-        el.style.height = `${frame.height}px`;
-        el.style.borderRadius = '0px';
-        el.style.boxShadow = 'none';
-        el.style.transform = '';
-      }
-
-      const wrap = videoWrapRef.current;
-      if (wrap && !isFullscreen && Number.isFinite(frame.height)) {
-        wrap.style.width = '100%';
-        wrap.style.height = `${frame.height}px`;
-        wrap.style.aspectRatio = String(ar);
+      if (!isFullscreen) {
+        applyGpuBoxTransform({
+          x: frame.x,
+          y: frame.y,
+          width: frame.width,
+          height: frame.height,
+          borderRadius: 0,
+        });
       }
 
       ytCinemaBackdropRef.current?.({
@@ -817,15 +937,11 @@ export const PlaybackPreviewPlayer = forwardRef<
         sheetOpacity: frame.sheetOpacity,
         sheetPointerEvents: frame.sheetPointerEvents,
         topCurtainOffset: frame.topCurtainOffset,
-        topPx: Math.round(expRect.y + expRect.totalHeight),
+        topPx: Math.round(base.y + base.height),
         portraitProgress: p,
       });
-
-      if (useSingleNativeEngine && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
-        updateNativeFloatingPipBounds(computeDockRect());
-      }
     },
-    [isFullscreen, resolveYoutubeTopOffset, useSingleNativeEngine, computeDockRect]
+    [isFullscreen, resolveYoutubeTopOffset, applyYoutubeBaseLayout, applyGpuBoxTransform]
   );
 
   const animatePortraitTo = useCallback(
@@ -840,8 +956,20 @@ export const PlaybackPreviewPlayer = forwardRef<
         hideControlsNow();
       }
       if (cardRef.current) {
-        cardRef.current.style.willChange = 'left, top, width, height';
+        cardRef.current.style.willChange = 'transform';
       }
+
+      const getTopPx = () => {
+        const b = ytBaseRectRef.current;
+        if (b) return Math.round(b.y + b.height);
+        const exp = getYoutubeExpandedRect({
+          viewport: getViewportSize(),
+          aspectRatio: aspectRatioRef.current || 16 / 9,
+          topBarBottom: resolveYoutubeTopOffset(),
+          headerHeight: 0,
+        });
+        return Math.round(exp.y + exp.totalHeight);
+      };
 
       const step = (now: number) => {
         const rawT = Math.min(1, (now - startedAt) / durationMs);
@@ -853,7 +981,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         } else {
           portraitAnimRafRef.current = null;
           if (cardRef.current) {
-            cardRef.current.style.willChange = '';
+            cardRef.current.style.willChange = 'auto';
           }
           if (targetProgress === 1) {
             fullscreenKindRef.current = 'portrait_fs';
@@ -866,20 +994,7 @@ export const PlaybackPreviewPlayer = forwardRef<
               sheetOpacity: 0,
               sheetPointerEvents: 'none',
               topCurtainOffset: -resolveYoutubeTopOffset(),
-              topPx: Math.round(
-                getYoutubeExpandedRect({
-                  viewport: getViewportSize(),
-                  aspectRatio: aspectRatioRef.current || 16 / 9,
-                  topBarBottom: resolveYoutubeTopOffset(),
-                  headerHeight: 0,
-                }).y +
-                  getYoutubeExpandedRect({
-                    viewport: getViewportSize(),
-                    aspectRatio: aspectRatioRef.current || 16 / 9,
-                    topBarBottom: resolveYoutubeTopOffset(),
-                    headerHeight: 0,
-                  }).totalHeight
-              ),
+              topPx: getTopPx(),
               portraitProgress: 1,
             });
           } else {
@@ -893,27 +1008,10 @@ export const PlaybackPreviewPlayer = forwardRef<
               sheetOpacity: 1,
               sheetPointerEvents: 'auto',
               topCurtainOffset: 0,
-              topPx: Math.round(
-                getYoutubeExpandedRect({
-                  viewport: getViewportSize(),
-                  aspectRatio: aspectRatioRef.current || 16 / 9,
-                  topBarBottom: resolveYoutubeTopOffset(),
-                  headerHeight: 0,
-                }).y +
-                  getYoutubeExpandedRect({
-                    viewport: getViewportSize(),
-                    aspectRatio: aspectRatioRef.current || 16 / 9,
-                    topBarBottom: resolveYoutubeTopOffset(),
-                    headerHeight: 0,
-                  }).totalHeight
-              ),
+              topPx: getTopPx(),
               portraitProgress: 0,
             });
             onViewModeChangeRef.current?.('docked');
-            if (useSingleNativeEngine) {
-              lastSentDockKeyRef.current = '';
-              syncDockedBoundsBurst(180);
-            }
           }
         }
       };
@@ -925,8 +1023,6 @@ export const PlaybackPreviewPlayer = forwardRef<
       applyPortraitFullscreenFrame,
       applyYoutubeFrame,
       resolveYoutubeTopOffset,
-      useSingleNativeEngine,
-      syncDockedBoundsBurst,
     ]
   );
 
@@ -959,13 +1055,13 @@ export const PlaybackPreviewPlayer = forwardRef<
         hideControlsNow();
       }
       const distance = Math.abs(targetProgress - startProgress);
-      const durationMs = Math.max(190, Math.min(340, Math.round(distance * 320)));
+      const durationMs = Math.max(190, Math.min(320, Math.round(distance * 300)));
       const startedAt = performance.now();
       const customRectSnapshot =
         targetProgress === 0 ? ytCustomMiniRectRef.current : null;
 
       if (cardRef.current) {
-        cardRef.current.style.willChange = 'left, top, width, border-radius';
+        cardRef.current.style.willChange = 'transform';
       }
 
       const step = (now: number) => {
@@ -978,7 +1074,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         } else {
           ytAnimRafRef.current = null;
           if (cardRef.current) {
-            cardRef.current.style.willChange = '';
+            cardRef.current.style.willChange = 'auto';
           }
           setIsYtTransitioning(false);
           if (targetProgress === 0) {
@@ -987,19 +1083,11 @@ export const PlaybackPreviewPlayer = forwardRef<
             ytMinimizedChangeRef.current?.(false);
             onFloatingChange?.(false, 'user');
             onViewModeChangeRef.current?.('docked');
-            if (useSingleNativeEngine) {
-              lastSentDockKeyRef.current = '';
-              syncDockedBoundsBurst(180);
-            }
           } else {
             setIsFloating(true);
             ytMinimizedChangeRef.current?.(true);
             onFloatingChange?.(true, 'user');
             onViewModeChangeRef.current?.('mini');
-            if (useSingleNativeEngine) {
-              lastSentDockKeyRef.current = '';
-              syncDockedBoundsBurst(180);
-            }
           }
         }
       };
@@ -1010,8 +1098,6 @@ export const PlaybackPreviewPlayer = forwardRef<
       applyYoutubeFrame,
       hideControlsNow,
       onFloatingChange,
-      useSingleNativeEngine,
-      syncDockedBoundsBurst,
     ]
   );
 
@@ -1021,10 +1107,11 @@ export const PlaybackPreviewPlayer = forwardRef<
       const viewport = getViewportSize();
       const headerH = getHeaderHeight();
       const topSafeInset = ytModeRef.current ? Math.max(8, resolveYoutubeTopOffset()) : 8;
+      const ar = aspectRatioRef.current || 16 / 9;
       const bounds = getMiniPipBounds(
         startRect.width,
         viewport,
-        aspectRatioRef.current,
+        ar,
         headerH,
         topSafeInset
       );
@@ -1040,11 +1127,15 @@ export const PlaybackPreviewPlayer = forwardRef<
       let vy = initVy * 0.65;
       let lastNow = performance.now();
 
+      if (cardRef.current) {
+        cardRef.current.style.willChange = 'transform';
+      }
+
       const tick = (now: number) => {
         const dt = (now - lastNow) / 1000;
         lastNow = now;
-        const sx = stepDampedSpring({ value: x, target: targetX, velocity: vx }, dt, 290, 20);
-        const sy = stepDampedSpring({ value: y, target: targetY, velocity: vy }, dt, 290, 20);
+        const sx = stepDampedSpring({ value: x, target: targetX, velocity: vx }, dt, 270, 20);
+        const sy = stepDampedSpring({ value: y, target: targetY, velocity: vy }, dt, 270, 20);
         x = sx.value;
         y = sy.value;
         vx = sx.velocity;
@@ -1055,19 +1146,15 @@ export const PlaybackPreviewPlayer = forwardRef<
         if (ytModeRef.current) {
           ytCustomMiniRectRef.current = nextRect;
         }
-        if (cardRef.current) {
-          cardRef.current.style.left = `${x}px`;
-          cardRef.current.style.top = `${y}px`;
-          cardRef.current.style.width = `${bounds.width}px`;
-        }
-        if (useSingleNativeEngine && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
-          updateNativeFloatingPipBounds(computeDockRect());
-        }
+        applyFloatingRect(nextRect);
 
         if (!sx.settled || !sy.settled) {
           springRafRef.current = window.requestAnimationFrame(tick);
         } else {
           springRafRef.current = null;
+          if (cardRef.current) {
+            cardRef.current.style.willChange = 'auto';
+          }
           const settledRect: PipRect = {
             x: Math.round(targetX),
             y: Math.round(targetY),
@@ -1077,15 +1164,12 @@ export const PlaybackPreviewPlayer = forwardRef<
           if (ytModeRef.current) {
             ytCustomMiniRectRef.current = settledRect;
           }
-          if (cardRef.current) {
-            cardRef.current.style.left = `${settledRect.x}px`;
-            cardRef.current.style.top = `${settledRect.y}px`;
-          }
+          applyFloatingRect(settledRect);
         }
       };
       springRafRef.current = window.requestAnimationFrame(tick);
     },
-    [stopMotionLoops, getHeaderHeight, resolveYoutubeTopOffset, useSingleNativeEngine, computeDockRect]
+    [stopMotionLoops, getHeaderHeight, resolveYoutubeTopOffset, applyFloatingRect]
   );
 
   // Clean up any running transition / spring loop on unmount
@@ -1226,20 +1310,26 @@ export const PlaybackPreviewPlayer = forwardRef<
     void boot();
 
     const timer = window.setInterval(async () => {
-      if (cancelled) return;
-      const st = await getNativeOverlayStatus();
+      if (cancelled || statusPollInFlightRef.current || isDraggingRef.current) return;
+      statusPollInFlightRef.current = true;
+      let st: Awaited<ReturnType<typeof getNativeOverlayStatus>>;
+      try {
+        st = await getNativeOverlayStatus();
+      } finally {
+        statusPollInFlightRef.current = false;
+      }
       if (cancelled) return;
       if (st.error) {
         setStatus('error');
         setErrorMsg(`无法播放：${st.error}`);
       } else if (st.ready) {
-        setStatus('ready');
+        setStatus((prev) => (prev === 'ready' ? prev : 'ready'));
       }
       if (typeof st.muted === 'boolean') {
-        setIsMuted(st.muted);
+        setIsMuted((prev) => (prev === st.muted ? prev : st.muted!));
       }
       if (typeof st.playing === 'boolean') {
-        setIsPlaying(st.playing);
+        setIsPlaying((prev) => (prev === st.playing ? prev : st.playing!));
       }
       if (typeof st.usingWebViewRelay === 'boolean') {
         setUsingWebViewRelay(st.usingWebViewRelay);
@@ -1308,15 +1398,25 @@ export const PlaybackPreviewPlayer = forwardRef<
         }
       }
       if (!nativeSeekingRef.current && typeof st.positionMs === 'number') {
-        setNativePosMs(st.positionMs);
         if (st.positionMs > 0) {
           lastPlayedPosMsRef.current = st.positionMs;
           lastReportedPosSecRef.current = st.positionMs / 1000;
         }
+        const dur =
+          typeof st.durationMs === 'number' && st.durationMs > 0
+            ? st.durationMs
+            : lastReportedDurSecRef.current * 1000;
+        if (dur > 0) {
+          updateMiniProgressBarDom(st.positionMs / dur);
+        }
+        // Only trigger React re-render for slider when overlay controls are actually visible
+        if (controlsVisibleRef.current && !isDraggingRef.current) {
+          setNativePosMs((prev) => (Math.abs(prev - st.positionMs!) >= 250 ? st.positionMs! : prev));
+        }
       }
       if (typeof st.durationMs === 'number' && st.durationMs > 0) {
-        setNativeDurMs(st.durationMs);
         lastReportedDurSecRef.current = st.durationMs / 1000;
+        setNativeDurMs((prev) => (Math.abs(prev - st.durationMs!) >= 500 ? st.durationMs! : prev));
       }
       if (
         typeof st.videoWidth === 'number' &&
@@ -1329,8 +1429,13 @@ export const PlaybackPreviewPlayer = forwardRef<
         if (Math.abs(nextRatio - aspectRatioRef.current) > 0.01) {
           aspectRatioRef.current = nextRatio;
           setVideoDims({ w: st.videoWidth, h: st.videoHeight });
-          applyAspectRatio();
-          scheduleDockedBoundsSync();
+          if (ytModeRef.current && !isFullscreen) {
+            applyYoutubeBaseLayout();
+            applyYoutubeFrame(ytProgressRef.current);
+          } else {
+            applyAspectRatio();
+            scheduleDockedBoundsSync();
+          }
         }
       }
       if (onPlaybackProgressRef.current && st.ready) {
@@ -1367,9 +1472,9 @@ export const PlaybackPreviewPlayer = forwardRef<
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [useSingleNativeEngine, displayStreamUrl, streamType, retryNonce, useProxy]);
 
-  // Keep docked native ExoPlayer glued pixel-perfectly on scroll / resize / layout changes
+  // Keep docked native ExoPlayer glued pixel-perfectly on scroll / resize (skipped in youtubeMode to avoid ResizeObserver feedback loops)
   useEffect(() => {
-    if (!useSingleNativeEngine || isPhoneOverlayActive) return;
+    if (!useSingleNativeEngine || isPhoneOverlayActive || youtubeMode) return;
     scheduleDockedBoundsSync();
     const onScrollOrResize = () => scheduleDockedBoundsSync();
     window.addEventListener('scroll', onScrollOrResize, { passive: true, capture: true });
@@ -1390,7 +1495,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         boundsRafRef.current = null;
       }
     };
-  }, [useSingleNativeEngine, isPhoneOverlayActive, isFloating, scheduleDockedBoundsSync]);
+  }, [useSingleNativeEngine, isPhoneOverlayActive, isFloating, youtubeMode, scheduleDockedBoundsSync]);
 
   // WebView HLS / native <video> lifecycle (used on Web/iOS or when overlay permission isn't granted yet)
   useEffect(() => {
@@ -1580,10 +1685,14 @@ export const PlaybackPreviewPlayer = forwardRef<
     const reportProgress = (force = false) => {
       const cur = Number.isFinite(video.currentTime) ? video.currentTime : 0;
       const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-      if (!webSeekingRef.current) {
+      if (dur > 0) {
+        updateMiniProgressBarDom(cur / dur);
+      }
+      // Avoid triggering React re-renders of the entire player tree while controls are hidden or dragging
+      if (!webSeekingRef.current && controlsVisibleRef.current && !isDraggingRef.current) {
         setWebPosSec(cur);
       }
-      if (dur > 0) {
+      if (dur > 0 && Math.abs(dur - lastReportedDurSecRef.current) >= 0.5) {
         setWebDurSec(dur);
       }
       if (cur > 0) lastReportedPosSecRef.current = cur;
@@ -1753,9 +1862,10 @@ export const PlaybackPreviewPlayer = forwardRef<
     }
   }, [youtubeMode, forceFloating, pinnedFloating, isFullscreen, syncDockedBoundsBurst, applyOrientationPreference]);
 
-  // Synchronize YouTube mode transitions (entrance from workbench, external minimize on tab switch, expand)
+  // Single source of truth for YouTube mode base layout & external minimize/expand sync (zero fighting useLayoutEffects!)
   useLayoutEffect(() => {
-    if (!youtubeMode || isFullscreen) return;
+    if (!youtubeMode || isFullscreen || isDraggingRef.current) return;
+    applyYoutubeBaseLayout();
     if (youtubeMinimized && ytProgressRef.current < 0.99) {
       animateYoutubeTo(1);
     } else if (!youtubeMinimized && ytProgressRef.current > 0.01) {
@@ -1766,41 +1876,33 @@ export const PlaybackPreviewPlayer = forwardRef<
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [youtubeMode, youtubeMinimized, youtubeTopOffset, isFullscreen]);
 
-  // Play crisp entrance animation when switching from ExtractorWorkbench to History YouTube view
+  // Reset entrance state cleanly when playing a new video from ExtractorWorkbench or History drawer
   useEffect(() => {
     if (!youtubeMode || !youtubeEnterNonce || youtubeMinimized) return;
     ytCustomMiniRectRef.current = null;
     ytProgressRef.current = 0;
+    portraitProgressRef.current = 0;
     setIsFloating(false);
     setYtEntering(true);
+    applyYoutubeBaseLayout();
     applyYoutubeFrame(0);
-    const t = window.setTimeout(() => setYtEntering(false), 320);
+    const t = window.setTimeout(() => setYtEntering(false), 240);
     return () => window.clearTimeout(t);
-  }, [youtubeMode, youtubeEnterNonce, youtubeMinimized, applyYoutubeFrame]);
+  }, [youtubeMode, youtubeEnterNonce, youtubeMinimized, applyYoutubeBaseLayout, applyYoutubeFrame]);
 
-  // Keep mini-player progress bar updated smoothly (Web <video> + native ExoPlayer)
+  // Sync progress line smoothly on mount / source change using pure GPU scaleX
   useEffect(() => {
-    const bar = miniProgressBarRef.current;
-    if (!bar) return;
     if (useSingleNativeEngine) {
-      const ratio = nativeDurMs > 0 ? Math.min(1, Math.max(0, nativePosMs / nativeDurMs)) : 0;
-      bar.style.width = `${(ratio * 100).toFixed(2)}%`;
+      const ratio = nativeDurMs > 0 ? lastPlayedPosMsRef.current / nativeDurMs : 0;
+      updateMiniProgressBarDom(ratio);
       return;
     }
     const video = videoRef.current;
     if (!video) return;
-    const syncBar = () => {
-      const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-      const cur = Number.isFinite(video.currentTime) ? video.currentTime : 0;
-      const ratio = dur > 0 ? Math.min(1, Math.max(0, cur / dur)) : 0;
-      if (miniProgressBarRef.current) {
-        miniProgressBarRef.current.style.width = `${(ratio * 100).toFixed(2)}%`;
-      }
-    };
-    syncBar();
-    video.addEventListener('timeupdate', syncBar);
-    return () => video.removeEventListener('timeupdate', syncBar);
-  }, [isFloating, useSingleNativeEngine, nativePosMs, nativeDurMs, src]);
+    const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    const cur = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    updateMiniProgressBarDom(dur > 0 ? cur / dur : 0);
+  }, [isFloating, controlsVisible, useSingleNativeEngine, nativeDurMs, src, updateMiniProgressBarDom]);
 
   // Measure and report inline card height so history card slots stay pixel-matched with zero overlap
   useEffect(() => {
@@ -1911,19 +2013,11 @@ export const PlaybackPreviewPlayer = forwardRef<
     };
   }, [isFullscreen]);
 
-  // Apply or clear floating PiP geometry cleanly with frame-locked native ExoPlayer sync
+  // Non-YouTube legacy floating PiP geometry sync (YouTube mode is handled purely by GPU transform effect above)
   useLayoutEffect(() => {
+    if (youtubeMode) return;
     const el = cardRef.current;
     flipPrevRectRef.current = null;
-
-    if (youtubeMode && !isFullscreen) {
-      applyYoutubeFrame(youtubeMinimized ? 1 : 0);
-      if (useSingleNativeEngine) {
-        lastSentDockKeyRef.current = '';
-        syncDockedBoundsBurst(240);
-      }
-      return;
-    }
 
     if (!isFloating || isFullscreen) {
       clearFloatingStyles();
@@ -1937,16 +2031,14 @@ export const PlaybackPreviewPlayer = forwardRef<
     }
 
     if (useSingleNativeEngine) {
-      // Zero transform animation on native ExoPlayer so SurfaceView NEVER lags behind the card frame
       lastSentDockKeyRef.current = '';
-      syncDockedBoundsBurst(260);
+      syncDockedBoundsBurst(240);
       return;
     }
 
-    // Lightweight non-stretching fade settle on Web <video> for crisp stutter-free switching
     if (el && typeof el.animate === 'function') {
       try {
-        el.animate([{ opacity: 0.88 }, { opacity: 1 }], {
+        el.animate([{ opacity: 0.9 }, { opacity: 1 }], {
           duration: 130,
           easing: 'ease-out',
         });
@@ -1954,13 +2046,14 @@ export const PlaybackPreviewPlayer = forwardRef<
         // ignore Web Animations API restrictions
       }
     }
-  }, [youtubeMode, youtubeMinimized, isFloating, isFullscreen, useSingleNativeEngine, applyYoutubeFrame, applyFloatingRect, clearFloatingStyles, getHeaderHeight, syncDockedBoundsBurst]);
+  }, [youtubeMode, isFloating, isFullscreen, useSingleNativeEngine, applyFloatingRect, clearFloatingStyles, getHeaderHeight, syncDockedBoundsBurst]);
 
   // Keep floating PiP / YouTube docked frame safely inside viewport on window resize / rotation
   useEffect(() => {
     if (!isFloating && !youtubeMode) return;
     const handleViewportResize = () => {
       if (youtubeMode && !isFullscreen) {
+        applyYoutubeBaseLayout();
         applyYoutubeFrame(ytProgressRef.current);
         return;
       }
@@ -1973,9 +2066,9 @@ export const PlaybackPreviewPlayer = forwardRef<
       );
       applyFloatingRect(clamped);
     };
-    window.addEventListener('resize', handleViewportResize);
+    window.addEventListener('resize', handleViewportResize, { passive: true });
     return () => window.removeEventListener('resize', handleViewportResize);
-  }, [isFloating, youtubeMode, isFullscreen, applyYoutubeFrame, applyFloatingRect, getHeaderHeight]);
+  }, [isFloating, youtubeMode, isFullscreen, applyYoutubeBaseLayout, applyYoutubeFrame, applyFloatingRect, getHeaderHeight]);
 
   const applyLocalMuteFromOverlay = useCallback((muted: boolean) => {
     const video = videoRef.current;
@@ -2553,10 +2646,12 @@ export const PlaybackPreviewPlayer = forwardRef<
         card.style.width = '';
         card.style.height = '';
         card.style.transform = '';
+        card.style.transformOrigin = '';
         card.style.borderRadius = '';
         card.style.boxShadow = '';
-        card.style.willChange = '';
+        card.style.willChange = 'auto';
       }
+      ytBaseRectRef.current = null;
       setIsFullscreen(true);
       setOrientationMode('auto');
       applyOrientationPreference('auto');
@@ -2622,7 +2717,8 @@ export const PlaybackPreviewPlayer = forwardRef<
       const card = cardRef.current;
       if (card) {
         card.style.transform = '';
-        card.style.willChange = '';
+        card.style.transformOrigin = '';
+        card.style.willChange = 'auto';
       }
       const wasYoutube = ytModeRef.current;
       setIsFullscreen(false);
@@ -2631,11 +2727,13 @@ export const PlaybackPreviewPlayer = forwardRef<
       if (wasYoutube && options?.springToDocked) {
         portraitProgressRef.current = 1;
         window.requestAnimationFrame(() => {
+          applyYoutubeBaseLayout();
           animatePortraitTo(0, { fromExitedFs: true });
         });
       } else if (wasYoutube) {
         portraitProgressRef.current = 0;
         window.requestAnimationFrame(() => {
+          const base = applyYoutubeBaseLayout();
           applyYoutubeFrame(0);
           ytCinemaBackdropRef.current?.({
             backdropOpacity: 0,
@@ -2644,27 +2742,12 @@ export const PlaybackPreviewPlayer = forwardRef<
             sheetOpacity: 1,
             sheetPointerEvents: 'auto',
             topCurtainOffset: 0,
-            topPx: Math.round(
-              getYoutubeExpandedRect({
-                viewport: getViewportSize(),
-                aspectRatio: aspectRatioRef.current || 16 / 9,
-                topBarBottom: resolveYoutubeTopOffset(),
-                headerHeight: 0,
-              }).y +
-                getYoutubeExpandedRect({
-                  viewport: getViewportSize(),
-                  aspectRatio: aspectRatioRef.current || 16 / 9,
-                  topBarBottom: resolveYoutubeTopOffset(),
-                  headerHeight: 0,
-                }).totalHeight
-            ),
+            topPx: base
+              ? Math.round(base.y + base.height)
+              : Math.round(resolveYoutubeTopOffset() + 240),
             portraitProgress: 0,
           });
           onViewModeChangeRef.current?.('docked');
-          if (useSingleNativeEngine) {
-            lastSentDockKeyRef.current = '';
-            syncDockedBoundsBurst(180);
-          }
         });
       } else {
         onViewModeChangeRef.current?.('docked');
@@ -2677,13 +2760,13 @@ export const PlaybackPreviewPlayer = forwardRef<
     [
       applyOrientationPreference,
       hideControlsNow,
+      applyYoutubeBaseLayout,
       animatePortraitTo,
       applyYoutubeFrame,
       resolveYoutubeTopOffset,
       applyAspectRatio,
       useSingleNativeEngine,
       scheduleDockedBoundsSync,
-      syncDockedBoundsBurst,
     ]
   );
 
@@ -3105,329 +3188,366 @@ export const PlaybackPreviewPlayer = forwardRef<
     }
   }
 
-  // Header pointer drag (YouTube expanded pull-to-minimize OR free floating drag with elastic bounce)
-  function startFreeMiniDrag(
-    source: 'header' | 'video',
-    e: React.PointerEvent<HTMLDivElement>
+  // Attach window-level drag listeners so fast gestures NEVER drop capture or freeze on Android WebView
+  function attachWindowDrag(
+    pointerId: number,
+    onMove: (e: PointerEvent) => void,
+    onEnd: (e: PointerEvent) => void
   ) {
-    stopMotionLoops();
-    const current =
-      pipRectRef.current ||
-      getDefaultPipRect(
-        getViewportSize(),
-        aspectRatioRef.current,
-        loadPreferredPipWidth(),
-        getHeaderHeight()
-      );
-    const now = performance.now();
-    dragStateRef.current = {
-      pointerId: e.pointerId,
-      startX: e.clientX,
-      startY: e.clientY,
-      lastX: e.clientX,
-      lastY: e.clientY,
-      lastTime: now,
-      vx: 0,
-      vy: 0,
-      startTime: now,
-      moved: false,
-      source,
-      startRect: current,
+    detachWindowDragRef.current?.();
+    let moveRaf: number | null = null;
+    let latestMove: PointerEvent | null = null;
+
+    const handleMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      latestMove = ev;
+      if (moveRaf === null) {
+        moveRaf = window.requestAnimationFrame(() => {
+          moveRaf = null;
+          if (latestMove) {
+            const eventToProcess = latestMove;
+            latestMove = null;
+            onMove(eventToProcess);
+          }
+        });
+      }
     };
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // ignore synthetic events
-    }
+
+    const cleanup = () => {
+      if (moveRaf !== null) {
+        window.cancelAnimationFrame(moveRaf);
+        moveRaf = null;
+      }
+      latestMove = null;
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleEnd);
+      window.removeEventListener('pointercancel', handleEnd);
+      detachWindowDragRef.current = null;
+    };
+
+    const handleEnd = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      // Flush any final queued move before finishing so release position is exact
+      if (moveRaf !== null) {
+        window.cancelAnimationFrame(moveRaf);
+        moveRaf = null;
+      }
+      if (latestMove) {
+        const last = latestMove;
+        latestMove = null;
+        onMove(last);
+      }
+      cleanup();
+      onEnd(ev);
+    };
+
+    window.addEventListener('pointermove', handleMove, { passive: true });
+    window.addEventListener('pointerup', handleEnd, { passive: true });
+    window.addEventListener('pointercancel', handleEnd, { passive: true });
+    detachWindowDragRef.current = cleanup;
   }
 
-  // Unified drag-anywhere pointer handlers on the pure video frame itself:
+  // Unified drag-anywhere pointer handler on the pure borderless video frame:
   // - Fullscreen: pull down anywhere -> video follows finger -> release springs UP to docked + reverses card+history
-  // - Top-docked YouTube mode: pull down anywhere -> right-edge proportional shrink to mini
-  // - Mini floating mode: drag anywhere -> free move + soft rubber-band edges + elastic spring bounce
+  // - Top-docked YouTube mode: pull down anywhere -> right-edge proportional GPU shrink to mini
+  // - Mini floating mode: drag anywhere -> free 1:1 GPU move + soft rubber-band edges + elastic spring bounce
   function handleVideoPointerDown(e: React.PointerEvent<HTMLDivElement>) {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement;
     if (target.closest('button, input, [data-no-yt-drag="true"]')) return;
 
+    stopMotionLoops();
+    const pointerId = e.pointerId;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startTime = performance.now();
+
+    // 1. FULLSCREEN pull-down exit
     if (isFullscreen) {
-      stopMotionLoops();
-      const now = performance.now();
       fsExitDragRef.current = {
-        pointerId: e.pointerId,
-        startX: e.clientX,
-        startY: e.clientY,
-        lastY: e.clientY,
-        lastTime: now,
+        pointerId,
+        startX,
+        startY,
+        lastY: startY,
+        lastTime: startTime,
         vy: 0,
         dy: 0,
         active: false,
       };
+      attachWindowDrag(
+        pointerId,
+        (ev) => {
+          const fsDrag = fsExitDragRef.current;
+          if (!fsDrag) return;
+          const dx = ev.clientX - fsDrag.startX;
+          const dy = ev.clientY - fsDrag.startY;
+          if (!fsDrag.active) {
+            if (dy > 6 && Math.abs(dy) >= Math.abs(dx) * 0.9) {
+              fsDrag.active = true;
+              isDraggingRef.current = true;
+              ytVideoSuppressClickRef.current = true;
+              hideControlsNow();
+              if (cardRef.current) {
+                cardRef.current.style.willChange = 'transform';
+              }
+            } else {
+              return;
+            }
+          }
+          const now = performance.now();
+          const dt = Math.max(4, now - fsDrag.lastTime);
+          const instVy = (ev.clientY - fsDrag.lastY) / dt;
+          fsDrag.vy = fsDrag.vy * 0.45 + instVy * 0.55;
+          fsDrag.lastY = ev.clientY;
+          fsDrag.lastTime = now;
+          fsDrag.dy = Math.max(0, dy);
+
+          const card = cardRef.current;
+          if (card) {
+            const pull = fsDrag.dy;
+            const scale = Math.max(0.86, 1 - pull / 1050);
+            const shiftY = pull * 0.78;
+            card.style.transform = `translate3d(0, ${shiftY.toFixed(1)}px, 0) scale(${scale.toFixed(4)})`;
+          }
+          if (ytModeRef.current) {
+            const pExit = clamp01(1 - fsDrag.dy / 340);
+            const vp = getViewportSize();
+            const topBar = resolveYoutubeTopOffset();
+            const pf = computePortraitFullscreenFrame({
+              progress: pExit,
+              viewport: vp,
+              aspectRatio: aspectRatioRef.current || 16 / 9,
+              topBarBottom: topBar,
+            });
+            const expRect = ytBaseRectRef.current || {
+              x: 0,
+              y: topBar,
+              width: vp.width,
+              height: Math.round(vp.width / (aspectRatioRef.current || 16 / 9)),
+            };
+            ytCinemaBackdropRef.current?.({
+              backdropOpacity: 0,
+              sheetTranslateY: pf.sheetTranslateY,
+              sheetScale: pf.sheetScale,
+              sheetOpacity: pf.sheetOpacity,
+              sheetPointerEvents: 'none',
+              topCurtainOffset: pf.topCurtainOffset,
+              topPx: Math.round(expRect.y + expRect.height),
+              portraitProgress: pExit,
+            });
+          }
+        },
+        () => {
+          const fsDrag = fsExitDragRef.current;
+          fsExitDragRef.current = null;
+          isDraggingRef.current = false;
+          if (!fsDrag || !fsDrag.active) return;
+
+          if (fsDrag.dy > 58 || fsDrag.vy > 0.32) {
+            exitPureFullscreen({ springToDocked: ytModeRef.current });
+          } else {
+            const card = cardRef.current;
+            if (card) {
+              card.style.transition = 'transform 200ms cubic-bezier(0.16, 1, 0.3, 1)';
+              card.style.transform = 'translate3d(0, 0, 0) scale(1)';
+              window.setTimeout(() => {
+                if (cardRef.current) {
+                  cardRef.current.style.transition = '';
+                  cardRef.current.style.transform = '';
+                  cardRef.current.style.willChange = 'auto';
+                }
+              }, 210);
+            }
+            if (ytModeRef.current) {
+              const base = ytBaseRectRef.current;
+              ytCinemaBackdropRef.current?.({
+                backdropOpacity: 0,
+                sheetTranslateY: 56,
+                sheetScale: 0.94,
+                sheetOpacity: 0,
+                sheetPointerEvents: 'none',
+                topCurtainOffset: -resolveYoutubeTopOffset(),
+                topPx: base ? Math.round(base.y + base.height) : resolveYoutubeTopOffset() + 240,
+                portraitProgress: 1,
+              });
+            }
+          }
+          window.setTimeout(() => {
+            ytVideoSuppressClickRef.current = false;
+          }, 90);
+        }
+      );
       return;
     }
 
+    // 2. MINI floating free drag (with soft rubber-band edges + elastic spring bounce)
     if (isFloating) {
-      startFreeMiniDrag('video', e);
+      const startRect =
+        pipRectRef.current ||
+        getDefaultPipRect(
+          getViewportSize(),
+          aspectRatioRef.current,
+          loadPreferredPipWidth(),
+          getHeaderHeight()
+        );
+      dragStateRef.current = {
+        pointerId,
+        startX,
+        startY,
+        lastX: startX,
+        lastY: startY,
+        lastTime: startTime,
+        vx: 0,
+        vy: 0,
+        startTime,
+        moved: false,
+        source: 'video',
+        startRect,
+      };
+      if (ytModeRef.current && !ytBaseRectRef.current) {
+        applyYoutubeBaseLayout();
+      }
+      if (cardRef.current) {
+        cardRef.current.style.willChange = 'transform';
+      }
+      attachWindowDrag(
+        pointerId,
+        (ev) => {
+          const drag = dragStateRef.current;
+          if (!drag) return;
+          const now = performance.now();
+          const dt = Math.max(4, now - drag.lastTime);
+          const vx = ((ev.clientX - drag.lastX) / dt) * 1000;
+          const vy = ((ev.clientY - drag.lastY) / dt) * 1000;
+          drag.vx = drag.vx * 0.4 + vx * 0.6;
+          drag.vy = drag.vy * 0.4 + vy * 0.6;
+          drag.lastX = ev.clientX;
+          drag.lastY = ev.clientY;
+          drag.lastTime = now;
+          if (!drag.moved && Math.hypot(ev.clientX - drag.startX, ev.clientY - drag.startY) >= 6) {
+            drag.moved = true;
+            isDraggingRef.current = true;
+            ytVideoSuppressClickRef.current = true;
+            hideControlsNow();
+          }
+          if (!drag.moved) return;
+          const topSafeInset = ytModeRef.current ? Math.max(8, resolveYoutubeTopOffset()) : 8;
+          const banded = applyRubberBandRect(
+            {
+              x: drag.startRect.x + (ev.clientX - drag.startX),
+              y: drag.startRect.y + (ev.clientY - drag.startY),
+              width: drag.startRect.width,
+            },
+            getViewportSize(),
+            aspectRatioRef.current,
+            0,
+            topSafeInset
+          );
+          applyFloatingRect(banded);
+          if (ytModeRef.current) {
+            ytCustomMiniRectRef.current = banded;
+          }
+        },
+        () => {
+          const drag = dragStateRef.current;
+          dragStateRef.current = null;
+          isDraggingRef.current = false;
+          if (!drag) return;
+          const elapsed = performance.now() - drag.startTime;
+          if (!drag.moved && elapsed < 320) {
+            if (cardRef.current) {
+              cardRef.current.style.willChange = 'auto';
+            }
+            const now = performance.now();
+            if (youtubeMode && isFloating && now - lastTapTimeRef.current < 300) {
+              lastTapTimeRef.current = 0;
+              ytVideoSuppressClickRef.current = true;
+              hideControlsNow();
+              animateYoutubeTo(0);
+              window.setTimeout(() => {
+                ytVideoSuppressClickRef.current = false;
+              }, 120);
+              return;
+            }
+            lastTapTimeRef.current = now;
+            ytVideoSuppressClickRef.current = true;
+            toggleControlsVisibility();
+            window.setTimeout(() => {
+              ytVideoSuppressClickRef.current = false;
+            }, 120);
+            return;
+          }
+          if (pipRectRef.current) {
+            launchMiniPipSpring(pipRectRef.current, drag.vx, drag.vy);
+          } else if (cardRef.current) {
+            cardRef.current.style.willChange = 'auto';
+          }
+          window.setTimeout(() => {
+            ytVideoSuppressClickRef.current = false;
+          }, 80);
+        }
+      );
       return;
     }
 
+    // 3. TOP-DOCKED YouTube mode pull-down -> right-edge proportional GPU shrink to bottom-right mini
     if (!youtubeMode) return;
-    stopMotionLoops();
-    const now = performance.now();
     ytDragRef.current = {
-      pointerId: e.pointerId,
-      startX: e.clientX,
-      startY: e.clientY,
-      lastY: e.clientY,
-      lastTime: now,
+      pointerId,
+      startX,
+      startY,
+      lastY: startY,
+      lastTime: startTime,
       vy: 0,
       active: false,
       source: 'video',
       startProgress: ytProgressRef.current,
     };
-  }
-
-  function handleVideoPointerMove(e: React.PointerEvent<HTMLDivElement>) {
-    const fsDrag = fsExitDragRef.current;
-    if (fsDrag && fsDrag.pointerId === e.pointerId) {
-      const dx = e.clientX - fsDrag.startX;
-      const dy = e.clientY - fsDrag.startY;
-      if (!fsDrag.active) {
-        if (dy > 10 && Math.abs(dy) > Math.abs(dx) * 1.1) {
-          fsDrag.active = true;
-          ytVideoSuppressClickRef.current = true;
-          hideControlsNow();
-          try {
-            e.currentTarget.setPointerCapture(e.pointerId);
-          } catch {
-            // ignore
+    if (!ytBaseRectRef.current) {
+      applyYoutubeBaseLayout();
+    }
+    attachWindowDrag(
+      pointerId,
+      (ev) => {
+        const ytDrag = ytDragRef.current;
+        if (!ytDrag) return;
+        const dx = ev.clientX - ytDrag.startX;
+        const dy = ev.clientY - ytDrag.startY;
+        if (!ytDrag.active) {
+          if (dy > 6 && Math.abs(dy) >= Math.abs(dx) * 0.95) {
+            ytDrag.active = true;
+            isDraggingRef.current = true;
+            ytVideoSuppressClickRef.current = true;
+            hideControlsNow();
+            if (cardRef.current) {
+              cardRef.current.style.willChange = 'transform';
+            }
+          } else {
+            return;
           }
-        } else {
-          return;
         }
-      }
-      const now = performance.now();
-      const dt = Math.max(4, now - fsDrag.lastTime);
-      const instVy = (e.clientY - fsDrag.lastY) / dt;
-      fsDrag.vy = fsDrag.vy * 0.4 + instVy * 0.6;
-      fsDrag.lastY = e.clientY;
-      fsDrag.lastTime = now;
-      fsDrag.dy = Math.max(0, dy);
-
-      const card = cardRef.current;
-      if (card) {
-        const pull = fsDrag.dy;
-        const scale = Math.max(0.88, 1 - pull / 1100);
-        const shiftY = Math.round(pull * 0.72);
-        card.style.willChange = 'transform';
-        card.style.transform = `translate3d(0, ${shiftY}px, 0) scale(${scale.toFixed(3)})`;
-      }
-      if (ytModeRef.current) {
-        const pExit = clamp01(1 - fsDrag.dy / 360);
-        const vp = getViewportSize();
-        const topBar = resolveYoutubeTopOffset();
-        const pf = computePortraitFullscreenFrame({
-          progress: pExit,
-          viewport: vp,
-          aspectRatio: aspectRatioRef.current || 16 / 9,
-          topBarBottom: topBar,
-        });
-        const expRect = getYoutubeExpandedRect({
-          viewport: vp,
-          aspectRatio: aspectRatioRef.current || 16 / 9,
-          topBarBottom: topBar,
-          headerHeight: 0,
-        });
-        ytCinemaBackdropRef.current?.({
-          backdropOpacity: 0,
-          sheetTranslateY: pf.sheetTranslateY,
-          sheetScale: pf.sheetScale,
-          sheetOpacity: pf.sheetOpacity,
-          sheetPointerEvents: 'none',
-          topCurtainOffset: pf.topCurtainOffset,
-          topPx: Math.round(expRect.y + expRect.totalHeight),
-          portraitProgress: pExit,
-        });
-      }
-      return;
-    }
-
-    const ytDrag = ytDragRef.current;
-    if (ytDrag && ytDrag.pointerId === e.pointerId && ytDrag.source === 'video') {
-      const dx = e.clientX - ytDrag.startX;
-      const dy = e.clientY - ytDrag.startY;
-      if (!ytDrag.active) {
-        if (dy > 8 && Math.abs(dy) > Math.abs(dx) * 1.15) {
-          ytDrag.active = true;
-          ytVideoSuppressClickRef.current = true;
-          hideControlsNow();
-          try {
-            e.currentTarget.setPointerCapture(e.pointerId);
-          } catch {
-            // ignore
-          }
-        } else {
-          return;
-        }
-      }
-      const viewport = getViewportSize();
-      const dragRange = Math.max(220, viewport.height * 0.44);
-      const now = performance.now();
-      const dt = Math.max(4, now - ytDrag.lastTime);
-      const instVy = (e.clientY - ytDrag.lastY) / dt;
-      ytDrag.vy = ytDrag.vy * 0.45 + instVy * 0.55;
-      ytDrag.lastY = e.clientY;
-      ytDrag.lastTime = now;
-      applyYoutubeFrame(clamp01(ytDrag.startProgress + dy / dragRange));
-      return;
-    }
-
-    const drag = dragStateRef.current;
-    if (!drag || drag.pointerId !== e.pointerId || drag.source !== 'video') return;
-    const now = performance.now();
-    const dt = Math.max(4, now - drag.lastTime);
-    const vx = ((e.clientX - drag.lastX) / dt) * 1000;
-    const vy = ((e.clientY - drag.lastY) / dt) * 1000;
-    drag.vx = drag.vx * 0.4 + vx * 0.6;
-    drag.vy = drag.vy * 0.4 + vy * 0.6;
-    drag.lastX = e.clientX;
-    drag.lastY = e.clientY;
-    drag.lastTime = now;
-    if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) >= 8) {
-      drag.moved = true;
-      ytVideoSuppressClickRef.current = true;
-      hideControlsNow();
-    }
-    const topSafeInset = ytModeRef.current ? Math.max(8, resolveYoutubeTopOffset()) : 8;
-    const banded = applyRubberBandRect(
-      {
-        x: drag.startRect.x + (e.clientX - drag.startX),
-        y: drag.startRect.y + (e.clientY - drag.startY),
-        width: drag.startRect.width,
+        const viewport = getViewportSize();
+        const dragRange = Math.max(200, viewport.height * 0.42);
+        const now = performance.now();
+        const dt = Math.max(4, now - ytDrag.lastTime);
+        const instVy = (ev.clientY - ytDrag.lastY) / dt;
+        ytDrag.vy = ytDrag.vy * 0.45 + instVy * 0.55;
+        ytDrag.lastY = ev.clientY;
+        ytDrag.lastTime = now;
+        applyYoutubeFrame(clamp01(ytDrag.startProgress + dy / dragRange));
       },
-      getViewportSize(),
-      aspectRatioRef.current,
-      0,
-      topSafeInset
-    );
-    applyFloatingRect(banded);
-    if (ytModeRef.current) {
-      ytCustomMiniRectRef.current = banded;
-    }
-  }
-
-  function handleVideoPointerUp(e: React.PointerEvent<HTMLDivElement>) {
-    const fsDrag = fsExitDragRef.current;
-    if (fsDrag && fsDrag.pointerId === e.pointerId) {
-      const wasActive = fsDrag.active;
-      const dy = fsDrag.dy;
-      const vy = fsDrag.vy;
-      fsExitDragRef.current = null;
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
-      if (wasActive) {
-        if (dy > 62 || vy > 0.34) {
-          exitPureFullscreen({ springToDocked: ytModeRef.current });
-        } else {
-          // Spring gently back to centered fullscreen
-          const card = cardRef.current;
-          if (card) {
-            card.style.transition = 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)';
-            card.style.transform = 'translate3d(0, 0, 0) scale(1)';
-            window.setTimeout(() => {
-              if (cardRef.current) {
-                cardRef.current.style.transition = '';
-                cardRef.current.style.transform = '';
-                cardRef.current.style.willChange = '';
-              }
-            }, 190);
-          }
-          if (ytModeRef.current) {
-            ytCinemaBackdropRef.current?.({
-              backdropOpacity: 0,
-              sheetTranslateY: 56,
-              sheetScale: 0.94,
-              sheetOpacity: 0,
-              sheetPointerEvents: 'none',
-              topCurtainOffset: -resolveYoutubeTopOffset(),
-              topPx: Math.round(
-                getYoutubeExpandedRect({
-                  viewport: getViewportSize(),
-                  aspectRatio: aspectRatioRef.current || 16 / 9,
-                  topBarBottom: resolveYoutubeTopOffset(),
-                  headerHeight: 0,
-                }).y +
-                  getYoutubeExpandedRect({
-                    viewport: getViewportSize(),
-                    aspectRatio: aspectRatioRef.current || 16 / 9,
-                    topBarBottom: resolveYoutubeTopOffset(),
-                    headerHeight: 0,
-                  }).totalHeight
-              ),
-              portraitProgress: 1,
-            });
-          }
-        }
-        window.setTimeout(() => {
-          ytVideoSuppressClickRef.current = false;
-        }, 90);
-      }
-      return;
-    }
-
-    const ytDrag = ytDragRef.current;
-    if (ytDrag && ytDrag.pointerId === e.pointerId && ytDrag.source === 'video') {
-      const wasActive = ytDrag.active;
-      const vy = ytDrag.vy;
-      ytDragRef.current = null;
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
-      if (wasActive) {
-        const shouldMinimize = ytProgressRef.current > 0.24 || vy > 0.45;
+      () => {
+        const ytDrag = ytDragRef.current;
+        ytDragRef.current = null;
+        isDraggingRef.current = false;
+        if (!ytDrag || !ytDrag.active) return;
+        const shouldMinimize = ytProgressRef.current > 0.22 || ytDrag.vy > 0.35;
         animateYoutubeTo(shouldMinimize ? 1 : 0);
         window.setTimeout(() => {
           ytVideoSuppressClickRef.current = false;
         }, 80);
       }
-      return;
-    }
-
-    const drag = dragStateRef.current;
-    if (drag && drag.pointerId === e.pointerId && drag.source === 'video') {
-      dragStateRef.current = null;
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
-      const elapsed = performance.now() - drag.startTime;
-      if (!drag.moved && elapsed < 280) {
-        const now = performance.now();
-        if (youtubeMode && isFloating && now - lastTapTimeRef.current < 280) {
-          lastTapTimeRef.current = 0;
-          ytVideoSuppressClickRef.current = true;
-          hideControlsNow();
-          animateYoutubeTo(0);
-          window.setTimeout(() => {
-            ytVideoSuppressClickRef.current = false;
-          }, 120);
-          return;
-        }
-        lastTapTimeRef.current = now;
-        ytVideoSuppressClickRef.current = true;
-        toggleControlsVisibility();
-        window.setTimeout(() => {
-          ytVideoSuppressClickRef.current = false;
-        }, 120);
-        return;
-      }
-      if (pipRectRef.current) {
-        launchMiniPipSpring(pipRectRef.current, drag.vx, drag.vy);
-      }
-      window.setTimeout(() => {
-        ytVideoSuppressClickRef.current = false;
-      }, 80);
-    }
+    );
   }
 
   // Two-finger pinch zoom inside floating video area (aspect-ratio locked)
@@ -3510,10 +3630,10 @@ export const PlaybackPreviewPlayer = forwardRef<
             ? 'fixed inset-0 z-[90] h-[100dvh] w-full bg-black text-white flex flex-col overflow-hidden focus:outline-none border-0'
             : youtubeMode
               ? `fixed z-40 bg-black text-white overflow-hidden border-0 focus:outline-none ${
-                  ytEntering ? 'animate-sf-yt-dock-enter' : ''
-                }`
+                  isFloating ? 'shadow-[0_12px_32px_rgba(0,0,0,0.45)]' : ''
+                } ${ytEntering ? 'animate-sf-yt-dock-enter' : ''}`
               : isFloating
-                ? 'fixed z-50 rounded-xl border-0 bg-black text-white overflow-hidden shadow-2xl shadow-black/70 focus:outline-none'
+                ? 'fixed z-50 rounded-xl border-0 bg-black text-white overflow-hidden shadow-[0_12px_32px_rgba(0,0,0,0.45)] focus:outline-none'
                 : 'rounded-xl border-0 bg-black text-white overflow-hidden focus:outline-none'
         }
       >
@@ -3628,9 +3748,6 @@ export const PlaybackPreviewPlayer = forwardRef<
             <div
               ref={videoWrapRef}
               onPointerDown={handleVideoPointerDown}
-              onPointerMove={handleVideoPointerMove}
-              onPointerUp={handleVideoPointerUp}
-              onPointerCancel={handleVideoPointerUp}
               onTouchStart={handleVideoTouchStart}
               onTouchMove={handleVideoTouchMove}
               onTouchEnd={handleVideoTouchEnd}
@@ -3858,7 +3975,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                       handleTogglePlayPause();
                       revealControlsBriefly();
                     }}
-                    className={`pointer-events-auto inline-flex items-center justify-center rounded-full bg-black/30 backdrop-blur-[2px] text-white/95 hover:bg-black/45 active:scale-95 transition-all drop-shadow-[0_2px_8px_rgba(0,0,0,0.7)] ${
+                    className={`pointer-events-auto inline-flex items-center justify-center rounded-full bg-black/45 text-white/95 hover:bg-black/60 active:scale-95 transition-transform ${
                       isFloating ? 'h-9 w-9' : 'h-12 w-12'
                     }`}
                   >
@@ -4044,8 +4161,8 @@ export const PlaybackPreviewPlayer = forwardRef<
               <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-white/20 z-10">
                 <div
                   ref={miniProgressBarRef}
-                  className="h-full bg-white/90 transition-[width] duration-150 ease-linear"
-                  style={{ width: '0%' }}
+                  className="h-full w-full bg-white/90 origin-left"
+                  style={{ transform: 'scaleX(0)' }}
                 />
               </div>
             )}

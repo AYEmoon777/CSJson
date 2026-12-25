@@ -155,7 +155,7 @@ export function VideoTitleInfoCard({
       onPointerMove={onPullDownMove}
       onPointerUp={onPullDownEnd}
       onPointerCancel={onPullDownEnd}
-      className="relative bg-white border-b border-slate-200 px-3.5 sm:px-6 pt-2 pb-2.5 select-none touch-pan-y cursor-grab active:cursor-grabbing"
+      className="relative bg-white border-b border-slate-200 px-3.5 sm:px-6 pt-2 pb-2.5 select-none touch-none cursor-grab active:cursor-grabbing"
     >
       {/* Subtle pull-down affordance pill: pull down to enter portrait fullscreen */}
       <span
