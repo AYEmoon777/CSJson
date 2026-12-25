@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import Hls from 'hls.js';
 import {
   AlertTriangle,
@@ -11,7 +19,6 @@ import {
   Cpu,
   Download,
   ExternalLink,
-  GripHorizontal,
   Layers,
   Loader2,
   Lock,
@@ -19,13 +26,11 @@ import {
   Minimize2,
   Music2,
   Pause,
-  PictureInPicture2,
   Play,
   RotateCw,
   ScrollText,
   Settings2,
   Sparkles,
-  Square,
   Timer,
   Trash2,
   Unlock,
@@ -77,19 +82,38 @@ import {
   clamp01,
   clampPipRect,
   computeCompanionListMotion,
+  computePortraitFullscreenFrame,
   computeYoutubeTransitionFrame,
   formatAspectRatioLabel,
   getDefaultPipRect,
   getMiniPipBounds,
   getTopBarBottomOffset,
   getYoutubeExpandedRect,
-  PIP_DEFAULT_HEADER_HEIGHT,
-  resizePipFromCorner,
   sanitizeAspectRatio,
   stepDampedSpring,
   type PipRect,
 } from '../lib/pipGeometry';
 import type { CapturedStreamHeaders } from '../types/cloudstream';
+
+export interface PlaybackPreviewPlayerHandle {
+  setPortraitPullProgress: (progress: number) => void;
+  releasePortraitPull: (velocityYPerMs: number) => void;
+  enterFullscreen: (mode?: 'landscape_fs' | 'portrait_fs') => void;
+  exitFullscreen: () => void;
+  minimize: () => void;
+  expand: () => void;
+}
+
+export interface YoutubeCinemaBackdropStyle {
+  backdropOpacity: number;
+  sheetTranslateY: number;
+  sheetScale: number;
+  sheetOpacity: number;
+  sheetPointerEvents: 'auto' | 'none';
+  topCurtainOffset: number;
+  topPx: number;
+  portraitProgress: number;
+}
 
 interface PlaybackPreviewPlayerProps {
   src: string;
@@ -120,6 +144,8 @@ interface PlaybackPreviewPlayerProps {
     topPx: number;
     progress: number;
   }) => void;
+  onYoutubeCinemaBackdrop?: (style: YoutubeCinemaBackdropStyle) => void;
+  onViewModeChange?: (mode: 'docked' | 'mini' | 'portrait_fs' | 'landscape_fs') => void;
   onPlaybackProgress?: (info: {
     currentTimeSeconds: number;
     durationSeconds: number;
@@ -173,38 +199,44 @@ function formatDurationMs(ms: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
 
-export function PlaybackPreviewPlayer({
-  src,
-  rawUrl,
-  streamType,
-  title,
-  requestHeaders,
-  embedUrl,
-  pageUrl,
-  useProxy = true,
-  globalProxyEnabled = false,
-  initialSeekSeconds,
-  forceFloating,
-  pinnedFloating = false,
-  onFloatingChange,
-  onInlineHeightChange,
-  dockSyncKey,
-  onExitAutoFloating,
-  youtubeMode = false,
-  youtubeMinimized = false,
-  youtubeTopOffset,
-  youtubeEnterNonce,
-  onYoutubeMinimizedChange,
-  onYoutubeCompanionStyle,
-  onPlaybackProgress,
-  onPlaybackReady,
-  onPlaybackError,
-  onOpenEmbed,
-  onClose,
-}: PlaybackPreviewPlayerProps) {
+export const PlaybackPreviewPlayer = forwardRef<
+  PlaybackPreviewPlayerHandle,
+  PlaybackPreviewPlayerProps
+>(function PlaybackPreviewPlayer(
+  {
+    src,
+    rawUrl,
+    streamType,
+    title,
+    requestHeaders,
+    embedUrl,
+    pageUrl,
+    useProxy = true,
+    globalProxyEnabled = false,
+    initialSeekSeconds,
+    forceFloating,
+    pinnedFloating = false,
+    onFloatingChange,
+    onInlineHeightChange,
+    dockSyncKey,
+    onExitAutoFloating,
+    youtubeMode = false,
+    youtubeMinimized = false,
+    youtubeTopOffset,
+    youtubeEnterNonce,
+    onYoutubeMinimizedChange,
+    onYoutubeCompanionStyle,
+    onYoutubeCinemaBackdrop,
+    onViewModeChange,
+    onPlaybackProgress,
+    onPlaybackReady,
+    onPlaybackError,
+    onOpenEmbed,
+    onClose,
+  },
+  ref
+) {
   const cardRef = useRef<HTMLDivElement | null>(null);
-  const headerRef = useRef<HTMLDivElement | null>(null);
-  const footerRef = useRef<HTMLDivElement | null>(null);
   const fullscreenStageRef = useRef<HTMLDivElement | null>(null);
   const videoWrapRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -229,6 +261,9 @@ export function PlaybackPreviewPlayer({
   const [nativePosMs, setNativePosMs] = useState(0);
   const [nativeDurMs, setNativeDurMs] = useState(0);
   const [nativeSeeking, setNativeSeeking] = useState(false);
+  const [webPosSec, setWebPosSec] = useState(0);
+  const [webDurSec, setWebDurSec] = useState(0);
+  const [controlsVisible, setControlsVisible] = useState(false);
   const [usingWebViewRelay, setUsingWebViewRelay] = useState(false);
 
   // Real-time Japanese -> Chinese dual subtitle state
@@ -351,22 +386,35 @@ export function PlaybackPreviewPlayer({
   const ytVideoSuppressClickRef = useRef(false);
   const ytCompanionStyleRef = useRef(onYoutubeCompanionStyle);
   const ytMinimizedChangeRef = useRef(onYoutubeMinimizedChange);
+  const ytCinemaBackdropRef = useRef(onYoutubeCinemaBackdrop);
+  const onViewModeChangeRef = useRef(onViewModeChange);
   ytCompanionStyleRef.current = onYoutubeCompanionStyle;
   ytMinimizedChangeRef.current = onYoutubeMinimizedChange;
+  ytCinemaBackdropRef.current = onYoutubeCinemaBackdrop;
+  onViewModeChangeRef.current = onViewModeChange;
   const ytTopOffsetRef = useRef(youtubeTopOffset);
   ytTopOffsetRef.current = youtubeTopOffset;
   const ytModeRef = useRef(youtubeMode);
   ytModeRef.current = youtubeMode;
   const miniProgressBarRef = useRef<HTMLDivElement | null>(null);
-  const [ytEntering, setYtEntering] = useState(false);
-  const [isYtTransitioning, setIsYtTransitioning] = useState(false);
-  const resizeStateRef = useRef<{
+  const controlsHideTimerRef = useRef<number | null>(null);
+  const webSeekingRef = useRef(false);
+  const portraitProgressRef = useRef(0);
+  const portraitAnimRafRef = useRef<number | null>(null);
+  const fullscreenKindRef = useRef<'landscape_fs' | 'portrait_fs' | null>(null);
+  const lastTapTimeRef = useRef(0);
+  const fsExitDragRef = useRef<{
     pointerId: number;
-    corner: 'bottom-right' | 'bottom-left';
     startX: number;
     startY: number;
-    startRect: PipRect;
+    lastY: number;
+    lastTime: number;
+    vy: number;
+    dy: number;
+    active: boolean;
   } | null>(null);
+  const [ytEntering, setYtEntering] = useState(false);
+  const [isYtTransitioning, setIsYtTransitioning] = useState(false);
   const pinchStateRef = useRef<{
     startDist: number;
     startRect: PipRect;
@@ -492,11 +540,61 @@ export function PlaybackPreviewPlayer({
     [useSingleNativeEngine, pushDockedBoundsNow]
   );
 
-  const getHeaderHeight = useCallback(() => {
-    const h = headerRef.current?.offsetHeight || PIP_DEFAULT_HEADER_HEIGHT;
-    const f = footerRef.current?.offsetHeight || (isFloating ? 20 : 0);
-    return h + f;
-  }, [isFloating]);
+  const getHeaderHeight = useCallback(() => 0, []);
+
+  const revealControlsBriefly = useCallback((durationMs = 2800) => {
+    setControlsVisible(true);
+    if (controlsHideTimerRef.current !== null) {
+      window.clearTimeout(controlsHideTimerRef.current);
+      controlsHideTimerRef.current = null;
+    }
+    if (durationMs > 0) {
+      controlsHideTimerRef.current = window.setTimeout(() => {
+        controlsHideTimerRef.current = null;
+        if (!nativeSeekingRef.current && !webSeekingRef.current) {
+          setControlsVisible(false);
+        }
+      }, durationMs);
+    }
+  }, []);
+
+  const hideControlsNow = useCallback(() => {
+    if (controlsHideTimerRef.current !== null) {
+      window.clearTimeout(controlsHideTimerRef.current);
+      controlsHideTimerRef.current = null;
+    }
+    setControlsVisible(false);
+  }, []);
+
+  const toggleControlsVisibility = useCallback(() => {
+    setControlsVisible((prev) => {
+      const next = !prev;
+      if (controlsHideTimerRef.current !== null) {
+        window.clearTimeout(controlsHideTimerRef.current);
+        controlsHideTimerRef.current = null;
+      }
+      if (next) {
+        controlsHideTimerRef.current = window.setTimeout(() => {
+          controlsHideTimerRef.current = null;
+          if (!nativeSeekingRef.current && !webSeekingRef.current) {
+            setControlsVisible(false);
+          }
+        }, 2800);
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (controlsHideTimerRef.current !== null) {
+        window.clearTimeout(controlsHideTimerRef.current);
+      }
+      if (portraitAnimRafRef.current !== null) {
+        window.cancelAnimationFrame(portraitAnimRafRef.current);
+      }
+    };
+  }, []);
 
   const applyAspectRatio = useCallback(() => {
     const wrap = videoWrapRef.current;
@@ -514,9 +612,9 @@ export function PlaybackPreviewPlayer({
 
     // Strict letterbox fit inside fullscreen stage so neither Web <video> nor native ExoPlayer ever stretches
     const stage = fullscreenStageRef.current;
-    const stageW = stage ? stage.clientWidth : window.innerWidth;
-    const stageH = stage ? stage.clientHeight : window.innerHeight;
-    if (stageW <= 0 || stageH <= 0) {
+    const stageW = stage && stage.clientWidth > 0 ? stage.clientWidth : window.innerWidth;
+    const stageH = stage && stage.clientHeight > 0 ? stage.clientHeight : window.innerHeight;
+    if (!Number.isFinite(stageW) || !Number.isFinite(stageH) || stageW <= 0 || stageH <= 0) {
       wrap.style.width = '';
       wrap.style.height = '';
       wrap.style.aspectRatio = String(ar);
@@ -535,11 +633,16 @@ export function PlaybackPreviewPlayer({
 
   const applyFloatingRect = useCallback(
     (rect: PipRect) => {
+      if (!Number.isFinite(rect.x) || !Number.isFinite(rect.y) || !Number.isFinite(rect.width)) {
+        return;
+      }
       pipRectRef.current = rect;
       if (!cardRef.current) return;
       cardRef.current.style.left = `${rect.x}px`;
       cardRef.current.style.top = `${rect.y}px`;
       cardRef.current.style.width = `${rect.width}px`;
+      cardRef.current.style.borderRadius = '12px';
+      cardRef.current.style.transform = '';
       applyAspectRatio();
       if (useSingleNativeEngine && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
         updateNativeFloatingPipBounds(computeDockRect());
@@ -553,6 +656,8 @@ export function PlaybackPreviewPlayer({
     cardRef.current.style.left = '';
     cardRef.current.style.top = '';
     cardRef.current.style.width = '';
+    cardRef.current.style.height = '';
+    cardRef.current.style.transform = '';
     cardRef.current.style.borderRadius = '';
     cardRef.current.style.boxShadow = '';
     cardRef.current.style.willChange = '';
@@ -571,6 +676,10 @@ export function PlaybackPreviewPlayer({
       window.cancelAnimationFrame(springRafRef.current);
       springRafRef.current = null;
     }
+    if (portraitAnimRafRef.current !== null) {
+      window.cancelAnimationFrame(portraitAnimRafRef.current);
+      portraitAnimRafRef.current = null;
+    }
   }, []);
 
   const resolveYoutubeTopOffset = useCallback(() => {
@@ -587,33 +696,39 @@ export function PlaybackPreviewPlayer({
       const viewport = getViewportSize();
       const topBarBottom = resolveYoutubeTopOffset();
       const ar = aspectRatioRef.current || 16 / 9;
-      const expH = headerRef.current?.offsetHeight || 36;
-      const miniH = 50;
       const frame = computeYoutubeTransitionFrame({
         progress: p,
         viewport,
         aspectRatio: ar,
         topBarBottom,
-        expandedHeaderHeight: expH,
-        miniHeaderHeight: miniH,
+        expandedHeaderHeight: 0,
+        miniHeaderHeight: 0,
         preferredMiniWidth: loadPreferredPipWidth(),
         customMiniRect: customMiniRect ?? ytCustomMiniRectRef.current,
       });
 
       const el = cardRef.current;
-      if (el && !isFullscreen) {
+      if (
+        el &&
+        !isFullscreen &&
+        Number.isFinite(frame.x) &&
+        Number.isFinite(frame.y) &&
+        Number.isFinite(frame.width)
+      ) {
         el.style.left = `${frame.x}px`;
         el.style.top = `${frame.y}px`;
         el.style.width = `${frame.width}px`;
+        el.style.height = '';
+        el.style.transform = '';
         el.style.borderRadius = `${frame.borderRadius}px`;
         el.style.boxShadow =
           frame.shadowOpacity > 0.02
-            ? `0 ${Math.round(6 + frame.shadowOpacity * 16)}px ${Math.round(14 + frame.shadowOpacity * 26)}px rgba(2, 6, 23, ${(0.35 + frame.shadowOpacity * 0.4).toFixed(3)})`
-            : '0 2px 10px rgba(2, 6, 23, 0.25)';
+            ? `0 ${Math.round(6 + frame.shadowOpacity * 16)}px ${Math.round(14 + frame.shadowOpacity * 26)}px rgba(2, 6, 23, ${(0.35 + frame.shadowOpacity * 0.42).toFixed(3)})`
+            : 'none';
       }
 
       const wrap = videoWrapRef.current;
-      if (wrap && !isFullscreen) {
+      if (wrap && !isFullscreen && Number.isFinite(frame.videoHeight)) {
         wrap.style.width = '';
         wrap.style.height = `${frame.videoHeight}px`;
         wrap.style.aspectRatio = String(ar);
@@ -631,7 +746,7 @@ export function PlaybackPreviewPlayer({
         viewport,
         aspectRatio: ar,
         topBarBottom,
-        headerHeight: expH,
+        headerHeight: 0,
       });
       const companion = computeCompanionListMotion(p);
       ytCompanionStyleRef.current?.({
@@ -649,9 +764,176 @@ export function PlaybackPreviewPlayer({
     [isFullscreen, resolveYoutubeTopOffset, useSingleNativeEngine, computeDockRect]
   );
 
+  // Pull-down from docked TitleInfoCard -> centered portrait fullscreen (zero React re-renders per frame)
+  const applyPortraitFullscreenFrame = useCallback(
+    (progress: number) => {
+      const p = clamp01(progress);
+      portraitProgressRef.current = p;
+      const viewport = getViewportSize();
+      const topBarBottom = resolveYoutubeTopOffset();
+      const ar = aspectRatioRef.current || 16 / 9;
+      const frame = computePortraitFullscreenFrame({
+        progress: p,
+        viewport,
+        aspectRatio: ar,
+        topBarBottom,
+      });
+      const expRect = getYoutubeExpandedRect({
+        viewport,
+        aspectRatio: ar,
+        topBarBottom,
+        headerHeight: 0,
+      });
+
+      const el = cardRef.current;
+      if (
+        el &&
+        !isFullscreen &&
+        Number.isFinite(frame.x) &&
+        Number.isFinite(frame.y) &&
+        Number.isFinite(frame.width) &&
+        Number.isFinite(frame.height)
+      ) {
+        el.style.left = `${frame.x}px`;
+        el.style.top = `${frame.y}px`;
+        el.style.width = `${frame.width}px`;
+        el.style.height = `${frame.height}px`;
+        el.style.borderRadius = '0px';
+        el.style.boxShadow = 'none';
+        el.style.transform = '';
+      }
+
+      const wrap = videoWrapRef.current;
+      if (wrap && !isFullscreen && Number.isFinite(frame.height)) {
+        wrap.style.width = '100%';
+        wrap.style.height = `${frame.height}px`;
+        wrap.style.aspectRatio = String(ar);
+      }
+
+      ytCinemaBackdropRef.current?.({
+        backdropOpacity: frame.backdropOpacity,
+        sheetTranslateY: frame.sheetTranslateY,
+        sheetScale: frame.sheetScale,
+        sheetOpacity: frame.sheetOpacity,
+        sheetPointerEvents: frame.sheetPointerEvents,
+        topCurtainOffset: frame.topCurtainOffset,
+        topPx: Math.round(expRect.y + expRect.totalHeight),
+        portraitProgress: p,
+      });
+
+      if (useSingleNativeEngine && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
+        updateNativeFloatingPipBounds(computeDockRect());
+      }
+    },
+    [isFullscreen, resolveYoutubeTopOffset, useSingleNativeEngine, computeDockRect]
+  );
+
+  const animatePortraitTo = useCallback(
+    (targetProgress: 0 | 1, options?: { fromExitedFs?: boolean }) => {
+      stopMotionLoops();
+      const startProgress = options?.fromExitedFs ? 1 : portraitProgressRef.current;
+      const durationMs = targetProgress === 1 ? 230 : 250;
+      const startedAt = performance.now();
+
+      if (targetProgress === 1) {
+        setIsFloating(false);
+        hideControlsNow();
+      }
+      if (cardRef.current) {
+        cardRef.current.style.willChange = 'left, top, width, height';
+      }
+
+      const step = (now: number) => {
+        const rawT = Math.min(1, (now - startedAt) / durationMs);
+        const eased = 1 - Math.pow(1 - rawT, 3.2);
+        const cur = startProgress + (targetProgress - startProgress) * eased;
+        applyPortraitFullscreenFrame(cur);
+        if (rawT < 1) {
+          portraitAnimRafRef.current = window.requestAnimationFrame(step);
+        } else {
+          portraitAnimRafRef.current = null;
+          if (cardRef.current) {
+            cardRef.current.style.willChange = '';
+          }
+          if (targetProgress === 1) {
+            fullscreenKindRef.current = 'portrait_fs';
+            setIsFullscreen(true);
+            onViewModeChangeRef.current?.('portrait_fs');
+            ytCinemaBackdropRef.current?.({
+              backdropOpacity: 0,
+              sheetTranslateY: 56,
+              sheetScale: 0.94,
+              sheetOpacity: 0,
+              sheetPointerEvents: 'none',
+              topCurtainOffset: -resolveYoutubeTopOffset(),
+              topPx: Math.round(
+                getYoutubeExpandedRect({
+                  viewport: getViewportSize(),
+                  aspectRatio: aspectRatioRef.current || 16 / 9,
+                  topBarBottom: resolveYoutubeTopOffset(),
+                  headerHeight: 0,
+                }).y +
+                  getYoutubeExpandedRect({
+                    viewport: getViewportSize(),
+                    aspectRatio: aspectRatioRef.current || 16 / 9,
+                    topBarBottom: resolveYoutubeTopOffset(),
+                    headerHeight: 0,
+                  }).totalHeight
+              ),
+              portraitProgress: 1,
+            });
+          } else {
+            fullscreenKindRef.current = null;
+            portraitProgressRef.current = 0;
+            applyYoutubeFrame(0);
+            ytCinemaBackdropRef.current?.({
+              backdropOpacity: 0,
+              sheetTranslateY: 0,
+              sheetScale: 1,
+              sheetOpacity: 1,
+              sheetPointerEvents: 'auto',
+              topCurtainOffset: 0,
+              topPx: Math.round(
+                getYoutubeExpandedRect({
+                  viewport: getViewportSize(),
+                  aspectRatio: aspectRatioRef.current || 16 / 9,
+                  topBarBottom: resolveYoutubeTopOffset(),
+                  headerHeight: 0,
+                }).y +
+                  getYoutubeExpandedRect({
+                    viewport: getViewportSize(),
+                    aspectRatio: aspectRatioRef.current || 16 / 9,
+                    topBarBottom: resolveYoutubeTopOffset(),
+                    headerHeight: 0,
+                  }).totalHeight
+              ),
+              portraitProgress: 0,
+            });
+            onViewModeChangeRef.current?.('docked');
+            if (useSingleNativeEngine) {
+              lastSentDockKeyRef.current = '';
+              syncDockedBoundsBurst(180);
+            }
+          }
+        }
+      };
+      portraitAnimRafRef.current = window.requestAnimationFrame(step);
+    },
+    [
+      stopMotionLoops,
+      hideControlsNow,
+      applyPortraitFullscreenFrame,
+      applyYoutubeFrame,
+      resolveYoutubeTopOffset,
+      useSingleNativeEngine,
+      syncDockedBoundsBurst,
+    ]
+  );
+
   const animateYoutubeTo = useCallback(
     (targetProgress: 0 | 1) => {
       stopMotionLoops();
+      portraitProgressRef.current = 0;
       const startProgress = ytProgressRef.current;
       if (Math.abs(targetProgress - startProgress) < 0.005) {
         applyYoutubeFrame(targetProgress, targetProgress === 0 ? ytCustomMiniRectRef.current : undefined);
@@ -660,18 +942,24 @@ export function PlaybackPreviewPlayer({
           setIsFloating(false);
           ytMinimizedChangeRef.current?.(false);
           onFloatingChange?.(false, 'user');
+          onViewModeChangeRef.current?.('docked');
         } else {
           setIsFloating(true);
+          hideControlsNow();
           ytMinimizedChangeRef.current?.(true);
           onFloatingChange?.(true, 'user');
+          onViewModeChangeRef.current?.('mini');
         }
         setIsYtTransitioning(false);
         return;
       }
 
       setIsYtTransitioning(true);
+      if (targetProgress === 1) {
+        hideControlsNow();
+      }
       const distance = Math.abs(targetProgress - startProgress);
-      const durationMs = Math.max(190, Math.min(340, Math.round(distance * 330)));
+      const durationMs = Math.max(190, Math.min(340, Math.round(distance * 320)));
       const startedAt = performance.now();
       const customRectSnapshot =
         targetProgress === 0 ? ytCustomMiniRectRef.current : null;
@@ -682,7 +970,6 @@ export function PlaybackPreviewPlayer({
 
       const step = (now: number) => {
         const rawT = Math.min(1, (now - startedAt) / durationMs);
-        // Crisp YouTube ease-out deceleration curve
         const eased = 1 - Math.pow(1 - rawT, 3.2);
         const cur = startProgress + (targetProgress - startProgress) * eased;
         applyYoutubeFrame(cur, customRectSnapshot);
@@ -699,6 +986,7 @@ export function PlaybackPreviewPlayer({
             setIsFloating(false);
             ytMinimizedChangeRef.current?.(false);
             onFloatingChange?.(false, 'user');
+            onViewModeChangeRef.current?.('docked');
             if (useSingleNativeEngine) {
               lastSentDockKeyRef.current = '';
               syncDockedBoundsBurst(180);
@@ -707,6 +995,7 @@ export function PlaybackPreviewPlayer({
             setIsFloating(true);
             ytMinimizedChangeRef.current?.(true);
             onFloatingChange?.(true, 'user');
+            onViewModeChangeRef.current?.('mini');
             if (useSingleNativeEngine) {
               lastSentDockKeyRef.current = '';
               syncDockedBoundsBurst(180);
@@ -716,7 +1005,14 @@ export function PlaybackPreviewPlayer({
       };
       ytAnimRafRef.current = window.requestAnimationFrame(step);
     },
-    [stopMotionLoops, applyYoutubeFrame, onFloatingChange, useSingleNativeEngine, syncDockedBoundsBurst]
+    [
+      stopMotionLoops,
+      applyYoutubeFrame,
+      hideControlsNow,
+      onFloatingChange,
+      useSingleNativeEngine,
+      syncDockedBoundsBurst,
+    ]
   );
 
   const launchMiniPipSpring = useCallback(
@@ -733,7 +1029,6 @@ export function PlaybackPreviewPlayer({
         topSafeInset
       );
 
-      // Gentle momentum projection so edge flicks bounce elastically, while mid-screen drops stay where placed
       const projectedX = startRect.x + initVx * 0.095;
       const projectedY = startRect.y + initVy * 0.095;
       const targetX = Math.max(bounds.minX, Math.min(bounds.maxX, projectedX));
@@ -856,13 +1151,34 @@ export function PlaybackPreviewPlayer({
     nativeDockedStartedRef.current = false;
 
     const boot = async () => {
+      if (!displayStreamUrl || !/^https?:\/\//i.test(displayStreamUrl)) {
+        setStatus('error');
+        setErrorMsg('视频流地址无效或已过期，请返回重试');
+        return;
+      }
+      if (document.visibilityState !== 'visible') {
+        await new Promise<void>((resolve) => {
+          const onVis = () => {
+            if (document.visibilityState === 'visible') {
+              document.removeEventListener('visibilitychange', onVis);
+              window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()));
+            }
+          };
+          document.addEventListener('visibilitychange', onVis);
+          window.setTimeout(() => {
+            document.removeEventListener('visibilitychange', onVis);
+            resolve();
+          }, 1500);
+        });
+      }
+      if (cancelled) return;
       const rect = computeDockRect();
       const preferredW = loadPreferredPipWidth();
       const widthDp = Math.max(180, Math.min(340, Math.round(preferredW ?? 250)));
       const res = await startNativeFloatingPip({
         url: displayStreamUrl,
         streamType,
-        title: title || '悬浮试播',
+        title: title || '在线播放',
         referer: requestHeaders?.referer,
         origin: requestHeaders?.origin,
         pageUrl: pageUrl || embedUrl,
@@ -901,7 +1217,6 @@ export function PlaybackPreviewPlayer({
           karaokeEnabled: subtitleKaraokeEnabledRef.current,
         });
       }
-      // Push crisp post-layout rect right after service attaches
       window.setTimeout(() => {
         if (!cancelled && !isPhoneOverlayActiveRef.current) {
           updateNativeFloatingPipBounds(computeDockRect());
@@ -1082,6 +1397,11 @@ export function PlaybackPreviewPlayer({
     if (nativeSeamlessDockAvailable && nativeOverlayPerm !== false) return;
     const video = videoRef.current;
     if (!video || !src) return;
+    if (!/^https?:\/\//i.test(src) && !src.startsWith('/api/') && !src.startsWith('blob:')) {
+      setStatus('error');
+      setErrorMsg('视频流地址无效，请返回重试');
+      return;
+    }
 
     setStatus('loading');
     setErrorMsg(null);
@@ -1260,6 +1580,12 @@ export function PlaybackPreviewPlayer({
     const reportProgress = (force = false) => {
       const cur = Number.isFinite(video.currentTime) ? video.currentTime : 0;
       const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+      if (!webSeekingRef.current) {
+        setWebPosSec(cur);
+      }
+      if (dur > 0) {
+        setWebDurSec(dur);
+      }
       if (cur > 0) lastReportedPosSecRef.current = cur;
       if (dur > 0) lastReportedDurSecRef.current = dur;
       if (video.videoWidth > 0 && video.videoHeight > 0) {
@@ -2208,33 +2534,41 @@ export function PlaybackPreviewPlayer({
     }, 180);
   }
 
-  function handleToggleFullscreen() {
-    setResizeIndicator(null);
-    const nextFs = !isFullscreen;
-    if (nextFs && isFloating) {
-      setIsFloating(false);
-    }
-    setIsFullscreen(nextFs);
-    if (nextFs) {
-      // Default to gravity-sensor auto rotation when entering fullscreen
+  const enterPureFullscreen = useCallback(
+    (mode: 'landscape_fs' | 'portrait_fs' = 'landscape_fs') => {
+      stopMotionLoops();
+      setResizeIndicator(null);
+      hideControlsNow();
+      fullscreenKindRef.current = mode;
+      portraitProgressRef.current = mode === 'portrait_fs' ? 1 : 0;
+      if (isFloating) {
+        setIsFloating(false);
+        ytMinimizedChangeRef.current?.(false);
+      }
+      // Clear any inline docked/mini geometry so fixed inset-0 fills 100vw x 100dvh cleanly
+      const card = cardRef.current;
+      if (card) {
+        card.style.left = '';
+        card.style.top = '';
+        card.style.width = '';
+        card.style.height = '';
+        card.style.transform = '';
+        card.style.borderRadius = '';
+        card.style.boxShadow = '';
+        card.style.willChange = '';
+      }
+      setIsFullscreen(true);
       setOrientationMode('auto');
       applyOrientationPreference('auto');
-    } else {
-      nativeFsEnteredRef.current = false;
-      setOrientationMode('auto');
-      applyOrientationPreference('auto');
-    }
-    const el = cardRef.current as
-      | (HTMLDivElement & {
-          webkitRequestFullscreen?: () => Promise<void> | void;
-        })
-      | null;
-    const doc = document as Document & {
-      webkitFullscreenElement?: Element;
-      webkitExitFullscreen?: () => Promise<void> | void;
-    };
-    try {
-      if (nextFs) {
+      onViewModeChangeRef.current?.(mode);
+
+      // Optional non-blocking native browser fullscreen upgrade on desktop
+      const el = cardRef.current as
+        | (HTMLDivElement & {
+            webkitRequestFullscreen?: () => Promise<void> | void;
+          })
+        | null;
+      try {
         if (el?.requestFullscreen) {
           void el
             .requestFullscreen()
@@ -2246,21 +2580,173 @@ export function PlaybackPreviewPlayer({
           void el.webkitRequestFullscreen();
           nativeFsEnteredRef.current = true;
         }
-      } else {
+      } catch {
+        // Pure-DOM viewport fixed fullscreen handles Android WebView & iOS reliably
+      }
+      window.requestAnimationFrame(() => {
+        applyAspectRatio();
+        if (useSingleNativeEngine) scheduleDockedBoundsSync();
+      });
+    },
+    [
+      stopMotionLoops,
+      hideControlsNow,
+      isFloating,
+      applyOrientationPreference,
+      applyAspectRatio,
+      useSingleNativeEngine,
+      scheduleDockedBoundsSync,
+    ]
+  );
+
+  const exitPureFullscreen = useCallback(
+    (options?: { springToDocked?: boolean }) => {
+      nativeFsEnteredRef.current = false;
+      const doc = document as Document & {
+        webkitFullscreenElement?: Element;
+        webkitExitFullscreen?: () => Promise<void> | void;
+      };
+      try {
         if (document.fullscreenElement) {
           void document.exitFullscreen?.().catch(() => {});
         } else if (doc.webkitFullscreenElement) {
           void doc.webkitExitFullscreen?.();
         }
+      } catch {
+        // ignore
       }
-    } catch {
-      // CSS immersive fullscreen fallback still stays active seamlessly
+      setOrientationMode('auto');
+      applyOrientationPreference('auto');
+      hideControlsNow();
+
+      const card = cardRef.current;
+      if (card) {
+        card.style.transform = '';
+        card.style.willChange = '';
+      }
+      const wasYoutube = ytModeRef.current;
+      setIsFullscreen(false);
+      fullscreenKindRef.current = null;
+
+      if (wasYoutube && options?.springToDocked) {
+        portraitProgressRef.current = 1;
+        window.requestAnimationFrame(() => {
+          animatePortraitTo(0, { fromExitedFs: true });
+        });
+      } else if (wasYoutube) {
+        portraitProgressRef.current = 0;
+        window.requestAnimationFrame(() => {
+          applyYoutubeFrame(0);
+          ytCinemaBackdropRef.current?.({
+            backdropOpacity: 0,
+            sheetTranslateY: 0,
+            sheetScale: 1,
+            sheetOpacity: 1,
+            sheetPointerEvents: 'auto',
+            topCurtainOffset: 0,
+            topPx: Math.round(
+              getYoutubeExpandedRect({
+                viewport: getViewportSize(),
+                aspectRatio: aspectRatioRef.current || 16 / 9,
+                topBarBottom: resolveYoutubeTopOffset(),
+                headerHeight: 0,
+              }).y +
+                getYoutubeExpandedRect({
+                  viewport: getViewportSize(),
+                  aspectRatio: aspectRatioRef.current || 16 / 9,
+                  topBarBottom: resolveYoutubeTopOffset(),
+                  headerHeight: 0,
+                }).totalHeight
+            ),
+            portraitProgress: 0,
+          });
+          onViewModeChangeRef.current?.('docked');
+          if (useSingleNativeEngine) {
+            lastSentDockKeyRef.current = '';
+            syncDockedBoundsBurst(180);
+          }
+        });
+      } else {
+        onViewModeChangeRef.current?.('docked');
+        window.requestAnimationFrame(() => {
+          applyAspectRatio();
+          if (useSingleNativeEngine) scheduleDockedBoundsSync();
+        });
+      }
+    },
+    [
+      applyOrientationPreference,
+      hideControlsNow,
+      animatePortraitTo,
+      applyYoutubeFrame,
+      resolveYoutubeTopOffset,
+      applyAspectRatio,
+      useSingleNativeEngine,
+      scheduleDockedBoundsSync,
+      syncDockedBoundsBurst,
+    ]
+  );
+
+  function handleToggleFullscreen() {
+    if (isFullscreen) {
+      exitPureFullscreen({ springToDocked: ytModeRef.current });
+    } else {
+      enterPureFullscreen('landscape_fs');
     }
-    window.setTimeout(() => {
-      applyAspectRatio();
-      if (useSingleNativeEngine) scheduleDockedBoundsSync();
-    }, 180);
   }
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      setPortraitPullProgress(progress: number) {
+        if (!ytModeRef.current || isFullscreen || isFloating) return;
+        stopMotionLoops();
+        applyPortraitFullscreenFrame(progress);
+      },
+      releasePortraitPull(velocityYPerMs: number) {
+        if (!ytModeRef.current || isFullscreen || isFloating) return;
+        const shouldEnter = portraitProgressRef.current > 0.22 || velocityYPerMs > 0.4;
+        animatePortraitTo(shouldEnter ? 1 : 0);
+      },
+      enterFullscreen(mode = 'landscape_fs') {
+        enterPureFullscreen(mode);
+      },
+      exitFullscreen() {
+        exitPureFullscreen({ springToDocked: ytModeRef.current });
+      },
+      minimize() {
+        if (ytModeRef.current) {
+          animateYoutubeTo(1);
+        } else if (!isFloating) {
+          setIsFloating(true);
+          onFloatingChange?.(true, 'user');
+        }
+      },
+      expand() {
+        if (isFullscreen) {
+          exitPureFullscreen({ springToDocked: ytModeRef.current });
+          return;
+        }
+        if (ytModeRef.current) {
+          animateYoutubeTo(0);
+        } else if (isFloating) {
+          setIsFloating(false);
+          onFloatingChange?.(false, 'user');
+        }
+      },
+    }),
+    [
+      isFullscreen,
+      isFloating,
+      stopMotionLoops,
+      applyPortraitFullscreenFrame,
+      animatePortraitTo,
+      enterPureFullscreen,
+      exitPureFullscreen,
+      animateYoutubeTo,
+      onFloatingChange,
+    ]
+  );
 
   function handleToggleFloatingPip() {
     setResizeIndicator(null);
@@ -2655,122 +3141,30 @@ export function PlaybackPreviewPlayer({
     }
   }
 
-  function handleHeaderPointerDown(e: React.PointerEvent<HTMLDivElement>) {
-    if (e.button !== 0 || isFullscreen) return;
+  // Unified drag-anywhere pointer handlers on the pure video frame itself:
+  // - Fullscreen: pull down anywhere -> video follows finger -> release springs UP to docked + reverses card+history
+  // - Top-docked YouTube mode: pull down anywhere -> right-edge proportional shrink to mini
+  // - Mini floating mode: drag anywhere -> free move + soft rubber-band edges + elastic spring bounce
+  function handleVideoPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    if (e.button !== 0) return;
     const target = e.target as HTMLElement;
     if (target.closest('button, input, [data-no-yt-drag="true"]')) return;
 
-    if (youtubeMode && !isFloating) {
+    if (isFullscreen) {
       stopMotionLoops();
       const now = performance.now();
-      ytDragRef.current = {
+      fsExitDragRef.current = {
         pointerId: e.pointerId,
         startX: e.clientX,
         startY: e.clientY,
         lastY: e.clientY,
         lastTime: now,
         vy: 0,
-        active: true,
-        source: 'header',
-        startProgress: ytProgressRef.current,
+        dy: 0,
+        active: false,
       };
-      try {
-        e.currentTarget.setPointerCapture(e.pointerId);
-      } catch {
-        // ignore
-      }
       return;
     }
-
-    if (!isFloating) return;
-    startFreeMiniDrag('header', e);
-  }
-
-  function handleHeaderPointerMove(e: React.PointerEvent<HTMLDivElement>) {
-    const ytDrag = ytDragRef.current;
-    if (ytDrag && ytDrag.pointerId === e.pointerId && ytDrag.source === 'header') {
-      const viewport = getViewportSize();
-      const dragRange = Math.max(220, viewport.height * 0.44);
-      const dy = e.clientY - ytDrag.startY;
-      const now = performance.now();
-      const dt = Math.max(4, now - ytDrag.lastTime);
-      const instVy = (e.clientY - ytDrag.lastY) / dt;
-      ytDrag.vy = ytDrag.vy * 0.45 + instVy * 0.55;
-      ytDrag.lastY = e.clientY;
-      ytDrag.lastTime = now;
-      applyYoutubeFrame(clamp01(ytDrag.startProgress + dy / dragRange));
-      return;
-    }
-
-    const drag = dragStateRef.current;
-    if (!drag || drag.pointerId !== e.pointerId || drag.source !== 'header') return;
-    const now = performance.now();
-    const dt = Math.max(4, now - drag.lastTime);
-    const vx = ((e.clientX - drag.lastX) / dt) * 1000;
-    const vy = ((e.clientY - drag.lastY) / dt) * 1000;
-    drag.vx = drag.vx * 0.4 + vx * 0.6;
-    drag.vy = drag.vy * 0.4 + vy * 0.6;
-    drag.lastX = e.clientX;
-    drag.lastY = e.clientY;
-    drag.lastTime = now;
-    if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) >= 8) {
-      drag.moved = true;
-    }
-
-    const topSafeInset = ytModeRef.current ? Math.max(8, resolveYoutubeTopOffset()) : 8;
-    const banded = applyRubberBandRect(
-      {
-        x: drag.startRect.x + (e.clientX - drag.startX),
-        y: drag.startRect.y + (e.clientY - drag.startY),
-        width: drag.startRect.width,
-      },
-      getViewportSize(),
-      aspectRatioRef.current,
-      getHeaderHeight(),
-      topSafeInset
-    );
-    applyFloatingRect(banded);
-    if (ytModeRef.current) {
-      ytCustomMiniRectRef.current = banded;
-    }
-  }
-
-  function handleHeaderPointerUp(e: React.PointerEvent<HTMLDivElement>) {
-    const ytDrag = ytDragRef.current;
-    if (ytDrag && ytDrag.pointerId === e.pointerId && ytDrag.source === 'header') {
-      ytDragRef.current = null;
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
-      const shouldMinimize = ytProgressRef.current > 0.24 || ytDrag.vy > 0.45;
-      animateYoutubeTo(shouldMinimize ? 1 : 0);
-      return;
-    }
-
-    const drag = dragStateRef.current;
-    if (drag && drag.pointerId === e.pointerId && drag.source === 'header') {
-      dragStateRef.current = null;
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
-      const elapsed = performance.now() - drag.startTime;
-      if (!drag.moved && elapsed < 280 && youtubeMode && isFloating) {
-        animateYoutubeTo(0);
-        return;
-      }
-      if (pipRectRef.current) {
-        launchMiniPipSpring(pipRectRef.current, drag.vx, drag.vy);
-      }
-    }
-  }
-
-  // Video surface pointer drag (YouTube pull-down from video area OR tap-to-expand & free drag when minimized)
-  function handleVideoPointerDown(e: React.PointerEvent<HTMLDivElement>) {
-    if (isFullscreen || e.button !== 0 || e.pointerType === 'mouse' && !youtubeMode && !isFloating) {
-      return;
-    }
-    const target = e.target as HTMLElement;
-    if (target.closest('button, input, [data-no-yt-drag="true"]')) return;
 
     if (isFloating) {
       startFreeMiniDrag('video', e);
@@ -2778,11 +3172,6 @@ export function PlaybackPreviewPlayer({
     }
 
     if (!youtubeMode) return;
-    // Leave the bottom 48px of Web <video> untouched so native play/seek/fullscreen controls always work smoothly
-    if (!useSingleNativeEngine) {
-      const rect = e.currentTarget.getBoundingClientRect();
-      if (e.clientY > rect.bottom - 48) return;
-    }
     stopMotionLoops();
     const now = performance.now();
     ytDragRef.current = {
@@ -2799,6 +3188,70 @@ export function PlaybackPreviewPlayer({
   }
 
   function handleVideoPointerMove(e: React.PointerEvent<HTMLDivElement>) {
+    const fsDrag = fsExitDragRef.current;
+    if (fsDrag && fsDrag.pointerId === e.pointerId) {
+      const dx = e.clientX - fsDrag.startX;
+      const dy = e.clientY - fsDrag.startY;
+      if (!fsDrag.active) {
+        if (dy > 10 && Math.abs(dy) > Math.abs(dx) * 1.1) {
+          fsDrag.active = true;
+          ytVideoSuppressClickRef.current = true;
+          hideControlsNow();
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // ignore
+          }
+        } else {
+          return;
+        }
+      }
+      const now = performance.now();
+      const dt = Math.max(4, now - fsDrag.lastTime);
+      const instVy = (e.clientY - fsDrag.lastY) / dt;
+      fsDrag.vy = fsDrag.vy * 0.4 + instVy * 0.6;
+      fsDrag.lastY = e.clientY;
+      fsDrag.lastTime = now;
+      fsDrag.dy = Math.max(0, dy);
+
+      const card = cardRef.current;
+      if (card) {
+        const pull = fsDrag.dy;
+        const scale = Math.max(0.88, 1 - pull / 1100);
+        const shiftY = Math.round(pull * 0.72);
+        card.style.willChange = 'transform';
+        card.style.transform = `translate3d(0, ${shiftY}px, 0) scale(${scale.toFixed(3)})`;
+      }
+      if (ytModeRef.current) {
+        const pExit = clamp01(1 - fsDrag.dy / 360);
+        const vp = getViewportSize();
+        const topBar = resolveYoutubeTopOffset();
+        const pf = computePortraitFullscreenFrame({
+          progress: pExit,
+          viewport: vp,
+          aspectRatio: aspectRatioRef.current || 16 / 9,
+          topBarBottom: topBar,
+        });
+        const expRect = getYoutubeExpandedRect({
+          viewport: vp,
+          aspectRatio: aspectRatioRef.current || 16 / 9,
+          topBarBottom: topBar,
+          headerHeight: 0,
+        });
+        ytCinemaBackdropRef.current?.({
+          backdropOpacity: 0,
+          sheetTranslateY: pf.sheetTranslateY,
+          sheetScale: pf.sheetScale,
+          sheetOpacity: pf.sheetOpacity,
+          sheetPointerEvents: 'none',
+          topCurtainOffset: pf.topCurtainOffset,
+          topPx: Math.round(expRect.y + expRect.totalHeight),
+          portraitProgress: pExit,
+        });
+      }
+      return;
+    }
+
     const ytDrag = ytDragRef.current;
     if (ytDrag && ytDrag.pointerId === e.pointerId && ytDrag.source === 'video') {
       const dx = e.clientX - ytDrag.startX;
@@ -2807,6 +3260,7 @@ export function PlaybackPreviewPlayer({
         if (dy > 8 && Math.abs(dy) > Math.abs(dx) * 1.15) {
           ytDrag.active = true;
           ytVideoSuppressClickRef.current = true;
+          hideControlsNow();
           try {
             e.currentTarget.setPointerCapture(e.pointerId);
           } catch {
@@ -2842,6 +3296,7 @@ export function PlaybackPreviewPlayer({
     if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) >= 8) {
       drag.moved = true;
       ytVideoSuppressClickRef.current = true;
+      hideControlsNow();
     }
     const topSafeInset = ytModeRef.current ? Math.max(8, resolveYoutubeTopOffset()) : 8;
     const banded = applyRubberBandRect(
@@ -2852,7 +3307,7 @@ export function PlaybackPreviewPlayer({
       },
       getViewportSize(),
       aspectRatioRef.current,
-      getHeaderHeight(),
+      0,
       topSafeInset
     );
     applyFloatingRect(banded);
@@ -2862,6 +3317,65 @@ export function PlaybackPreviewPlayer({
   }
 
   function handleVideoPointerUp(e: React.PointerEvent<HTMLDivElement>) {
+    const fsDrag = fsExitDragRef.current;
+    if (fsDrag && fsDrag.pointerId === e.pointerId) {
+      const wasActive = fsDrag.active;
+      const dy = fsDrag.dy;
+      const vy = fsDrag.vy;
+      fsExitDragRef.current = null;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      if (wasActive) {
+        if (dy > 62 || vy > 0.34) {
+          exitPureFullscreen({ springToDocked: ytModeRef.current });
+        } else {
+          // Spring gently back to centered fullscreen
+          const card = cardRef.current;
+          if (card) {
+            card.style.transition = 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)';
+            card.style.transform = 'translate3d(0, 0, 0) scale(1)';
+            window.setTimeout(() => {
+              if (cardRef.current) {
+                cardRef.current.style.transition = '';
+                cardRef.current.style.transform = '';
+                cardRef.current.style.willChange = '';
+              }
+            }, 190);
+          }
+          if (ytModeRef.current) {
+            ytCinemaBackdropRef.current?.({
+              backdropOpacity: 0,
+              sheetTranslateY: 56,
+              sheetScale: 0.94,
+              sheetOpacity: 0,
+              sheetPointerEvents: 'none',
+              topCurtainOffset: -resolveYoutubeTopOffset(),
+              topPx: Math.round(
+                getYoutubeExpandedRect({
+                  viewport: getViewportSize(),
+                  aspectRatio: aspectRatioRef.current || 16 / 9,
+                  topBarBottom: resolveYoutubeTopOffset(),
+                  headerHeight: 0,
+                }).y +
+                  getYoutubeExpandedRect({
+                    viewport: getViewportSize(),
+                    aspectRatio: aspectRatioRef.current || 16 / 9,
+                    topBarBottom: resolveYoutubeTopOffset(),
+                    headerHeight: 0,
+                  }).totalHeight
+              ),
+              portraitProgress: 1,
+            });
+          }
+        }
+        window.setTimeout(() => {
+          ytVideoSuppressClickRef.current = false;
+        }, 90);
+      }
+      return;
+    }
+
     const ytDrag = ytDragRef.current;
     if (ytDrag && ytDrag.pointerId === e.pointerId && ytDrag.source === 'video') {
       const wasActive = ytDrag.active;
@@ -2887,9 +3401,21 @@ export function PlaybackPreviewPlayer({
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
       const elapsed = performance.now() - drag.startTime;
-      if (!drag.moved && elapsed < 280 && youtubeMode && isFloating) {
+      if (!drag.moved && elapsed < 280) {
+        const now = performance.now();
+        if (youtubeMode && isFloating && now - lastTapTimeRef.current < 280) {
+          lastTapTimeRef.current = 0;
+          ytVideoSuppressClickRef.current = true;
+          hideControlsNow();
+          animateYoutubeTo(0);
+          window.setTimeout(() => {
+            ytVideoSuppressClickRef.current = false;
+          }, 120);
+          return;
+        }
+        lastTapTimeRef.current = now;
         ytVideoSuppressClickRef.current = true;
-        animateYoutubeTo(0);
+        toggleControlsVisibility();
         window.setTimeout(() => {
           ytVideoSuppressClickRef.current = false;
         }, 120);
@@ -2902,66 +3428,6 @@ export function PlaybackPreviewPlayer({
         ytVideoSuppressClickRef.current = false;
       }, 80);
     }
-  }
-
-  // Corner pointer drag (resizes floating PiP while locking natural aspect ratio)
-  function startCornerResize(
-    corner: 'bottom-right' | 'bottom-left',
-    e: React.PointerEvent<HTMLDivElement>
-  ) {
-    if (!isFloating || e.button !== 0) return;
-    e.stopPropagation();
-    e.preventDefault();
-    const current =
-      pipRectRef.current ||
-      getDefaultPipRect(
-        getViewportSize(),
-        aspectRatioRef.current,
-        loadPreferredPipWidth(),
-        getHeaderHeight()
-      );
-    resizeStateRef.current = {
-      pointerId: e.pointerId,
-      corner,
-      startX: e.clientX,
-      startY: e.clientY,
-      startRect: current,
-    };
-    e.currentTarget.setPointerCapture(e.pointerId);
-    setResizeIndicator(
-      `${current.width}px${ratioLabel ? ` · ${ratioLabel}` : ''}`
-    );
-  }
-
-  function handleCornerResizeMove(e: React.PointerEvent<HTMLDivElement>) {
-    const rs = resizeStateRef.current;
-    if (!rs || rs.pointerId !== e.pointerId) return;
-    e.stopPropagation();
-    const next = resizePipFromCorner(
-      rs.startRect,
-      rs.corner,
-      e.clientX - rs.startX,
-      e.clientY - rs.startY,
-      getViewportSize(),
-      aspectRatioRef.current,
-      getHeaderHeight()
-    );
-    applyFloatingRect(next);
-    setResizeIndicator(`${next.width}px${ratioLabel ? ` · ${ratioLabel}` : ''}`);
-  }
-
-  function handleCornerResizeEnd(e: React.PointerEvent<HTMLDivElement>) {
-    const rs = resizeStateRef.current;
-    if (!rs || rs.pointerId !== e.pointerId) return;
-    e.stopPropagation();
-    resizeStateRef.current = null;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-    if (pipRectRef.current) {
-      savePreferredPipWidth(pipRectRef.current.width);
-    }
-    setResizeIndicator(null);
   }
 
   // Two-finger pinch zoom inside floating video area (aspect-ratio locked)
@@ -3041,357 +3507,16 @@ export function PlaybackPreviewPlayer({
         data-fullscreen={isFullscreen ? 'true' : 'false'}
         className={
           isFullscreen
-            ? 'fixed inset-0 z-[70] h-[100dvh] w-full bg-black text-white flex flex-col overflow-hidden focus:outline-none'
+            ? 'fixed inset-0 z-[90] h-[100dvh] w-full bg-black text-white flex flex-col overflow-hidden focus:outline-none border-0'
             : youtubeMode
-              ? `fixed z-40 bg-slate-950 text-white overflow-hidden border border-white/10 focus:outline-none ${
+              ? `fixed z-40 bg-black text-white overflow-hidden border-0 focus:outline-none ${
                   ytEntering ? 'animate-sf-yt-dock-enter' : ''
-                } ${isFloating ? 'ring-1 ring-sky-400/25' : ''}`
+                }`
               : isFloating
-                ? 'fixed z-50 rounded-2xl border border-white/15 bg-slate-950/95 text-white overflow-hidden shadow-2xl shadow-slate-950/80 ring-1 ring-sky-400/20 focus:outline-none'
-                : 'rounded-xl border border-slate-800 bg-slate-950 text-white overflow-hidden shadow-sm focus:outline-none focus:ring-2 focus:ring-sky-500/40'
+                ? 'fixed z-50 rounded-xl border-0 bg-black text-white overflow-hidden shadow-2xl shadow-black/70 focus:outline-none'
+                : 'rounded-xl border-0 bg-black text-white overflow-hidden focus:outline-none'
         }
       >
-        {/* Sleek icon-first header bar (draggable when floating or in YouTube top-docked mode) */}
-        <div
-          ref={headerRef}
-          onPointerDown={handleHeaderPointerDown}
-          onPointerMove={handleHeaderPointerMove}
-          onPointerUp={handleHeaderPointerUp}
-          onPointerCancel={handleHeaderPointerUp}
-          onDoubleClick={() => {
-            if (isFloating) {
-              if (youtubeMode) animateYoutubeTo(0);
-              else handleToggleFloatingPip();
-            }
-          }}
-          className={`relative flex items-center justify-between gap-1.5 bg-slate-900/95 border-b border-white/5 select-none ${
-            isFloating
-              ? 'px-2 py-1.5 text-[11px] cursor-grab active:cursor-grabbing touch-none'
-              : youtubeMode
-                ? 'px-2.5 sm:px-3 pt-2.5 pb-1.5 text-xs cursor-grab active:cursor-grabbing touch-none'
-                : 'px-2.5 sm:px-3 py-1.5 text-xs'
-          }`}
-        >
-          {/* YouTube-style pull-down grabber pill */}
-          {youtubeMode && !isFloating && !isFullscreen && (
-            <span
-              aria-hidden="true"
-              className="pointer-events-none absolute top-1 left-1/2 -translate-x-1/2 h-1 w-9 rounded-full bg-white/30"
-            />
-          )}
-          <div className="flex items-center gap-1.5 min-w-0 flex-1">
-            {isFloating && (
-              <GripHorizontal className="h-3.5 w-3.5 text-slate-500 shrink-0" />
-            )}
-            {status === 'loading' && (
-              <Loader2 className="h-3.5 w-3.5 text-sky-400 animate-spin shrink-0" />
-            )}
-            <span className="font-medium truncate text-slate-100">
-              {title}
-            </span>
-            {!isFloating && (
-              <>
-                <span className="hidden sm:inline-flex px-1.5 py-0.5 rounded bg-white/5 text-slate-300 font-mono text-[10px] uppercase shrink-0">
-                  {streamType}
-                </span>
-                {videoDims.w > 0 && videoDims.h > 0 && (
-                  <span className="hidden sm:inline-flex px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 font-mono text-[10px] shrink-0">
-                    {videoDims.w}×{videoDims.h}
-                    {ratioLabel ? ` · ${ratioLabel}` : ''}
-                  </span>
-                )}
-                {usingWebViewRelay && (
-                  <span
-                    title="已自动启用浏览器内核代理以绕过 CDN/Cloudflare TLS 校验"
-                    className="inline-flex px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 text-[10px] font-medium shrink-0"
-                  >
-                    内核代理
-                  </span>
-                )}
-                {useCapacitorLoader && !usingWebViewRelay && (
-                  <span className="hidden md:inline-flex px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/25 text-[10px] shrink-0">
-                    原生请求
-                  </span>
-                )}
-                {globalProxyEnabled && (
-                  <span
-                    title={useProxy ? '当前播放通道：SOCKS5 代理' : '当前播放通道：默认直连'}
-                    className={`inline-flex px-1.5 py-0.5 rounded border text-[10px] font-medium shrink-0 ${
-                      useProxy
-                        ? 'bg-violet-500/20 text-violet-200 border-violet-400/40'
-                        : 'bg-slate-700/80 text-slate-300 border-slate-600'
-                    }`}
-                  >
-                    {useProxy ? '代理' : '直连'}
-                  </span>
-                )}
-              </>
-            )}
-          </div>
-
-          <div className="flex items-center gap-1 shrink-0">
-            {/* One-tap minimize chevron when in YouTube expanded top-docked mode */}
-            {youtubeMode && !isFloating && !isFullscreen && !errorMsg && (
-              <button
-                type="button"
-                data-testid="yt-minimize-btn"
-                onClick={() => animateYoutubeTo(1)}
-                aria-label="收起为右下角小窗"
-                title="下拉视频或点击收起为右下角小窗"
-                className="h-6 w-6 inline-flex items-center justify-center rounded-md text-slate-300 hover:text-white hover:bg-white/10 transition-colors"
-              >
-                <ChevronDown className="h-4 w-4" />
-              </button>
-            )}
-
-            {/* Play / Pause shortcut in floating mode */}
-            {isFloating && !errorMsg && (
-              <button
-                type="button"
-                onClick={handleTogglePlayPause}
-                aria-label={isPlaying ? '暂停' : '播放'}
-                title={isPlaying ? '暂停' : '播放'}
-                className="h-6 w-6 inline-flex items-center justify-center rounded-md text-slate-300 hover:text-white hover:bg-white/10 transition-colors"
-              >
-                {isPlaying ? (
-                  <Pause className="h-3.5 w-3.5" />
-                ) : (
-                  <Play className="h-3.5 w-3.5" />
-                )}
-              </button>
-            )}
-
-            {/* Real-time Japanese -> Chinese Dual Subtitle toggle */}
-            {!errorMsg && (
-              <button
-                type="button"
-                data-testid="preview-subtitle-btn"
-                onClick={handleToggleSubtitle}
-                aria-label={subtitleEnabled ? '关闭实时日语双语字幕' : '开启实时日语→中文字幕'}
-                title={subtitleEnabled ? '关闭实时字幕 (C)' : '实时日语识别 + 中文字幕 (C)'}
-                className={`h-6 px-1.5 inline-flex items-center justify-center gap-1 rounded-md text-[10px] font-medium transition-all ${
-                  subtitleEnabled
-                    ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/40 hover:bg-emerald-500/30'
-                    : 'text-slate-300 hover:text-white hover:bg-white/10'
-                }`}
-              >
-                <Captions className="h-3.5 w-3.5 shrink-0" />
-                {!isFloating && <span className="hidden xs:inline sm:inline">日中</span>}
-              </button>
-            )}
-
-            {/* Icon-only Mute / Unmute toggle */}
-            <button
-              type="button"
-              data-testid="preview-mute-btn"
-              onClick={handleToggleMute}
-              aria-label={isMuted ? '取消静音' : '静音'}
-              title={isMuted ? '取消静音 (M)' : '静音 (M)'}
-              className={`h-6 w-6 inline-flex items-center justify-center rounded-md transition-colors ${
-                isMuted
-                  ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/30 hover:bg-amber-500/30'
-                  : 'text-slate-300 hover:text-white hover:bg-white/10'
-              }`}
-            >
-              {isMuted ? (
-                <VolumeX className="h-3.5 w-3.5" />
-              ) : (
-                <Volume2 className="h-3.5 w-3.5" />
-              )}
-            </button>
-
-            {/* Orientation lock toggle (visible inside fullscreen: Auto gravity sensor / Landscape / Portrait) */}
-            {isFullscreen && !errorMsg && (
-              <button
-                type="button"
-                data-testid="preview-orientation-lock-btn"
-                onClick={handleCycleOrientationMode}
-                aria-label={
-                  orientationMode === 'auto'
-                    ? '当前自动随重力旋转，点击锁定横屏'
-                    : orientationMode === 'landscape'
-                      ? '当前已锁定横屏，点击锁定竖屏'
-                      : '当前已锁定竖屏，点击恢复自动旋转'
-                }
-                title={
-                  orientationMode === 'auto'
-                    ? '自动随重力感应旋转（点击锁定横屏）'
-                    : orientationMode === 'landscape'
-                      ? '已锁定横屏（点击锁定竖屏）'
-                      : '已锁定竖屏（点击恢复自动旋转）'
-                }
-                className={`h-6 px-2 inline-flex items-center gap-1 rounded-md text-[10px] font-medium transition-all ${
-                  orientationMode === 'auto'
-                    ? 'bg-slate-800/90 text-slate-200 hover:bg-slate-700 border border-white/10'
-                    : 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/45 hover:bg-amber-500/30'
-                }`}
-              >
-                {orientationMode === 'auto' ? (
-                  <Unlock className="h-3 w-3 shrink-0" />
-                ) : (
-                  <Lock className="h-3 w-3 shrink-0" />
-                )}
-                <span>
-                  {orientationMode === 'auto'
-                    ? '自动'
-                    : orientationMode === 'landscape'
-                      ? '横屏'
-                      : '竖屏'}
-                </span>
-              </button>
-            )}
-
-            {/* Standalone Fullscreen toggle (keeps original 3-mode switcher design clean and intact) */}
-            {!errorMsg && (
-              <button
-                type="button"
-                data-testid="preview-fullscreen-btn"
-                onClick={handleToggleFullscreen}
-                aria-label={isFullscreen ? '退出全屏' : '全屏播放'}
-                title={isFullscreen ? '退出全屏 (F / Esc)' : '全屏播放 (F)'}
-                className={`h-6 w-6 inline-flex items-center justify-center rounded-md transition-all duration-150 ${
-                  isFullscreen
-                    ? 'bg-blue-600 text-white shadow-sm shadow-blue-500/40'
-                    : 'text-slate-300 hover:text-white hover:bg-white/10'
-                }`}
-              >
-                {isFullscreen ? (
-                  <Minimize2 className="h-3.5 w-3.5" />
-                ) : (
-                  <Maximize2 className="h-3.5 w-3.5" />
-                )}
-              </button>
-            )}
-
-            {/* Restored original 3-mode icon-only segmented window switcher (Inline | In-App PiP | Top-Layer/Desktop) */}
-            {!errorMsg && !isFullscreen && (
-              <div
-                className="inline-flex items-center rounded-lg bg-slate-800/90 border border-white/10 p-0.5 gap-0.5"
-                role="group"
-                aria-label="播放窗口模式"
-              >
-                <button
-                  type="button"
-                  data-testid="preview-inline-btn"
-                  onClick={() => void handleSelectInlineMode()}
-                  aria-label="内嵌播放"
-                  title="内嵌播放"
-                  className={`h-6 w-6 inline-flex items-center justify-center rounded-md transition-all duration-150 ${
-                    !isFloating && !isPhoneOverlayActive && !isSystemPip
-                      ? 'bg-slate-600/90 text-white shadow-sm'
-                      : 'text-slate-400 hover:text-white hover:bg-white/5'
-                  }`}
-                >
-                  <Square className="h-3 w-3" />
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="preview-pip-btn"
-                  onClick={handleToggleFloatingPip}
-                  aria-label={isFloating ? '退出应用内悬浮' : '应用内悬浮小窗'}
-                  title={isFloating ? '退出应用内悬浮 (P)' : '应用内悬浮小窗（切换任何页签不中断）(P)'}
-                  className={`h-6 w-6 inline-flex items-center justify-center rounded-md transition-all duration-150 ${
-                    isFloating
-                      ? 'bg-sky-500 text-white shadow-sm shadow-sky-500/40'
-                      : 'text-slate-400 hover:text-sky-300 hover:bg-white/5'
-                  }`}
-                >
-                  <PictureInPicture2 className="h-3.5 w-3.5" />
-                </button>
-
-                {canLaunchPhoneOverlay ? (
-                  <button
-                    type="button"
-                    data-testid="preview-phone-overlay-btn"
-                    onClick={() => void handleTogglePhoneOverlay()}
-                    aria-label={
-                      phoneOverlayStarting
-                        ? '取消置顶预加载'
-                        : isPhoneOverlayActive
-                          ? '退出置顶悬浮'
-                          : '屏幕最上层置顶悬浮'
-                    }
-                    title={
-                      phoneOverlayStarting
-                        ? '正在后台预加载首帧，完成后无缝切换（再点取消）'
-                        : isPhoneOverlayActive
-                          ? '退出置顶悬浮并回到当前窗口'
-                          : '置顶悬浮在桌面与其他应用上方（独立音频不抢焦点）'
-                    }
-                    className={`h-6 w-6 inline-flex items-center justify-center rounded-md transition-all duration-150 ${
-                      isPhoneOverlayActive
-                        ? 'bg-gradient-to-tr from-indigo-500 to-cyan-400 text-white shadow-sm shadow-cyan-500/40'
-                        : phoneOverlayStarting
-                          ? 'bg-indigo-500/30 text-cyan-200 ring-1 ring-cyan-400/50'
-                          : 'text-slate-400 hover:text-cyan-300 hover:bg-white/5'
-                    }`}
-                  >
-                    {phoneOverlayStarting ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Layers className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                ) : systemPipSupported && status === 'ready' ? (
-                  <button
-                    type="button"
-                    data-testid="preview-system-pip-btn"
-                    onClick={() => void handleToggleSystemPip()}
-                    aria-label={isSystemPip ? '退出桌面小窗' : '桌面置顶小窗'}
-                    title={isSystemPip ? '退出桌面小窗' : '桌面置顶小窗'}
-                    className={`h-6 w-6 inline-flex items-center justify-center rounded-md transition-all duration-150 ${
-                      isSystemPip
-                        ? 'bg-gradient-to-tr from-indigo-500 to-cyan-400 text-white shadow-sm shadow-cyan-500/40'
-                        : 'text-slate-400 hover:text-cyan-300 hover:bg-white/5'
-                    }`}
-                  >
-                    <AppWindow className="h-3.5 w-3.5" />
-                  </button>
-                ) : null}
-              </div>
-            )}
-
-            {/* Quick copy stream URL + headers in inline mode */}
-            {!isFloating && (
-              <button
-                type="button"
-                onClick={() => void handleCopyStreamInfo()}
-                aria-label="复制直链与请求头"
-                title="复制直链 + Referer (MX/VLC)"
-                className="h-6 w-6 inline-flex items-center justify-center rounded-md text-slate-400 hover:text-white hover:bg-white/10 transition-colors"
-              >
-                {copiedInfo ? (
-                  <Check className="h-3.5 w-3.5 text-emerald-400" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" />
-                )}
-              </button>
-            )}
-
-            {!isFloating && onOpenEmbed && (embedUrl || displayStreamUrl) && (
-              <button
-                type="button"
-                onClick={onOpenEmbed}
-                aria-label="直开播放页"
-                title="用内置浏览器直开播放页"
-                className="h-6 w-6 inline-flex items-center justify-center rounded-md text-slate-400 hover:text-white hover:bg-white/10 transition-colors"
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="关闭视频试播"
-              title="关闭试播"
-              className="h-6 w-6 inline-flex items-center justify-center rounded-md text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 transition-colors shrink-0"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
 
         {/* Permission / error notice banner for phone screen-top overlay */}
         {overlayHint && (
@@ -3512,32 +3637,22 @@ export function PlaybackPreviewPlayer({
               onTouchCancel={handleVideoTouchEnd}
               className={
                 isFullscreen
-                  ? 'relative bg-black shrink-0 overflow-hidden'
-                  : `relative aspect-video bg-black ${
-                      youtubeMode || isFloating ? 'touch-none' : ''
-                    } ${isFloating && youtubeMode ? 'cursor-grab active:cursor-grabbing' : ''}`
+                  ? 'relative bg-black shrink-0 overflow-hidden touch-none select-none'
+                  : `relative aspect-video bg-black overflow-hidden select-none touch-none ${
+                      isFloating ? 'cursor-grab active:cursor-grabbing' : ''
+                    }`
               }
               onClick={() => {
                 if (ytVideoSuppressClickRef.current) return;
-                if (youtubeMode && isFloating) {
-                  // Tap on minimized video restores along exact reverse path
-                  animateYoutubeTo(0);
-                  return;
-                }
-                if (useSingleNativeEngine && !isPhoneOverlayActive) {
-                  handleTogglePlayPause();
-                }
+                toggleControlsVisibility();
               }}
             >
             {!useSingleNativeEngine ? (
               <video
                 ref={videoRef}
-                controls={!isFloating || !youtubeMode}
                 playsInline
                 crossOrigin={src.startsWith('/api/media-proxy') ? 'anonymous' : undefined}
-                className={`w-full h-full object-contain ${
-                  isFloating && youtubeMode ? 'pointer-events-none' : ''
-                }`}
+                className="w-full h-full object-contain pointer-events-none"
               />
             ) : (
               <div
@@ -3545,33 +3660,393 @@ export function PlaybackPreviewPlayer({
                 className="w-full h-full bg-black flex items-center justify-center"
               >
                 {status === 'loading' && !isPhoneOverlayActive && (
-                  <div className="flex flex-col items-center gap-2 text-slate-400">
-                    <Loader2 className="h-6 w-6 text-sky-400/85 animate-spin" />
-                    <span className="text-[11px] tracking-wide">
-                      {usingWebViewRelay ? '正在通过内核代理缓冲视频...' : '正在连接播放源...'}
-                    </span>
+                  <div className="flex flex-col items-center gap-2 text-white/75">
+                    <Loader2 className="h-6 w-6 text-white/90 animate-spin" />
                   </div>
                 )}
               </div>
             )}
 
-            {/* Thin YouTube-style progress bar along bottom edge of minimized mini-player */}
-            {isFloating && !isFullscreen && (
-              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2.5px] bg-white/15 z-20">
-                <div
-                  ref={miniProgressBarRef}
-                  className="h-full bg-gradient-to-r from-sky-400 to-blue-500 transition-[width] duration-150 ease-linear"
-                  style={{ width: '0%' }}
-                />
+            {/* Loading spinner for Web <video> */}
+            {!useSingleNativeEngine && status === 'loading' && !errorMsg && (
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-10">
+                <Loader2 className="h-7 w-7 text-white/85 animate-spin drop-shadow-[0_1px_6px_rgba(0,0,0,0.65)]" />
               </div>
             )}
 
-            {/* Subtle restore overlay pill on minimized YouTube mini-player */}
-            {isFloating && youtubeMode && !isYtTransitioning && (
-              <div className="pointer-events-none absolute inset-x-2 top-2 flex items-center justify-between z-20 opacity-85">
-                <span className="px-1.5 py-0.5 rounded bg-black/55 backdrop-blur-[2px] text-[9px] font-medium text-white/90">
-                  点按展开 · 拖拽移动
-                </span>
+            {/* Auto-hiding bright-white minimalist overlay controls (hidden by default until tapped) */}
+            {!errorMsg && !isPhoneOverlayActive && !isSystemPip && (
+              <div
+                aria-hidden={!controlsVisible}
+                data-testid="player-overlay-controls"
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) {
+                    toggleControlsVisibility();
+                  }
+                }}
+                className={`absolute inset-0 z-20 flex flex-col justify-between transition-opacity duration-200 ease-out ${
+                  controlsVisible
+                    ? 'opacity-100 pointer-events-auto bg-gradient-to-b from-black/45 via-transparent to-black/55'
+                    : 'opacity-0 pointer-events-none'
+                }`}
+              >
+                {/* Top edge minimalist bright-white icons */}
+                <div className="flex items-center justify-between gap-2 px-2.5 pt-2">
+                  <div className="flex items-center gap-1">
+                    {isFullscreen ? (
+                      <button
+                        type="button"
+                        data-testid="preview-fullscreen-exit-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          exitPureFullscreen({ springToDocked: ytModeRef.current });
+                        }}
+                        aria-label="退出全屏"
+                        title="退出全屏"
+                        className="h-8 w-8 inline-flex items-center justify-center rounded-full text-white/95 hover:bg-white/15 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                      >
+                        <Minimize2 className="h-4.5 w-4.5" />
+                      </button>
+                    ) : isFloating ? (
+                      <button
+                        type="button"
+                        data-testid="yt-expand-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          hideControlsNow();
+                          if (youtubeMode) animateYoutubeTo(0);
+                          else handleToggleFloatingPip();
+                        }}
+                        aria-label="展开播放器"
+                        title="展开播放器"
+                        className="h-7 w-7 inline-flex items-center justify-center rounded-full text-white/95 hover:bg-white/15 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                      >
+                        <Maximize2 className="h-4 w-4" />
+                      </button>
+                    ) : youtubeMode ? (
+                      <button
+                        type="button"
+                        data-testid="yt-minimize-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          hideControlsNow();
+                          animateYoutubeTo(1);
+                        }}
+                        aria-label="收起为右下角小窗"
+                        title="收起为右下角小窗"
+                        className="h-8 w-8 inline-flex items-center justify-center rounded-full text-white/95 hover:bg-white/15 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                      >
+                        <ChevronDown className="h-5 w-5" />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        data-testid="preview-pip-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          hideControlsNow();
+                          handleToggleFloatingPip();
+                        }}
+                        aria-label="应用内悬浮"
+                        title="应用内悬浮"
+                        className="h-8 w-8 inline-flex items-center justify-center rounded-full text-white/95 hover:bg-white/15 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                      >
+                        <ChevronDown className="h-5 w-5" />
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-0.5">
+                    {!isFloating && (
+                      <button
+                        type="button"
+                        data-testid="preview-subtitle-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          revealControlsBriefly();
+                          handleToggleSubtitle();
+                        }}
+                        aria-label={subtitleEnabled ? '关闭实时字幕' : '开启实时字幕'}
+                        title={subtitleEnabled ? '关闭实时字幕' : '开启实时字幕'}
+                        className={`h-8 w-8 inline-flex items-center justify-center rounded-full active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)] ${
+                          subtitleEnabled
+                            ? 'text-emerald-300 bg-white/15'
+                            : 'text-white/95 hover:bg-white/15'
+                        }`}
+                      >
+                        <Captions className="h-4 w-4" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="preview-mute-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        revealControlsBriefly();
+                        handleToggleMute();
+                      }}
+                      aria-label={isMuted ? '取消静音' : '静音'}
+                      title={isMuted ? '取消静音' : '静音'}
+                      className={`h-8 w-8 inline-flex items-center justify-center rounded-full active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)] ${
+                        isMuted
+                          ? 'text-amber-200 bg-white/15'
+                          : 'text-white/95 hover:bg-white/15'
+                      }`}
+                    >
+                      {isMuted ? (
+                        <VolumeX className="h-4 w-4" />
+                      ) : (
+                        <Volume2 className="h-4 w-4" />
+                      )}
+                    </button>
+                    {!isFloating && !isFullscreen && canLaunchPhoneOverlay && (
+                      <button
+                        type="button"
+                        data-testid="preview-phone-overlay-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleTogglePhoneOverlay();
+                        }}
+                        aria-label="置顶悬浮"
+                        title="置顶悬浮"
+                        className="h-8 w-8 inline-flex items-center justify-center rounded-full text-white/95 hover:bg-white/15 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                      >
+                        {phoneOverlayStarting ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <Layers className="h-4 w-4" />
+                        )}
+                      </button>
+                    )}
+                    {!isFloating && !isFullscreen && !canLaunchPhoneOverlay && systemPipSupported && status === 'ready' && (
+                      <button
+                        type="button"
+                        data-testid="preview-system-pip-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleToggleSystemPip();
+                        }}
+                        aria-label="桌面小窗"
+                        title="桌面小窗"
+                        className="h-8 w-8 inline-flex items-center justify-center rounded-full text-white/95 hover:bg-white/15 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                      >
+                        <AppWindow className="h-4 w-4" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onClose();
+                      }}
+                      aria-label="关闭视频"
+                      title="关闭视频"
+                      className="h-8 w-8 inline-flex items-center justify-center rounded-full text-white/95 hover:bg-white/15 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Center translucent bright-white Play / Pause */}
+                <div className="flex items-center justify-center pointer-events-none">
+                  <button
+                    type="button"
+                    aria-label={isPlaying ? '暂停' : '播放'}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleTogglePlayPause();
+                      revealControlsBriefly();
+                    }}
+                    className={`pointer-events-auto inline-flex items-center justify-center rounded-full bg-black/30 backdrop-blur-[2px] text-white/95 hover:bg-black/45 active:scale-95 transition-all drop-shadow-[0_2px_8px_rgba(0,0,0,0.7)] ${
+                      isFloating ? 'h-9 w-9' : 'h-12 w-12'
+                    }`}
+                  >
+                    {isPlaying ? (
+                      <Pause className={isFloating ? 'h-4 w-4' : 'h-5.5 w-5.5'} />
+                    ) : (
+                      <Play className={isFloating ? 'h-4 w-4 ml-0.5' : 'h-5.5 w-5.5 ml-0.5'} />
+                    )}
+                  </button>
+                </div>
+
+                {/* Bottom edge: scrub bar + time + fullscreen icon ONLY in top-docked mode */}
+                <div className="px-2.5 pb-2 space-y-1">
+                  {!isFloating && (() => {
+                    const curSec = useSingleNativeEngine ? nativePosMs / 1000 : webPosSec;
+                    const durSec = useSingleNativeEngine ? nativeDurMs / 1000 : webDurSec;
+                    const safeMax = Math.max(1, durSec);
+                    const safeCur = Math.min(safeMax, Math.max(0, curSec));
+                    return (
+                      <div className="flex items-center gap-2" data-no-yt-drag="true">
+                        <span
+                          className={`text-[10.5px] font-mono tabular-nums text-white/95 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)] shrink-0 ${
+                            nativeSeeking ? 'font-semibold' : ''
+                          }`}
+                        >
+                          {formatDurationMs(safeCur * 1000)}
+                        </span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={Math.round(safeMax * 1000)}
+                          value={Math.round(safeCur * 1000)}
+                          aria-label="播放进度"
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            if (controlsHideTimerRef.current !== null) {
+                              window.clearTimeout(controlsHideTimerRef.current);
+                              controlsHideTimerRef.current = null;
+                            }
+                            if (useSingleNativeEngine) {
+                              nativeSeekingRef.current = true;
+                              setNativeSeeking(true);
+                            } else {
+                              webSeekingRef.current = true;
+                            }
+                          }}
+                          onTouchStart={(e) => {
+                            e.stopPropagation();
+                            if (controlsHideTimerRef.current !== null) {
+                              window.clearTimeout(controlsHideTimerRef.current);
+                              controlsHideTimerRef.current = null;
+                            }
+                            if (useSingleNativeEngine) {
+                              nativeSeekingRef.current = true;
+                              setNativeSeeking(true);
+                            } else {
+                              webSeekingRef.current = true;
+                            }
+                          }}
+                          onChange={(e) => {
+                            e.stopPropagation();
+                            const nextMs = Number(e.target.value);
+                            if (useSingleNativeEngine) {
+                              setNativePosMs(nextMs);
+                              lastPlayedPosMsRef.current = nextMs;
+                            } else {
+                              const nextSec = nextMs / 1000;
+                              setWebPosSec(nextSec);
+                              if (videoRef.current && !webSeekingRef.current) {
+                                try {
+                                  videoRef.current.currentTime = nextSec;
+                                } catch {
+                                  // ignore
+                                }
+                              }
+                            }
+                          }}
+                          onPointerUp={(e) => {
+                            e.stopPropagation();
+                            const nextMs = Number((e.target as HTMLInputElement).value);
+                            if (useSingleNativeEngine) {
+                              nativeSeekingRef.current = false;
+                              setNativeSeeking(false);
+                              lastPlayedPosMsRef.current = nextMs;
+                              void controlNativeFloatingPip('seek', nextMs);
+                            } else {
+                              webSeekingRef.current = false;
+                              if (videoRef.current) {
+                                try {
+                                  videoRef.current.currentTime = nextMs / 1000;
+                                } catch {
+                                  // ignore
+                                }
+                              }
+                            }
+                            revealControlsBriefly();
+                          }}
+                          onTouchEnd={(e) => {
+                            e.stopPropagation();
+                            const nextMs = Number((e.target as HTMLInputElement).value);
+                            if (useSingleNativeEngine) {
+                              nativeSeekingRef.current = false;
+                              setNativeSeeking(false);
+                              lastPlayedPosMsRef.current = nextMs;
+                              void controlNativeFloatingPip('seek', nextMs);
+                            } else {
+                              webSeekingRef.current = false;
+                              if (videoRef.current) {
+                                try {
+                                  videoRef.current.currentTime = nextMs / 1000;
+                                } catch {
+                                  // ignore
+                                }
+                              }
+                            }
+                            revealControlsBriefly();
+                          }}
+                          onPointerCancel={() => {
+                            nativeSeekingRef.current = false;
+                            webSeekingRef.current = false;
+                            setNativeSeeking(false);
+                          }}
+                          className="flex-1 h-1 accent-white cursor-pointer touch-none"
+                        />
+                        <span className="text-[10.5px] font-mono tabular-nums text-white/80 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)] shrink-0">
+                          {durSec > 0 ? formatDurationMs(durSec * 1000) : '--:--'}
+                        </span>
+
+                        {/* Fullscreen icon shown in bottom-right ONLY when top-docked (not mini, not already fullscreen) */}
+                        {!isFullscreen && (
+                          <button
+                            type="button"
+                            data-testid="preview-fullscreen-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              enterPureFullscreen('landscape_fs');
+                            }}
+                            aria-label="进入全屏"
+                            title="全屏播放"
+                            className="ml-0.5 h-7 w-7 inline-flex items-center justify-center rounded-full text-white/95 hover:bg-white/15 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)] shrink-0"
+                          >
+                            <Maximize2 className="h-4 w-4" />
+                          </button>
+                        )}
+
+                        {/* Orientation lock toggle shown only in fullscreen */}
+                        {isFullscreen && (
+                          <button
+                            type="button"
+                            data-testid="preview-orientation-lock-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              revealControlsBriefly();
+                              handleCycleOrientationMode();
+                            }}
+                            aria-label="切换屏幕方向锁定"
+                            title="切换方向：自动 / 横屏 / 竖屏"
+                            className="ml-0.5 h-7 px-2 inline-flex items-center gap-1 rounded-full bg-white/15 text-white text-[10px] font-medium hover:bg-white/25 active:scale-95 transition-all shrink-0"
+                          >
+                            {orientationMode === 'auto' ? (
+                              <Unlock className="h-3 w-3" />
+                            ) : (
+                              <Lock className="h-3 w-3" />
+                            )}
+                            <span>
+                              {orientationMode === 'auto'
+                                ? '自动'
+                                : orientationMode === 'landscape'
+                                  ? '横屏'
+                                  : '竖屏'}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
+              </div>
+            )}
+
+            {/* Whisper-thin always-on progress line along bottom edge when overlay controls are hidden */}
+            {!controlsVisible && !isFullscreen && !errorMsg && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-white/20 z-10">
+                <div
+                  ref={miniProgressBarRef}
+                  className="h-full bg-white/90 transition-[width] duration-150 ease-linear"
+                  style={{ width: '0%' }}
+                />
               </div>
             )}
 
@@ -3585,7 +4060,7 @@ export function PlaybackPreviewPlayer({
                 <div
                   data-testid="web-live-subtitle-overlay"
                   className={`pointer-events-none absolute inset-x-2.5 flex justify-center z-10 transition-opacity duration-75 ${
-                    isFloating ? 'bottom-3' : 'bottom-11'
+                    isFloating ? 'bottom-3' : controlsVisible ? 'bottom-12' : 'bottom-4'
                   }`}
                 >
                   <div className="max-w-[92%] rounded-lg bg-slate-950/84 backdrop-blur-[3px] border border-white/12 px-3 py-1.5 text-center shadow-xl">
@@ -3634,8 +4109,8 @@ export function PlaybackPreviewPlayer({
 
             {/* Subtle status badge when warming up screen-top overlay on legacy fallback */}
             {phoneOverlayStarting && !isPhoneOverlayActive && (
-              <div className="pointer-events-none absolute top-2 right-2 inline-flex items-center gap-1.5 rounded-full bg-slate-950/75 border border-cyan-400/30 px-2.5 py-1 text-[10px] text-cyan-200 shadow-lg backdrop-blur-sm">
-                <Loader2 className="h-3 w-3 animate-spin text-cyan-300" />
+              <div className="pointer-events-none absolute top-2 right-2 inline-flex items-center gap-1.5 rounded-full bg-black/70 px-2.5 py-1 text-[10px] text-white shadow-lg backdrop-blur-sm">
+                <Loader2 className="h-3 w-3 animate-spin" />
                 <span>同步置顶中</span>
               </div>
             )}
@@ -3694,10 +4169,10 @@ export function PlaybackPreviewPlayer({
               </div>
             )}
 
-            {/* Live width & locked ratio readout during drag-resize or pinch */}
+            {/* Live width & locked ratio readout during pinch zoom */}
             {resizeIndicator && (
-              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                <span className="rounded-md bg-slate-950/80 border border-white/15 px-2 py-1 text-[11px] font-mono text-white shadow-lg">
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-30">
+                <span className="rounded-md bg-black/75 px-2 py-1 text-[11px] font-mono text-white shadow-lg">
                   {resizeIndicator}
                 </span>
               </div>
@@ -3706,98 +4181,8 @@ export function PlaybackPreviewPlayer({
           </div>
         )}
 
-        {/* Slim playback bar for docked single-engine ExoPlayer (keeps video frame unobstructed & zero layout bloat) */}
-        {useSingleNativeEngine && !isPhoneOverlayActive && !errorMsg && (
-          <div className="flex items-center gap-2 px-2.5 py-1.5 bg-slate-900/95 border-t border-white/5 select-none">
-            <button
-              type="button"
-              onClick={handleTogglePlayPause}
-              aria-label={isPlaying ? '暂停' : '播放'}
-              className="h-6 w-6 inline-flex items-center justify-center rounded-md text-slate-200 hover:bg-white/10 transition-colors shrink-0"
-            >
-              {isPlaying ? (
-                <Pause className="h-3.5 w-3.5" />
-              ) : (
-                <Play className="h-3.5 w-3.5" />
-              )}
-            </button>
-            <span
-              className={`text-[10px] font-mono tabular-nums shrink-0 transition-colors ${
-                nativeSeeking ? 'text-sky-300 font-semibold' : 'text-slate-300'
-              }`}
-            >
-              {formatDurationMs(nativePosMs)}
-            </span>
-            <input
-              type="range"
-              min={0}
-              max={Math.max(1000, nativeDurMs)}
-              value={Math.min(nativePosMs, Math.max(1000, nativeDurMs))}
-              aria-label="播放进度"
-              onPointerDown={() => {
-                if (tapSeekDebounceRef.current !== null) {
-                  window.clearTimeout(tapSeekDebounceRef.current);
-                  tapSeekDebounceRef.current = null;
-                }
-                nativeSeekingRef.current = true;
-                setNativeSeeking(true);
-              }}
-              onTouchStart={() => {
-                if (tapSeekDebounceRef.current !== null) {
-                  window.clearTimeout(tapSeekDebounceRef.current);
-                  tapSeekDebounceRef.current = null;
-                }
-                nativeSeekingRef.current = true;
-                setNativeSeeking(true);
-              }}
-              onChange={(e) => {
-                const nextMs = Number(e.target.value);
-                setNativePosMs(nextMs);
-                lastPlayedPosMsRef.current = nextMs;
-                if (!nativeSeekingRef.current) {
-                  if (tapSeekDebounceRef.current !== null) {
-                    window.clearTimeout(tapSeekDebounceRef.current);
-                  }
-                  tapSeekDebounceRef.current = window.setTimeout(() => {
-                    tapSeekDebounceRef.current = null;
-                    void controlNativeFloatingPip('seek', nextMs);
-                  }, 120);
-                }
-              }}
-              onPointerUp={(e) => {
-                if (!nativeSeekingRef.current) return;
-                const nextMs = Number((e.target as HTMLInputElement).value);
-                nativeSeekingRef.current = false;
-                setNativeSeeking(false);
-                lastPlayedPosMsRef.current = nextMs;
-                void controlNativeFloatingPip('seek', nextMs);
-              }}
-              onTouchEnd={(e) => {
-                if (!nativeSeekingRef.current) return;
-                const nextMs = Number((e.target as HTMLInputElement).value);
-                nativeSeekingRef.current = false;
-                setNativeSeeking(false);
-                lastPlayedPosMsRef.current = nextMs;
-                void controlNativeFloatingPip('seek', nextMs);
-              }}
-              onPointerCancel={() => {
-                nativeSeekingRef.current = false;
-                setNativeSeeking(false);
-              }}
-              onTouchCancel={() => {
-                nativeSeekingRef.current = false;
-                setNativeSeeking(false);
-              }}
-              className="flex-1 h-1 accent-sky-400 cursor-pointer touch-none"
-            />
-            <span className="text-[10px] font-mono text-slate-400 tabular-nums shrink-0">
-              {nativeDurMs > 0 ? formatDurationMs(nativeDurMs) : '--:--'}
-            </span>
-          </div>
-        )}
-
         {/* Slim real-time Japanese -> Chinese subtitle toolbar (only visible when subtitles are ON) */}
-        {subtitleEnabled && !errorMsg && !isFloating && (() => {
+        {subtitleEnabled && !errorMsg && !isFloating && !isFullscreen && (() => {
           const isNativeSubtitle = useSingleNativeEngine || isPhoneOverlayActive;
           const savedCloudBase = cloudBackendVersion >= 0 ? getApiBaseUrl() : '';
           const hasCloudBackend = Boolean(savedCloudBase);
@@ -4356,52 +4741,7 @@ export function PlaybackPreviewPlayer({
           );
         })()}
 
-        {/* Dedicated bottom resize strip in floating mode (keeps native video controls unobstructed) */}
-        {isFloating && !errorMsg && (
-          <div
-            ref={footerRef}
-            className="flex items-center justify-between h-5 bg-slate-900/95 border-t border-slate-800/80 select-none"
-          >
-            <div
-              role="separator"
-              aria-label="左下角按比例缩放"
-              data-testid="pip-resize-bl"
-              onPointerDown={(e) => startCornerResize('bottom-left', e)}
-              onPointerMove={handleCornerResizeMove}
-              onPointerUp={handleCornerResizeEnd}
-              onPointerCancel={handleCornerResizeEnd}
-              className="h-full w-10 cursor-nesw-resize touch-none flex items-center justify-start pl-2 group"
-            >
-              <span className="h-2.5 w-2.5 border-b-2 border-l-2 border-slate-400 group-hover:border-blue-400 rounded-bl-[2px] transition-colors" />
-            </div>
-
-            <button
-              type="button"
-              onClick={handleCyclePipPresetSize}
-              title="点击切换小 / 中 / 大尺寸（保持原比例）"
-              className="text-[10px] font-mono text-slate-400 hover:text-blue-300 truncate px-1.5 transition-colors"
-            >
-              {resizeIndicator ||
-                [ratioLabel || '原比例', isMuted ? '已静音' : '点此切尺寸']
-                  .filter(Boolean)
-                  .join(' · ')}
-            </button>
-
-            <div
-              role="separator"
-              aria-label="右下角按比例缩放"
-              data-testid="pip-resize-br"
-              onPointerDown={(e) => startCornerResize('bottom-right', e)}
-              onPointerMove={handleCornerResizeMove}
-              onPointerUp={handleCornerResizeEnd}
-              onPointerCancel={handleCornerResizeEnd}
-              className="h-full w-10 cursor-nwse-resize touch-none flex items-center justify-end pr-2 group"
-            >
-              <span className="h-2.5 w-2.5 border-b-2 border-r-2 border-slate-400 group-hover:border-blue-400 rounded-br-[2px] transition-colors" />
-            </div>
-          </div>
-        )}
       </div>
     </>
   );
-}
+});

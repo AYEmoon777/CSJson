@@ -14,6 +14,7 @@ import {
   ExternalLink,
   Film,
   Globe,
+  History,
   Home,
   Info,
   Loader2,
@@ -224,6 +225,8 @@ interface ExtractorWorkbenchProps {
   ) => void;
   pendingHistoryInspect?: { detailUrl?: string; siteUrl?: string; triggerId: number } | null;
   onConsumePendingHistoryInspect?: () => void;
+  historyCount?: number;
+  onOpenHistoryDrawer?: () => void;
   onOpenGlobalPlayer?: (session: {
     src: string;
     rawUrl: string;
@@ -279,6 +282,8 @@ export function ExtractorWorkbench({
   onCatalogPostersResolved,
   pendingHistoryInspect = null,
   onConsumePendingHistoryInspect,
+  historyCount = 0,
+  onOpenHistoryDrawer,
   onOpenGlobalPlayer,
 }: ExtractorWorkbenchProps) {
   const [newCatName, setNewCatName] = useState('');
@@ -3397,6 +3402,16 @@ export function ExtractorWorkbench({
                     <Compass className="w-4 h-4 text-blue-600" aria-hidden="true" />
                     <span>内置浏览器</span>
                   </button>
+                  {onOpenHistoryDrawer && (
+                    <button
+                      type="button"
+                      onClick={onOpenHistoryDrawer}
+                      className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[40px] text-sm font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <History className="w-4 h-4 text-slate-600" aria-hidden="true" />
+                      <span>历史{historyCount > 0 ? ` (${historyCount})` : ''}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={handleLoadSampleUrls}
@@ -3478,7 +3493,24 @@ export function ExtractorWorkbench({
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+            {onOpenHistoryDrawer && (
+              <button
+                type="button"
+                data-testid="workbench-history-btn"
+                onClick={onOpenHistoryDrawer}
+                title="打开观看历史抽屉"
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 min-h-[36px] text-xs font-medium text-slate-700 border border-slate-300 bg-white hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap"
+              >
+                <History className="w-3.5 h-3.5 text-slate-600" aria-hidden="true" />
+                <span>历史</span>
+                {historyCount > 0 && (
+                  <span className="px-1.5 py-0.5 text-[10px] font-mono tabular-nums rounded bg-slate-100 text-slate-600 leading-none">
+                    {historyCount > 99 ? '99+' : historyCount}
+                  </span>
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => handleOpenInAppBrowser()}

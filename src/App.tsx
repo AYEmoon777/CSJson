@@ -8,11 +8,17 @@ import { AndroidImportGuide } from './components/AndroidImportGuide';
 import { UpdatePromptModal } from './components/UpdatePromptModal';
 import { BackupRestoreModal } from './components/BackupRestoreModal';
 import { ProxySettingsModal } from './components/ProxySettingsModal';
+import { HistoryBottomSheet } from './components/HistoryBottomSheet';
+import { VideoTitleInfoCard } from './components/VideoTitleInfoCard';
 import {
   WatchHistoryView,
   type WatchHistoryResumeStatus,
 } from './components/WatchHistoryView';
-import { PlaybackPreviewPlayer } from './components/PlaybackPreviewPlayer';
+import {
+  PlaybackPreviewPlayer,
+  type PlaybackPreviewPlayerHandle,
+  type YoutubeCinemaBackdropStyle,
+} from './components/PlaybackPreviewPlayer';
 import { getTopBarBottomOffset } from './lib/pipGeometry';
 import {
   BUILD_APP_VERSION,
@@ -179,6 +185,18 @@ export default function App() {
   const historyResumeTokenRef = useRef(0);
   const mainContentRef = useRef<HTMLElement | null>(null);
   const companionPanelRef = useRef<HTMLDivElement | null>(null);
+  const cinemaBackdropRef = useRef<HTMLDivElement | null>(null);
+  const playerRef = useRef<PlaybackPreviewPlayerHandle | null>(null);
+  const portraitPullDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    lastY: number;
+    lastTime: number;
+    vy: number;
+    active: boolean;
+  } | null>(null);
+  const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
   const [topBarBottom, setTopBarBottom] = useState<number>(() => getTopBarBottomOffset());
   const [companionTopPx, setCompanionTopPx] = useState<number>(() => getTopBarBottomOffset() + 260);
   const historySlotRef = useRef<{ id: string; el: HTMLDivElement | null }>({ id: '', el: null });
@@ -207,7 +225,7 @@ export default function App() {
     };
   }, [measureTopBarBottom, activeTab]);
 
-  // Direct DOM update on rAF so companion history slides down & fades out at 60/120fps with zero React re-renders
+  // Direct DOM update on rAF so unified TitleInfoCard + History slides down & fades out at 60/120fps with zero React re-renders
   const handleYoutubeCompanionStyle = useCallback(
     (style: {
       translateY: number;
@@ -219,7 +237,7 @@ export default function App() {
       const panel = companionPanelRef.current;
       if (panel) {
         panel.style.top = `${style.topPx}px`;
-        panel.style.transform = `translate3d(0, ${style.translateY}px, 0)`;
+        panel.style.transform = `translate3d(0, ${style.translateY}px, 0) scale(1)`;
         panel.style.opacity = String(style.opacity);
         panel.style.pointerEvents = style.pointerEvents;
       }
@@ -228,11 +246,106 @@ export default function App() {
     []
   );
 
-  // Lock body scrolling only while YouTube top-docked expanded view is open on History tab
+  const handleYoutubeCinemaBackdrop = useCallback(
+    (style: YoutubeCinemaBackdropStyle) => {
+      const backdrop = cinemaBackdropRef.current;
+      if (backdrop) {
+        backdrop.style.opacity = String(style.backdropOpacity);
+      }
+      const panel = companionPanelRef.current;
+      if (panel) {
+        panel.style.top = `${style.topPx}px`;
+        panel.style.transform = `translate3d(0, ${style.sheetTranslateY}px, 0) scale(${style.sheetScale})`;
+        panel.style.opacity = String(style.sheetOpacity);
+        panel.style.pointerEvents = style.sheetPointerEvents;
+      }
+      const topBarEl = document.querySelector<HTMLElement>('[data-app-topbar="true"]');
+      if (topBarEl) {
+        if (Math.abs(style.topCurtainOffset) < 0.5) {
+          topBarEl.style.transform = '';
+          topBarEl.style.opacity = '';
+        } else {
+          topBarEl.style.transform = `translate3d(0, ${style.topCurtainOffset}px, 0)`;
+          topBarEl.style.opacity = String(Math.max(0, 1 - style.portraitProgress * 1.4));
+        }
+      }
+    },
+    []
+  );
+
+  // Pull-down gesture handlers on the attached VideoTitleInfoCard -> portrait fullscreen
+  const handleTitleCardPullStart = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement).closest('button, input, [data-no-pull="true"]')) return;
+    const now = performance.now();
+    portraitPullDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      lastY: e.clientY,
+      lastTime: now,
+      vy: 0,
+      active: false,
+    };
+  }, []);
+
+  const handleTitleCardPullMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = portraitPullDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (!drag.active) {
+      if (dy > 8 && Math.abs(dy) > Math.abs(dx) * 1.15) {
+        drag.active = true;
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+      } else {
+        return;
+      }
+    }
+    const now = performance.now();
+    const dt = Math.max(4, now - drag.lastTime);
+    const instVy = (e.clientY - drag.lastY) / dt;
+    drag.vy = drag.vy * 0.45 + instVy * 0.55;
+    drag.lastY = e.clientY;
+    drag.lastTime = now;
+    const range = Math.max(200, window.innerHeight * 0.34);
+    playerRef.current?.setPortraitPullProgress(Math.max(0, Math.min(1, dy / range)));
+  }, []);
+
+  const handleTitleCardPullEnd = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = portraitPullDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const wasActive = drag.active;
+    const vy = drag.vy;
+    portraitPullDragRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (wasActive) {
+      playerRef.current?.releasePortraitPull(vy);
+    }
+  }, []);
+
+  // Reset top bar transform cleanly when player closes
+  useEffect(() => {
+    if (historyPlayerState?.youtubeMode && !historyPlayerState.youtubeMinimized) return;
+    const topBarEl = document.querySelector<HTMLElement>('[data-app-topbar="true"]');
+    if (topBarEl) {
+      topBarEl.style.transform = '';
+      topBarEl.style.opacity = '';
+    }
+    if (cinemaBackdropRef.current) {
+      cinemaBackdropRef.current.style.opacity = '0';
+    }
+  }, [historyPlayerState?.youtubeMode, historyPlayerState?.youtubeMinimized]);
+
+  // Lock body scrolling while top-docked YouTube expanded player + companion sheet is open
   const isYoutubeExpandedActive = Boolean(
-    historyPlayerState?.youtubeMode &&
-      !historyPlayerState.youtubeMinimized &&
-      activeTab === 'history'
+    historyPlayerState?.youtubeMode && !historyPlayerState.youtubeMinimized
   );
   useEffect(() => {
     if (!isYoutubeExpandedActive) return;
@@ -328,7 +441,19 @@ export default function App() {
   const scrollYByTabRef = useRef<Partial<Record<WorkspaceTab, number>>>({});
   const handleSelectTab = useCallback(
     (nextTab: WorkspaceTab) => {
-      if (nextTab === activeTab) return;
+      if (nextTab === 'history') {
+        setHistoryDrawerOpen(true);
+        return;
+      }
+      if (nextTab === activeTab) {
+        // Switching back to an active tab while expanded player overlays it should smoothly minimize player
+        setHistoryPlayerState((prev) =>
+          prev?.youtubeMode && !prev.youtubeMinimized
+            ? { ...prev, youtubeMinimized: true, pinnedFloating: true }
+            : prev
+        );
+        return;
+      }
       scrollYByTabRef.current[activeTab] = window.scrollY;
       setActiveTab(nextTab);
     },
@@ -343,12 +468,12 @@ export default function App() {
     return () => window.cancelAnimationFrame(raf);
   }, [activeTab]);
 
-  // Whenever the user switches to a different tab, smoothly float / minimize the persistent player
+  // Whenever the user switches to a different tab, smoothly minimize the persistent top-docked player
   useEffect(() => {
     setHistoryPlayerState((prev) => {
       if (!prev) return prev;
       if (prev.youtubeMode) {
-        if (activeTab !== 'history' && !prev.youtubeMinimized) {
+        if (activeTab !== prev.originTab && !prev.youtubeMinimized) {
           return { ...prev, youtubeMinimized: true, pinnedFloating: true };
         }
         return prev;
@@ -960,20 +1085,19 @@ export default function App() {
     historyId?: string;
     historyItem?: WatchHistoryItem;
   }) {
+    if (!session.src || !/^(https?:\/\/|\/api\/|blob:)/i.test(session.src)) {
+      showNotice('未能获取有效的播放直链，请重试');
+      return;
+    }
     const resolvedId = session.historyId || session.historyItem?.id;
     const matchedItem =
       session.historyItem ||
       (resolvedId ? watchHistory.find((h) => h.id === resolvedId) : undefined);
-    const shouldJumpToHistory = activeTab === 'extractor';
-    if (shouldJumpToHistory) {
-      scrollYByTabRef.current[activeTab] = window.scrollY;
-      scrollYByTabRef.current['history'] = 0;
-      setActiveTab('history');
-    }
+    setHistoryDrawerOpen(false);
     setHistoryPlayerState({
       historyId: resolvedId,
       item: matchedItem,
-      originTab: shouldJumpToHistory ? 'history' : activeTab,
+      originTab: activeTab,
       src: session.src,
       rawUrl: session.rawUrl,
       streamType: session.streamType,
@@ -986,7 +1110,7 @@ export default function App() {
       attemptedFallback: false,
       manualExpandedOnOtherTab: false,
       pinnedFloating: false,
-      youtubeMode: shouldJumpToHistory || activeTab === 'history',
+      youtubeMode: true,
       youtubeMinimized: false,
       youtubeEnterNonce: Date.now(),
     });
@@ -1003,44 +1127,68 @@ export default function App() {
     initialSeekSeconds: number;
     attemptedFallback: boolean;
   }) {
+    if (!params.streamUrl || !/^(https?:\/\/|\/api\/)/i.test(params.streamUrl)) {
+      showNotice('捕获的视频流地址无效，请重试');
+      return;
+    }
+    setHistoryDrawerOpen(false);
     const session = getEphemeralHostSession(params.item.detailUrl || params.item.siteUrl || params.streamUrl);
-    setHistoryPlayerState((prev) => {
-      const keepYoutubeTop = Boolean(prev?.youtubeMode && !prev.youtubeMinimized && activeTab === 'history');
-      return {
-        historyId: params.item.id,
-        item: params.item,
-        originTab: activeTab,
-        src: params.streamUrl,
-        rawUrl: params.streamUrl,
-        streamType: params.streamType,
-        title: params.item.episodeLabel
-          ? `${params.item.title} · ${params.item.episodeLabel}`
-          : params.item.title,
-        requestHeaders: {
-          ...(params.referer || params.item.referer
-            ? { referer: params.referer || params.item.referer }
-            : {}),
-          ...(params.origin || params.item.origin
-            ? { origin: params.origin || params.item.origin }
-            : {}),
-          ...(params.userAgent || session?.userAgent || params.item.userAgent
-            ? { userAgent: params.userAgent || session?.userAgent || params.item.userAgent }
-            : {}),
-          ...(params.cookie || session?.cookies
-            ? { cookie: params.cookie || session?.cookies }
-            : {}),
-        },
-        embedUrl: params.item.embedUrl,
-        pageUrl: getResumeTargetPageUrl(params.item) || undefined,
-        useProxy: params.item.useProxy !== false,
-        initialSeekSeconds: params.initialSeekSeconds,
-        attemptedFallback: params.attemptedFallback,
-        manualExpandedOnOtherTab: false,
-        pinnedFloating: false,
-        youtubeMode: keepYoutubeTop,
-        youtubeMinimized: false,
-        youtubeEnterNonce: keepYoutubeTop ? prev?.youtubeEnterNonce : undefined,
-      };
+    setHistoryPlayerState({
+      historyId: params.item.id,
+      item: params.item,
+      originTab: activeTab,
+      src: params.streamUrl,
+      rawUrl: params.streamUrl,
+      streamType: params.streamType,
+      title: params.item.episodeLabel
+        ? `${params.item.title} · ${params.item.episodeLabel}`
+        : params.item.title,
+      requestHeaders: {
+        ...(params.referer || params.item.referer
+          ? { referer: params.referer || params.item.referer }
+          : {}),
+        ...(params.origin || params.item.origin
+          ? { origin: params.origin || params.item.origin }
+          : {}),
+        ...(params.userAgent || session?.userAgent || params.item.userAgent
+          ? { userAgent: params.userAgent || session?.userAgent || params.item.userAgent }
+          : {}),
+        ...(params.cookie || session?.cookies
+          ? { cookie: params.cookie || session?.cookies }
+          : {}),
+      },
+      embedUrl: params.item.embedUrl,
+      pageUrl: getResumeTargetPageUrl(params.item) || undefined,
+      useProxy: params.item.useProxy !== false,
+      initialSeekSeconds: params.initialSeekSeconds,
+      attemptedFallback: params.attemptedFallback,
+      manualExpandedOnOtherTab: false,
+      pinnedFloating: false,
+      youtubeMode: true,
+      youtubeMinimized: false,
+      youtubeEnterNonce: Date.now(),
+    });
+  }
+
+  // Wait for WebView GL surface to resume after closing native BrowserActivity to prevent white screens
+  async function waitForVisibleFrames(): Promise<void> {
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+      await new Promise<void>((resolve) => {
+        const onVis = () => {
+          if (document.visibilityState === 'visible') {
+            document.removeEventListener('visibilitychange', onVis);
+            resolve();
+          }
+        };
+        document.addEventListener('visibilitychange', onVis);
+        window.setTimeout(() => {
+          document.removeEventListener('visibilitychange', onVis);
+          resolve();
+        }, 1200);
+      });
+    }
+    await new Promise<void>((resolve) => {
+      window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()));
     });
   }
 
@@ -1194,6 +1342,7 @@ export default function App() {
           autoCloseOnStream: true,
           useProxy: useProxyFlag,
         });
+        await waitForVisibleFrames();
         if (clearIfStale()) return;
 
         const browserStreams = brRes?.capturedStreams || [];
@@ -1733,6 +1882,7 @@ export default function App() {
           return (
             <div className={wrapperClass} style={wrapperStyle}>
               <PlaybackPreviewPlayer
+                ref={playerRef}
                 src={historyPlayerState.src}
                 rawUrl={historyPlayerState.rawUrl}
                 streamType={historyPlayerState.streamType}
@@ -1750,11 +1900,8 @@ export default function App() {
                 youtubeTopOffset={topBarBottom}
                 youtubeEnterNonce={historyPlayerState.youtubeEnterNonce}
                 onYoutubeCompanionStyle={handleYoutubeCompanionStyle}
+                onYoutubeCinemaBackdrop={handleYoutubeCinemaBackdrop}
                 onYoutubeMinimizedChange={(minimized) => {
-                  if (!minimized && activeTab !== 'history') {
-                    scrollYByTabRef.current[activeTab] = window.scrollY;
-                    setActiveTab('history');
-                  }
                   setHistoryPlayerState((prev) =>
                     prev
                       ? {
@@ -1886,78 +2033,105 @@ export default function App() {
             pendingHistoryInspect={pendingHistoryInspect}
             onConsumePendingHistoryInspect={() => setPendingHistoryInspect(null)}
             onOpenGlobalPlayer={handleOpenGlobalPlayer}
+            historyCount={watchHistory.length}
+            onOpenHistoryDrawer={() => setHistoryDrawerOpen(true)}
           />
         </div>
 
-        {activeTab === 'history' && (
-          <WatchHistoryView
-            items={watchHistory}
-            globalProxyEnabled={proxyConfig.enabled}
-            activePlayingId={historyPlayerState?.historyId || historyPlayerState?.item?.id || null}
-            activeInlineSlotId={
-              historyPlayerState &&
-              !historyPlayerState.youtubeMode &&
-              historyPlayerState.originTab === 'history' &&
-              !historyPlayerState.pinnedFloating
-                ? historyPlayerState.historyId || historyPlayerState.item?.id || null
-                : null
-            }
-            activeInlineSlotHeight={historyPlayerState?.inlineHeightPx || null}
-            onRegisterInlineSlot={handleRegisterInlineSlot}
-            resumeStatus={historyResumeStatus}
-            posterSyncVersionByHost={posterSyncVersionByHost}
-            onResumePlay={(item, opts) => void handleResumeWatchHistory(item, opts)}
-            onOpenInWorkbench={handleOpenHistoryInWorkbench}
-            onOpenInBrowser={(url, useProxy) => void handleOpenHistoryInBrowser(url, useProxy)}
-            onPosterResolved={handleHistoryPosterResolved}
-            onUpdateTags={handleUpdateWatchHistoryTags}
-            onExportHistory={() => void handleExportWatchHistory()}
-            onDeleteItem={handleDeleteWatchHistoryItem}
-            onClearAll={handleClearWatchHistory}
-            onGoToExtractor={() => handleSelectTab('extractor')}
+        {/* Full-screen black cinema curtain driven smoothly by pull-to-portrait-fullscreen */}
+        {historyPlayerState?.youtubeMode && (
+          <div
+            ref={cinemaBackdropRef}
+            aria-hidden="true"
+            style={{ opacity: 0, willChange: 'opacity' }}
+            className="fixed inset-0 z-[31] bg-black pointer-events-none"
           />
         )}
 
-        {/* YouTube companion scrollable history list positioned seamlessly right below the docked top player */}
-        {activeTab === 'history' && historyPlayerState?.youtubeMode && (
-          <div
-            ref={companionPanelRef}
-            data-testid="yt-companion-history-panel"
-            style={{
-              top: `${companionTopPx}px`,
-              opacity: historyPlayerState.youtubeMinimized ? 0 : 1,
-              pointerEvents: historyPlayerState.youtubeMinimized ? 'none' : 'auto',
-              transform: historyPlayerState.youtubeMinimized
-                ? 'translate3d(0, 52px, 0)'
-                : 'translate3d(0, 0px, 0)',
-              willChange: 'transform, opacity',
-            }}
-            className="fixed left-0 right-0 bottom-0 z-[32] overflow-y-auto overscroll-contain bg-slate-50 border-t border-slate-200/80"
-          >
+        {/* Unified GPU-composited sheet: attached VideoTitleInfoCard + remaining Watch History */}
+        {historyPlayerState?.youtubeMode && (() => {
+          const activeId = historyPlayerState.historyId || historyPlayerState.item?.id || null;
+          const liveItem = activeId
+            ? watchHistory.find((h) => h.id === activeId) || historyPlayerState.item
+            : historyPlayerState.item;
+          return (
             <div
-              key={historyPlayerState.youtubeEnterNonce || 'yt-companion'}
-              className="max-w-7xl mx-auto px-3 sm:px-6 pt-3 pb-10 animate-sf-yt-list-enter"
+              ref={companionPanelRef}
+              data-testid="yt-companion-history-panel"
+              style={{
+                top: `${companionTopPx}px`,
+                transformOrigin: 'top center',
+                opacity: historyPlayerState.youtubeMinimized ? 0 : 1,
+                pointerEvents: historyPlayerState.youtubeMinimized ? 'none' : 'auto',
+                transform: historyPlayerState.youtubeMinimized
+                  ? 'translate3d(0, 52px, 0) scale(1)'
+                  : 'translate3d(0, 0px, 0) scale(1)',
+                willChange: 'transform, opacity',
+              }}
+              className="fixed left-0 right-0 bottom-0 z-[32] overflow-y-auto overscroll-contain bg-slate-50"
             >
-              <WatchHistoryView
-                companionMode
-                excludeItemId={historyPlayerState.historyId || historyPlayerState.item?.id || null}
-                items={watchHistory}
-                globalProxyEnabled={proxyConfig.enabled}
-                activePlayingId={historyPlayerState.historyId || historyPlayerState.item?.id || null}
-                resumeStatus={historyResumeStatus}
-                posterSyncVersionByHost={posterSyncVersionByHost}
-                onResumePlay={(item, opts) => void handleResumeWatchHistory(item, opts)}
-                onOpenInWorkbench={handleOpenHistoryInWorkbench}
-                onOpenInBrowser={(url, useProxy) => void handleOpenHistoryInBrowser(url, useProxy)}
-                onPosterResolved={handleHistoryPosterResolved}
+              <VideoTitleInfoCard
+                title={historyPlayerState.title}
+                item={liveItem}
+                allItems={watchHistory}
                 onUpdateTags={handleUpdateWatchHistoryTags}
-                onDeleteItem={handleDeleteWatchHistoryItem}
-                onClearAll={handleClearWatchHistory}
-                onGoToExtractor={() => handleSelectTab('extractor')}
+                onOpenInWorkbench={(it) => {
+                  setHistoryPlayerState((prev) =>
+                    prev ? { ...prev, youtubeMinimized: true, pinnedFloating: true } : prev
+                  );
+                  handleOpenHistoryInWorkbench(it);
+                }}
+                onOpenInBrowser={() => {
+                  const targetUrl =
+                    historyPlayerState.pageUrl ||
+                    (liveItem ? getResumeTargetPageUrl(liveItem) : null);
+                  if (targetUrl) {
+                    void handleOpenHistoryInBrowser(targetUrl, historyPlayerState.useProxy);
+                  }
+                }}
+                onEnterFullscreen={() => playerRef.current?.enterFullscreen('landscape_fs')}
+                onMinimize={() => playerRef.current?.minimize()}
+                onPullDownStart={handleTitleCardPullStart}
+                onPullDownMove={handleTitleCardPullMove}
+                onPullDownEnd={handleTitleCardPullEnd}
               />
+
+              <div
+                key={historyPlayerState.youtubeEnterNonce || 'yt-companion'}
+                className="max-w-7xl mx-auto px-3 sm:px-6 pt-3 pb-10 animate-sf-yt-list-enter"
+              >
+                <WatchHistoryView
+                  companionMode
+                  excludeItemId={activeId}
+                  items={watchHistory}
+                  globalProxyEnabled={proxyConfig.enabled}
+                  activePlayingId={activeId}
+                  resumeStatus={historyResumeStatus}
+                  posterSyncVersionByHost={posterSyncVersionByHost}
+                  onResumePlay={(item, opts) => void handleResumeWatchHistory(item, opts)}
+                  onOpenInWorkbench={(it) => {
+                    setHistoryPlayerState((prev) =>
+                      prev ? { ...prev, youtubeMinimized: true, pinnedFloating: true } : prev
+                    );
+                    handleOpenHistoryInWorkbench(it);
+                  }}
+                  onOpenInBrowser={(url, useProxy) => void handleOpenHistoryInBrowser(url, useProxy)}
+                  onPosterResolved={handleHistoryPosterResolved}
+                  onUpdateTags={handleUpdateWatchHistoryTags}
+                  onExportHistory={() => void handleExportWatchHistory()}
+                  onDeleteItem={handleDeleteWatchHistoryItem}
+                  onClearAll={handleClearWatchHistory}
+                  onGoToExtractor={() => {
+                    setHistoryPlayerState((prev) =>
+                      prev ? { ...prev, youtubeMinimized: true, pinnedFloating: true } : prev
+                    );
+                    setActiveTab('extractor');
+                  }}
+                />
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {activeTab === 'memory' && (
           <SiteMemoryView
@@ -2060,6 +2234,35 @@ export default function App() {
         onSave={handleSaveProxyConfig}
         onBulkSetWorkspaceProxy={handleBulkSetWorkspaceProxy}
       />
+
+      <HistoryBottomSheet
+        open={historyDrawerOpen}
+        onClose={() => setHistoryDrawerOpen(false)}
+        count={watchHistory.length}
+      >
+        <WatchHistoryView
+          items={watchHistory}
+          globalProxyEnabled={proxyConfig.enabled}
+          activePlayingId={historyPlayerState?.historyId || historyPlayerState?.item?.id || null}
+          resumeStatus={historyResumeStatus}
+          posterSyncVersionByHost={posterSyncVersionByHost}
+          onResumePlay={(item, opts) => void handleResumeWatchHistory(item, opts)}
+          onOpenInWorkbench={(it) => {
+            setHistoryDrawerOpen(false);
+            handleOpenHistoryInWorkbench(it);
+          }}
+          onOpenInBrowser={(url, useProxy) => void handleOpenHistoryInBrowser(url, useProxy)}
+          onPosterResolved={handleHistoryPosterResolved}
+          onUpdateTags={handleUpdateWatchHistoryTags}
+          onExportHistory={() => void handleExportWatchHistory()}
+          onDeleteItem={handleDeleteWatchHistoryItem}
+          onClearAll={handleClearWatchHistory}
+          onGoToExtractor={() => {
+            setHistoryDrawerOpen(false);
+            setActiveTab('extractor');
+          }}
+        />
+      </HistoryBottomSheet>
       <footer className="border-t border-slate-200 bg-white">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
           <span>云流源工坊 · 面向 CloudStream v3 的自动化视频源提取与仓库生成工具</span>

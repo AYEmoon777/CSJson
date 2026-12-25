@@ -5,6 +5,7 @@ import {
   applyRubberBandRect,
   clampPipRect,
   computeCompanionListMotion,
+  computePortraitFullscreenFrame,
   computeYoutubeTransitionFrame,
   formatAspectRatioLabel,
   getDefaultPipRect,
@@ -135,4 +136,48 @@ test('rubber-band resistance and damped spring bounce settle cleanly', () => {
   assert.equal(state.value, 8);
   assert.equal(state.velocity, 0);
 });
+
+test('computePortraitFullscreenFrame centers video with strict ratio and fades unified sheet', () => {
+  const phone = { width: 390, height: 844 };
+  const start = computePortraitFullscreenFrame({
+    progress: 0,
+    viewport: phone,
+    aspectRatio: 16 / 9,
+    topBarBottom: 100,
+  });
+  const mid = computePortraitFullscreenFrame({
+    progress: 0.5,
+    viewport: phone,
+    aspectRatio: 16 / 9,
+    topBarBottom: 100,
+  });
+  const end = computePortraitFullscreenFrame({
+    progress: 1,
+    viewport: phone,
+    aspectRatio: 16 / 9,
+    topBarBottom: 100,
+  });
+
+  // At rest: flush beneath top bar, sheet fully visible and unscaled
+  assert.equal(start.y, 100);
+  assert.equal(start.width, 390);
+  assert.equal(start.sheetOpacity, 1);
+  assert.equal(start.sheetScale, 1);
+  assert.equal(start.sheetPointerEvents, 'auto');
+  assert.equal(start.backdropOpacity, 0);
+
+  // Mid pull: moving downward to center while unified sheet shrinks and fades
+  assert.ok(mid.y > start.y && mid.y < end.y);
+  assert.ok(mid.sheetOpacity < 1 && mid.sheetOpacity > 0);
+  assert.ok(mid.sheetScale < 1 && mid.sheetScale > end.sheetScale);
+  assert.equal(mid.sheetPointerEvents, 'none');
+
+  // Fullscreen: vertically centered, strict 16:9 ratio, sheet hidden
+  assert.ok(Math.abs(end.y - (844 - end.height) / 2) <= 1);
+  assert.ok(Math.abs(end.width / end.height - 16 / 9) < 0.02);
+  assert.equal(end.sheetOpacity, 0);
+  assert.equal(end.backdropOpacity, 1);
+  assert.equal(end.topCurtainOffset, -100);
+});
+
 

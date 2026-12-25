@@ -461,3 +461,74 @@ export function getTopBarBottomOffset(fallbackDesktop = 56, fallbackMobile = 102
   return bottom > 0 ? bottom : typeof window !== 'undefined' && window.innerWidth >= 768 ? fallbackDesktop : fallbackMobile;
 }
 
+export interface PortraitFullscreenFrame {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  backdropOpacity: number;
+  topCurtainOffset: number;
+  sheetTranslateY: number;
+  sheetScale: number;
+  sheetOpacity: number;
+  sheetPointerEvents: 'auto' | 'none';
+}
+
+/**
+ * Computes pure borderless video & unified companion sheet (TitleInfoCard + History list)
+ * geometry while pulling down from docked (p = 0) into portrait fullscreen (p = 1).
+ * - Video glides straight from flush beneath TopBar to exact vertical center of viewport.
+ * - TopBar/top area moves up and fades behind the black cinema stage.
+ * - TitleInfoCard + remaining history scale slightly and fade out together as ONE GPU layer.
+ */
+export function computePortraitFullscreenFrame(params: {
+  progress: number;
+  viewport: ViewportSize;
+  aspectRatio: number;
+  topBarBottom: number;
+}): PortraitFullscreenFrame {
+  const t = clamp01(params.progress);
+  const safeRatio = Math.min(2.8, Math.max(0.45, params.aspectRatio || 16 / 9));
+
+  const docked = getYoutubeExpandedRect({
+    viewport: params.viewport,
+    aspectRatio: safeRatio,
+    topBarBottom: params.topBarBottom,
+    headerHeight: 0,
+  });
+
+  // Strict letterbox fit inside the full viewport (zero stretching!)
+  let fsW = params.viewport.width;
+  let fsH = fsW / safeRatio;
+  if (fsH > params.viewport.height) {
+    fsH = params.viewport.height;
+    fsW = fsH * safeRatio;
+  }
+  const fsX = (params.viewport.width - fsW) / 2;
+  const fsY = (params.viewport.height - fsH) / 2;
+
+  const width = lerp(docked.width, fsW, t);
+  const height = lerp(docked.videoHeight, fsH, t);
+  const x = lerp(docked.x, fsX, t);
+  const y = lerp(docked.y, fsY, t);
+
+  const fadeNorm = clamp01(t / 0.62);
+  const sheetOpacity = fadeNorm >= 1 ? 0 : Math.max(0, 1 - Math.pow(fadeNorm, 1.2));
+  const sheetScale = lerp(1, 0.94, t);
+  const sheetTranslateY = lerp(0, 56, t);
+
+  return {
+    x: Math.round(x * 10) / 10,
+    y: Math.round(y * 10) / 10,
+    width: Math.round(width * 10) / 10,
+    height: Math.round(height * 10) / 10,
+    backdropOpacity: Math.round(clamp01(t * 1.15) * 1000) / 1000,
+    topCurtainOffset: Math.round(-params.topBarBottom * t * 10) / 10,
+    sheetTranslateY: Math.round(sheetTranslateY * 10) / 10,
+    sheetScale: Math.round(sheetScale * 1000) / 1000,
+    sheetOpacity: Math.round(sheetOpacity * 1000) / 1000,
+    sheetPointerEvents: t < 0.1 ? 'auto' : 'none',
+  };
+}
+
+

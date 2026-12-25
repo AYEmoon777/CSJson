@@ -21,7 +21,6 @@ interface TopBarProps {
 
 const NAV_ITEMS: { id: WorkspaceTab; label: string; mobileLabel?: string }[] = [
   { id: 'extractor', label: '提取工坊' },
-  { id: 'history', label: '观看历史', mobileLabel: '历史' },
   { id: 'memory', label: '历史记忆库', mobileLabel: '记忆库' },
   { id: 'repo', label: 'JSON 仓库', mobileLabel: '仓库' },
   { id: 'android', label: 'GitHub 同步', mobileLabel: 'GitHub' },
