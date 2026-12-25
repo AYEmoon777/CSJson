@@ -44,11 +44,13 @@ import {
   type WatchHistoryTagMatchMode,
 } from '../lib/watchHistory';
 import {
+  bindCachedPosterFromUrlSync,
   deleteCachedPoster,
   fetchPosterDataUrl,
   getCachedPoster,
   getCachedPosterSync,
   setCachedPoster,
+  subscribePosterCache,
 } from '../lib/posterCache';
 import {
   fetchNativePageHtml,
@@ -98,9 +100,9 @@ const FILTER_OPTIONS: { id: WatchHistoryFilter; label: string }[] = [
   { id: 'completed', label: '已看完' },
 ];
 
-// Track in-flight poster fetches & last failed sync stamp so scrolling never spams requests,
-// while any new cookie/verification/search-catalog event automatically retries broken covers.
-const inFlightPosterResolutions = new Set<string>();
+// Track in-flight poster fetch promises & last failed sync stamp so scrolling never spams requests,
+// while unmount/remount or new cookie/verification/search-catalog events never strand a cover.
+const inFlightPosterPromises = new Map<string, Promise<void>>();
 const lastFailedSyncKeyById = new Map<string, string>();
 
 interface HistoryLazyPosterProps {
@@ -115,7 +117,8 @@ interface HistoryLazyPosterProps {
 
 /**
  * Streams, validates & persists cover images lazily on viewport entry and auto-heals
- * broken/missing covers whenever matching search catalog entries or site cookies arrive.
+ * broken/missing covers whenever matching search catalog entries, site cookies, or
+ * background prefetch results arrive.
  */
 function HistoryLazyPoster({
   item,
@@ -128,26 +131,40 @@ function HistoryLazyPoster({
 }: HistoryLazyPosterProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [cachedSrc, setCachedSrc] = useState<string | undefined>(() =>
-    getCachedPosterSync(item.id)
+    bindCachedPosterFromUrlSync(item.id, item.posterUrl)
   );
   const [remoteUrl, setRemoteUrl] = useState<string | undefined>(item.posterUrl);
   const [inView, setInView] = useState(false);
   const [isLoadingMeta, setIsLoadingMeta] = useState(false);
+  const [smartGiveUp, setSmartGiveUp] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
   const prevSyncTokenRef = useRef(syncToken);
+
+  // Subscribe to global posterCache updates so background prefetches or another mounted view
+  // immediately hydrate this card without waiting for a remount or re-fetch.
+  useEffect(() => {
+    return subscribePosterCache((cachedId, dataUrl) => {
+      if (cachedId === item.id) {
+        setCachedSrc(dataUrl);
+        setIsLoadingMeta(false);
+        setSmartGiveUp(false);
+      }
+    });
+  }, [item.id]);
 
   // When host cookies / verification / search catalog update, clear stale failures and retry automatically
   useEffect(() => {
     if (prevSyncTokenRef.current === syncToken) return;
     prevSyncTokenRef.current = syncToken;
     lastFailedSyncKeyById.delete(item.id);
+    setSmartGiveUp(false);
     if (!cachedSrc) {
       setRetryNonce((n) => n + 1);
     }
   }, [syncToken, item.id, cachedSrc]);
 
   useEffect(() => {
-    const syncHit = getCachedPosterSync(item.id);
+    const syncHit = bindCachedPosterFromUrlSync(item.id, item.posterUrl);
     if (syncHit) {
       setCachedSrc(syncHit);
       onResolvedSrc?.(syncHit);
@@ -164,24 +181,30 @@ function HistoryLazyPoster({
       active = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [item.id]);
+  }, [item.id, item.posterUrl]);
 
   useEffect(() => {
     if (item.posterUrl && item.posterUrl !== remoteUrl) {
       setRemoteUrl(item.posterUrl);
+      setSmartGiveUp(false);
       lastFailedSyncKeyById.delete(item.id);
-      setRetryNonce((n) => n + 1);
+      const syncHit = bindCachedPosterFromUrlSync(item.id, item.posterUrl);
+      if (syncHit) {
+        setCachedSrc(syncHit);
+      } else {
+        setRetryNonce((n) => n + 1);
+      }
     }
-  }, [item.posterUrl, remoteUrl]);
+  }, [item.posterUrl, item.id, remoteUrl]);
 
   useEffect(() => {
     if (cachedSrc) {
       onResolvedSrc?.(cachedSrc);
-    } else if (remoteUrl) {
+    } else if (remoteUrl && item.useProxy === false) {
       onResolvedSrc?.(remoteUrl);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cachedSrc, remoteUrl]);
+  }, [cachedSrc, remoteUrl, item.useProxy]);
 
   useEffect(() => {
     if (cachedSrc) return;
@@ -198,7 +221,7 @@ function HistoryLazyPoster({
           obs.disconnect();
         }
       },
-      { rootMargin: '200px 0px' }
+      { rootMargin: '240px 0px' }
     );
     obs.observe(node);
     return () => obs.disconnect();
@@ -206,18 +229,40 @@ function HistoryLazyPoster({
 
   useEffect(() => {
     if (!inView || cachedSrc) return;
+    const syncHit = bindCachedPosterFromUrlSync(item.id, remoteUrl || item.posterUrl);
+    if (syncHit) {
+      setCachedSrc(syncHit);
+      return;
+    }
+
     const attemptKey = `${syncToken}::${remoteUrl || ''}::${retryNonce}`;
     if (lastFailedSyncKeyById.get(item.id) === attemptKey) return;
-    if (inFlightPosterResolutions.has(item.id)) return;
 
     let cancelled = false;
-    const siteBase = item.siteUrl || item.detailUrl || item.pageUrl;
+    const existingTask = inFlightPosterPromises.get(item.id);
+    if (existingTask) {
+      setIsLoadingMeta(true);
+      void existingTask.finally(() => {
+        if (cancelled) return;
+        setIsLoadingMeta(false);
+        const ready = getCachedPosterSync(item.id);
+        if (ready) {
+          setCachedSrc(ready);
+          setSmartGiveUp(false);
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
 
-    const run = async () => {
-      inFlightPosterResolutions.add(item.id);
+    const siteBase = item.siteUrl || item.detailUrl || item.pageUrl;
+    const forceHtmlRefresh = retryNonce > 0 && smartGiveUp;
+
+    const task = (async () => {
       try {
         // Path 1: Have remote posterUrl — fetch validated image bytes (with Referer + Cookie + Proxy) & persist
-        if (remoteUrl && /^https?:\/\//i.test(remoteUrl)) {
+        if (!forceHtmlRefresh && remoteUrl && /^https?:\/\//i.test(remoteUrl)) {
           const dataUrl = await fetchPosterDataUrl(remoteUrl, {
             siteUrl: siteBase,
             useProxy: item.useProxy,
@@ -225,10 +270,13 @@ function HistoryLazyPoster({
           if (dataUrl) {
             await setCachedPoster(item.id, dataUrl, remoteUrl);
             lastFailedSyncKeyById.delete(item.id);
-            if (!cancelled) setCachedSrc(dataUrl);
+            if (!cancelled) {
+              setCachedSrc(dataUrl);
+              setSmartGiveUp(false);
+            }
             return;
           }
-          // Fall through to refresh detail page HTML only if we don't have a fresh valid image yet
+          // Fall through to refresh detail page HTML when remote posterUrl failed or expired
         }
 
         // Path 2: Missing or expired poster — fetch detail HTML reusing ephemeral site cookies to recover og:image
@@ -247,7 +295,7 @@ function HistoryLazyPoster({
             ua: 'mobile',
             cookie: session?.cookies,
             useProxy: item.useProxy !== false,
-            timeoutMs: 9000,
+            timeoutMs: 9500,
           });
           if (res?.html) html = res.html;
         } else {
@@ -265,7 +313,7 @@ function HistoryLazyPoster({
           if (res.ok) html = await res.text();
         }
 
-        if (cancelled || !html) {
+        if (!html) {
           lastFailedSyncKeyById.set(item.id, attemptKey);
           return;
         }
@@ -275,7 +323,7 @@ function HistoryLazyPoster({
           return;
         }
 
-        setRemoteUrl(extracted);
+        if (!cancelled) setRemoteUrl(extracted);
         onPosterResolved?.(item.id, extracted);
         const persisted = await fetchPosterDataUrl(extracted, {
           siteUrl: siteBase || targetPage,
@@ -284,24 +332,36 @@ function HistoryLazyPoster({
         if (persisted) {
           await setCachedPoster(item.id, persisted, extracted);
           lastFailedSyncKeyById.delete(item.id);
-          if (!cancelled) setCachedSrc(persisted);
+          if (!cancelled) {
+            setCachedSrc(persisted);
+            setSmartGiveUp(false);
+          }
         } else {
           lastFailedSyncKeyById.set(item.id, attemptKey);
         }
       } catch {
         lastFailedSyncKeyById.set(item.id, attemptKey);
       } finally {
-        inFlightPosterResolutions.delete(item.id);
+        inFlightPosterPromises.delete(item.id);
         if (!cancelled) setIsLoadingMeta(false);
       }
-    };
+    })();
 
-    void run();
+    inFlightPosterPromises.set(item.id, task);
+    void task;
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inView, cachedSrc, remoteUrl, item.id, syncToken, retryNonce]);
+
+  function handleManualRetryPoster(e: React.MouseEvent | React.TouchEvent) {
+    e.stopPropagation();
+    lastFailedSyncKeyById.delete(item.id);
+    setSmartGiveUp(false);
+    setInView(true);
+    setRetryNonce((n) => n + 1);
+  }
 
   return (
     <div ref={containerRef} className="w-full h-full flex items-center justify-center">
@@ -320,7 +380,7 @@ function HistoryLazyPoster({
           }}
           className={className}
         />
-      ) : inView && remoteUrl ? (
+      ) : inView && remoteUrl && !smartGiveUp ? (
         <SmartPosterImage
           key={`${remoteUrl}::${syncToken}::${retryNonce}`}
           src={remoteUrl}
@@ -330,21 +390,41 @@ function HistoryLazyPoster({
           className={className}
           fallbackClassName={fallbackClassName}
           showLabel={showLabel}
+          onDataUrlResolved={(dataUrl) => {
+            void setCachedPoster(item.id, dataUrl, remoteUrl);
+            setCachedSrc(dataUrl);
+            setSmartGiveUp(false);
+          }}
+          onGiveUp={() => {
+            setSmartGiveUp(true);
+          }}
         />
       ) : (
         <div className={fallbackClassName}>
           {isLoadingMeta ? (
             <>
-              <Loader2 className="h-5 w-5 animate-spin opacity-60" />
-              {showLabel && <span className="text-[10px]">加载封面中</span>}
+              <Loader2 className="h-5 w-5 animate-spin opacity-65" />
+              {showLabel && <span className="text-[10px] text-slate-300/80">加载封面中</span>}
             </>
           ) : (
             <>
               <Film className="h-5 w-5 opacity-55" />
               {showLabel && (
                 <span className="text-[10px] text-slate-400">
-                  {inView ? '待验证后自动补全' : '滑入加载'}
+                  {inView ? '封面暂不可用' : '滑入加载'}
                 </span>
+              )}
+              {inView && (
+                <button
+                  type="button"
+                  onClick={handleManualRetryPoster}
+                  onTouchStart={(e) => e.stopPropagation()}
+                  onTouchEnd={(e) => e.stopPropagation()}
+                  className="mt-0.5 inline-flex items-center gap-1 rounded-full bg-white/10 hover:bg-white/20 active:bg-white/25 border border-white/15 px-2.5 py-0.5 text-[10px] font-medium text-slate-200 transition-colors"
+                >
+                  <RefreshCw className="w-2.5 h-2.5" />
+                  <span>重新加载封面</span>
+                </button>
               )}
             </>
           )}
@@ -1115,7 +1195,9 @@ export function WatchHistoryView({
             const showHint = hintId === item.id && !isBusy && !showPulse;
             const syncToken = getSyncTokenForItem(item);
             const candidateAmbient =
-              resolvedBgById[item.id] || getCachedPosterSync(item.id) || item.posterUrl;
+              resolvedBgById[item.id] ||
+              bindCachedPosterFromUrlSync(item.id, item.posterUrl) ||
+              (item.useProxy === false ? item.posterUrl : undefined);
             const ambientPoster =
               candidateAmbient && failedBgById[item.id] !== candidateAmbient
                 ? candidateAmbient

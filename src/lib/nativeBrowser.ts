@@ -389,6 +389,10 @@ interface NativeBrowserPluginInterface {
     muted?: boolean;
     positionMs?: number;
   } | null>;
+  setScreenOrientation?: (options: {
+    orientation: 'auto' | 'sensor_landscape' | 'landscape' | 'portrait';
+    immersive?: boolean;
+  }) => Promise<{ ok?: boolean; orientation?: string } | null>;
   addListener?: (
     eventName: string,
     listenerFunc: (data: { downloaded?: number; total?: number; percent?: number }) => void
@@ -2058,6 +2062,30 @@ export async function proxyAwareFetch(
     headers: mergedHeaders,
   });
 }
+
+/**
+ * Sets native Android Activity screen orientation and optional immersive system bars:
+ * - 'sensor_landscape' / 'landscape': SCREEN_ORIENTATION_SENSOR_LANDSCAPE (gravity-sensor 90°/270° flip)
+ * - 'portrait': SCREEN_ORIENTATION_PORTRAIT
+ * - 'auto': SCREEN_ORIENTATION_UNSPECIFIED (restores natural orientation)
+ */
+export async function setNativeScreenOrientation(
+  orientation: 'auto' | 'sensor_landscape' | 'landscape' | 'portrait',
+  immersive?: boolean
+): Promise<boolean> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.setScreenOrientation !== 'function') return false;
+  try {
+    const res = await plugin.setScreenOrientation({
+      orientation,
+      ...(typeof immersive === 'boolean' ? { immersive } : {}),
+    });
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
 
 
 

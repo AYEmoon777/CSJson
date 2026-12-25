@@ -66,6 +66,8 @@ import {
 } from './lib/nativeBrowser';
 import {
   buildWatchHistoryExportFilename,
+  buildWatchHistoryKey,
+  extractPosterUrlFromHtml,
   formatHistoryTime,
   getResumeTargetPageUrl,
   loadWatchHistory,
@@ -82,7 +84,11 @@ import {
   type WatchHistoryItem,
   type WatchHistoryUpsertInput,
 } from './lib/watchHistory';
-import { clearAllCachedPosters, deleteCachedPoster } from './lib/posterCache';
+import {
+  clearAllCachedPosters,
+  deleteCachedPoster,
+  prefetchPosterForHistoryItem,
+} from './lib/posterCache';
 import { getNormalizedHost } from './lib/nativeBrowser';
 import { isLikelyAdOrPreviewStreamUrl } from './lib/autoDecrypt';
 import {
@@ -1042,11 +1048,19 @@ export default function App() {
   }
 
   function handleRecordWatchHistory(input: WatchHistoryUpsertInput): string {
-    let createdId = input.id || '';
+    const createdId = input.id || buildWatchHistoryKey(input);
     setWatchHistory((prev) => {
-      const res = upsertWatchHistory(prev, input);
-      createdId = res.record.id;
+      const res = upsertWatchHistory(prev, { ...input, id: createdId });
       return res.items;
+    });
+    // Eagerly bind/persist the cover right as playback starts so switching away later never drops it
+    void prefetchPosterForHistoryItem({
+      id: createdId,
+      posterUrl: input.posterUrl,
+      siteUrl: input.siteUrl,
+      detailUrl: input.detailUrl,
+      pageUrl: input.pageUrl,
+      useProxy: input.useProxy,
     });
     return createdId;
   }
@@ -1179,6 +1193,17 @@ export default function App() {
     const matchedItem =
       session.historyItem ||
       (resolvedId ? watchHistory.find((h) => h.id === resolvedId) : undefined);
+    // Ensure both the outgoing and incoming video covers are bound & persisted in posterCache
+    const outgoingId = historyPlayerState?.historyId || historyPlayerState?.item?.id;
+    const outgoingItem =
+      (outgoingId ? watchHistory.find((h) => h.id === outgoingId) : undefined) ||
+      historyPlayerState?.item;
+    if (outgoingItem) {
+      void prefetchPosterForHistoryItem(outgoingItem);
+    }
+    if (matchedItem) {
+      void prefetchPosterForHistoryItem(matchedItem);
+    }
     setHistoryDrawerOpen(false);
     setHistoryPlayerState({
       historyId: resolvedId,
@@ -1217,6 +1242,15 @@ export default function App() {
       showNotice('捕获的视频流地址无效，请重试');
       return;
     }
+    // Guarantee outgoing video's cover is cached before it re-enters the companion history list
+    const outgoingId = historyPlayerState?.historyId || historyPlayerState?.item?.id;
+    const outgoingItem =
+      (outgoingId ? watchHistory.find((h) => h.id === outgoingId) : undefined) ||
+      historyPlayerState?.item;
+    if (outgoingItem) {
+      void prefetchPosterForHistoryItem(outgoingItem);
+    }
+    void prefetchPosterForHistoryItem(params.item);
     setHistoryDrawerOpen(false);
     const session = getEphemeralHostSession(params.item.detailUrl || params.item.siteUrl || params.streamUrl);
     setHistoryPlayerState({
@@ -1431,6 +1465,10 @@ export default function App() {
         await waitForVisibleFrames();
         if (clearIfStale()) return;
 
+        const recoveredPosterUrl =
+          brRes?.html ? extractPosterUrlFromHtml(brRes.html, pageUrl) || undefined : undefined;
+        const effectivePosterUrl = item.posterUrl || recoveredPosterUrl;
+
         const browserStreams = brRes?.capturedStreams || [];
         const bestFromBrowser = pickBestStream(
           browserStreams.map((s) => ({
@@ -1449,6 +1487,7 @@ export default function App() {
             : 'hls') as 'hls' | 'mp4' | 'dash';
           const updatedItem: WatchHistoryItem = {
             ...item,
+            posterUrl: effectivePosterUrl,
             streamUrl: bestFromBrowser.streamUrl,
             streamType: stType,
             referer: bestFromBrowser.referer || item.referer,
@@ -1507,6 +1546,7 @@ export default function App() {
               : 'hls') as 'hls' | 'mp4' | 'dash';
             const updatedItem: WatchHistoryItem = {
               ...item,
+              posterUrl: effectivePosterUrl,
               streamUrl: bestPost.streamUrl,
               streamType: stType,
               referer: bestPost.referer || item.referer,
@@ -2193,10 +2233,7 @@ export default function App() {
                 onPullDownEnd={handleTitleCardPullEnd}
               />
 
-              <div
-                key={historyPlayerState.youtubeEnterNonce || 'yt-companion'}
-                className="max-w-7xl mx-auto px-3 sm:px-6 pt-3 pb-10 animate-sf-yt-list-enter"
-              >
+              <div className="max-w-7xl mx-auto px-3 sm:px-6 pt-3 pb-10 animate-sf-yt-list-enter">
                 <WatchHistoryView
                   companionMode
                   excludeItemId={activeId}

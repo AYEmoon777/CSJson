@@ -9,6 +9,7 @@ import { shouldUseProxyForRequest } from './proxyConfig';
 const DB_NAME = 'cloudstream_forge_poster_cache_v1';
 const DB_VERSION = 1;
 const STORE_NAME = 'posters';
+const MAX_URL_MEMORY_ENTRIES = 240;
 
 const MOBILE_POSTER_UA =
   'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
@@ -41,9 +42,34 @@ interface CapacitorPosterBridge {
   };
 }
 
-// L1 in-memory cache so already-loaded posters return synchronously with zero re-fetch
+// L1 in-memory caches:
+// - memoryCache: history item id -> validated base64 image dataUrl
+// - urlMemoryCache: remote posterUrl -> validated base64 image dataUrl (shared with SmartPosterImage)
 const memoryCache = new Map<string, string>();
+const urlMemoryCache = new Map<string, string>();
+const inFlightUrlFetches = new Map<string, Promise<string | null>>();
+const inFlightIdPrefetches = new Map<string, Promise<string | null>>();
+const posterCacheListeners = new Set<(id: string, dataUrl: string) => void>();
 let dbPromise: Promise<IDBDatabase | null> | null = null;
+
+function notifyPosterCached(id: string, dataUrl: string): void {
+  for (const listener of posterCacheListeners) {
+    try {
+      listener(id, dataUrl);
+    } catch {
+      // ignore subscriber errors
+    }
+  }
+}
+
+export function subscribePosterCache(
+  listener: (id: string, dataUrl: string) => void
+): () => void {
+  posterCacheListeners.add(listener);
+  return () => {
+    posterCacheListeners.delete(listener);
+  };
+}
 
 function openPosterDb(): Promise<IDBDatabase | null> {
   if (typeof window === 'undefined' || typeof indexedDB === 'undefined') {
@@ -115,6 +141,40 @@ export function isValidImageDataUrl(dataUrl?: string | null): boolean {
   return false;
 }
 
+export function detectImageMimeFromBase64(base64Payload: string, contentTypeHint?: string): string {
+  const hint = (contentTypeHint || '').split(';')[0].trim().toLowerCase();
+  if (hint.startsWith('image/')) return hint;
+  if (base64Payload.startsWith('iVBOR')) return 'image/png';
+  if (base64Payload.startsWith('UklGR')) return 'image/webp';
+  if (base64Payload.startsWith('R0lGOD')) return 'image/gif';
+  if (base64Payload.startsWith('Qk')) return 'image/bmp';
+  if (base64Payload.startsWith('PHN2Z') || base64Payload.startsWith('PD94b')) return 'image/svg+xml';
+  if (base64Payload.length >= 64 && base64Payload.slice(4, 14).includes('ZnR5c')) return 'image/avif';
+  return 'image/jpeg';
+}
+
+export function getCachedPosterByUrlSync(url?: string | null): string | undefined {
+  const clean = (url || '').trim();
+  if (!clean) return undefined;
+  const cached = urlMemoryCache.get(clean);
+  if (!cached) return undefined;
+  if (!isValidImageDataUrl(cached)) {
+    urlMemoryCache.delete(clean);
+    return undefined;
+  }
+  return cached;
+}
+
+export function setCachedPosterByUrl(url: string | undefined | null, dataUrl: string): void {
+  const clean = (url || '').trim();
+  if (!clean || !isValidImageDataUrl(dataUrl) || dataUrl.length > 3_500_000) return;
+  if (urlMemoryCache.size >= MAX_URL_MEMORY_ENTRIES && !urlMemoryCache.has(clean)) {
+    const oldest = urlMemoryCache.keys().next().value;
+    if (oldest) urlMemoryCache.delete(oldest);
+  }
+  urlMemoryCache.set(clean, dataUrl);
+}
+
 export function getCachedPosterSync(id: string): string | undefined {
   const cached = memoryCache.get(id);
   if (!cached) return undefined;
@@ -124,6 +184,25 @@ export function getCachedPosterSync(id: string): string | undefined {
     return undefined;
   }
   return cached;
+}
+
+/**
+ * Synchronously resolves a history item's cover from either its ID cache or the shared
+ * URL cache (e.g. a cover just rendered in ExtractorWorkbench), and persists the binding
+ * to IndexedDB in the background so switching videos never loses the cover.
+ */
+export function bindCachedPosterFromUrlSync(
+  id: string,
+  sourceUrl?: string | null
+): string | undefined {
+  if (!id) return undefined;
+  const byId = getCachedPosterSync(id);
+  if (byId) return byId;
+  const byUrl = getCachedPosterByUrlSync(sourceUrl);
+  if (!byUrl) return undefined;
+  memoryCache.set(id, byUrl);
+  void setCachedPoster(id, byUrl, sourceUrl || undefined);
+  return byUrl;
 }
 
 export async function getCachedPoster(id: string): Promise<string | null> {
@@ -139,6 +218,9 @@ export async function getCachedPoster(id: string): Promise<string | null> {
         const entry = req.result as StoredPosterEntry | undefined;
         if (entry?.dataUrl && isValidImageDataUrl(entry.dataUrl)) {
           memoryCache.set(id, entry.dataUrl);
+          if (entry.sourceUrl) {
+            setCachedPosterByUrl(entry.sourceUrl, entry.dataUrl);
+          }
           resolve(entry.dataUrl);
         } else {
           // Self-heal: purge corrupted/non-image entries saved by older builds
@@ -163,9 +245,16 @@ export async function setCachedPoster(
   if (!id || !isValidImageDataUrl(dataUrl)) return false;
   // Cap individual cached poster size to ~2.5 MB to keep storage healthy
   if (dataUrl.length > 3_500_000) return false;
+  const prev = memoryCache.get(id);
   memoryCache.set(id, dataUrl);
+  if (sourceUrl) {
+    setCachedPosterByUrl(sourceUrl, dataUrl);
+  }
+  if (prev !== dataUrl) {
+    notifyPosterCached(id, dataUrl);
+  }
   const db = await openPosterDb();
-  if (!db) return false;
+  if (!db) return true;
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE_NAME, 'readwrite');
@@ -209,6 +298,7 @@ export async function deleteCachedPoster(id: string): Promise<void> {
  */
 export async function clearAllCachedPosters(): Promise<void> {
   memoryCache.clear();
+  urlMemoryCache.clear();
   const db = await openPosterDb();
   if (!db) return;
   return new Promise((resolve) => {
@@ -234,7 +324,11 @@ export function blobToDataUrl(blob: Blob): Promise<string | null> {
         resolve(null);
         return;
       }
-      if (blob.type && !blob.type.toLowerCase().startsWith('image/') && blob.type !== 'application/octet-stream') {
+      if (
+        blob.type &&
+        !blob.type.toLowerCase().startsWith('image/') &&
+        !blob.type.toLowerCase().includes('octet-stream')
+      ) {
         resolve(null);
         return;
       }
@@ -251,13 +345,7 @@ export function blobToDataUrl(blob: Blob): Promise<string | null> {
             resolve(null);
             return;
           }
-          const mime = b64.startsWith('iVBOR')
-            ? 'image/png'
-            : b64.startsWith('UklGR')
-              ? 'image/webp'
-              : b64.startsWith('R0lGOD')
-                ? 'image/gif'
-                : 'image/jpeg';
+          const mime = detectImageMimeFromBase64(b64);
           const candidate = `data:${mime};base64,${b64}`;
           resolve(isValidImageDataUrl(candidate) ? candidate : null);
           return;
@@ -272,9 +360,77 @@ export function blobToDataUrl(blob: Blob): Promise<string | null> {
   });
 }
 
+async function runNativeImageRequest(
+  cleanSrc: string,
+  headers: Record<string, string>,
+  useProxy?: boolean
+): Promise<string | null> {
+  const cap =
+    typeof window !== 'undefined'
+      ? (window as Window & { Capacitor?: CapacitorPosterBridge }).Capacitor
+      : undefined;
+  const nativeHttp = cap?.Plugins?.CapacitorHttp;
+  if (!cap?.isNativePlatform?.() || (!nativeHttp?.get && !isNativeProxyHttpAvailable())) {
+    return null;
+  }
+
+  try {
+    const useSocks5 = shouldUseProxyForRequest(useProxy);
+    const res =
+      useSocks5 && isNativeProxyHttpAvailable()
+        ? await nativeProxyHttpRequest({
+            url: cleanSrc,
+            method: 'GET',
+            headers,
+            connectTimeout: 10000,
+            readTimeout: 10000,
+            responseType: 'arraybuffer',
+            useProxy: true,
+          })
+        : nativeHttp?.get
+          ? await nativeHttp.get({
+              url: cleanSrc,
+              headers,
+              connectTimeout: 10000,
+              readTimeout: 10000,
+              responseType: 'arraybuffer',
+            })
+          : await nativeProxyHttpRequest({
+              url: cleanSrc,
+              method: 'GET',
+              headers,
+              connectTimeout: 10000,
+              readTimeout: 10000,
+              responseType: 'arraybuffer',
+              useProxy: false,
+            });
+    if (!res || res.status < 200 || res.status >= 400 || typeof res.data !== 'string' || !res.data) {
+      return null;
+    }
+    const rawCt = String(res.headers?.['Content-Type'] || res.headers?.['content-type'] || '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    if (
+      rawCt &&
+      !rawCt.startsWith('image/') &&
+      !rawCt.includes('octet-stream')
+    ) {
+      return null;
+    }
+    const b64 = res.data.replace(/\s+/g, '');
+    const mime = detectImageMimeFromBase64(b64, rawCt);
+    const candidate = `data:${mime};base64,${b64}`;
+    return isValidImageDataUrl(candidate) ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Fetches a poster URL using the site's Referer, User-Agent, ephemeral Cookies, and proxy setting,
  * returning a validated base64 image data URL ready to persist in IndexedDB.
+ * Deduplicates concurrent requests for the same URL and retries without Referer if a CDN rejects it.
  */
 export async function fetchPosterDataUrl(
   posterUrl: string,
@@ -283,97 +439,139 @@ export async function fetchPosterDataUrl(
   const cleanSrc = (posterUrl || '').trim();
   if (!cleanSrc || !/^https?:\/\//i.test(cleanSrc)) return null;
 
-  const origin = (() => {
+  const memHit = getCachedPosterByUrlSync(cleanSrc);
+  if (memHit) return memHit;
+
+  const existingInFlight = inFlightUrlFetches.get(cleanSrc);
+  if (existingInFlight) return existingInFlight;
+
+  const task = (async (): Promise<string | null> => {
+    const siteOrigin = (() => {
+      try {
+        return options?.siteUrl ? new URL(options.siteUrl).origin : '';
+      } catch {
+        return '';
+      }
+    })();
+    const imageOrigin = (() => {
+      try {
+        return new URL(cleanSrc).origin;
+      } catch {
+        return '';
+      }
+    })();
+    const primaryOrigin = siteOrigin || imageOrigin;
+
+    const session =
+      getEphemeralHostSession(cleanSrc) ||
+      (options?.siteUrl ? getEphemeralHostSession(options.siteUrl) : null);
+
+    const baseHeaders: Record<string, string> = {
+      Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+      'User-Agent': session?.userAgent || MOBILE_POSTER_UA,
+      ...(session?.cookies ? { Cookie: session.cookies } : {}),
+    };
+
+    // Android APK path: native HTTP / SOCKS5 proxy bypasses CORS & attaches Referer + Cookie reliably
+    const cap =
+      typeof window !== 'undefined'
+        ? (window as Window & { Capacitor?: CapacitorPosterBridge }).Capacitor
+        : undefined;
+    if (cap?.isNativePlatform?.() && (cap?.Plugins?.CapacitorHttp?.get || isNativeProxyHttpAvailable())) {
+      const attempt1 = await runNativeImageRequest(
+        cleanSrc,
+        primaryOrigin ? { ...baseHeaders, Referer: `${primaryOrigin}/` } : baseHeaders,
+        options?.useProxy
+      );
+      if (attempt1) {
+        setCachedPosterByUrl(cleanSrc, attempt1);
+        return attempt1;
+      }
+      // Fallback retry without Referer (some image CDNs return 403 when given a different origin's Referer)
+      if (primaryOrigin) {
+        const attempt2 = await runNativeImageRequest(cleanSrc, baseHeaders, options?.useProxy);
+        if (attempt2) {
+          setCachedPosterByUrl(cleanSrc, attempt2);
+          return attempt2;
+        }
+      }
+      return null;
+    }
+
+    // Web path: fetch through proxyAwareFetch and strictly verify real image magic bytes
     try {
-      return options?.siteUrl ? new URL(options.siteUrl).origin : new URL(cleanSrc).origin;
+      const res = await proxyAwareFetch(
+        cleanSrc,
+        {
+          method: 'GET',
+          headers: { Accept: 'image/*,*/*;q=0.8' },
+        },
+        options?.useProxy !== false
+      );
+      if (!res.ok) return null;
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (ct && !ct.startsWith('image/') && !ct.includes('octet-stream')) {
+        return null;
+      }
+      const blob = await res.blob();
+      const dataUrl = await blobToDataUrl(blob);
+      if (dataUrl) {
+        setCachedPosterByUrl(cleanSrc, dataUrl);
+      }
+      return dataUrl;
     } catch {
-      return '';
+      return null;
     }
   })();
 
-  const session =
-    getEphemeralHostSession(cleanSrc) ||
-    (options?.siteUrl ? getEphemeralHostSession(options.siteUrl) : null);
-
-  const headers: Record<string, string> = {
-    Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-    'User-Agent': session?.userAgent || MOBILE_POSTER_UA,
-    ...(origin ? { Referer: `${origin}/` } : {}),
-    ...(session?.cookies ? { Cookie: session.cookies } : {}),
-  };
-
-  // Android APK path: native HTTP / SOCKS5 proxy bypasses CORS & attaches Referer + Cookie reliably
-  const cap =
-    typeof window !== 'undefined'
-      ? (window as Window & { Capacitor?: CapacitorPosterBridge }).Capacitor
-      : undefined;
-  const nativeHttp = cap?.Plugins?.CapacitorHttp;
-  if (cap?.isNativePlatform?.() && nativeHttp?.get) {
-    try {
-      const useSocks5 = shouldUseProxyForRequest(options?.useProxy);
-      const res =
-        useSocks5 && isNativeProxyHttpAvailable()
-          ? await nativeProxyHttpRequest({
-              url: cleanSrc,
-              method: 'GET',
-              headers,
-              connectTimeout: 7000,
-              readTimeout: 7000,
-              responseType: 'arraybuffer',
-              useProxy: true,
-            })
-          : await nativeHttp.get({
-              url: cleanSrc,
-              headers,
-              connectTimeout: 7000,
-              readTimeout: 7000,
-              responseType: 'arraybuffer',
-            });
-      if (!res || res.status < 200 || res.status >= 400 || typeof res.data !== 'string' || !res.data) {
-        return null;
-      }
-      const rawCt = String(res.headers?.['Content-Type'] || res.headers?.['content-type'] || '')
-        .split(';')[0]
-        .trim()
-        .toLowerCase();
-      if (rawCt && !rawCt.startsWith('image/') && rawCt !== 'application/octet-stream') {
-        return null;
-      }
-      const b64 = res.data.replace(/\s+/g, '');
-      const mime = rawCt.startsWith('image/')
-        ? rawCt
-        : b64.startsWith('iVBOR')
-          ? 'image/png'
-          : b64.startsWith('UklGR')
-            ? 'image/webp'
-            : b64.startsWith('R0lGOD')
-              ? 'image/gif'
-              : 'image/jpeg';
-      const candidate = `data:${mime};base64,${b64}`;
-      return isValidImageDataUrl(candidate) ? candidate : null;
-    } catch {
-      return null;
-    }
-  }
-
-  // Web path: fetch through proxyAwareFetch and strictly verify real image magic bytes
+  inFlightUrlFetches.set(cleanSrc, task);
   try {
-    const res = await proxyAwareFetch(
-      cleanSrc,
-      {
-        method: 'GET',
-        headers: { Accept: 'image/*,*/*;q=0.8' },
-      },
-      options?.useProxy !== false
-    );
-    if (!res.ok) return null;
-    const ct = (res.headers.get('content-type') || '').toLowerCase();
-    if (ct && !ct.startsWith('image/') && !ct.includes('octet-stream')) {
-      return null;
-    }
-    const blob = await res.blob();
-    return await blobToDataUrl(blob);
-  } catch {
-    return null;
+    return await task;
+  } finally {
+    inFlightUrlFetches.delete(cleanSrc);
   }
+}
+
+/**
+ * Eagerly caches a history item's cover image into L1 memory + IndexedDB right when playback
+ * starts or switches — so when the user later switches to another video and the original item
+ * returns to the history list, its cover is already persisted and renders instantaneously.
+ */
+export function prefetchPosterForHistoryItem(item: {
+  id?: string;
+  posterUrl?: string;
+  siteUrl?: string;
+  detailUrl?: string;
+  pageUrl?: string;
+  useProxy?: boolean;
+}): Promise<string | null> {
+  const id = (item.id || '').trim();
+  const posterUrl = (item.posterUrl || '').trim();
+  if (!id) return Promise.resolve(null);
+
+  const syncBound = bindCachedPosterFromUrlSync(id, posterUrl);
+  if (syncBound) return Promise.resolve(syncBound);
+
+  const existing = inFlightIdPrefetches.get(id);
+  if (existing) return existing;
+
+  const task = (async (): Promise<string | null> => {
+    const persisted = await getCachedPoster(id);
+    if (persisted) return persisted;
+    if (!posterUrl || !/^https?:\/\//i.test(posterUrl)) return null;
+    const dataUrl = await fetchPosterDataUrl(posterUrl, {
+      siteUrl: item.siteUrl || item.detailUrl || item.pageUrl,
+      useProxy: item.useProxy,
+    });
+    if (dataUrl) {
+      await setCachedPoster(id, dataUrl, posterUrl);
+      return dataUrl;
+    }
+    return null;
+  })();
+
+  inFlightIdPrefetches.set(id, task);
+  return task.finally(() => {
+    inFlightIdPrefetches.delete(id);
+  });
 }

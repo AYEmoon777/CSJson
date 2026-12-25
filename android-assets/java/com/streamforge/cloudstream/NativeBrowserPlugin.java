@@ -6,6 +6,7 @@ import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -23,6 +24,9 @@ import android.util.Base64;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.webkit.CookieManager;
 import android.webkit.SslErrorHandler;
 import android.webkit.ValueCallback;
@@ -3299,6 +3303,83 @@ public class NativeBrowserPlugin extends Plugin {
         }, "sf-proxy-http");
         worker.setDaemon(true);
         worker.start();
+    }
+
+    /**
+     * Switches native Android Activity screen orientation and optional immersive system bars:
+     * - "sensor_landscape" / "landscape": SCREEN_ORIENTATION_SENSOR_LANDSCAPE (auto-flips 90/270 via gravity sensor)
+     * - "portrait": SCREEN_ORIENTATION_PORTRAIT
+     * - "auto": SCREEN_ORIENTATION_UNSPECIFIED (returns to natural portrait/system orientation)
+     */
+    @PluginMethod
+    public void setScreenOrientation(final PluginCall call) {
+        final String mode = call.getString("orientation", "auto");
+        final boolean hasImmersive = call.hasOption("immersive");
+        final boolean immersive = call.getBoolean("immersive", false);
+        final Activity activity = getActivity();
+        if (activity == null || activity.isFinishing()) {
+            JSObject res = new JSObject();
+            res.put("ok", false);
+            call.resolve(res);
+            return;
+        }
+
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    int requested = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+                    if ("sensor_landscape".equalsIgnoreCase(mode) || "landscape".equalsIgnoreCase(mode)) {
+                        requested = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
+                    } else if ("portrait".equalsIgnoreCase(mode) || "sensor_portrait".equalsIgnoreCase(mode)) {
+                        requested = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+                    }
+                    activity.setRequestedOrientation(requested);
+
+                    if (hasImmersive) {
+                        Window window = activity.getWindow();
+                        if (window != null) {
+                            View decorView = window.getDecorView();
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                WindowInsetsController controller = window.getInsetsController();
+                                if (controller != null) {
+                                    if (immersive) {
+                                        controller.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                                        controller.setSystemBarsBehavior(
+                                                WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                                        );
+                                    } else {
+                                        controller.show(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                                    }
+                                }
+                            } else if (decorView != null) {
+                                if (immersive) {
+                                    decorView.setSystemUiVisibility(
+                                            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                                                    | View.SYSTEM_UI_FLAG_FULLSCREEN
+                                                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                                                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                                                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                                                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                                    );
+                                } else {
+                                    decorView.setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+                                }
+                            }
+                        }
+                    }
+
+                    JSObject res = new JSObject();
+                    res.put("ok", true);
+                    res.put("orientation", mode);
+                    call.resolve(res);
+                } catch (Throwable t) {
+                    JSObject res = new JSObject();
+                    res.put("ok", false);
+                    call.resolve(res);
+                }
+            }
+        });
     }
 
     @Override

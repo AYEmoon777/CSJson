@@ -1,38 +1,50 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { Film } from 'lucide-react';
+import { Film, Loader2 } from 'lucide-react';
 import {
   getEphemeralHostSession,
   isNativeProxyHttpAvailable,
-  nativeProxyHttpRequest,
 } from '../lib/nativeBrowser';
+import {
+  fetchPosterDataUrl,
+  getCachedPosterByUrlSync,
+  setCachedPosterByUrl,
+} from '../lib/posterCache';
 import { shouldUseProxyForRequest } from '../lib/proxyConfig';
-
-interface CapacitorHttpPosterResponse {
-  status: number;
-  headers?: Record<string, string>;
-  data?: unknown;
-}
 
 interface CapacitorPosterBridge {
   isNativePlatform?: () => boolean;
   Plugins?: {
     CapacitorHttp?: {
-      get?: (opts: {
-        url: string;
-        headers?: Record<string, string>;
-        connectTimeout?: number;
-        readTimeout?: number;
-        responseType?: 'arraybuffer' | 'blob' | 'text';
-      }) => Promise<CapacitorHttpPosterResponse>;
+      get?: (opts: unknown) => Promise<unknown>;
     };
   };
 }
 
-const MOBILE_POSTER_UA =
-  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+function isNativePosterHttpReady(): boolean {
+  if (typeof window === 'undefined') return false;
+  const cap = (window as Window & { Capacitor?: CapacitorPosterBridge }).Capacitor;
+  if (!cap?.isNativePlatform?.()) return false;
+  return Boolean(cap.Plugins?.CapacitorHttp?.get || isNativeProxyHttpAvailable());
+}
 
-// In-memory data URL cache for fetched hotlink/CF-protected posters (cleared on app exit)
-const fetchedPosterCache = new Map<string, string>();
+function shouldPreferNativeStage(
+  cleanSrc: string,
+  siteUrl?: string,
+  useProxy?: boolean
+): boolean {
+  if (!cleanSrc || !isNativePosterHttpReady()) return false;
+  if (getCachedPosterByUrlSync(cleanSrc)) return true;
+  // When global SOCKS5 proxy is enabled for this site on Android, WebView <img> bypasses or stalls
+  // on hotlink/proxy-only CDNs; route immediately through native SOCKS5 HTTP + Referer + Cookie.
+  if (shouldUseProxyForRequest(useProxy) && isNativeProxyHttpAvailable()) {
+    return true;
+  }
+  const hasSessionCookie = Boolean(
+    getEphemeralHostSession(cleanSrc)?.cookies ||
+      (siteUrl ? getEphemeralHostSession(siteUrl)?.cookies : false)
+  );
+  return hasSessionCookie;
+}
 
 interface SmartPosterImageProps {
   src?: string;
@@ -44,14 +56,15 @@ interface SmartPosterImageProps {
   showLabel?: boolean;
   onGiveUp?: () => void;
   onImageLoad?: (naturalWidth: number, naturalHeight: number) => void;
+  onDataUrlResolved?: (dataUrl: string) => void;
 }
 
 /**
- * Renders a remote video poster image with automatic hotlink / anti-bot fallback:
- * 1) Direct load with `no-referrer`.
- * 2) On Android APK failure, fetches bytes via native `CapacitorHttp` with site `Referer` +
- *    ephemeral `Cookie`/`UA` and renders as an in-memory data URL.
- * 3) On Web failure, retries with default referrer policy before showing the placeholder.
+ * Renders a remote video poster image with automatic proxy / hotlink / anti-bot handling:
+ * 1) Instant L1 memory cache hit shared with watch history posterCache.
+ * 2) On Android APK for proxy-routed or cookie-verified sites, fetches directly via native
+ *    SOCKS5/HTTP with site Referer + ephemeral Cookie + no-Referer retry (never hangs blank!).
+ * 3) Otherwise tries direct `no-referrer` load first, falling back to native HTTP or standard referrer.
  */
 export function SmartPosterImage({
   src,
@@ -63,119 +76,72 @@ export function SmartPosterImage({
   showLabel = true,
   onGiveUp,
   onImageLoad,
+  onDataUrlResolved,
 }: SmartPosterImageProps) {
   const cleanSrc = (src || '').trim();
   const [stage, setStage] = useState<'direct' | 'alt-ref' | 'native' | 'failed'>(() => {
     if (!cleanSrc) return 'failed';
-    return fetchedPosterCache.has(cleanSrc) ? 'native' : 'direct';
+    if (getCachedPosterByUrlSync(cleanSrc)) return 'native';
+    return shouldPreferNativeStage(cleanSrc, siteUrl, useProxy) ? 'native' : 'direct';
   });
   const [dataUrl, setDataUrl] = useState<string | undefined>(() =>
-    cleanSrc ? fetchedPosterCache.get(cleanSrc) : undefined
+    cleanSrc ? getCachedPosterByUrlSync(cleanSrc) : undefined
+  );
+  const [imgLoaded, setImgLoaded] = useState<boolean>(() =>
+    Boolean(cleanSrc && getCachedPosterByUrlSync(cleanSrc))
   );
 
   useEffect(() => {
     if (!cleanSrc) {
       setStage('failed');
       setDataUrl(undefined);
+      setImgLoaded(false);
       return;
     }
-    const cached = fetchedPosterCache.get(cleanSrc);
+    const cached = getCachedPosterByUrlSync(cleanSrc);
     if (cached) {
       setDataUrl(cached);
       setStage('native');
+      setImgLoaded(true);
+      onDataUrlResolved?.(cached);
     } else {
       setDataUrl(undefined);
-      setStage('direct');
+      setImgLoaded(false);
+      setStage(shouldPreferNativeStage(cleanSrc, siteUrl, useProxy) ? 'native' : 'direct');
     }
-  }, [cleanSrc]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cleanSrc, siteUrl, useProxy]);
 
   useEffect(() => {
     if (stage !== 'native' || !cleanSrc || dataUrl) return;
     let cancelled = false;
-    const cap =
-      typeof window !== 'undefined'
-        ? (window as Window & { Capacitor?: CapacitorPosterBridge }).Capacitor
-        : undefined;
-    const nativeHttp = cap?.Plugins?.CapacitorHttp;
-    if (!cap?.isNativePlatform?.() || !nativeHttp?.get) {
+    if (!isNativePosterHttpReady()) {
       setStage('failed');
       onGiveUp?.();
       return;
     }
 
-    const origin = (() => {
-      try {
-        return siteUrl ? new URL(siteUrl).origin : new URL(cleanSrc).origin;
-      } catch {
-        return '';
-      }
-    })();
-    const session =
-      getEphemeralHostSession(cleanSrc) ||
-      (siteUrl ? getEphemeralHostSession(siteUrl) : null);
-    const headers: Record<string, string> = {
-      Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-      'User-Agent': session?.userAgent || MOBILE_POSTER_UA,
-      ...(origin ? { Referer: `${origin}/` } : {}),
-      ...(session?.cookies ? { Cookie: session.cookies } : {}),
-    };
-
-    const useSocks5 = shouldUseProxyForRequest(useProxy);
-    const requestPromise =
-      useSocks5 && isNativeProxyHttpAvailable()
-        ? nativeProxyHttpRequest({
-            url: cleanSrc,
-            method: 'GET',
-            headers,
-            connectTimeout: 5000,
-            readTimeout: 5000,
-            responseType: 'arraybuffer',
-            useProxy: true,
-          })
-        : nativeHttp.get({
-            url: cleanSrc,
-            headers,
-            connectTimeout: 5000,
-            readTimeout: 5000,
-            responseType: 'arraybuffer',
-          });
-
-    requestPromise
-      .then((res) => {
+    void fetchPosterDataUrl(cleanSrc, { siteUrl, useProxy })
+      .then((resolved) => {
         if (cancelled) return;
-        if (!res || res.status < 200 || res.status >= 400 || typeof res.data !== 'string' || !res.data) {
-          setStage('failed');
-          onGiveUp?.();
-          return;
+        if (resolved) {
+          setCachedPosterByUrl(cleanSrc, resolved);
+          setDataUrl(resolved);
+          onDataUrlResolved?.(resolved);
+        } else {
+          // If native proxy/HTTP didn't succeed, fall back once to direct WebView load before giving up
+          setStage('alt-ref');
         }
-        const rawCt = String(res.headers?.['Content-Type'] || res.headers?.['content-type'] || '')
-          .split(';')[0]
-          .trim()
-          .toLowerCase();
-        if (rawCt && !rawCt.startsWith('image/')) {
-          setStage('failed');
-          onGiveUp?.();
-          return;
-        }
-        const mime = rawCt.startsWith('image/') ? rawCt : 'image/jpeg';
-        const url = `data:${mime};base64,${res.data.replace(/\s+/g, '')}`;
-        if (fetchedPosterCache.size > 120) {
-          const oldest = fetchedPosterCache.keys().next().value;
-          if (oldest) fetchedPosterCache.delete(oldest);
-        }
-        fetchedPosterCache.set(cleanSrc, url);
-        setDataUrl(url);
       })
       .catch(() => {
         if (cancelled) return;
-        setStage('failed');
-        onGiveUp?.();
+        setStage('alt-ref');
       });
 
     return () => {
       cancelled = true;
     };
-  }, [stage, cleanSrc, dataUrl, siteUrl, useProxy, onGiveUp]);
+  }, [stage, cleanSrc, dataUrl, siteUrl, useProxy, onGiveUp, onDataUrlResolved]);
 
   if (!cleanSrc || stage === 'failed') {
     return (
@@ -188,39 +154,49 @@ export function SmartPosterImage({
 
   const effectiveSrc = stage === 'native' ? dataUrl : cleanSrc;
   if (!effectiveSrc) {
-    return <div className={fallbackClassName} />;
+    return (
+      <div className={fallbackClassName}>
+        <Loader2 className="h-4 w-4 animate-spin opacity-55" />
+        {showLabel && <span className="text-[10px] opacity-70">加载封面中</span>}
+      </div>
+    );
   }
 
   return (
-    <img
-      src={effectiveSrc}
-      alt={alt}
-      draggable={false}
-      referrerPolicy={stage === 'alt-ref' ? 'strict-origin-when-cross-origin' : 'no-referrer'}
-      onLoad={(e) => {
-        const img = e.currentTarget;
-        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-          onImageLoad?.(img.naturalWidth, img.naturalHeight);
-        }
-      }}
-      onError={() => {
-        if (stage === 'direct') {
-          const cap =
-            typeof window !== 'undefined'
-              ? (window as Window & { Capacitor?: CapacitorPosterBridge }).Capacitor
-              : undefined;
-          if (cap?.isNativePlatform?.() && cap.Plugins?.CapacitorHttp?.get) {
-            setStage('native');
-          } else {
-            setStage('alt-ref');
+    <div className="relative inline-flex min-w-full h-full items-center justify-center">
+      {!imgLoaded && (
+        <div className={`absolute inset-0 pointer-events-none ${fallbackClassName}`}>
+          <Loader2 className="h-4 w-4 animate-spin opacity-50" />
+        </div>
+      )}
+      <img
+        src={effectiveSrc}
+        alt={alt}
+        draggable={false}
+        referrerPolicy={stage === 'alt-ref' ? 'strict-origin-when-cross-origin' : 'no-referrer'}
+        onLoad={(e) => {
+          const img = e.currentTarget;
+          setImgLoaded(true);
+          if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+            onImageLoad?.(img.naturalWidth, img.naturalHeight);
           }
-        } else {
-          setStage('failed');
-          onGiveUp?.();
-        }
-      }}
-      className={className}
-    />
+        }}
+        onError={() => {
+          setImgLoaded(false);
+          if (stage === 'direct') {
+            if (isNativePosterHttpReady()) {
+              setStage('native');
+            } else {
+              setStage('alt-ref');
+            }
+          } else {
+            setStage('failed');
+            onGiveUp?.();
+          }
+        }}
+        className={`${className} transition-opacity duration-200 ${imgLoaded ? 'opacity-100' : 'opacity-0'}`}
+      />
+    </div>
   );
 }
 

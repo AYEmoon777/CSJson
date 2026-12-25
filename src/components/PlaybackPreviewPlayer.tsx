@@ -77,6 +77,7 @@ import {
   setNativeFloatingPipMode,
   setNativeFloatingPipMuted,
   setNativeFloatingPipSubtitle,
+  setNativeScreenOrientation,
   startNativeFloatingPip,
   stopNativeFloatingPip,
   updateNativeFloatingPipBounds,
@@ -2152,9 +2153,11 @@ export const PlaybackPreviewPlayer = forwardRef<
     };
   }, [title, streamType, status]);
 
-  // Helper to apply/release ScreenOrientation lock gracefully
+  // Helper to apply/release ScreenOrientation lock gracefully (native Android sensor-landscape + Web API)
   const applyOrientationPreference = useCallback(
-    (mode: 'auto' | 'landscape' | 'portrait') => {
+    (mode: 'auto' | 'landscape' | 'portrait', options?: { immersive?: boolean }) => {
+      const nativeMode = mode === 'landscape' ? 'sensor_landscape' : mode;
+      void setNativeScreenOrientation(nativeMode, options?.immersive);
       try {
         const ori = (typeof screen !== 'undefined' ? screen.orientation : undefined) as
           | (ScreenOrientation & {
@@ -2174,6 +2177,20 @@ export const PlaybackPreviewPlayer = forwardRef<
     },
     []
   );
+
+  // Always release landscape lock & immersive bars if the player unmounts while in landscape fullscreen
+  useEffect(() => {
+    return () => {
+      if (fullscreenKindRef.current === 'landscape_fs') {
+        void setNativeScreenOrientation('auto', false);
+        try {
+          (screen.orientation as ScreenOrientation & { unlock?: () => void })?.unlock?.();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, []);
 
   // Sync cross-tab auto-floating ONLY on transitions AND never override user-pinned 应用内悬浮
   useEffect(() => {
@@ -2344,9 +2361,10 @@ export const PlaybackPreviewPlayer = forwardRef<
         (document as Document & { webkitFullscreenElement?: Element }).webkitFullscreenElement;
       if (!fsEl && nativeFsEnteredRef.current) {
         nativeFsEnteredRef.current = false;
+        fullscreenKindRef.current = null;
         setIsFullscreen(false);
         setOrientationMode('auto');
-        applyOrientationPreference('auto');
+        applyOrientationPreference('auto', { immersive: false });
       }
       window.requestAnimationFrame(() => {
         applyAspectRatio();
@@ -2359,9 +2377,10 @@ export const PlaybackPreviewPlayer = forwardRef<
       if (e.key === 'Escape' && isFullscreen) {
         e.preventDefault();
         nativeFsEnteredRef.current = false;
+        fullscreenKindRef.current = null;
         setIsFullscreen(false);
         setOrientationMode('auto');
-        applyOrientationPreference('auto');
+        applyOrientationPreference('auto', { immersive: false });
         const doc = document as Document & {
           webkitFullscreenElement?: Element;
           webkitExitFullscreen?: () => Promise<void> | void;
@@ -3051,7 +3070,7 @@ export const PlaybackPreviewPlayer = forwardRef<
           ? 'portrait'
           : 'auto';
     setOrientationMode(next);
-    applyOrientationPreference(next);
+    applyOrientationPreference(next, { immersive: isFullscreen && next === 'landscape' });
     window.setTimeout(() => {
       applyAspectRatio();
       if (useSingleNativeEngine) scheduleDockedBoundsSync();
@@ -3089,8 +3108,11 @@ export const PlaybackPreviewPlayer = forwardRef<
       }
       ytBaseRectRef.current = null;
       setIsFullscreen(true);
-      setOrientationMode('auto');
-      applyOrientationPreference('auto');
+      const wantsLandscape = mode === 'landscape_fs';
+      setOrientationMode(wantsLandscape ? 'landscape' : 'auto');
+      applyOrientationPreference(wantsLandscape ? 'landscape' : 'auto', {
+        immersive: wantsLandscape,
+      });
       onViewModeChangeRef.current?.(mode);
       if (ytModeRef.current) {
         const exp = getYoutubeExpandedRect({
@@ -3111,7 +3133,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         });
       }
 
-      // Optional non-blocking native browser fullscreen upgrade on desktop
+      // Optional non-blocking native browser fullscreen upgrade on desktop / Web
       const el = cardRef.current as
         | (HTMLDivElement & {
             webkitRequestFullscreen?: () => Promise<void> | void;
@@ -3123,6 +3145,9 @@ export const PlaybackPreviewPlayer = forwardRef<
             .requestFullscreen()
             .then(() => {
               nativeFsEnteredRef.current = true;
+              if (wantsLandscape) {
+                applyOrientationPreference('landscape', { immersive: true });
+              }
             })
             .catch(() => {});
         } else if (el?.webkitRequestFullscreen) {
@@ -3136,6 +3161,15 @@ export const PlaybackPreviewPlayer = forwardRef<
         applyAspectRatio();
         if (useSingleNativeEngine) scheduleDockedBoundsSync();
       });
+      if (wantsLandscape) {
+        // Re-fit video & native ExoPlayer surface once Android completes the 90°/270° rotation
+        for (const delay of [140, 320, 520]) {
+          window.setTimeout(() => {
+            applyAspectRatio();
+            if (useSingleNativeEngine) scheduleDockedBoundsSync();
+          }, delay);
+        }
+      }
     },
     [
       stopMotionLoops,
@@ -3155,6 +3189,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       fromRect?: { x: number; y: number; width: number; height: number };
       fromProgress?: number;
     }) => {
+      const wasLandscapeFs = fullscreenKindRef.current === 'landscape_fs';
       nativeFsEnteredRef.current = false;
       const doc = document as Document & {
         webkitFullscreenElement?: Element;
@@ -3170,12 +3205,12 @@ export const PlaybackPreviewPlayer = forwardRef<
         // ignore
       }
       setOrientationMode('auto');
-      applyOrientationPreference('auto');
+      applyOrientationPreference('auto', { immersive: false });
       hideControlsNow();
 
       const wasYoutube = ytModeRef.current;
       let startRect = options?.fromRect || null;
-      if (wasYoutube && options?.springToDocked && !startRect && videoWrapRef.current) {
+      if (wasYoutube && !wasLandscapeFs && options?.springToDocked && !startRect && videoWrapRef.current) {
         const r = videoWrapRef.current.getBoundingClientRect();
         if (r.width > 20 && r.height > 20) {
           startRect = { x: r.left, y: r.top, width: r.width, height: r.height };
@@ -3194,7 +3229,9 @@ export const PlaybackPreviewPlayer = forwardRef<
         videoWrapRef.current.style.transition = '';
       }
 
-      if (wasYoutube && options?.springToDocked && startRect) {
+      // Portrait pull-down fullscreen uses the smooth vertical spring back to top-docked;
+      // Landscape fullscreen rotates back to portrait directly so coordinates never mismatch across orientations.
+      if (wasYoutube && !wasLandscapeFs && options?.springToDocked && startRect) {
         const startP = typeof options.fromProgress === 'number' ? clamp01(options.fromProgress) : 1;
         portraitProgressRef.current = startP;
         exitingFsSpringRef.current = {
@@ -3211,7 +3248,7 @@ export const PlaybackPreviewPlayer = forwardRef<
 
       if (wasYoutube) {
         portraitProgressRef.current = 0;
-        window.requestAnimationFrame(() => {
+        const restoreDockedLayout = () => {
           const base = applyYoutubeBaseLayout();
           applyYoutubeFrame(0);
           ytCinemaBackdropRef.current?.({
@@ -3226,14 +3263,31 @@ export const PlaybackPreviewPlayer = forwardRef<
               : Math.round(resolveYoutubeTopOffset() + 240),
             portraitProgress: 0,
           });
+          if (useSingleNativeEngine) scheduleDockedBoundsSync();
+        };
+        window.requestAnimationFrame(() => {
+          restoreDockedLayout();
           onViewModeChangeRef.current?.('docked');
         });
+        if (wasLandscapeFs) {
+          for (const delay of [160, 340, 540]) {
+            window.setTimeout(restoreDockedLayout, delay);
+          }
+        }
       } else {
         onViewModeChangeRef.current?.('docked');
         window.requestAnimationFrame(() => {
           applyAspectRatio();
           if (useSingleNativeEngine) scheduleDockedBoundsSync();
         });
+        if (wasLandscapeFs) {
+          for (const delay of [160, 340]) {
+            window.setTimeout(() => {
+              applyAspectRatio();
+              if (useSingleNativeEngine) scheduleDockedBoundsSync();
+            }, delay);
+          }
+        }
       }
     },
     [
@@ -3313,9 +3367,10 @@ export const PlaybackPreviewPlayer = forwardRef<
     setResizeIndicator(null);
     if (isFullscreen) {
       nativeFsEnteredRef.current = false;
+      fullscreenKindRef.current = null;
       setIsFullscreen(false);
       setOrientationMode('auto');
-      applyOrientationPreference('auto');
+      applyOrientationPreference('auto', { immersive: false });
       if (document.fullscreenElement) {
         void document.exitFullscreen?.().catch(() => {});
       }
@@ -3390,9 +3445,10 @@ export const PlaybackPreviewPlayer = forwardRef<
     }
     if (isFullscreen) {
       nativeFsEnteredRef.current = false;
+      fullscreenKindRef.current = null;
       setIsFullscreen(false);
       setOrientationMode('auto');
-      applyOrientationPreference('auto');
+      applyOrientationPreference('auto', { immersive: false });
       if (document.fullscreenElement) {
         void document.exitFullscreen?.().catch(() => {});
       }
@@ -4953,7 +5009,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                           {durSec > 0 ? formatDurationMs(durSec * 1000) : '--:--'}
                         </span>
 
-                        {/* Fullscreen icon shown INSIDE bottom-right corner ONLY when top-docked (not mini, not already fullscreen) */}
+                        {/* Fullscreen icon shown INSIDE bottom-right corner ONLY when top-docked (enters sensor-landscape fullscreen) */}
                         {!isFullscreen && (
                           <button
                             type="button"
@@ -4962,8 +5018,8 @@ export const PlaybackPreviewPlayer = forwardRef<
                               e.stopPropagation();
                               enterPureFullscreen('landscape_fs');
                             }}
-                            aria-label="进入全屏"
-                            title="全屏播放"
+                            aria-label="进入横屏全屏"
+                            title="横屏全屏播放（支持重力感应切换横屏方向）"
                             className="ml-0.5 h-8 w-8 inline-flex items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/25 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)] shrink-0"
                           >
                             <Maximize2 className="h-4.5 w-4.5" />
