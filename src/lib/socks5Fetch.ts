@@ -8,7 +8,7 @@ import {
   validateProxyHostPort,
   type ProxyTestResult,
   type Socks5ProxyConfig,
-} from './proxyConfig';
+} from './proxyConfig.ts';
 
 const MAX_PROXY_REDIRECTS = 6;
 

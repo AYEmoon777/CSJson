@@ -1244,7 +1244,10 @@ public class InAppBrowserActivity extends Activity {
     }
 
     private boolean maybeScheduleAutoCloseOnStream() {
-        if (!autoCloseOnStream || autoCloseFinished || autoCloseStreamScheduled || !challengeCleared) {
+        if (!autoCloseOnStream || autoCloseFinished || autoCloseStreamScheduled) {
+            return false;
+        }
+        if (!challengeCleared && sawChallengeOnCurrentPage) {
             return false;
         }
         if (!hasFullMediaStreamCaptured()) {

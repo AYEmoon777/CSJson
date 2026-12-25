@@ -1176,9 +1176,21 @@ export function ExtractorWorkbench({
         onUpdateSite(siteId, (prev) => ({
           ...prev,
           playbackVerification: nextPv,
+          toolSteps: upsertPlaybackToolStep(prev.toolSteps, nextPv),
         }));
       }
       if (fullPlayable.length > 0) {
+        if (
+          selectedSite &&
+          (nextPv.usedBrowserSniff ||
+            nextPv.decryptionMethods?.includes('browser-network-sniff'))
+        ) {
+          onMemorizeSite?.({
+            ...selectedSite,
+            playbackVerification: nextPv,
+            toolSteps: upsertPlaybackToolStep(selectedSite.toolSteps, nextPv),
+          });
+        }
         setUnlockedDetailUrls((prev) => {
           if (!detailUrl || !(detailUrl in prev)) return prev;
           const next = { ...prev };
@@ -1478,6 +1490,36 @@ export function ExtractorWorkbench({
       return false;
     };
 
+    const memHitForVerify = findMatchingSiteMemory(memoryRecords, siteSnapshot);
+    const knownSiteMethods = [
+      ...(siteSnapshot.playbackVerification?.decryptionMethods || []),
+      ...(memHitForVerify?.record.decryptionMethods || []),
+    ];
+    const hasStaticMethod = knownSiteMethods.some(
+      (m) => m && m !== 'browser-network-sniff'
+    );
+    const preferSavedBrowserTemplate =
+      opts?.forceBrowserSniff === undefined &&
+      opts?.enableBrowserSniffOverride !== false &&
+      !hasStaticMethod &&
+      Boolean(
+        siteSnapshot.requiresWebView ||
+          siteSnapshot.playbackVerification?.usedBrowserSniff ||
+          memHitForVerify?.record.usedBrowserSniff ||
+          knownSiteMethods.includes('browser-network-sniff')
+      );
+    const effectiveEnableBrowserSniff =
+      opts?.enableBrowserSniffOverride !== undefined
+        ? opts.enableBrowserSniffOverride
+        : Boolean(
+            enableBrowserSniff ||
+              opts?.forceBrowserSniff ||
+              preferSavedBrowserTemplate
+          );
+    const effectiveForceBrowserSniff = Boolean(
+      opts?.forceBrowserSniff || preferSavedBrowserTemplate
+    );
+
     try {
       await verifyPoolRef.current.enqueue(taskKey, async () => {
         const result = await withUiTimeout(
@@ -1486,11 +1528,8 @@ export function ExtractorWorkbench({
             {
               query: effectiveQuery,
               detailUrl: effectiveDetailUrl,
-              enableBrowserSniff:
-                opts?.enableBrowserSniffOverride !== undefined
-                  ? opts.enableBrowserSniffOverride
-                  : Boolean(enableBrowserSniff || opts?.forceBrowserSniff),
-              forceBrowserSniff: Boolean(opts?.forceBrowserSniff),
+              enableBrowserSniff: effectiveEnableBrowserSniff,
+              forceBrowserSniff: effectiveForceBrowserSniff,
             },
             {
               customCookie,
@@ -5624,6 +5663,74 @@ export function ExtractorWorkbench({
                               </div>
                             )}
 
+                            {/* Universal fallback actions whenever no playable main-feature stream was captured */}
+                            {(() => {
+                              if (visiblePlayableCount > 0) return null;
+                              if (pv.adblockBlocked && !pv.challengeExpired) return null;
+                              const hs = getHostSessionStatus(selectedSite.mainUrl, sessionNowTick);
+                              const hasCdnWaf403 = pv.routes.some(
+                                (r) =>
+                                  !r.playable &&
+                                  !r.isAdSuspect &&
+                                  !r.isShortClip &&
+                                  r.playlistStatus === 403 &&
+                                  /cloudflare|防盗链|blocked|challenge|拦截/i.test(
+                                    `${r.statusText} ${r.errorReason || ''}`
+                                  )
+                              );
+                              const alreadyShowsReverify =
+                                Boolean(pv.challengeExpired) ||
+                                Boolean(hs?.expired) ||
+                                (hasCdnWaf403 && visiblePlayableCount === 0);
+                              if (alreadyShowsReverify) return null;
+                              const openTarget = pvDetailUrl || selectedSite.mainUrl;
+                              const retryKey = pvDetailUrl
+                                ? getTaskKey(selectedSite.id, pvDetailUrl)
+                                : getTaskKey(selectedSite.id, `__query__:${searchTestQuery.trim() || '__auto__'}`);
+                              const isRetryBusy =
+                                verifyQueueSnap.activeKeys.includes(retryKey) ||
+                                verifyQueueSnap.queuedKeys.includes(retryKey);
+                              return (
+                                <div className="rounded-lg border border-blue-200/80 bg-blue-50/70 px-2.5 py-2 space-y-2 text-[11px] text-slate-700">
+                                  <p className="leading-snug text-slate-700">
+                                    部分站点需点击播放器或等待动态脚本后才请求直链。可直接打开内置浏览器轻点一下播放，捕获正片后自动返回并记住本站抓流模板。
+                                  </p>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void handleOpenInAppBrowser(openTarget, {
+                                          verifyOnly: true,
+                                          autoCloseOnStream: true,
+                                        })
+                                      }
+                                      className="inline-flex shrink-0 items-center gap-1 rounded-md bg-blue-600 px-2.5 py-1.5 text-[11px] font-medium text-white shadow-xs hover:bg-blue-700 transition-colors"
+                                    >
+                                      <Globe className="w-3.5 h-3.5" aria-hidden="true" />
+                                      内置浏览器打开并自动抓流
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isRetryBusy}
+                                      onClick={() =>
+                                        void handleVerifyPlayback({
+                                          detailUrl: pvDetailUrl || undefined,
+                                          forceBrowserSniff: true,
+                                          enableBrowserSniffOverride: true,
+                                          skipAutoBrowserPrompt: true,
+                                          forceRefresh: true,
+                                        })
+                                      }
+                                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-blue-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-blue-700 hover:bg-blue-50 disabled:opacity-60 transition-colors"
+                                    >
+                                      <Compass className="w-3.5 h-3.5" aria-hidden="true" />
+                                      {isRetryBusy ? '正在后台模拟点击抓流...' : '后台模拟点击重抓'}
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })()}
+
                             {/* Per-site adaptive script memory hint */}
                             {pv.scriptCacheStatus && (
                               <div className="flex flex-wrap items-center gap-1.5 text-[11px] pt-1">
@@ -6210,7 +6317,7 @@ export function ExtractorWorkbench({
                             );
                           })() : hiddenAdRouteCount > 0 ? (
                             <div className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
-                              已自动剔除 {hiddenAdRouteCount} 条疑似广告/直播短窗/短片/预览线路，不在此处展示。请点击上方「真机抓流强制重测」或在内置浏览器中播放正片后再回填。
+                              已自动剔除 {hiddenAdRouteCount} 条疑似广告/直播短窗/短片/预览线路。可直接点击上方「内置浏览器打开并自动抓流」播放正片后自动回填，或尝试「后台模拟点击重抓」。
                             </div>
                           ) : null}
 

@@ -801,6 +801,33 @@ export async function sniffPlaybackInHeadlessBrowser(
         } catch {
           // ignore body read errors
         }
+      } else if (
+        resp.status() >= 200 &&
+        resp.status() < 400 &&
+        !ct.startsWith('image/') &&
+        !ct.startsWith('font/') &&
+        !ct.startsWith('audio/') &&
+        !/\.(?:jpe?g|png|gif|webp|svg|ico|woff2?|ttf)(?:[?#]|$)/i.test(respUrl)
+      ) {
+        const clHeader = Number(resp.headers()['content-length'] || 0);
+        if (!clHeader || clHeader <= 524288) {
+          try {
+            const text = await resp.text();
+            if (text.replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U')) {
+              recordStream({
+                url: respUrl,
+                contentType: 'application/vnd.apple.mpegurl',
+                referer: reqHeaders['referer'] || frameUrl || detailUrl,
+                origin: reqHeaders['origin'],
+                cookie: reqHeaders['cookie'],
+                embedUrl: frameUrl && frameUrl !== detailUrl ? frameUrl : undefined,
+                serverLabel: '伪装 MIME #EXTM3U 抓流',
+              });
+            }
+          } catch {
+            // ignore non-text or evicted bodies
+          }
+        }
       }
     });
 
@@ -846,7 +873,22 @@ export async function sniffPlaybackInHeadlessBrowser(
       // Try clicking generic play overlays in main frame or embedded player iframes
       for (const frame of page.frames()) {
         if (streams.length > 0) break;
-        for (const selector of ['video', '.plyr__control--overlaid', '.vjs-big-play-button', '[class*="play-btn"]']) {
+        for (const selector of [
+          '[data-plyr="play"]',
+          '.plyr__control--overlaid',
+          '.dplayer-play-icon',
+          '.art-icon-state',
+          '.vjs-big-play-button',
+          '.jw-display-icon-container',
+          '.play-overlay',
+          '.player-cover',
+          '.video-cover',
+          '[class*="play-btn"]',
+          'button[aria-label*="Play" i]',
+          'button[aria-label*="播放"]',
+          '[role="button"][aria-label*="Play" i]',
+          'video',
+        ]) {
           try {
             const loc = frame.locator(selector).first();
             if ((await loc.count()) > 0) {
