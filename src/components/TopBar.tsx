@@ -1,13 +1,14 @@
 import { Download, Loader2, Network, Upload } from 'lucide-react';
 import { formatProxyEndpointLabel, type Socks5ProxyConfig } from '../lib/proxyConfig';
 
-export type WorkspaceTab = 'extractor' | 'memory' | 'repo' | 'android';
+export type WorkspaceTab = 'extractor' | 'history' | 'memory' | 'repo' | 'android';
 
 interface TopBarProps {
   activeTab: WorkspaceTab;
   onSelectTab: (tab: WorkspaceTab) => void;
   nonEmptyRepoCount: number;
   totalSiteCount: number;
+  historyCount?: number;
   memoryCount?: number;
   hasAppUpdate?: boolean;
   proxyConfig: Socks5ProxyConfig;
@@ -18,11 +19,12 @@ interface TopBarProps {
   isRestoring?: boolean;
 }
 
-const NAV_ITEMS: { id: WorkspaceTab; label: string }[] = [
+const NAV_ITEMS: { id: WorkspaceTab; label: string; mobileLabel?: string }[] = [
   { id: 'extractor', label: '提取工坊' },
-  { id: 'memory', label: '历史记忆库' },
-  { id: 'repo', label: 'JSON 仓库' },
-  { id: 'android', label: 'GitHub 同步' },
+  { id: 'history', label: '观看历史', mobileLabel: '历史' },
+  { id: 'memory', label: '历史记忆库', mobileLabel: '记忆库' },
+  { id: 'repo', label: 'JSON 仓库', mobileLabel: '仓库' },
+  { id: 'android', label: 'GitHub 同步', mobileLabel: 'GitHub' },
 ];
 
 export function TopBar({
@@ -30,6 +32,7 @@ export function TopBar({
   onSelectTab,
   nonEmptyRepoCount,
   totalSiteCount,
+  historyCount = 0,
   memoryCount = 0,
   hasAppUpdate = false,
   proxyConfig,
@@ -74,7 +77,12 @@ export function TopBar({
         <nav aria-label="主导航" className="hidden md:flex items-center gap-5 lg:gap-6">
           {NAV_ITEMS.map((item) => {
             const isActive = activeTab === item.id;
-            const suffix = item.id === 'memory' && memoryCount > 0 ? ` (${memoryCount})` : '';
+            const suffix =
+              item.id === 'memory' && memoryCount > 0
+                ? ` (${memoryCount})`
+                : item.id === 'history' && historyCount > 0
+                  ? ` (${historyCount})`
+                  : '';
             const showDot = item.id === 'android' && hasAppUpdate;
             return (
               <button
@@ -202,7 +210,12 @@ export function TopBar({
                 isActive ? 'text-blue-600' : 'text-slate-600'
               }`}
             >
-              <span>{item.label}</span>
+              <span>{item.mobileLabel || item.label}</span>
+              {item.id === 'history' && historyCount > 0 && (
+                <span className="font-mono tabular-nums text-[10px] text-slate-400">
+                  {historyCount > 99 ? '99+' : historyCount}
+                </span>
+              )}
               {proxyEnabled && (
                 <span
                   data-testid={`mobile-tab-proxy-badge-${item.id}`}

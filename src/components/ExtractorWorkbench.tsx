@@ -211,6 +211,15 @@ interface ExtractorWorkbenchProps {
   globalProxyEnabled?: boolean;
   onToggleSiteProxy?: (siteId: string) => void;
   onOpenProxySettings?: () => void;
+  onRecordWatchHistory?: (input: import('../lib/watchHistory').WatchHistoryUpsertInput) => string;
+  onUpdateWatchProgress?: (
+    id: string,
+    currentTimeSeconds: number,
+    durationSeconds?: number,
+    extras?: { resolutionLabel?: string }
+  ) => void;
+  pendingHistoryInspect?: { detailUrl?: string; siteUrl?: string; triggerId: number } | null;
+  onConsumePendingHistoryInspect?: () => void;
 }
 
 type InputMode = 'auto' | 'url' | 'html';
@@ -248,6 +257,10 @@ export function ExtractorWorkbench({
   onGoToMemory,
   globalProxyEnabled = false,
   onToggleSiteProxy,
+  onRecordWatchHistory,
+  onUpdateWatchProgress,
+  pendingHistoryInspect = null,
+  onConsumePendingHistoryInspect,
 }: ExtractorWorkbenchProps) {
   const [newCatName, setNewCatName] = useState('');
   const [newCatPath, setNewCatPath] = useState('');
@@ -277,6 +290,25 @@ export function ExtractorWorkbench({
       setInputMode('auto');
     }
   }, [pendingAutoRun?.triggerId, pendingAutoRun?.url]);
+
+  useEffect(() => {
+    if (!pendingHistoryInspect) return;
+    if (pendingHistoryInspect.detailUrl) {
+      setVerifyDetailUrl(pendingHistoryInspect.detailUrl);
+      setSelectedVideoUrl(pendingHistoryInspect.detailUrl);
+      focusedVideoUrlRef.current = pendingHistoryInspect.detailUrl;
+      const hitSite = sitesRef.current.find(
+        (s) =>
+          (pendingHistoryInspect.siteUrl && s.mainUrl === pendingHistoryInspect.siteUrl) ||
+          (pendingHistoryInspect.detailUrl && pendingHistoryInspect.detailUrl.startsWith(s.mainUrl))
+      );
+      if (hitSite) {
+        onSelectSite(hitSite.id);
+      }
+    }
+    onConsumePendingHistoryInspect?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingHistoryInspect?.triggerId]);
 
   const sitesRef = useRef(sites);
   sitesRef.current = sites;
@@ -411,6 +443,7 @@ export function ExtractorWorkbench({
     embedUrl?: string;
     pageUrl?: string;
     initialSeekSeconds?: number;
+    historyId?: string;
   } | null>(null);
 
   // Silent lossless video frame slices keyed by siteId::detailUrl::streamUrl
@@ -2303,6 +2336,75 @@ export function ExtractorWorkbench({
           ),
         }
       : route.capturedHeaders;
+    const detailKey = pv.testedDetailUrl ? cacheKeyFor(selectedSite?.id || '', pv.testedDetailUrl) : '';
+    const cachedVideo = detailKey ? videoPlaybackCacheRef.current[detailKey] : undefined;
+    const posterUrl =
+      cachedVideo?.posterUrl ||
+      (pv.testedDetailUrl ? resolvedPosters[pv.testedDetailUrl] : undefined) ||
+      undefined;
+    const seriesCtx =
+      pv.seriesCatalog ||
+      (selectedSite && activeSeriesCatalogRef.current?.siteId === selectedSite.id
+        ? activeSeriesCatalogRef.current.catalog
+        : null);
+    const isSeries = Boolean(seriesCtx && seriesCtx.isSeries && seriesCtx.totalEpisodes > 1);
+    const activeSourceGroup =
+      pv.testedDetailUrl && seriesCtx
+        ? seriesCtx.sources.find((srcGroup) =>
+            srcGroup.episodes.some((ep) => ep.url === pv.testedDetailUrl)
+          )
+        : undefined;
+    const activeEpLabel = activeSourceGroup?.episodes.find(
+      (ep) => ep.url === pv.testedDetailUrl
+    )?.label;
+    const primaryMethod =
+      route.source === 'browser-sniff'
+        ? 'browser-network-sniff'
+        : pv.decryptionMethods?.[0] || route.source;
+    const specLabel = route.videoSpec
+      ? [
+          route.videoSpec.width && route.videoSpec.height
+            ? `${route.videoSpec.width}×${route.videoSpec.height}`
+            : route.videoSpec.qualityLabel || undefined,
+          route.videoSpec.codecLabel,
+        ]
+          .filter(Boolean)
+          .join(' · ') || undefined
+      : undefined;
+    const historyId = onRecordWatchHistory?.({
+      title: pv.testedTitle || selectedSite?.name || '未命名影片',
+      siteId: selectedSite?.id,
+      siteName: selectedSite?.name,
+      siteUrl: selectedSite?.mainUrl,
+      detailUrl: pv.testedDetailUrl,
+      pageUrl,
+      embedUrl: route.embedUrl,
+      posterUrl: posterUrl || pv.testedMetadata?.posterUrl,
+      streamUrl: route.streamUrl,
+      streamType: route.streamType,
+      serverLabel: route.serverLabel,
+      referer: normalizedHeaders?.referer,
+      origin: normalizedHeaders?.origin,
+      userAgent: normalizedHeaders?.userAgent,
+      resolutionLabel: specLabel,
+      captureMethod: primaryMethod,
+      episodeLabel: activeEpLabel,
+      lineName: activeSourceGroup?.label,
+      isSeries,
+      useProxy: isSiteProxyEnabled(selectedSite),
+      requiresChallenge: Boolean(pv.challengeExpired || pv.usedBrowserSniff),
+      lastSource:
+        route.source === 'browser-sniff' || pv.usedBrowserSniff ? 'silent_sniff' : 'direct',
+      currentTimeSeconds:
+        typeof initialSeekSeconds === 'number' && initialSeekSeconds > 0
+          ? initialSeekSeconds
+          : undefined,
+      durationSeconds:
+        typeof route.durationSeconds === 'number' && route.durationSeconds > 0
+          ? route.durationSeconds
+          : undefined,
+      incrementWatchCount: true,
+    });
     setPreviewRoute({
       src: buildMediaProxyUrl(route.streamUrl, activeToken, originalRouteIdx),
       rawUrl: route.streamUrl,
@@ -2312,6 +2414,7 @@ export function ExtractorWorkbench({
       embedUrl: route.embedUrl,
       pageUrl,
       initialSeekSeconds,
+      historyId,
     });
   }
 
@@ -7110,6 +7213,32 @@ export function ExtractorWorkbench({
                         useProxy={isSiteProxyEnabled(selectedSite)}
                         globalProxyEnabled={globalProxyEnabled}
                         initialSeekSeconds={previewRoute.initialSeekSeconds}
+                        onPlaybackReady={({ durationSeconds, videoWidth, videoHeight }) => {
+                          if (!previewRoute.historyId || !onUpdateWatchProgress) return;
+                          onUpdateWatchProgress(previewRoute.historyId, 0, durationSeconds, {
+                            resolutionLabel:
+                              videoWidth && videoHeight ? `${videoWidth}×${videoHeight}` : undefined,
+                          });
+                        }}
+                        onPlaybackProgress={({
+                          currentTimeSeconds,
+                          durationSeconds,
+                          videoWidth,
+                          videoHeight,
+                        }) => {
+                          if (!previewRoute.historyId || !onUpdateWatchProgress) return;
+                          onUpdateWatchProgress(
+                            previewRoute.historyId,
+                            currentTimeSeconds,
+                            durationSeconds,
+                            {
+                              resolutionLabel:
+                                videoWidth && videoHeight
+                                  ? `${videoWidth}×${videoHeight}`
+                                  : undefined,
+                            }
+                          );
+                        }}
                         onOpenEmbed={() => {
                           const targetPage =
                             previewRoute.embedUrl &&

@@ -9,6 +9,11 @@ import { UpdatePromptModal } from './components/UpdatePromptModal';
 import { BackupRestoreModal } from './components/BackupRestoreModal';
 import { ProxySettingsModal } from './components/ProxySettingsModal';
 import {
+  WatchHistoryView,
+  type WatchHistoryResumeStatus,
+} from './components/WatchHistoryView';
+import { PlaybackPreviewPlayer } from './components/PlaybackPreviewPlayer';
+import {
   BUILD_APP_VERSION,
   BUILD_APP_VERSION_CODE,
   checkGitHubAppUpdate,
@@ -43,8 +48,28 @@ import type { RepoImportMode } from './lib/repoImporter';
 import {
   clearEphemeralHostSession,
   configureNativeProxy,
+  getEphemeralHostSession,
+  isNativeAutoChallengeAvailable,
+  isNativeBrowserAvailable,
+  isNativePlaybackSniffAvailable,
+  openNativeBrowser,
   proxyAwareFetch,
+  sniffNativePlayback,
+  solveNativeChallenge,
 } from './lib/nativeBrowser';
+import {
+  formatHistoryTime,
+  getResumeTargetPageUrl,
+  loadWatchHistory,
+  removeWatchHistoryItem,
+  saveWatchHistory,
+  shouldAutoResumeViaSniff,
+  updateWatchProgress,
+  upsertWatchHistory,
+  type WatchHistoryItem,
+  type WatchHistoryUpsertInput,
+} from './lib/watchHistory';
+import { isLikelyAdOrPreviewStreamUrl } from './lib/autoDecrypt';
 import {
   collectDirectHostList,
   formatProxyEndpointLabel,
@@ -112,6 +137,25 @@ export default function App() {
     query?: string;
     triggerId: number;
   } | null>(null);
+  const [watchHistory, setWatchHistory] = useState<WatchHistoryItem[]>(() => loadWatchHistory());
+  const [pendingHistoryInspect, setPendingHistoryInspect] = useState<{
+    detailUrl?: string;
+    siteUrl?: string;
+    triggerId: number;
+  } | null>(null);
+  const [historyResumeStatus, setHistoryResumeStatus] =
+    useState<WatchHistoryResumeStatus | null>(null);
+  const [historyPlayerState, setHistoryPlayerState] = useState<{
+    item: WatchHistoryItem;
+    src: string;
+    rawUrl: string;
+    streamType: 'hls' | 'mp4' | 'dash';
+    title: string;
+    requestHeaders?: import('./types/cloudstream').CapturedStreamHeaders;
+    initialSeekSeconds: number;
+    attemptedFallback: boolean;
+  } | null>(null);
+  const historyResumeTokenRef = useRef(0);
 
   // Auto-update check state (GitHub Releases)
   const [currentVersion, setCurrentVersion] = useState<AppVersionInfo>({
@@ -159,6 +203,10 @@ export default function App() {
   useEffect(() => {
     saveSiteMemoryRecords(siteMemoryRecords);
   }, [siteMemoryRecords]);
+
+  useEffect(() => {
+    saveWatchHistory(watchHistory);
+  }, [watchHistory]);
 
   // One-time backfill for sites that were already decrypted/playable before memory auto-sync fixes
   useEffect(() => {
@@ -578,6 +626,404 @@ export default function App() {
     }
   }
 
+  function handleRecordWatchHistory(input: WatchHistoryUpsertInput): string {
+    let createdId = input.id || '';
+    setWatchHistory((prev) => {
+      const res = upsertWatchHistory(prev, input);
+      createdId = res.record.id;
+      return res.items;
+    });
+    return createdId;
+  }
+
+  function handleUpdateWatchProgress(
+    id: string,
+    currentTimeSeconds: number,
+    durationSeconds?: number,
+    extras?: { resolutionLabel?: string }
+  ) {
+    setWatchHistory((prev) =>
+      updateWatchProgress(prev, id, currentTimeSeconds, durationSeconds, extras)
+    );
+  }
+
+  function handleDeleteWatchHistoryItem(id: string) {
+    setWatchHistory((prev) => removeWatchHistoryItem(prev, id));
+    if (historyPlayerState?.item.id === id) {
+      setHistoryPlayerState(null);
+    }
+    showNotice('已删除该条观看历史');
+  }
+
+  function handleClearWatchHistory() {
+    setWatchHistory([]);
+    setHistoryPlayerState(null);
+    showNotice('已清空全部观看历史');
+  }
+
+  function openHistoryStreamInPlayer(params: {
+    item: WatchHistoryItem;
+    streamUrl: string;
+    streamType: 'hls' | 'mp4' | 'dash';
+    referer?: string;
+    origin?: string;
+    userAgent?: string;
+    cookie?: string;
+    initialSeekSeconds: number;
+    attemptedFallback: boolean;
+  }) {
+    const session = getEphemeralHostSession(params.item.detailUrl || params.item.siteUrl || params.streamUrl);
+    setHistoryPlayerState({
+      item: params.item,
+      src: params.streamUrl,
+      rawUrl: params.streamUrl,
+      streamType: params.streamType,
+      title: params.item.episodeLabel
+        ? `${params.item.title} · ${params.item.episodeLabel}`
+        : params.item.title,
+      requestHeaders: {
+        ...(params.referer || params.item.referer
+          ? { referer: params.referer || params.item.referer }
+          : {}),
+        ...(params.origin || params.item.origin
+          ? { origin: params.origin || params.item.origin }
+          : {}),
+        ...(params.userAgent || session?.userAgent || params.item.userAgent
+          ? { userAgent: params.userAgent || session?.userAgent || params.item.userAgent }
+          : {}),
+        ...(params.cookie || session?.cookies
+          ? { cookie: params.cookie || session?.cookies }
+          : {}),
+      },
+      initialSeekSeconds: params.initialSeekSeconds,
+      attemptedFallback: params.attemptedFallback,
+    });
+  }
+
+  async function handleResumeWatchHistory(
+    item: WatchHistoryItem,
+    options?: { fromStart?: boolean; forceRefresh?: boolean; skipDirect?: boolean }
+  ) {
+    const myToken = ++historyResumeTokenRef.current;
+    const seekSec = options?.fromStart || item.completed ? 0 : Math.max(0, item.currentTimeSeconds);
+    const useProxyFlag = item.useProxy !== undefined ? item.useProxy : true;
+    const pageUrl = getResumeTargetPageUrl(item);
+
+    // Fast direct play when we have a fresh stream URL and caller didn't force refresh
+    const shouldTryDirect =
+      !options?.forceRefresh &&
+      !options?.skipDirect &&
+      Boolean(item.streamUrl && /^https?:\/\//i.test(item.streamUrl)) &&
+      !shouldAutoResumeViaSniff(item);
+
+    if (shouldTryDirect && item.streamUrl) {
+      setWatchHistory((prev) =>
+        upsertWatchHistory(prev, {
+          ...item,
+          incrementWatchCount: true,
+          currentTimeSeconds: seekSec > 0 ? seekSec : item.currentTimeSeconds,
+        }).items
+      );
+      setHistoryResumeStatus(null);
+      openHistoryStreamInPlayer({
+        item,
+        streamUrl: item.streamUrl,
+        streamType: item.streamType || 'hls',
+        initialSeekSeconds: seekSec,
+        attemptedFallback: false,
+      });
+      if (seekSec >= 2) {
+        showNotice(`正在从 ${formatHistoryTime(seekSec)} 继续播放`);
+      }
+      return;
+    }
+
+    if (!pageUrl) {
+      showNotice('该条记录缺少原视频播放页链接，无法自动重抓直链');
+      return;
+    }
+
+    const clearIfStale = () => historyResumeTokenRef.current !== myToken;
+    const pickBestStream = <
+      T extends { streamUrl: string; streamType?: string; referer?: string; origin?: string; userAgent?: string; cookie?: string }
+    >(
+      streams: T[]
+    ): T | null => {
+      const clean = streams.filter(
+        (s) => Boolean(s?.streamUrl) && !isLikelyAdOrPreviewStreamUrl(s.streamUrl)
+      );
+      return clean[0] || streams[0] || null;
+    };
+
+    const canSilentSniff = isNativePlaybackSniffAvailable();
+    const canAutoChallenge = isNativeAutoChallengeAvailable();
+    const canOpenBrowser = isNativeBrowserAvailable();
+
+    // Non-native web fallback: hand off to ExtractorWorkbench to run server decryption
+    if (!canSilentSniff && !canOpenBrowser && !canAutoChallenge) {
+      setPendingHistoryInspect({
+        detailUrl: pageUrl,
+        siteUrl: item.siteUrl,
+        triggerId: Date.now(),
+      });
+      setActiveTab('extractor');
+      showNotice('当前环境不支持后台静默抓流，已为你打开提取工坊以便重新解密');
+      return;
+    }
+
+    try {
+      // Phase 1: Try silent background stream capture first (zero popup if no human check needed)
+      if (canSilentSniff && !item.requiresChallenge) {
+        setHistoryResumeStatus({
+          itemId: item.id,
+          phase: 'sniffing',
+          message: '正在后台静默捕获视频流...',
+        });
+        const session = getEphemeralHostSession(pageUrl);
+        const sniffRes = await sniffNativePlayback(pageUrl, {
+          ua: 'mobile',
+          cookie: session?.cookies,
+          referer: item.siteUrl || pageUrl,
+          timeoutMs: 11000,
+          useProxy: useProxyFlag,
+        });
+        if (clearIfStale()) return;
+
+        const best = pickBestStream(sniffRes.streams || []);
+        if (best) {
+          const stType = (best.streamType === 'mp4' || best.streamType === 'dash'
+            ? best.streamType
+            : 'hls') as 'hls' | 'mp4' | 'dash';
+          const updatedItem: WatchHistoryItem = {
+            ...item,
+            streamUrl: best.streamUrl,
+            streamType: stType,
+            referer: best.referer || item.referer,
+            origin: best.origin || item.origin,
+            userAgent: best.userAgent || item.userAgent,
+            captureMethod: 'browser-network-sniff',
+            lastSource: 'silent_sniff',
+            requiresChallenge: false,
+          };
+          setWatchHistory((prev) =>
+            upsertWatchHistory(prev, {
+              ...updatedItem,
+              incrementWatchCount: true,
+              currentTimeSeconds: seekSec > 0 ? seekSec : item.currentTimeSeconds,
+            }).items
+          );
+          setHistoryResumeStatus(null);
+          openHistoryStreamInPlayer({
+            item: updatedItem,
+            streamUrl: best.streamUrl,
+            streamType: stType,
+            referer: best.referer,
+            origin: best.origin,
+            userAgent: best.userAgent,
+            cookie: best.cookie,
+            initialSeekSeconds: seekSec,
+            attemptedFallback: true,
+          });
+          showNotice(
+            seekSec >= 2
+              ? `后台抓流成功，正从 ${formatHistoryTime(seekSec)} 继续播放`
+              : '后台抓流成功，已开始播放'
+          );
+          return;
+        }
+      }
+
+      // Phase 2: Needs human challenge checkbox OR silent sniff didn't find stream —
+      // auto-popup built-in browser that auto-closes right after verification/stream capture
+      if (canOpenBrowser) {
+        setHistoryResumeStatus({
+          itemId: item.id,
+          phase: 'verifying',
+          message: '正在打开内置浏览器过验证并自动返回...',
+        });
+        const brRes = await openNativeBrowser({
+          url: pageUrl,
+          ua: 'mobile',
+          autoCloseOnPass: true,
+          autoCaptureHtml: true,
+          verifyOnly: true,
+          autoCloseOnStream: true,
+          useProxy: useProxyFlag,
+        });
+        if (clearIfStale()) return;
+
+        const browserStreams = brRes?.capturedStreams || [];
+        const bestFromBrowser = pickBestStream(
+          browserStreams.map((s) => ({
+            streamUrl: s.url,
+            streamType: s.streamType,
+            referer: s.referer,
+            origin: s.origin,
+            userAgent: brRes?.userAgent,
+            cookie: brRes?.cookies,
+          }))
+        );
+        if (bestFromBrowser) {
+          const stType = (bestFromBrowser.streamType === 'mp4' ||
+          bestFromBrowser.streamType === 'dash'
+            ? bestFromBrowser.streamType
+            : 'hls') as 'hls' | 'mp4' | 'dash';
+          const updatedItem: WatchHistoryItem = {
+            ...item,
+            streamUrl: bestFromBrowser.streamUrl,
+            streamType: stType,
+            referer: bestFromBrowser.referer || item.referer,
+            origin: bestFromBrowser.origin || item.origin,
+            userAgent: bestFromBrowser.userAgent || item.userAgent,
+            captureMethod: 'browser-verify-sniff',
+            lastSource: 'browser_verify',
+            requiresChallenge: true,
+          };
+          setWatchHistory((prev) =>
+            upsertWatchHistory(prev, {
+              ...updatedItem,
+              incrementWatchCount: true,
+              currentTimeSeconds: seekSec > 0 ? seekSec : item.currentTimeSeconds,
+            }).items
+          );
+          setHistoryResumeStatus(null);
+          openHistoryStreamInPlayer({
+            item: updatedItem,
+            streamUrl: bestFromBrowser.streamUrl,
+            streamType: stType,
+            referer: bestFromBrowser.referer,
+            origin: bestFromBrowser.origin,
+            userAgent: bestFromBrowser.userAgent,
+            cookie: bestFromBrowser.cookie,
+            initialSeekSeconds: seekSec,
+            attemptedFallback: true,
+          });
+          showNotice(
+            seekSec >= 2
+              ? `验证通过并捕获直链，正从 ${formatHistoryTime(seekSec)} 继续播放`
+              : '验证通过并捕获直链，已开始播放'
+          );
+          return;
+        }
+
+        // Browser cleared challenge without returning a stream yet — run one silent sniff with fresh cookies
+        if (brRes && canSilentSniff) {
+          setHistoryResumeStatus({
+            itemId: item.id,
+            phase: 'sniffing',
+            message: '验证已通过，正在静默捕获最新视频流...',
+          });
+          const postSniff = await sniffNativePlayback(pageUrl, {
+            ua: 'mobile',
+            cookie: brRes.cookies,
+            referer: item.siteUrl || pageUrl,
+            timeoutMs: 11500,
+            useProxy: useProxyFlag,
+          });
+          if (clearIfStale()) return;
+          const bestPost = pickBestStream(postSniff.streams || []);
+          if (bestPost) {
+            const stType = (bestPost.streamType === 'mp4' || bestPost.streamType === 'dash'
+              ? bestPost.streamType
+              : 'hls') as 'hls' | 'mp4' | 'dash';
+            const updatedItem: WatchHistoryItem = {
+              ...item,
+              streamUrl: bestPost.streamUrl,
+              streamType: stType,
+              referer: bestPost.referer || item.referer,
+              origin: bestPost.origin || item.origin,
+              userAgent: bestPost.userAgent || item.userAgent,
+              captureMethod: 'browser-verify-sniff',
+              lastSource: 'browser_verify',
+              requiresChallenge: true,
+            };
+            setWatchHistory((prev) =>
+              upsertWatchHistory(prev, {
+                ...updatedItem,
+                incrementWatchCount: true,
+                currentTimeSeconds: seekSec > 0 ? seekSec : item.currentTimeSeconds,
+              }).items
+            );
+            setHistoryResumeStatus(null);
+            openHistoryStreamInPlayer({
+              item: updatedItem,
+              streamUrl: bestPost.streamUrl,
+              streamType: stType,
+              referer: bestPost.referer,
+              origin: bestPost.origin,
+              userAgent: bestPost.userAgent,
+              cookie: bestPost.cookie || brRes.cookies,
+              initialSeekSeconds: seekSec,
+              attemptedFallback: true,
+            });
+            showNotice(
+              seekSec >= 2
+                ? `已捕获最新直链，正从 ${formatHistoryTime(seekSec)} 继续播放`
+                : '已捕获最新直链，已开始播放'
+            );
+            return;
+          }
+        }
+      } else if (canAutoChallenge) {
+        setHistoryResumeStatus({
+          itemId: item.id,
+          phase: 'verifying',
+          message: '正在自动通过人机验证...',
+        });
+        await solveNativeChallenge({
+          url: pageUrl,
+          ua: 'mobile',
+          useExactUrl: true,
+          useProxy: useProxyFlag,
+        });
+        if (clearIfStale()) return;
+      }
+
+      setHistoryResumeStatus({
+        itemId: item.id,
+        phase: 'error',
+        message: '未能捕获视频流，可点右侧箭头在工坊打开',
+      });
+      window.setTimeout(() => {
+        setHistoryResumeStatus((cur) => (cur?.itemId === item.id ? null : cur));
+      }, 3600);
+    } catch (err) {
+      if (clearIfStale()) return;
+      setHistoryResumeStatus({
+        itemId: item.id,
+        phase: 'error',
+        message: err instanceof Error ? err.message : '自动抓流失败，请重试',
+      });
+      window.setTimeout(() => {
+        setHistoryResumeStatus((cur) => (cur?.itemId === item.id ? null : cur));
+      }, 3600);
+    }
+  }
+
+  function handleOpenHistoryInWorkbench(item: WatchHistoryItem) {
+    const pageUrl = getResumeTargetPageUrl(item);
+    setPendingHistoryInspect({
+      detailUrl: pageUrl || undefined,
+      siteUrl: item.siteUrl,
+      triggerId: Date.now(),
+    });
+    setActiveTab('extractor');
+    showNotice(`已在提取工坊中定位「${item.title}」`);
+  }
+
+  async function handleOpenHistoryInBrowser(url: string, useProxy?: boolean) {
+    if (isNativeBrowserAvailable()) {
+      await openNativeBrowser({
+        url,
+        ua: 'mobile',
+        autoCloseOnPass: false,
+        useProxy: useProxy !== false,
+      });
+    } else {
+      showNotice('请在 Android 客户端中使用内置浏览器打开原网页');
+    }
+  }
+
   function handleGitHubSynced(res: GitHubSyncResult) {
     const rawBase = res.pluginsJsonUrl.includes('/builds/plugins.json')
       ? `https://raw.githubusercontent.com/${encodeURIComponent(res.owner)}/${encodeURIComponent(
@@ -812,6 +1258,7 @@ export default function App() {
         onSelectTab={setActiveTab}
         nonEmptyRepoCount={nonEmptyWorkspaces.length}
         totalSiteCount={totalNonEmptySites}
+        historyCount={watchHistory.length}
         memoryCount={siteMemoryRecords.length}
         hasAppUpdate={updateCheckResult?.status === 'update_available'}
         proxyConfig={proxyConfig}
@@ -904,6 +1351,24 @@ export default function App() {
             globalProxyEnabled={proxyConfig.enabled}
             onToggleSiteProxy={handleToggleSiteProxy}
             onOpenProxySettings={() => setProxyModalOpen(true)}
+            onRecordWatchHistory={handleRecordWatchHistory}
+            onUpdateWatchProgress={handleUpdateWatchProgress}
+            pendingHistoryInspect={pendingHistoryInspect}
+            onConsumePendingHistoryInspect={() => setPendingHistoryInspect(null)}
+          />
+        )}
+
+        {activeTab === 'history' && (
+          <WatchHistoryView
+            items={watchHistory}
+            globalProxyEnabled={proxyConfig.enabled}
+            resumeStatus={historyResumeStatus}
+            onResumePlay={(item, opts) => void handleResumeWatchHistory(item, opts)}
+            onOpenInWorkbench={handleOpenHistoryInWorkbench}
+            onOpenInBrowser={(url, useProxy) => void handleOpenHistoryInBrowser(url, useProxy)}
+            onDeleteItem={handleDeleteWatchHistoryItem}
+            onClearAll={handleClearWatchHistory}
+            onGoToExtractor={() => setActiveTab('extractor')}
           />
         )}
 
@@ -1008,6 +1473,76 @@ export default function App() {
         onSave={handleSaveProxyConfig}
         onBulkSetWorkspaceProxy={handleBulkSetWorkspaceProxy}
       />
+
+      {historyPlayerState && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`继续观看 ${historyPlayerState.title}`}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-[2px] p-2 sm:p-6"
+        >
+          <div className="w-full max-w-4xl">
+            <PlaybackPreviewPlayer
+              src={historyPlayerState.src}
+              rawUrl={historyPlayerState.rawUrl}
+              streamType={historyPlayerState.streamType}
+              title={historyPlayerState.title}
+              requestHeaders={historyPlayerState.requestHeaders}
+              embedUrl={historyPlayerState.item.embedUrl}
+              pageUrl={getResumeTargetPageUrl(historyPlayerState.item) || undefined}
+              useProxy={historyPlayerState.item.useProxy !== false}
+              globalProxyEnabled={proxyConfig.enabled}
+              initialSeekSeconds={historyPlayerState.initialSeekSeconds}
+              onPlaybackReady={({ durationSeconds, videoWidth, videoHeight }) => {
+                handleUpdateWatchProgress(
+                  historyPlayerState.item.id,
+                  historyPlayerState.initialSeekSeconds,
+                  durationSeconds,
+                  {
+                    resolutionLabel:
+                      videoWidth && videoHeight ? `${videoWidth}×${videoHeight}` : undefined,
+                  }
+                );
+              }}
+              onPlaybackProgress={({
+                currentTimeSeconds,
+                durationSeconds,
+                videoWidth,
+                videoHeight,
+              }) => {
+                handleUpdateWatchProgress(
+                  historyPlayerState.item.id,
+                  currentTimeSeconds,
+                  durationSeconds,
+                  {
+                    resolutionLabel:
+                      videoWidth && videoHeight ? `${videoWidth}×${videoHeight}` : undefined,
+                  }
+                );
+              }}
+              onPlaybackError={() => {
+                if (!historyPlayerState.attemptedFallback) {
+                  const targetItem = historyPlayerState.item;
+                  const savedSeek = historyPlayerState.initialSeekSeconds;
+                  setHistoryPlayerState(null);
+                  showNotice('直链已失效或需过验证，正在自动静默抓流/弹框验证...');
+                  void handleResumeWatchHistory(
+                    { ...targetItem, currentTimeSeconds: savedSeek },
+                    { skipDirect: true, forceRefresh: true }
+                  );
+                }
+              }}
+              onOpenEmbed={() => {
+                const targetUrl = getResumeTargetPageUrl(historyPlayerState.item);
+                if (targetUrl) {
+                  void handleOpenHistoryInBrowser(targetUrl, historyPlayerState.item.useProxy);
+                }
+              }}
+              onClose={() => setHistoryPlayerState(null)}
+            />
+          </div>
+        </div>
+      )}
 
       <footer className="border-t border-slate-200 bg-white">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">

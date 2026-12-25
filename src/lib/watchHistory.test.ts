@@ -1,0 +1,162 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildWatchHistoryKey,
+  computeProgressMetrics,
+  filterWatchHistory,
+  formatHistoryTime,
+  formatRelativeWatchTime,
+  getResumeTargetPageUrl,
+  removeWatchHistoryItem,
+  shouldAutoResumeViaSniff,
+  updateWatchProgress,
+  upsertWatchHistory,
+  type WatchHistoryItem,
+} from './watchHistory.ts';
+
+test('buildWatchHistoryKey strips volatile tokens while separating series episodes', () => {
+  const k1 = buildWatchHistoryKey({
+    detailUrl: 'https://Example.com/vod/123/?token=aaa&expires=111#player',
+  });
+  const k2 = buildWatchHistoryKey({
+    detailUrl: 'https://example.com/vod/123?token=bbb&expires=999',
+  });
+  assert.equal(k1, k2);
+
+  const ep1 = buildWatchHistoryKey({
+    detailUrl: 'https://example.com/drama/88',
+    episodeLabel: '第01集',
+  });
+  const ep2 = buildWatchHistoryKey({
+    detailUrl: 'https://example.com/drama/88',
+    episodeLabel: '第02集',
+  });
+  assert.notEqual(ep1, ep2);
+});
+
+test('upsertWatchHistory merges metadata, increments watchCount on new session, and keeps newest first', () => {
+  const first = upsertWatchHistory([], {
+    title: '测试影片 A',
+    siteName: 'SiteA',
+    detailUrl: 'https://a.example.com/v/1',
+    posterUrl: 'https://img.example.com/a.jpg',
+    streamUrl: 'https://cdn.example.com/a.m3u8',
+    streamType: 'hls',
+    currentTimeSeconds: 120,
+    durationSeconds: 600,
+    nowIso: '2026-12-25T01:00:00.000Z',
+  });
+  assert.equal(first.items.length, 1);
+  assert.equal(first.record.progressRatio, 0.2);
+  assert.equal(first.record.completed, false);
+  assert.equal(first.record.watchCount, 1);
+
+  const second = upsertWatchHistory(first.items, {
+    title: '测试影片 B',
+    detailUrl: 'https://b.example.com/v/2',
+    isSeries: true,
+    episodeLabel: '第03集',
+    currentTimeSeconds: 980,
+    durationSeconds: 1000,
+    nowIso: '2026-12-25T02:00:00.000Z',
+  });
+  assert.equal(second.items.length, 2);
+  assert.equal(second.items[0].title, '测试影片 B');
+  assert.equal(second.items[0].completed, true);
+
+  const revisitA = upsertWatchHistory(second.items, {
+    title: '测试影片 A',
+    detailUrl: 'https://a.example.com/v/1',
+    incrementWatchCount: true,
+    nowIso: '2026-12-25T03:00:00.000Z',
+  });
+  assert.equal(revisitA.items.length, 2);
+  assert.equal(revisitA.items[0].title, '测试影片 A');
+  assert.equal(revisitA.items[0].posterUrl, 'https://img.example.com/a.jpg');
+  assert.equal(revisitA.items[0].currentTimeSeconds, 120);
+  assert.equal(revisitA.items[0].watchCount, 2);
+  assert.equal(revisitA.items[0].firstWatchedAt, '2026-12-25T01:00:00.000Z');
+});
+
+test('updateWatchProgress protects saved timestamp from transient 0s reset and moves updated item to top', () => {
+  const { items } = upsertWatchHistory([], {
+    title: '长片',
+    detailUrl: 'https://a.example.com/long',
+    currentTimeSeconds: 45,
+    durationSeconds: 1800,
+    nowIso: '2026-12-25T01:00:00.000Z',
+  });
+  const id = items[0].id;
+
+  const afterZero = updateWatchProgress(items, id, 0, 1800);
+  assert.equal(afterZero[0].currentTimeSeconds, 45);
+
+  const afterSeek = updateWatchProgress(afterZero, id, 600, 1800, {
+    resolutionLabel: '1920×1080',
+    nowIso: '2026-12-25T04:00:00.000Z',
+  });
+  assert.equal(afterSeek[0].currentTimeSeconds, 600);
+  assert.equal(afterSeek[0].resolutionLabel, '1920×1080');
+  assert.equal(Number((afterSeek[0].progressRatio * 100).toFixed(1)), 33.3);
+});
+
+test('filterWatchHistory and removeWatchHistoryItem work cleanly across modes', () => {
+  let items: WatchHistoryItem[] = [];
+  items = upsertWatchHistory(items, {
+    title: '电影一',
+    detailUrl: 'https://s.example.com/m/1',
+    currentTimeSeconds: 30,
+    durationSeconds: 1000,
+  }).items;
+  items = upsertWatchHistory(items, {
+    title: '剧集二',
+    detailUrl: 'https://s.example.com/d/2',
+    isSeries: true,
+    episodeLabel: '第05集',
+    currentTimeSeconds: 990,
+    durationSeconds: 1000,
+  }).items;
+
+  assert.equal(filterWatchHistory(items, '', 'in_progress').length, 1);
+  assert.equal(filterWatchHistory(items, '', 'completed').length, 1);
+  assert.equal(filterWatchHistory(items, '', 'series').length, 1);
+  assert.equal(filterWatchHistory(items, '第05', 'all').length, 1);
+
+  const removed = removeWatchHistoryItem(items, items[0].id);
+  assert.equal(removed.length, 1);
+  assert.equal(removed[0].title, '电影一');
+});
+
+test('formatting helpers and smart resume detection behave as expected', () => {
+  assert.equal(formatHistoryTime(75), '01:15');
+  assert.equal(formatHistoryTime(3725), '1:02:05');
+  assert.equal(computeProgressMetrics(999, 1000).completed, true);
+
+  const baseNow = Date.parse('2026-12-25T10:00:00.000Z');
+  assert.equal(formatRelativeWatchTime('2026-12-25T09:59:30.000Z', baseNow), '刚刚');
+  assert.equal(formatRelativeWatchTime('2026-12-25T09:45:00.000Z', baseNow), '15 分钟前');
+
+  const noStream: WatchHistoryItem = upsertWatchHistory([], {
+    title: '无直链影片',
+    detailUrl: 'https://x.example.com/v/1',
+  }).record;
+  assert.equal(shouldAutoResumeViaSniff(noStream), true);
+  assert.equal(getResumeTargetPageUrl(noStream), 'https://x.example.com/v/1');
+
+  const staleSniff: WatchHistoryItem = upsertWatchHistory([], {
+    title: '过期抓流',
+    detailUrl: 'https://x.example.com/v/2',
+    streamUrl: 'https://cdn.example.com/v2.m3u8',
+    captureMethod: 'browser-network-sniff',
+    nowIso: '2026-12-20T00:00:00.000Z',
+  }).record;
+  assert.equal(shouldAutoResumeViaSniff(staleSniff), true);
+
+  const freshDirect: WatchHistoryItem = upsertWatchHistory([], {
+    title: '新鲜直链',
+    detailUrl: 'https://x.example.com/v/3',
+    streamUrl: 'https://cdn.example.com/v3.m3u8',
+    captureMethod: 'static',
+  }).record;
+  assert.equal(shouldAutoResumeViaSniff(freshDirect), false);
+});

@@ -90,6 +90,18 @@ interface PlaybackPreviewPlayerProps {
   useProxy?: boolean;
   globalProxyEnabled?: boolean;
   initialSeekSeconds?: number;
+  onPlaybackProgress?: (info: {
+    currentTimeSeconds: number;
+    durationSeconds: number;
+    videoWidth?: number;
+    videoHeight?: number;
+  }) => void;
+  onPlaybackReady?: (info: {
+    durationSeconds: number;
+    videoWidth?: number;
+    videoHeight?: number;
+  }) => void;
+  onPlaybackError?: (errorMessage: string) => void;
   onOpenEmbed?: () => void;
   onClose: () => void;
 }
@@ -142,6 +154,9 @@ export function PlaybackPreviewPlayer({
   useProxy = true,
   globalProxyEnabled = false,
   initialSeekSeconds,
+  onPlaybackProgress,
+  onPlaybackReady,
+  onPlaybackError,
   onOpenEmbed,
   onClose,
 }: PlaybackPreviewPlayerProps) {
@@ -233,6 +248,16 @@ export function PlaybackPreviewPlayer({
   const nativeSeekingRef = useRef(false);
   const lastPlayedPosMsRef = useRef(0);
   const lastStreamKeyRef = useRef('');
+  const lastReportedPosSecRef = useRef(0);
+  const lastReportedDurSecRef = useRef(0);
+  const lastReportedDimsRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+  const lastReportAtMsRef = useRef(0);
+  const onPlaybackProgressRef = useRef(onPlaybackProgress);
+  const onPlaybackReadyRef = useRef(onPlaybackReady);
+  const onPlaybackErrorRef = useRef(onPlaybackError);
+  onPlaybackProgressRef.current = onPlaybackProgress;
+  onPlaybackReadyRef.current = onPlaybackReady;
+  onPlaybackErrorRef.current = onPlaybackError;
   const tapSeekDebounceRef = useRef<number | null>(null);
   const webSubtitleTapRef = useRef<WebSubtitleTapController | null>(null);
   const subtitleFadeTimerRef = useRef<number | null>(null);
@@ -419,7 +444,16 @@ export function PlaybackPreviewPlayer({
       lastStreamKeyRef.current = displayStreamUrl;
       lastPlayedPosMsRef.current = 0;
     }
-    const resumeFromMs = isSameStreamRetry ? Math.max(0, lastPlayedPosMsRef.current) : 0;
+    const seedSeekMs =
+      !isSameStreamRetry &&
+      typeof initialSeekSeconds === 'number' &&
+      Number.isFinite(initialSeekSeconds) &&
+      initialSeekSeconds > 0
+        ? Math.round(initialSeekSeconds * 1000)
+        : 0;
+    const resumeFromMs = isSameStreamRetry
+      ? Math.max(0, lastPlayedPosMsRef.current)
+      : seedSeekMs;
 
     setStatus('loading');
     setErrorMsg(null);
@@ -571,10 +605,12 @@ export function PlaybackPreviewPlayer({
         setNativePosMs(st.positionMs);
         if (st.positionMs > 0) {
           lastPlayedPosMsRef.current = st.positionMs;
+          lastReportedPosSecRef.current = st.positionMs / 1000;
         }
       }
       if (typeof st.durationMs === 'number' && st.durationMs > 0) {
         setNativeDurMs(st.durationMs);
+        lastReportedDurSecRef.current = st.durationMs / 1000;
       }
       if (
         typeof st.videoWidth === 'number' &&
@@ -582,12 +618,25 @@ export function PlaybackPreviewPlayer({
         typeof st.videoHeight === 'number' &&
         st.videoHeight > 0
       ) {
+        lastReportedDimsRef.current = { w: st.videoWidth, h: st.videoHeight };
         const nextRatio = sanitizeAspectRatio(st.videoWidth, st.videoHeight);
         if (Math.abs(nextRatio - aspectRatioRef.current) > 0.01) {
           aspectRatioRef.current = nextRatio;
           setVideoDims({ w: st.videoWidth, h: st.videoHeight });
           applyAspectRatio();
           scheduleDockedBoundsSync();
+        }
+      }
+      if (onPlaybackProgressRef.current && st.ready) {
+        const now = Date.now();
+        if (now - lastReportAtMsRef.current >= 2500) {
+          lastReportAtMsRef.current = now;
+          onPlaybackProgressRef.current({
+            currentTimeSeconds: lastReportedPosSecRef.current,
+            durationSeconds: lastReportedDurSecRef.current,
+            videoWidth: lastReportedDimsRef.current.w || undefined,
+            videoHeight: lastReportedDimsRef.current.h || undefined,
+          });
         }
       }
       if (st.running && (st.mode === 'overlay' || st.mode === 'docked')) {
@@ -817,6 +866,31 @@ export function PlaybackPreviewPlayer({
       if (wv) setIsSystemPip(wv.webkitPresentationMode === 'picture-in-picture');
     };
 
+    const reportProgress = (force = false) => {
+      const cur = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+      const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+      if (cur > 0) lastReportedPosSecRef.current = cur;
+      if (dur > 0) lastReportedDurSecRef.current = dur;
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        lastReportedDimsRef.current = { w: video.videoWidth, h: video.videoHeight };
+      }
+      if (!onPlaybackProgressRef.current) return;
+      const now = Date.now();
+      if (!force && now - lastReportAtMsRef.current < 2500) return;
+      lastReportAtMsRef.current = now;
+      onPlaybackProgressRef.current({
+        currentTimeSeconds: lastReportedPosSecRef.current,
+        durationSeconds: lastReportedDurSecRef.current,
+        videoWidth: lastReportedDimsRef.current.w || undefined,
+        videoHeight: lastReportedDimsRef.current.h || undefined,
+      });
+    };
+    const onTimeUpdate = () => reportProgress(false);
+    const onPauseOrSeek = () => reportProgress(true);
+    const onVisFlush = () => {
+      if (document.visibilityState === 'hidden') reportProgress(true);
+    };
+
     syncDims();
     syncMute();
     syncPlay();
@@ -826,23 +900,55 @@ export function PlaybackPreviewPlayer({
     video.addEventListener('volumechange', syncMute);
     video.addEventListener('play', syncPlay);
     video.addEventListener('pause', syncPlay);
+    video.addEventListener('pause', onPauseOrSeek);
+    video.addEventListener('seeked', onPauseOrSeek);
+    video.addEventListener('timeupdate', onTimeUpdate);
     video.addEventListener('ended', syncPlay);
+    video.addEventListener('ended', onPauseOrSeek);
     video.addEventListener('enterpictureinpicture', onEnterPip);
     video.addEventListener('leavepictureinpicture', onLeavePip);
     video.addEventListener('webkitpresentationmodechanged', onWebkitModeChange);
+    document.addEventListener('visibilitychange', onVisFlush);
 
     return () => {
+      reportProgress(true);
       video.removeEventListener('loadedmetadata', syncDims);
       video.removeEventListener('resize', syncDims);
       video.removeEventListener('volumechange', syncMute);
       video.removeEventListener('play', syncPlay);
       video.removeEventListener('pause', syncPlay);
+      video.removeEventListener('pause', onPauseOrSeek);
+      video.removeEventListener('seeked', onPauseOrSeek);
+      video.removeEventListener('timeupdate', onTimeUpdate);
       video.removeEventListener('ended', syncPlay);
+      video.removeEventListener('ended', onPauseOrSeek);
       video.removeEventListener('enterpictureinpicture', onEnterPip);
       video.removeEventListener('leavepictureinpicture', onLeavePip);
       video.removeEventListener('webkitpresentationmodechanged', onWebkitModeChange);
+      document.removeEventListener('visibilitychange', onVisFlush);
     };
   }, [isFloating, applyAspectRatio, applyFloatingRect, getHeaderHeight]);
+
+  // Notify parent when playback transitions to ready or error
+  const prevReportedStatusRef = useRef<'loading' | 'ready' | 'error'>('loading');
+  useEffect(() => {
+    if (status === 'ready' && prevReportedStatusRef.current !== 'ready') {
+      const video = videoRef.current;
+      const dur =
+        video && Number.isFinite(video.duration) && video.duration > 0
+          ? video.duration
+          : lastReportedDurSecRef.current;
+      if (dur > 0) lastReportedDurSecRef.current = dur;
+      onPlaybackReadyRef.current?.({
+        durationSeconds: dur,
+        videoWidth: video?.videoWidth || lastReportedDimsRef.current.w || undefined,
+        videoHeight: video?.videoHeight || lastReportedDimsRef.current.h || undefined,
+      });
+    } else if (status === 'error' && errorMsg && prevReportedStatusRef.current !== 'error') {
+      onPlaybackErrorRef.current?.(errorMsg);
+    }
+    prevReportedStatusRef.current = status;
+  }, [status, errorMsg]);
 
   // Publish MediaSession title & transport actions so desktop/system PiP windows stay informative
   useEffect(() => {
