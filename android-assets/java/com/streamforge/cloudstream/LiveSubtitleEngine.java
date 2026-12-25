@@ -1798,11 +1798,11 @@ public class LiveSubtitleEngine {
                             sStaticSherpa = new SherpaLocalRecognizer();
                         }
                         rec = sStaticSherpa;
-                        if (!rec.isLoaded()) {
-                            rec.ensureLoaded(context);
+                        if (!rec.isInitialized()) {
+                            rec.initIfReady(context);
                         }
                     }
-                    if (rec.isLoaded()) {
+                    if (rec.isInitialized()) {
                         String rawJa = rec.transcribe16kPcm16(pcm16Le);
                         String cleanJa = cleanCloudAsrJapanese(rawJa);
                         String zh = cleanJa.isEmpty() ? "" : translateJaToZh(cleanJa);
