@@ -5,6 +5,7 @@ import {
   AppWindow,
   Captions,
   Check,
+  ChevronDown,
   Cloud,
   Copy,
   Cpu,
@@ -72,12 +73,20 @@ import {
   type NativeDockRect,
 } from '../lib/nativeBrowser';
 import {
+  applyRubberBandRect,
+  clamp01,
   clampPipRect,
+  computeCompanionListMotion,
+  computeYoutubeTransitionFrame,
   formatAspectRatioLabel,
   getDefaultPipRect,
+  getMiniPipBounds,
+  getTopBarBottomOffset,
+  getYoutubeExpandedRect,
   PIP_DEFAULT_HEADER_HEIGHT,
   resizePipFromCorner,
   sanitizeAspectRatio,
+  stepDampedSpring,
   type PipRect,
 } from '../lib/pipGeometry';
 import type { CapturedStreamHeaders } from '../types/cloudstream';
@@ -99,6 +108,18 @@ interface PlaybackPreviewPlayerProps {
   onInlineHeightChange?: (heightPx: number) => void;
   dockSyncKey?: string;
   onExitAutoFloating?: () => void;
+  youtubeMode?: boolean;
+  youtubeMinimized?: boolean;
+  youtubeTopOffset?: number;
+  youtubeEnterNonce?: number;
+  onYoutubeMinimizedChange?: (minimized: boolean) => void;
+  onYoutubeCompanionStyle?: (style: {
+    translateY: number;
+    opacity: number;
+    pointerEvents: 'auto' | 'none';
+    topPx: number;
+    progress: number;
+  }) => void;
   onPlaybackProgress?: (info: {
     currentTimeSeconds: number;
     durationSeconds: number;
@@ -169,6 +190,12 @@ export function PlaybackPreviewPlayer({
   onInlineHeightChange,
   dockSyncKey,
   onExitAutoFloating,
+  youtubeMode = false,
+  youtubeMinimized = false,
+  youtubeTopOffset,
+  youtubeEnterNonce,
+  onYoutubeMinimizedChange,
+  onYoutubeCompanionStyle,
   onPlaybackProgress,
   onPlaybackReady,
   onPlaybackError,
@@ -296,8 +323,43 @@ export function PlaybackPreviewPlayer({
     pointerId: number;
     startX: number;
     startY: number;
+    lastX: number;
+    lastY: number;
+    lastTime: number;
+    vx: number;
+    vy: number;
+    startTime: number;
+    moved: boolean;
+    source: 'header' | 'video';
     startRect: PipRect;
   } | null>(null);
+  const ytDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    lastY: number;
+    lastTime: number;
+    vy: number;
+    active: boolean;
+    source: 'header' | 'video';
+    startProgress: number;
+  } | null>(null);
+  const ytProgressRef = useRef<number>(youtubeMinimized ? 1 : 0);
+  const ytCustomMiniRectRef = useRef<PipRect | null>(null);
+  const ytAnimRafRef = useRef<number | null>(null);
+  const springRafRef = useRef<number | null>(null);
+  const ytVideoSuppressClickRef = useRef(false);
+  const ytCompanionStyleRef = useRef(onYoutubeCompanionStyle);
+  const ytMinimizedChangeRef = useRef(onYoutubeMinimizedChange);
+  ytCompanionStyleRef.current = onYoutubeCompanionStyle;
+  ytMinimizedChangeRef.current = onYoutubeMinimizedChange;
+  const ytTopOffsetRef = useRef(youtubeTopOffset);
+  ytTopOffsetRef.current = youtubeTopOffset;
+  const ytModeRef = useRef(youtubeMode);
+  ytModeRef.current = youtubeMode;
+  const miniProgressBarRef = useRef<HTMLDivElement | null>(null);
+  const [ytEntering, setYtEntering] = useState(false);
+  const [isYtTransitioning, setIsYtTransitioning] = useState(false);
   const resizeStateRef = useRef<{
     pointerId: number;
     corner: 'bottom-right' | 'bottom-left';
@@ -491,11 +553,252 @@ export function PlaybackPreviewPlayer({
     cardRef.current.style.left = '';
     cardRef.current.style.top = '';
     cardRef.current.style.width = '';
+    cardRef.current.style.borderRadius = '';
+    cardRef.current.style.boxShadow = '';
+    cardRef.current.style.willChange = '';
     applyAspectRatio();
     if (useSingleNativeEngine && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
       scheduleDockedBoundsSync();
     }
   }, [applyAspectRatio, useSingleNativeEngine, scheduleDockedBoundsSync]);
+
+  const stopMotionLoops = useCallback(() => {
+    if (ytAnimRafRef.current !== null) {
+      window.cancelAnimationFrame(ytAnimRafRef.current);
+      ytAnimRafRef.current = null;
+    }
+    if (springRafRef.current !== null) {
+      window.cancelAnimationFrame(springRafRef.current);
+      springRafRef.current = null;
+    }
+  }, []);
+
+  const resolveYoutubeTopOffset = useCallback(() => {
+    if (typeof ytTopOffsetRef.current === 'number' && ytTopOffsetRef.current > 0) {
+      return ytTopOffsetRef.current;
+    }
+    return getTopBarBottomOffset();
+  }, []);
+
+  const applyYoutubeFrame = useCallback(
+    (progress: number, customMiniRect?: PipRect | null) => {
+      const p = clamp01(progress);
+      ytProgressRef.current = p;
+      const viewport = getViewportSize();
+      const topBarBottom = resolveYoutubeTopOffset();
+      const ar = aspectRatioRef.current || 16 / 9;
+      const expH = headerRef.current?.offsetHeight || 36;
+      const miniH = 50;
+      const frame = computeYoutubeTransitionFrame({
+        progress: p,
+        viewport,
+        aspectRatio: ar,
+        topBarBottom,
+        expandedHeaderHeight: expH,
+        miniHeaderHeight: miniH,
+        preferredMiniWidth: loadPreferredPipWidth(),
+        customMiniRect: customMiniRect ?? ytCustomMiniRectRef.current,
+      });
+
+      const el = cardRef.current;
+      if (el && !isFullscreen) {
+        el.style.left = `${frame.x}px`;
+        el.style.top = `${frame.y}px`;
+        el.style.width = `${frame.width}px`;
+        el.style.borderRadius = `${frame.borderRadius}px`;
+        el.style.boxShadow =
+          frame.shadowOpacity > 0.02
+            ? `0 ${Math.round(6 + frame.shadowOpacity * 16)}px ${Math.round(14 + frame.shadowOpacity * 26)}px rgba(2, 6, 23, ${(0.35 + frame.shadowOpacity * 0.4).toFixed(3)})`
+            : '0 2px 10px rgba(2, 6, 23, 0.25)';
+      }
+
+      const wrap = videoWrapRef.current;
+      if (wrap && !isFullscreen) {
+        wrap.style.width = '';
+        wrap.style.height = `${frame.videoHeight}px`;
+        wrap.style.aspectRatio = String(ar);
+      }
+
+      if (p >= 0.995) {
+        pipRectRef.current = {
+          x: Math.round(frame.x),
+          y: Math.round(frame.y),
+          width: Math.round(frame.width),
+        };
+      }
+
+      const expRect = getYoutubeExpandedRect({
+        viewport,
+        aspectRatio: ar,
+        topBarBottom,
+        headerHeight: expH,
+      });
+      const companion = computeCompanionListMotion(p);
+      ytCompanionStyleRef.current?.({
+        translateY: companion.translateY,
+        opacity: companion.opacity,
+        pointerEvents: companion.pointerEvents,
+        topPx: Math.round(expRect.y + expRect.totalHeight),
+        progress: p,
+      });
+
+      if (useSingleNativeEngine && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
+        updateNativeFloatingPipBounds(computeDockRect());
+      }
+    },
+    [isFullscreen, resolveYoutubeTopOffset, useSingleNativeEngine, computeDockRect]
+  );
+
+  const animateYoutubeTo = useCallback(
+    (targetProgress: 0 | 1) => {
+      stopMotionLoops();
+      const startProgress = ytProgressRef.current;
+      if (Math.abs(targetProgress - startProgress) < 0.005) {
+        applyYoutubeFrame(targetProgress, targetProgress === 0 ? ytCustomMiniRectRef.current : undefined);
+        if (targetProgress === 0) {
+          ytCustomMiniRectRef.current = null;
+          setIsFloating(false);
+          ytMinimizedChangeRef.current?.(false);
+          onFloatingChange?.(false, 'user');
+        } else {
+          setIsFloating(true);
+          ytMinimizedChangeRef.current?.(true);
+          onFloatingChange?.(true, 'user');
+        }
+        setIsYtTransitioning(false);
+        return;
+      }
+
+      setIsYtTransitioning(true);
+      const distance = Math.abs(targetProgress - startProgress);
+      const durationMs = Math.max(190, Math.min(340, Math.round(distance * 330)));
+      const startedAt = performance.now();
+      const customRectSnapshot =
+        targetProgress === 0 ? ytCustomMiniRectRef.current : null;
+
+      if (cardRef.current) {
+        cardRef.current.style.willChange = 'left, top, width, border-radius';
+      }
+
+      const step = (now: number) => {
+        const rawT = Math.min(1, (now - startedAt) / durationMs);
+        // Crisp YouTube ease-out deceleration curve
+        const eased = 1 - Math.pow(1 - rawT, 3.2);
+        const cur = startProgress + (targetProgress - startProgress) * eased;
+        applyYoutubeFrame(cur, customRectSnapshot);
+        if (rawT < 1) {
+          ytAnimRafRef.current = window.requestAnimationFrame(step);
+        } else {
+          ytAnimRafRef.current = null;
+          if (cardRef.current) {
+            cardRef.current.style.willChange = '';
+          }
+          setIsYtTransitioning(false);
+          if (targetProgress === 0) {
+            ytCustomMiniRectRef.current = null;
+            setIsFloating(false);
+            ytMinimizedChangeRef.current?.(false);
+            onFloatingChange?.(false, 'user');
+            if (useSingleNativeEngine) {
+              lastSentDockKeyRef.current = '';
+              syncDockedBoundsBurst(180);
+            }
+          } else {
+            setIsFloating(true);
+            ytMinimizedChangeRef.current?.(true);
+            onFloatingChange?.(true, 'user');
+            if (useSingleNativeEngine) {
+              lastSentDockKeyRef.current = '';
+              syncDockedBoundsBurst(180);
+            }
+          }
+        }
+      };
+      ytAnimRafRef.current = window.requestAnimationFrame(step);
+    },
+    [stopMotionLoops, applyYoutubeFrame, onFloatingChange, useSingleNativeEngine, syncDockedBoundsBurst]
+  );
+
+  const launchMiniPipSpring = useCallback(
+    (startRect: PipRect, initVx: number, initVy: number) => {
+      stopMotionLoops();
+      const viewport = getViewportSize();
+      const headerH = getHeaderHeight();
+      const topSafeInset = ytModeRef.current ? Math.max(8, resolveYoutubeTopOffset()) : 8;
+      const bounds = getMiniPipBounds(
+        startRect.width,
+        viewport,
+        aspectRatioRef.current,
+        headerH,
+        topSafeInset
+      );
+
+      // Gentle momentum projection so edge flicks bounce elastically, while mid-screen drops stay where placed
+      const projectedX = startRect.x + initVx * 0.095;
+      const projectedY = startRect.y + initVy * 0.095;
+      const targetX = Math.max(bounds.minX, Math.min(bounds.maxX, projectedX));
+      const targetY = Math.max(bounds.minY, Math.min(bounds.maxY, projectedY));
+
+      let x = startRect.x;
+      let y = startRect.y;
+      let vx = initVx * 0.65;
+      let vy = initVy * 0.65;
+      let lastNow = performance.now();
+
+      const tick = (now: number) => {
+        const dt = (now - lastNow) / 1000;
+        lastNow = now;
+        const sx = stepDampedSpring({ value: x, target: targetX, velocity: vx }, dt, 290, 20);
+        const sy = stepDampedSpring({ value: y, target: targetY, velocity: vy }, dt, 290, 20);
+        x = sx.value;
+        y = sy.value;
+        vx = sx.velocity;
+        vy = sy.velocity;
+
+        const nextRect: PipRect = { x, y, width: bounds.width };
+        pipRectRef.current = nextRect;
+        if (ytModeRef.current) {
+          ytCustomMiniRectRef.current = nextRect;
+        }
+        if (cardRef.current) {
+          cardRef.current.style.left = `${x}px`;
+          cardRef.current.style.top = `${y}px`;
+          cardRef.current.style.width = `${bounds.width}px`;
+        }
+        if (useSingleNativeEngine && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
+          updateNativeFloatingPipBounds(computeDockRect());
+        }
+
+        if (!sx.settled || !sy.settled) {
+          springRafRef.current = window.requestAnimationFrame(tick);
+        } else {
+          springRafRef.current = null;
+          const settledRect: PipRect = {
+            x: Math.round(targetX),
+            y: Math.round(targetY),
+            width: bounds.width,
+          };
+          pipRectRef.current = settledRect;
+          if (ytModeRef.current) {
+            ytCustomMiniRectRef.current = settledRect;
+          }
+          if (cardRef.current) {
+            cardRef.current.style.left = `${settledRect.x}px`;
+            cardRef.current.style.top = `${settledRect.y}px`;
+          }
+        }
+      };
+      springRafRef.current = window.requestAnimationFrame(tick);
+    },
+    [stopMotionLoops, getHeaderHeight, resolveYoutubeTopOffset, useSingleNativeEngine, computeDockRect]
+  );
+
+  // Clean up any running transition / spring loop on unmount
+  useEffect(() => {
+    return () => {
+      stopMotionLoops();
+    };
+  }, [stopMotionLoops]);
 
   // Check Android overlay permission once (and re-check when returning from Settings)
   useEffect(() => {
@@ -1103,6 +1406,7 @@ export function PlaybackPreviewPlayer({
 
   // Sync cross-tab auto-floating ONLY on transitions AND never override user-pinned 应用内悬浮
   useEffect(() => {
+    if (youtubeMode) return;
     const prevForced = prevForceFloatingRef.current;
     prevForceFloatingRef.current = forceFloating;
     if (forceFloating === true && prevForced !== true) {
@@ -1121,7 +1425,56 @@ export function PlaybackPreviewPlayer({
       setIsFloating(false);
       syncDockedBoundsBurst(280);
     }
-  }, [forceFloating, pinnedFloating, isFullscreen, syncDockedBoundsBurst, applyOrientationPreference]);
+  }, [youtubeMode, forceFloating, pinnedFloating, isFullscreen, syncDockedBoundsBurst, applyOrientationPreference]);
+
+  // Synchronize YouTube mode transitions (entrance from workbench, external minimize on tab switch, expand)
+  useLayoutEffect(() => {
+    if (!youtubeMode || isFullscreen) return;
+    if (youtubeMinimized && ytProgressRef.current < 0.99) {
+      animateYoutubeTo(1);
+    } else if (!youtubeMinimized && ytProgressRef.current > 0.01) {
+      animateYoutubeTo(0);
+    } else {
+      applyYoutubeFrame(youtubeMinimized ? 1 : 0);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [youtubeMode, youtubeMinimized, youtubeTopOffset, isFullscreen]);
+
+  // Play crisp entrance animation when switching from ExtractorWorkbench to History YouTube view
+  useEffect(() => {
+    if (!youtubeMode || !youtubeEnterNonce || youtubeMinimized) return;
+    ytCustomMiniRectRef.current = null;
+    ytProgressRef.current = 0;
+    setIsFloating(false);
+    setYtEntering(true);
+    applyYoutubeFrame(0);
+    const t = window.setTimeout(() => setYtEntering(false), 320);
+    return () => window.clearTimeout(t);
+  }, [youtubeMode, youtubeEnterNonce, youtubeMinimized, applyYoutubeFrame]);
+
+  // Keep mini-player progress bar updated smoothly (Web <video> + native ExoPlayer)
+  useEffect(() => {
+    const bar = miniProgressBarRef.current;
+    if (!bar) return;
+    if (useSingleNativeEngine) {
+      const ratio = nativeDurMs > 0 ? Math.min(1, Math.max(0, nativePosMs / nativeDurMs)) : 0;
+      bar.style.width = `${(ratio * 100).toFixed(2)}%`;
+      return;
+    }
+    const video = videoRef.current;
+    if (!video) return;
+    const syncBar = () => {
+      const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+      const cur = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+      const ratio = dur > 0 ? Math.min(1, Math.max(0, cur / dur)) : 0;
+      if (miniProgressBarRef.current) {
+        miniProgressBarRef.current.style.width = `${(ratio * 100).toFixed(2)}%`;
+      }
+    };
+    syncBar();
+    video.addEventListener('timeupdate', syncBar);
+    return () => video.removeEventListener('timeupdate', syncBar);
+  }, [isFloating, useSingleNativeEngine, nativePosMs, nativeDurMs, src]);
 
   // Measure and report inline card height so history card slots stay pixel-matched with zero overlap
   useEffect(() => {
@@ -1237,6 +1590,15 @@ export function PlaybackPreviewPlayer({
     const el = cardRef.current;
     flipPrevRectRef.current = null;
 
+    if (youtubeMode && !isFullscreen) {
+      applyYoutubeFrame(youtubeMinimized ? 1 : 0);
+      if (useSingleNativeEngine) {
+        lastSentDockKeyRef.current = '';
+        syncDockedBoundsBurst(240);
+      }
+      return;
+    }
+
     if (!isFloating || isFullscreen) {
       clearFloatingStyles();
     } else {
@@ -1266,12 +1628,16 @@ export function PlaybackPreviewPlayer({
         // ignore Web Animations API restrictions
       }
     }
-  }, [isFloating, isFullscreen, useSingleNativeEngine, applyFloatingRect, clearFloatingStyles, getHeaderHeight, syncDockedBoundsBurst]);
+  }, [youtubeMode, youtubeMinimized, isFloating, isFullscreen, useSingleNativeEngine, applyYoutubeFrame, applyFloatingRect, clearFloatingStyles, getHeaderHeight, syncDockedBoundsBurst]);
 
-  // Keep floating PiP safely inside viewport on window resize / rotation
+  // Keep floating PiP / YouTube docked frame safely inside viewport on window resize / rotation
   useEffect(() => {
-    if (!isFloating) return;
+    if (!isFloating && !youtubeMode) return;
     const handleViewportResize = () => {
+      if (youtubeMode && !isFullscreen) {
+        applyYoutubeFrame(ytProgressRef.current);
+        return;
+      }
       if (!pipRectRef.current) return;
       const clamped = clampPipRect(
         pipRectRef.current,
@@ -1283,7 +1649,7 @@ export function PlaybackPreviewPlayer({
     };
     window.addEventListener('resize', handleViewportResize);
     return () => window.removeEventListener('resize', handleViewportResize);
-  }, [isFloating, applyFloatingRect, getHeaderHeight]);
+  }, [isFloating, youtubeMode, isFullscreen, applyYoutubeFrame, applyFloatingRect, getHeaderHeight]);
 
   const applyLocalMuteFromOverlay = useCallback((muted: boolean) => {
     const video = videoRef.current;
@@ -1908,6 +2274,10 @@ export function PlaybackPreviewPlayer({
       }
     }
     const enteringFloat = !isFloating;
+    if (youtubeMode && !isPhoneOverlayActiveRef.current) {
+      animateYoutubeTo(enteringFloat ? 1 : 0);
+      return;
+    }
     setIsFloating(enteringFloat);
     onFloatingChange?.(enteringFloat, 'user');
     if (!enteringFloat && forceFloating) {
@@ -1933,6 +2303,11 @@ export function PlaybackPreviewPlayer({
     setOverlayHint(null);
     warmupAttemptIdRef.current += 1;
     setPhoneOverlayStarting(false);
+
+    if (youtubeMode && !isPhoneOverlayActive) {
+      animateYoutubeTo(0);
+      return;
+    }
 
     if (useSingleNativeEngine && isPhoneOverlayActive) {
       isPhoneOverlayActiveRef.current = false;
@@ -2244,11 +2619,12 @@ export function PlaybackPreviewPlayer({
     }
   }
 
-  // Header pointer drag (moves floating PiP)
-  function handleHeaderPointerDown(e: React.PointerEvent<HTMLDivElement>) {
-    if (!isFloating || e.button !== 0) return;
-    const target = e.target as HTMLElement;
-    if (target.closest('button')) return;
+  // Header pointer drag (YouTube expanded pull-to-minimize OR free floating drag with elastic bounce)
+  function startFreeMiniDrag(
+    source: 'header' | 'video',
+    e: React.PointerEvent<HTMLDivElement>
+  ) {
+    stopMotionLoops();
     const current =
       pipRectRef.current ||
       getDefaultPipRect(
@@ -2257,19 +2633,92 @@ export function PlaybackPreviewPlayer({
         loadPreferredPipWidth(),
         getHeaderHeight()
       );
+    const now = performance.now();
     dragStateRef.current = {
       pointerId: e.pointerId,
       startX: e.clientX,
       startY: e.clientY,
+      lastX: e.clientX,
+      lastY: e.clientY,
+      lastTime: now,
+      vx: 0,
+      vy: 0,
+      startTime: now,
+      moved: false,
+      source,
       startRect: current,
     };
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore synthetic events
+    }
+  }
+
+  function handleHeaderPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    if (e.button !== 0 || isFullscreen) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('button, input, [data-no-yt-drag="true"]')) return;
+
+    if (youtubeMode && !isFloating) {
+      stopMotionLoops();
+      const now = performance.now();
+      ytDragRef.current = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        lastY: e.clientY,
+        lastTime: now,
+        vy: 0,
+        active: true,
+        source: 'header',
+        startProgress: ytProgressRef.current,
+      };
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    if (!isFloating) return;
+    startFreeMiniDrag('header', e);
   }
 
   function handleHeaderPointerMove(e: React.PointerEvent<HTMLDivElement>) {
+    const ytDrag = ytDragRef.current;
+    if (ytDrag && ytDrag.pointerId === e.pointerId && ytDrag.source === 'header') {
+      const viewport = getViewportSize();
+      const dragRange = Math.max(220, viewport.height * 0.44);
+      const dy = e.clientY - ytDrag.startY;
+      const now = performance.now();
+      const dt = Math.max(4, now - ytDrag.lastTime);
+      const instVy = (e.clientY - ytDrag.lastY) / dt;
+      ytDrag.vy = ytDrag.vy * 0.45 + instVy * 0.55;
+      ytDrag.lastY = e.clientY;
+      ytDrag.lastTime = now;
+      applyYoutubeFrame(clamp01(ytDrag.startProgress + dy / dragRange));
+      return;
+    }
+
     const drag = dragStateRef.current;
-    if (!drag || drag.pointerId !== e.pointerId) return;
-    const next = clampPipRect(
+    if (!drag || drag.pointerId !== e.pointerId || drag.source !== 'header') return;
+    const now = performance.now();
+    const dt = Math.max(4, now - drag.lastTime);
+    const vx = ((e.clientX - drag.lastX) / dt) * 1000;
+    const vy = ((e.clientY - drag.lastY) / dt) * 1000;
+    drag.vx = drag.vx * 0.4 + vx * 0.6;
+    drag.vy = drag.vy * 0.4 + vy * 0.6;
+    drag.lastX = e.clientX;
+    drag.lastY = e.clientY;
+    drag.lastTime = now;
+    if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) >= 8) {
+      drag.moved = true;
+    }
+
+    const topSafeInset = ytModeRef.current ? Math.max(8, resolveYoutubeTopOffset()) : 8;
+    const banded = applyRubberBandRect(
       {
         x: drag.startRect.x + (e.clientX - drag.startX),
         y: drag.startRect.y + (e.clientY - drag.startY),
@@ -2277,17 +2726,181 @@ export function PlaybackPreviewPlayer({
       },
       getViewportSize(),
       aspectRatioRef.current,
-      getHeaderHeight()
+      getHeaderHeight(),
+      topSafeInset
     );
-    applyFloatingRect(next);
+    applyFloatingRect(banded);
+    if (ytModeRef.current) {
+      ytCustomMiniRectRef.current = banded;
+    }
   }
 
   function handleHeaderPointerUp(e: React.PointerEvent<HTMLDivElement>) {
-    if (dragStateRef.current?.pointerId === e.pointerId) {
+    const ytDrag = ytDragRef.current;
+    if (ytDrag && ytDrag.pointerId === e.pointerId && ytDrag.source === 'header') {
+      ytDragRef.current = null;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      const shouldMinimize = ytProgressRef.current > 0.24 || ytDrag.vy > 0.45;
+      animateYoutubeTo(shouldMinimize ? 1 : 0);
+      return;
+    }
+
+    const drag = dragStateRef.current;
+    if (drag && drag.pointerId === e.pointerId && drag.source === 'header') {
       dragStateRef.current = null;
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
+      const elapsed = performance.now() - drag.startTime;
+      if (!drag.moved && elapsed < 280 && youtubeMode && isFloating) {
+        animateYoutubeTo(0);
+        return;
+      }
+      if (pipRectRef.current) {
+        launchMiniPipSpring(pipRectRef.current, drag.vx, drag.vy);
+      }
+    }
+  }
+
+  // Video surface pointer drag (YouTube pull-down from video area OR tap-to-expand & free drag when minimized)
+  function handleVideoPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    if (isFullscreen || e.button !== 0 || e.pointerType === 'mouse' && !youtubeMode && !isFloating) {
+      return;
+    }
+    const target = e.target as HTMLElement;
+    if (target.closest('button, input, [data-no-yt-drag="true"]')) return;
+
+    if (isFloating) {
+      startFreeMiniDrag('video', e);
+      return;
+    }
+
+    if (!youtubeMode) return;
+    // Leave the bottom 48px of Web <video> untouched so native play/seek/fullscreen controls always work smoothly
+    if (!useSingleNativeEngine) {
+      const rect = e.currentTarget.getBoundingClientRect();
+      if (e.clientY > rect.bottom - 48) return;
+    }
+    stopMotionLoops();
+    const now = performance.now();
+    ytDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      lastY: e.clientY,
+      lastTime: now,
+      vy: 0,
+      active: false,
+      source: 'video',
+      startProgress: ytProgressRef.current,
+    };
+  }
+
+  function handleVideoPointerMove(e: React.PointerEvent<HTMLDivElement>) {
+    const ytDrag = ytDragRef.current;
+    if (ytDrag && ytDrag.pointerId === e.pointerId && ytDrag.source === 'video') {
+      const dx = e.clientX - ytDrag.startX;
+      const dy = e.clientY - ytDrag.startY;
+      if (!ytDrag.active) {
+        if (dy > 8 && Math.abs(dy) > Math.abs(dx) * 1.15) {
+          ytDrag.active = true;
+          ytVideoSuppressClickRef.current = true;
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // ignore
+          }
+        } else {
+          return;
+        }
+      }
+      const viewport = getViewportSize();
+      const dragRange = Math.max(220, viewport.height * 0.44);
+      const now = performance.now();
+      const dt = Math.max(4, now - ytDrag.lastTime);
+      const instVy = (e.clientY - ytDrag.lastY) / dt;
+      ytDrag.vy = ytDrag.vy * 0.45 + instVy * 0.55;
+      ytDrag.lastY = e.clientY;
+      ytDrag.lastTime = now;
+      applyYoutubeFrame(clamp01(ytDrag.startProgress + dy / dragRange));
+      return;
+    }
+
+    const drag = dragStateRef.current;
+    if (!drag || drag.pointerId !== e.pointerId || drag.source !== 'video') return;
+    const now = performance.now();
+    const dt = Math.max(4, now - drag.lastTime);
+    const vx = ((e.clientX - drag.lastX) / dt) * 1000;
+    const vy = ((e.clientY - drag.lastY) / dt) * 1000;
+    drag.vx = drag.vx * 0.4 + vx * 0.6;
+    drag.vy = drag.vy * 0.4 + vy * 0.6;
+    drag.lastX = e.clientX;
+    drag.lastY = e.clientY;
+    drag.lastTime = now;
+    if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) >= 8) {
+      drag.moved = true;
+      ytVideoSuppressClickRef.current = true;
+    }
+    const topSafeInset = ytModeRef.current ? Math.max(8, resolveYoutubeTopOffset()) : 8;
+    const banded = applyRubberBandRect(
+      {
+        x: drag.startRect.x + (e.clientX - drag.startX),
+        y: drag.startRect.y + (e.clientY - drag.startY),
+        width: drag.startRect.width,
+      },
+      getViewportSize(),
+      aspectRatioRef.current,
+      getHeaderHeight(),
+      topSafeInset
+    );
+    applyFloatingRect(banded);
+    if (ytModeRef.current) {
+      ytCustomMiniRectRef.current = banded;
+    }
+  }
+
+  function handleVideoPointerUp(e: React.PointerEvent<HTMLDivElement>) {
+    const ytDrag = ytDragRef.current;
+    if (ytDrag && ytDrag.pointerId === e.pointerId && ytDrag.source === 'video') {
+      const wasActive = ytDrag.active;
+      const vy = ytDrag.vy;
+      ytDragRef.current = null;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      if (wasActive) {
+        const shouldMinimize = ytProgressRef.current > 0.24 || vy > 0.45;
+        animateYoutubeTo(shouldMinimize ? 1 : 0);
+        window.setTimeout(() => {
+          ytVideoSuppressClickRef.current = false;
+        }, 80);
+      }
+      return;
+    }
+
+    const drag = dragStateRef.current;
+    if (drag && drag.pointerId === e.pointerId && drag.source === 'video') {
+      dragStateRef.current = null;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      const elapsed = performance.now() - drag.startTime;
+      if (!drag.moved && elapsed < 280 && youtubeMode && isFloating) {
+        ytVideoSuppressClickRef.current = true;
+        animateYoutubeTo(0);
+        window.setTimeout(() => {
+          ytVideoSuppressClickRef.current = false;
+        }, 120);
+        return;
+      }
+      if (pipRectRef.current) {
+        launchMiniPipSpring(pipRectRef.current, drag.vx, drag.vy);
+      }
+      window.setTimeout(() => {
+        ytVideoSuppressClickRef.current = false;
+      }, 80);
     }
   }
 
@@ -2397,7 +3010,7 @@ export function PlaybackPreviewPlayer({
 
   return (
     <>
-      {isFloating && (
+      {isFloating && !youtubeMode && (
         <div
           className="rounded-xl border border-slate-700/70 bg-slate-900/90 px-3 py-2 flex items-center justify-between gap-2 text-xs text-slate-200 shadow-sm"
           data-testid="pip-inline-placeholder"
@@ -2424,16 +3037,21 @@ export function PlaybackPreviewPlayer({
         onKeyDown={handlePlayerKeyDown}
         data-testid="playback-preview-player"
         data-pip-floating={isFloating ? 'true' : 'false'}
+        data-youtube-mode={youtubeMode ? 'true' : 'false'}
         data-fullscreen={isFullscreen ? 'true' : 'false'}
         className={
           isFullscreen
             ? 'fixed inset-0 z-[70] h-[100dvh] w-full bg-black text-white flex flex-col overflow-hidden focus:outline-none'
-            : isFloating
-              ? 'fixed z-50 rounded-2xl border border-white/15 bg-slate-950/95 text-white overflow-hidden shadow-2xl shadow-slate-950/80 ring-1 ring-sky-400/20 focus:outline-none'
-              : 'rounded-xl border border-slate-800 bg-slate-950 text-white overflow-hidden shadow-sm focus:outline-none focus:ring-2 focus:ring-sky-500/40'
+            : youtubeMode
+              ? `fixed z-40 bg-slate-950 text-white overflow-hidden border border-white/10 focus:outline-none ${
+                  ytEntering ? 'animate-sf-yt-dock-enter' : ''
+                } ${isFloating ? 'ring-1 ring-sky-400/25' : ''}`
+              : isFloating
+                ? 'fixed z-50 rounded-2xl border border-white/15 bg-slate-950/95 text-white overflow-hidden shadow-2xl shadow-slate-950/80 ring-1 ring-sky-400/20 focus:outline-none'
+                : 'rounded-xl border border-slate-800 bg-slate-950 text-white overflow-hidden shadow-sm focus:outline-none focus:ring-2 focus:ring-sky-500/40'
         }
       >
-        {/* Sleek icon-first header bar (draggable when floating) */}
+        {/* Sleek icon-first header bar (draggable when floating or in YouTube top-docked mode) */}
         <div
           ref={headerRef}
           onPointerDown={handleHeaderPointerDown}
@@ -2441,14 +3059,26 @@ export function PlaybackPreviewPlayer({
           onPointerUp={handleHeaderPointerUp}
           onPointerCancel={handleHeaderPointerUp}
           onDoubleClick={() => {
-            if (isFloating) handleToggleFloatingPip();
+            if (isFloating) {
+              if (youtubeMode) animateYoutubeTo(0);
+              else handleToggleFloatingPip();
+            }
           }}
-          className={`flex items-center justify-between gap-1.5 bg-slate-900/95 border-b border-white/5 select-none ${
+          className={`relative flex items-center justify-between gap-1.5 bg-slate-900/95 border-b border-white/5 select-none ${
             isFloating
               ? 'px-2 py-1.5 text-[11px] cursor-grab active:cursor-grabbing touch-none'
-              : 'px-2.5 sm:px-3 py-1.5 text-xs'
+              : youtubeMode
+                ? 'px-2.5 sm:px-3 pt-2.5 pb-1.5 text-xs cursor-grab active:cursor-grabbing touch-none'
+                : 'px-2.5 sm:px-3 py-1.5 text-xs'
           }`}
         >
+          {/* YouTube-style pull-down grabber pill */}
+          {youtubeMode && !isFloating && !isFullscreen && (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute top-1 left-1/2 -translate-x-1/2 h-1 w-9 rounded-full bg-white/30"
+            />
+          )}
           <div className="flex items-center gap-1.5 min-w-0 flex-1">
             {isFloating && (
               <GripHorizontal className="h-3.5 w-3.5 text-slate-500 shrink-0" />
@@ -2500,6 +3130,20 @@ export function PlaybackPreviewPlayer({
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
+            {/* One-tap minimize chevron when in YouTube expanded top-docked mode */}
+            {youtubeMode && !isFloating && !isFullscreen && !errorMsg && (
+              <button
+                type="button"
+                data-testid="yt-minimize-btn"
+                onClick={() => animateYoutubeTo(1)}
+                aria-label="收起为右下角小窗"
+                title="下拉视频或点击收起为右下角小窗"
+                className="h-6 w-6 inline-flex items-center justify-center rounded-md text-slate-300 hover:text-white hover:bg-white/10 transition-colors"
+              >
+                <ChevronDown className="h-4 w-4" />
+              </button>
+            )}
+
             {/* Play / Pause shortcut in floating mode */}
             {isFloating && !errorMsg && (
               <button
@@ -2858,6 +3502,10 @@ export function PlaybackPreviewPlayer({
           >
             <div
               ref={videoWrapRef}
+              onPointerDown={handleVideoPointerDown}
+              onPointerMove={handleVideoPointerMove}
+              onPointerUp={handleVideoPointerUp}
+              onPointerCancel={handleVideoPointerUp}
               onTouchStart={handleVideoTouchStart}
               onTouchMove={handleVideoTouchMove}
               onTouchEnd={handleVideoTouchEnd}
@@ -2865,21 +3513,31 @@ export function PlaybackPreviewPlayer({
               className={
                 isFullscreen
                   ? 'relative bg-black shrink-0 overflow-hidden'
-                  : 'relative aspect-video bg-black'
+                  : `relative aspect-video bg-black ${
+                      youtubeMode || isFloating ? 'touch-none' : ''
+                    } ${isFloating && youtubeMode ? 'cursor-grab active:cursor-grabbing' : ''}`
               }
               onClick={() => {
-              if (useSingleNativeEngine && !isPhoneOverlayActive) {
-                handleTogglePlayPause();
-              }
-            }}
-          >
+                if (ytVideoSuppressClickRef.current) return;
+                if (youtubeMode && isFloating) {
+                  // Tap on minimized video restores along exact reverse path
+                  animateYoutubeTo(0);
+                  return;
+                }
+                if (useSingleNativeEngine && !isPhoneOverlayActive) {
+                  handleTogglePlayPause();
+                }
+              }}
+            >
             {!useSingleNativeEngine ? (
               <video
                 ref={videoRef}
-                controls
+                controls={!isFloating || !youtubeMode}
                 playsInline
                 crossOrigin={src.startsWith('/api/media-proxy') ? 'anonymous' : undefined}
-                className="w-full h-full object-contain"
+                className={`w-full h-full object-contain ${
+                  isFloating && youtubeMode ? 'pointer-events-none' : ''
+                }`}
               />
             ) : (
               <div
@@ -2894,6 +3552,26 @@ export function PlaybackPreviewPlayer({
                     </span>
                   </div>
                 )}
+              </div>
+            )}
+
+            {/* Thin YouTube-style progress bar along bottom edge of minimized mini-player */}
+            {isFloating && !isFullscreen && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2.5px] bg-white/15 z-20">
+                <div
+                  ref={miniProgressBarRef}
+                  className="h-full bg-gradient-to-r from-sky-400 to-blue-500 transition-[width] duration-150 ease-linear"
+                  style={{ width: '0%' }}
+                />
+              </div>
+            )}
+
+            {/* Subtle restore overlay pill on minimized YouTube mini-player */}
+            {isFloating && youtubeMode && !isYtTransitioning && (
+              <div className="pointer-events-none absolute inset-x-2 top-2 flex items-center justify-between z-20 opacity-85">
+                <span className="px-1.5 py-0.5 rounded bg-black/55 backdrop-blur-[2px] text-[9px] font-medium text-white/90">
+                  点按展开 · 拖拽移动
+                </span>
               </div>
             )}
 

@@ -1,13 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyRubberBand,
+  applyRubberBandRect,
   clampPipRect,
+  computeCompanionListMotion,
+  computeYoutubeTransitionFrame,
   formatAspectRatioLabel,
   getDefaultPipRect,
   getMaxPipWidth,
   PIP_MIN_WIDTH,
   resizePipFromCorner,
   sanitizeAspectRatio,
+  stepDampedSpring,
 } from './pipGeometry';
 
 test('sanitizeAspectRatio and formatAspectRatioLabel handle common and extreme dimensions', () => {
@@ -54,3 +59,80 @@ test('resizePipFromCorner anchors opposite edge and clamps bounds', () => {
   const shrunk = resizePipFromCorner(start, 'bottom-right', -400, 0, viewport, 16 / 9, 54);
   assert.equal(shrunk.width, PIP_MIN_WIDTH);
 });
+
+test('computeYoutubeTransitionFrame hugs right edge and shrinks proportionally', () => {
+  const phone = { width: 390, height: 844 };
+  const start = computeYoutubeTransitionFrame({
+    progress: 0,
+    viewport: phone,
+    aspectRatio: 16 / 9,
+    topBarBottom: 100,
+  });
+  const mid = computeYoutubeTransitionFrame({
+    progress: 0.5,
+    viewport: phone,
+    aspectRatio: 16 / 9,
+    topBarBottom: 100,
+  });
+  const end = computeYoutubeTransitionFrame({
+    progress: 1,
+    viewport: phone,
+    aspectRatio: 16 / 9,
+    topBarBottom: 100,
+  });
+
+  assert.equal(start.x, 0);
+  assert.equal(start.y, 100);
+  assert.equal(start.width, 390);
+  assert.equal(start.rightEdge, 390);
+  assert.equal(start.borderRadius, 0);
+
+  // Right edge stays tight to screen right edge while shrinking down
+  assert.ok(mid.rightEdge >= 384 && mid.rightEdge <= 390);
+  assert.ok(mid.width < start.width && mid.width > end.width);
+  assert.ok(mid.y > start.y && mid.y < end.y);
+
+  // Aspect ratio stays strictly proportional
+  assert.ok(Math.abs(mid.width / mid.videoHeight - 16 / 9) < 0.05);
+  assert.ok(Math.abs(end.width / end.videoHeight - 16 / 9) < 0.05);
+  assert.equal(end.borderRadius, 14);
+  assert.equal(end.rightEdge, 380);
+});
+
+test('computeCompanionListMotion slides down and fades out quickly before halfway', () => {
+  const open = computeCompanionListMotion(0);
+  const early = computeCompanionListMotion(0.3);
+  const done = computeCompanionListMotion(0.6);
+
+  assert.equal(open.opacity, 1);
+  assert.equal(open.translateY, 0);
+  assert.equal(open.pointerEvents, 'auto');
+
+  assert.ok(early.opacity > 0 && early.opacity < 0.6);
+  assert.ok(early.translateY > 10);
+  assert.equal(early.pointerEvents, 'none');
+
+  assert.equal(done.opacity, 0);
+  assert.equal(done.pointerEvents, 'none');
+});
+
+test('rubber-band resistance and damped spring bounce settle cleanly', () => {
+  assert.ok(Math.abs(applyRubberBand(100, 390)) < 100);
+  assert.ok(applyRubberBand(-100, 390) < 0 && applyRubberBand(-100, 390) > -100);
+
+  const banded = applyRubberBandRect({ x: -80, y: 200, width: 220 }, { width: 390, height: 844 }, 16 / 9, 30);
+  assert.ok(banded.x < 8 && banded.x > -80);
+
+  let state = { value: -40, target: 8, velocity: 0 };
+  let maxVal = -40;
+  for (let i = 0; i < 80; i++) {
+    const next = stepDampedSpring(state, 1 / 60);
+    maxVal = Math.max(maxVal, next.value);
+    state = { value: next.value, target: 8, velocity: next.velocity };
+  }
+  // Underdamped spring gently overshoots past target for tactile elasticity and settles at 8
+  assert.ok(maxVal > 8);
+  assert.equal(state.value, 8);
+  assert.equal(state.velocity, 0);
+});
+

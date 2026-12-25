@@ -61,6 +61,36 @@
   animation: sf-banner-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+@keyframes sf-yt-dock-enter {
+  from {
+    opacity: 0.72;
+    transform: translateY(-18px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes sf-yt-list-enter {
+  from {
+    opacity: 0;
+    transform: translateY(20px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-sf-yt-dock-enter {
+  animation: sf-yt-dock-enter 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-sf-yt-list-enter {
+  animation: sf-yt-list-enter 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

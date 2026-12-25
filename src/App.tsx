@@ -13,6 +13,7 @@ import {
   type WatchHistoryResumeStatus,
 } from './components/WatchHistoryView';
 import { PlaybackPreviewPlayer } from './components/PlaybackPreviewPlayer';
+import { getTopBarBottomOffset } from './lib/pipGeometry';
 import {
   BUILD_APP_VERSION,
   BUILD_APP_VERSION_CODE,
@@ -171,9 +172,15 @@ export default function App() {
     manualExpandedOnOtherTab?: boolean;
     pinnedFloating?: boolean;
     inlineHeightPx?: number;
+    youtubeMode?: boolean;
+    youtubeMinimized?: boolean;
+    youtubeEnterNonce?: number;
   } | null>(null);
   const historyResumeTokenRef = useRef(0);
   const mainContentRef = useRef<HTMLElement | null>(null);
+  const companionPanelRef = useRef<HTMLDivElement | null>(null);
+  const [topBarBottom, setTopBarBottom] = useState<number>(() => getTopBarBottomOffset());
+  const [companionTopPx, setCompanionTopPx] = useState<number>(() => getTopBarBottomOffset() + 260);
   const historySlotRef = useRef<{ id: string; el: HTMLDivElement | null }>({ id: '', el: null });
   const historySlotObserverRef = useRef<ResizeObserver | null>(null);
   const [historySlotTick, setHistorySlotTick] = useState(0);
@@ -182,6 +189,59 @@ export default function App() {
     top: number;
     width: number;
   } | null>(null);
+
+  const measureTopBarBottom = useCallback(() => {
+    const next = getTopBarBottomOffset();
+    setTopBarBottom((prev) => (prev === next ? prev : next));
+  }, []);
+
+  useLayoutEffect(() => {
+    measureTopBarBottom();
+    const header = document.querySelector<HTMLElement>('[data-app-topbar="true"]');
+    const ro = typeof ResizeObserver !== 'undefined' && header ? new ResizeObserver(measureTopBarBottom) : null;
+    if (ro && header) ro.observe(header);
+    window.addEventListener('resize', measureTopBarBottom, { passive: true });
+    return () => {
+      window.removeEventListener('resize', measureTopBarBottom);
+      ro?.disconnect();
+    };
+  }, [measureTopBarBottom, activeTab]);
+
+  // Direct DOM update on rAF so companion history slides down & fades out at 60/120fps with zero React re-renders
+  const handleYoutubeCompanionStyle = useCallback(
+    (style: {
+      translateY: number;
+      opacity: number;
+      pointerEvents: 'auto' | 'none';
+      topPx: number;
+      progress: number;
+    }) => {
+      const panel = companionPanelRef.current;
+      if (panel) {
+        panel.style.top = `${style.topPx}px`;
+        panel.style.transform = `translate3d(0, ${style.translateY}px, 0)`;
+        panel.style.opacity = String(style.opacity);
+        panel.style.pointerEvents = style.pointerEvents;
+      }
+      setCompanionTopPx((prev) => (Math.abs(prev - style.topPx) >= 2 ? style.topPx : prev));
+    },
+    []
+  );
+
+  // Lock body scrolling only while YouTube top-docked expanded view is open on History tab
+  const isYoutubeExpandedActive = Boolean(
+    historyPlayerState?.youtubeMode &&
+      !historyPlayerState.youtubeMinimized &&
+      activeTab === 'history'
+  );
+  useEffect(() => {
+    if (!isYoutubeExpandedActive) return;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prev;
+    };
+  }, [isYoutubeExpandedActive]);
 
   const measureHistorySlotRect = useCallback(() => {
     const mainEl = mainContentRef.current;
@@ -283,10 +343,16 @@ export default function App() {
     return () => window.cancelAnimationFrame(raf);
   }, [activeTab]);
 
-  // Whenever the user switches to a different tab, smoothly float the persistent player
+  // Whenever the user switches to a different tab, smoothly float / minimize the persistent player
   useEffect(() => {
     setHistoryPlayerState((prev) => {
       if (!prev) return prev;
+      if (prev.youtubeMode) {
+        if (activeTab !== 'history' && !prev.youtubeMinimized) {
+          return { ...prev, youtubeMinimized: true, pinnedFloating: true };
+        }
+        return prev;
+      }
       if (prev.pinnedFloating) return prev;
       if (activeTab !== prev.originTab && prev.manualExpandedOnOtherTab) {
         return { ...prev, manualExpandedOnOtherTab: false };
@@ -894,10 +960,20 @@ export default function App() {
     historyId?: string;
     historyItem?: WatchHistoryItem;
   }) {
+    const resolvedId = session.historyId || session.historyItem?.id;
+    const matchedItem =
+      session.historyItem ||
+      (resolvedId ? watchHistory.find((h) => h.id === resolvedId) : undefined);
+    const shouldJumpToHistory = activeTab === 'extractor';
+    if (shouldJumpToHistory) {
+      scrollYByTabRef.current[activeTab] = window.scrollY;
+      scrollYByTabRef.current['history'] = 0;
+      setActiveTab('history');
+    }
     setHistoryPlayerState({
-      historyId: session.historyId || session.historyItem?.id,
-      item: session.historyItem,
-      originTab: activeTab,
+      historyId: resolvedId,
+      item: matchedItem,
+      originTab: shouldJumpToHistory ? 'history' : activeTab,
       src: session.src,
       rawUrl: session.rawUrl,
       streamType: session.streamType,
@@ -910,6 +986,9 @@ export default function App() {
       attemptedFallback: false,
       manualExpandedOnOtherTab: false,
       pinnedFloating: false,
+      youtubeMode: shouldJumpToHistory || activeTab === 'history',
+      youtubeMinimized: false,
+      youtubeEnterNonce: Date.now(),
     });
   }
 
@@ -925,37 +1004,43 @@ export default function App() {
     attemptedFallback: boolean;
   }) {
     const session = getEphemeralHostSession(params.item.detailUrl || params.item.siteUrl || params.streamUrl);
-    setHistoryPlayerState({
-      historyId: params.item.id,
-      item: params.item,
-      originTab: activeTab,
-      src: params.streamUrl,
-      rawUrl: params.streamUrl,
-      streamType: params.streamType,
-      title: params.item.episodeLabel
-        ? `${params.item.title} · ${params.item.episodeLabel}`
-        : params.item.title,
-      requestHeaders: {
-        ...(params.referer || params.item.referer
-          ? { referer: params.referer || params.item.referer }
-          : {}),
-        ...(params.origin || params.item.origin
-          ? { origin: params.origin || params.item.origin }
-          : {}),
-        ...(params.userAgent || session?.userAgent || params.item.userAgent
-          ? { userAgent: params.userAgent || session?.userAgent || params.item.userAgent }
-          : {}),
-        ...(params.cookie || session?.cookies
-          ? { cookie: params.cookie || session?.cookies }
-          : {}),
-      },
-      embedUrl: params.item.embedUrl,
-      pageUrl: getResumeTargetPageUrl(params.item) || undefined,
-      useProxy: params.item.useProxy !== false,
-      initialSeekSeconds: params.initialSeekSeconds,
-      attemptedFallback: params.attemptedFallback,
-      manualExpandedOnOtherTab: false,
-      pinnedFloating: false,
+    setHistoryPlayerState((prev) => {
+      const keepYoutubeTop = Boolean(prev?.youtubeMode && !prev.youtubeMinimized && activeTab === 'history');
+      return {
+        historyId: params.item.id,
+        item: params.item,
+        originTab: activeTab,
+        src: params.streamUrl,
+        rawUrl: params.streamUrl,
+        streamType: params.streamType,
+        title: params.item.episodeLabel
+          ? `${params.item.title} · ${params.item.episodeLabel}`
+          : params.item.title,
+        requestHeaders: {
+          ...(params.referer || params.item.referer
+            ? { referer: params.referer || params.item.referer }
+            : {}),
+          ...(params.origin || params.item.origin
+            ? { origin: params.origin || params.item.origin }
+            : {}),
+          ...(params.userAgent || session?.userAgent || params.item.userAgent
+            ? { userAgent: params.userAgent || session?.userAgent || params.item.userAgent }
+            : {}),
+          ...(params.cookie || session?.cookies
+            ? { cookie: params.cookie || session?.cookies }
+            : {}),
+        },
+        embedUrl: params.item.embedUrl,
+        pageUrl: getResumeTargetPageUrl(params.item) || undefined,
+        useProxy: params.item.useProxy !== false,
+        initialSeekSeconds: params.initialSeekSeconds,
+        attemptedFallback: params.attemptedFallback,
+        manualExpandedOnOtherTab: false,
+        pinnedFloating: false,
+        youtubeMode: keepYoutubeTop,
+        youtubeMinimized: false,
+        youtubeEnterNonce: keepYoutubeTop ? prev?.youtubeEnterNonce : undefined,
+      };
     });
   }
 
@@ -1609,7 +1694,9 @@ export default function App() {
         {historyPlayerState && (() => {
           const activeHistoryId =
             historyPlayerState.historyId || historyPlayerState.item?.id;
+          const isYoutubeMode = Boolean(historyPlayerState.youtubeMode);
           const wantsHistorySlot =
+            !isYoutubeMode &&
             activeTab === 'history' &&
             historyPlayerState.originTab === 'history' &&
             Boolean(activeHistoryId) &&
@@ -1619,19 +1706,23 @@ export default function App() {
             historySlotRect !== null &&
             historySlotRef.current.id === activeHistoryId;
           const isAwayOrPinnedFloat =
-            Boolean(historyPlayerState.pinnedFloating) ||
-            (activeTab !== historyPlayerState.originTab &&
-              !historyPlayerState.manualExpandedOnOtherTab) ||
-            (wantsHistorySlot && !isHistorySlotVisible);
+            isYoutubeMode
+              ? Boolean(historyPlayerState.youtubeMinimized)
+              : Boolean(historyPlayerState.pinnedFloating) ||
+                (activeTab !== historyPlayerState.originTab &&
+                  !historyPlayerState.manualExpandedOnOtherTab) ||
+                (wantsHistorySlot && !isHistorySlotVisible);
 
-          const wrapperClass = isAwayOrPinnedFloat
+          const wrapperClass = isYoutubeMode
             ? 'h-0 overflow-visible'
-            : isHistorySlotVisible
-              ? 'absolute z-20'
-              : 'mb-4 scroll-mt-4';
+            : isAwayOrPinnedFloat
+              ? 'h-0 overflow-visible'
+              : isHistorySlotVisible
+                ? 'absolute z-20'
+                : 'mb-4 scroll-mt-4';
 
           const wrapperStyle =
-            !isAwayOrPinnedFloat && isHistorySlotVisible && historySlotRect
+            !isYoutubeMode && !isAwayOrPinnedFloat && isHistorySlotVisible && historySlotRect
               ? {
                   left: `${historySlotRect.left}px`,
                   top: `${historySlotRect.top}px`,
@@ -1654,8 +1745,28 @@ export default function App() {
                 initialSeekSeconds={historyPlayerState.initialSeekSeconds}
                 forceFloating={isAwayOrPinnedFloat}
                 pinnedFloating={Boolean(historyPlayerState.pinnedFloating)}
+                youtubeMode={isYoutubeMode}
+                youtubeMinimized={Boolean(historyPlayerState.youtubeMinimized)}
+                youtubeTopOffset={topBarBottom}
+                youtubeEnterNonce={historyPlayerState.youtubeEnterNonce}
+                onYoutubeCompanionStyle={handleYoutubeCompanionStyle}
+                onYoutubeMinimizedChange={(minimized) => {
+                  if (!minimized && activeTab !== 'history') {
+                    scrollYByTabRef.current[activeTab] = window.scrollY;
+                    setActiveTab('history');
+                  }
+                  setHistoryPlayerState((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          youtubeMinimized: minimized,
+                          pinnedFloating: minimized,
+                        }
+                      : prev
+                  );
+                }}
                 dockSyncKey={
-                  !isAwayOrPinnedFloat && isHistorySlotVisible && historySlotRect
+                  !isYoutubeMode && !isAwayOrPinnedFloat && isHistorySlotVisible && historySlotRect
                     ? `${activeHistoryId || ''}:${historySlotRect.left}:${historySlotRect.top}:${historySlotRect.width}`
                     : undefined
                 }
@@ -1666,6 +1777,7 @@ export default function App() {
                       ? {
                           ...prev,
                           pinnedFloating: floating,
+                          ...(prev.youtubeMode ? { youtubeMinimized: floating } : {}),
                           ...(floating ? {} : { manualExpandedOnOtherTab: activeTab !== prev.originTab }),
                         }
                       : prev
@@ -1673,14 +1785,21 @@ export default function App() {
                 }}
                 onInlineHeightChange={(heightPx) => {
                   setHistoryPlayerState((prev) => {
-                    if (!prev || prev.pinnedFloating) return prev;
+                    if (!prev || prev.pinnedFloating || prev.youtubeMode) return prev;
                     if (prev.inlineHeightPx === heightPx) return prev;
                     return { ...prev, inlineHeightPx: heightPx };
                   });
                 }}
                 onExitAutoFloating={() => {
                   setHistoryPlayerState((prev) =>
-                    prev ? { ...prev, manualExpandedOnOtherTab: true, pinnedFloating: false } : prev
+                    prev
+                      ? {
+                          ...prev,
+                          manualExpandedOnOtherTab: true,
+                          pinnedFloating: false,
+                          ...(prev.youtubeMode ? { youtubeMinimized: false } : {}),
+                        }
+                      : prev
                   );
                 }}
                 onPlaybackReady={({ durationSeconds, videoWidth, videoHeight }) => {
@@ -1777,6 +1896,7 @@ export default function App() {
             activePlayingId={historyPlayerState?.historyId || historyPlayerState?.item?.id || null}
             activeInlineSlotId={
               historyPlayerState &&
+              !historyPlayerState.youtubeMode &&
               historyPlayerState.originTab === 'history' &&
               !historyPlayerState.pinnedFloating
                 ? historyPlayerState.historyId || historyPlayerState.item?.id || null
@@ -1796,6 +1916,47 @@ export default function App() {
             onClearAll={handleClearWatchHistory}
             onGoToExtractor={() => handleSelectTab('extractor')}
           />
+        )}
+
+        {/* YouTube companion scrollable history list positioned seamlessly right below the docked top player */}
+        {activeTab === 'history' && historyPlayerState?.youtubeMode && (
+          <div
+            ref={companionPanelRef}
+            data-testid="yt-companion-history-panel"
+            style={{
+              top: `${companionTopPx}px`,
+              opacity: historyPlayerState.youtubeMinimized ? 0 : 1,
+              pointerEvents: historyPlayerState.youtubeMinimized ? 'none' : 'auto',
+              transform: historyPlayerState.youtubeMinimized
+                ? 'translate3d(0, 52px, 0)'
+                : 'translate3d(0, 0px, 0)',
+              willChange: 'transform, opacity',
+            }}
+            className="fixed left-0 right-0 bottom-0 z-[32] overflow-y-auto overscroll-contain bg-slate-50 border-t border-slate-200/80"
+          >
+            <div
+              key={historyPlayerState.youtubeEnterNonce || 'yt-companion'}
+              className="max-w-7xl mx-auto px-3 sm:px-6 pt-3 pb-10 animate-sf-yt-list-enter"
+            >
+              <WatchHistoryView
+                companionMode
+                excludeItemId={historyPlayerState.historyId || historyPlayerState.item?.id || null}
+                items={watchHistory}
+                globalProxyEnabled={proxyConfig.enabled}
+                activePlayingId={historyPlayerState.historyId || historyPlayerState.item?.id || null}
+                resumeStatus={historyResumeStatus}
+                posterSyncVersionByHost={posterSyncVersionByHost}
+                onResumePlay={(item, opts) => void handleResumeWatchHistory(item, opts)}
+                onOpenInWorkbench={handleOpenHistoryInWorkbench}
+                onOpenInBrowser={(url, useProxy) => void handleOpenHistoryInBrowser(url, useProxy)}
+                onPosterResolved={handleHistoryPosterResolved}
+                onUpdateTags={handleUpdateWatchHistoryTags}
+                onDeleteItem={handleDeleteWatchHistoryItem}
+                onClearAll={handleClearWatchHistory}
+                onGoToExtractor={() => handleSelectTab('extractor')}
+              />
+            </div>
+          </div>
         )}
 
         {activeTab === 'memory' && (

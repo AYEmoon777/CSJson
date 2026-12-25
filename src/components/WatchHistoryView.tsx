@@ -88,6 +88,8 @@ interface WatchHistoryViewProps {
   onDeleteItem: (id: string) => void;
   onClearAll: () => void;
   onGoToExtractor: () => void;
+  companionMode?: boolean;
+  excludeItemId?: string | null;
 }
 
 const FILTER_OPTIONS: { id: WatchHistoryFilter; label: string }[] = [
@@ -418,6 +420,8 @@ export function WatchHistoryView({
   onDeleteItem,
   onClearAll,
   onGoToExtractor,
+  companionMode = false,
+  excludeItemId = null,
 }: WatchHistoryViewProps) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<WatchHistoryFilter>('all');
@@ -501,15 +505,17 @@ export function WatchHistoryView({
     });
   }, [allTagOptions]);
 
-  const filteredItems = useMemo(
-    () =>
-      filterWatchHistory(items, query, filter, {
-        siteKey: siteFilter,
-        selectedTags,
-        tagMatchMode,
-      }),
-    [items, query, filter, siteFilter, selectedTags, tagMatchMode]
-  );
+  const filteredItems = useMemo(() => {
+    const base = filterWatchHistory(items, query, filter, {
+      siteKey: siteFilter,
+      selectedTags,
+      tagMatchMode,
+    });
+    if (companionMode && excludeItemId) {
+      return base.filter((i) => i.id !== excludeItemId);
+    }
+    return base;
+  }, [items, query, filter, siteFilter, selectedTags, tagMatchMode, companionMode, excludeItemId]);
 
   const counts = useMemo(
     () => ({
@@ -729,8 +735,54 @@ export function WatchHistoryView({
   }
 
   return (
-    <section aria-label="自动观看历史" className="space-y-3">
-      {/* Compact Header & Controls */}
+    <section aria-label={companionMode ? '其余历史记录' : '自动观看历史'} className="space-y-3">
+      {companionMode ? (
+        <div className="flex items-center justify-between gap-2 px-1 pt-0.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+              其余观看历史
+            </span>
+            <span className="px-1.5 py-0.5 text-[10px] font-mono tabular-nums rounded-md bg-slate-200/80 text-slate-600 shrink-0">
+              {filteredItems.length} 条
+            </span>
+          </div>
+          <div
+            role="group"
+            aria-label="封面布局切换"
+            className="inline-flex items-center rounded-lg border border-slate-200 bg-white p-0.5 shrink-0"
+          >
+            <button
+              type="button"
+              onClick={() => handleChangeLayout('large')}
+              aria-pressed={layout === 'large'}
+              title="大图显示"
+              className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-md transition-all ${
+                layout === 'large'
+                  ? 'bg-slate-900 text-white shadow-xs'
+                  : 'text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <LayoutList className="w-3 h-3" aria-hidden="true" />
+              <span>大图</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleChangeLayout('grid')}
+              aria-pressed={layout === 'grid'}
+              title="双列显示"
+              className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-md transition-all ${
+                layout === 'grid'
+                  ? 'bg-slate-900 text-white shadow-xs'
+                  : 'text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <Grid2x2 className="w-3 h-3" aria-hidden="true" />
+              <span>双列</span>
+            </button>
+          </div>
+        </div>
+      ) : (
+      /* Compact Header & Controls */
       <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
           <div className="min-w-0">
@@ -996,6 +1048,7 @@ export function WatchHistoryView({
           </div>
         )}
       </div>
+      )}
 
       {/* Empty State */}
       {items.length === 0 ? (

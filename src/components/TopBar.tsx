@@ -52,7 +52,7 @@ export function TopBar({
     : 'SOCKS5 代理已关闭，点击配置代理端口与分流';
 
   return (
-    <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
+    <header data-app-topbar="true" className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
       <div className="max-w-7xl mx-auto px-2.5 sm:px-6 h-14 flex items-center justify-between gap-1.5 sm:gap-5">
         {/* Zone 1: Single-line brand wordmark */}
         <button
