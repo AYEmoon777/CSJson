@@ -89,6 +89,7 @@ import {
   getMiniPipBounds,
   getTopBarBottomOffset,
   getYoutubeExpandedRect,
+  hasPlayerCrossedScreenCenter,
   sanitizeAspectRatio,
   stepDampedSpring,
   type PipRect,
@@ -774,23 +775,65 @@ export const PlaybackPreviewPlayer = forwardRef<
     [applyYoutubeBaseLayout, isFullscreen, useSingleNativeEngine, flushNativeBoundsMath]
   );
 
+  // Exact 1:1 pixel box for the settled in-app floating mini window:
+  // - Position moves purely via GPU translate3d(x, y, 0) for 60/120fps edge drag & spring bounce
+  // - Real pixel width/height keeps pinch zoom 100% synced with readout and prevents corner icons from shrinking
+  const applyMiniPixelRect = useCallback(
+    (rect: PipRect) => {
+      if (!Number.isFinite(rect.x) || !Number.isFinite(rect.y) || !Number.isFinite(rect.width)) {
+        return;
+      }
+      const ar = aspectRatioRef.current || 16 / 9;
+      const w = Math.max(120, Math.round(rect.width));
+      const h = Math.max(68, Math.round(w / ar));
+      const next: PipRect = { x: rect.x, y: rect.y, width: w };
+      pipRectRef.current = next;
+      if (ytModeRef.current) {
+        ytCustomMiniRectRef.current = next;
+      }
+      const el = cardRef.current;
+      if (el && !isFullscreen) {
+        el.style.left = '0px';
+        el.style.top = '0px';
+        el.style.width = `${w}px`;
+        el.style.height = `${h}px`;
+        el.style.transformOrigin = 'top left';
+        el.style.transform = `translate3d(${rect.x.toFixed(1)}px, ${rect.y.toFixed(1)}px, 0)`;
+        el.style.borderRadius = '14px';
+        el.style.boxShadow = '';
+      }
+      const wrap = videoWrapRef.current;
+      if (wrap && !isFullscreen) {
+        wrap.style.width = '100%';
+        wrap.style.height = '100%';
+        wrap.style.aspectRatio = '';
+      }
+      if (useSingleNativeEngine && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
+        flushNativeBoundsMath({
+          x: Math.round(rect.x),
+          y: Math.round(rect.y),
+          width: w,
+          height: h,
+          fullHeight: h,
+          offsetY: 0,
+          radiusDp: 14,
+          visible: true,
+        });
+      }
+    },
+    [isFullscreen, useSingleNativeEngine, flushNativeBoundsMath]
+  );
+
   const applyFloatingRect = useCallback(
     (rect: PipRect) => {
       if (!Number.isFinite(rect.x) || !Number.isFinite(rect.y) || !Number.isFinite(rect.width)) {
         return;
       }
-      pipRectRef.current = rect;
       if (ytModeRef.current && !isFullscreen) {
-        const ar = aspectRatioRef.current || 16 / 9;
-        applyGpuBoxTransform({
-          x: rect.x,
-          y: rect.y,
-          width: rect.width,
-          height: rect.width / ar,
-          borderRadius: 14,
-        });
+        applyMiniPixelRect(rect);
         return;
       }
+      pipRectRef.current = rect;
       if (!cardRef.current) return;
       cardRef.current.style.left = `${rect.x}px`;
       cardRef.current.style.top = `${rect.y}px`;
@@ -812,7 +855,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         });
       }
     },
-    [isFullscreen, applyGpuBoxTransform, useSingleNativeEngine, flushNativeBoundsMath]
+    [isFullscreen, applyMiniPixelRect, useSingleNativeEngine, flushNativeBoundsMath]
   );
 
   const clearFloatingStyles = useCallback(() => {
@@ -1035,8 +1078,14 @@ export const PlaybackPreviewPlayer = forwardRef<
       stopMotionLoops();
       portraitProgressRef.current = 0;
       const startProgress = ytProgressRef.current;
-      if (Math.abs(targetProgress - startProgress) < 0.005) {
-        applyYoutubeFrame(targetProgress, targetProgress === 0 ? ytCustomMiniRectRef.current : undefined);
+      const customRectSnapshot =
+        targetProgress === 0 ? ytCustomMiniRectRef.current || pipRectRef.current : null;
+
+      if (ytModeRef.current && !isFullscreen) {
+        applyYoutubeBaseLayout();
+      }
+
+      const settleState = () => {
         if (targetProgress === 0) {
           ytCustomMiniRectRef.current = null;
           setIsFloating(false);
@@ -1044,6 +1093,21 @@ export const PlaybackPreviewPlayer = forwardRef<
           onFloatingChange?.(false, 'user');
           onViewModeChangeRef.current?.('docked');
         } else {
+          const finalFrame = computeYoutubeTransitionFrame({
+            progress: 1,
+            viewport: getViewportSize(),
+            aspectRatio: aspectRatioRef.current || 16 / 9,
+            topBarBottom: resolveYoutubeTopOffset(),
+            expandedHeaderHeight: 0,
+            miniHeaderHeight: 0,
+            preferredMiniWidth: loadPreferredPipWidth(),
+            customMiniRect: ytCustomMiniRectRef.current,
+          });
+          applyMiniPixelRect({
+            x: Math.round(finalFrame.x),
+            y: Math.round(finalFrame.y),
+            width: Math.round(finalFrame.width),
+          });
           setIsFloating(true);
           hideControlsNow();
           ytMinimizedChangeRef.current?.(true);
@@ -1051,6 +1115,11 @@ export const PlaybackPreviewPlayer = forwardRef<
           onViewModeChangeRef.current?.('mini');
         }
         setIsYtTransitioning(false);
+      };
+
+      if (Math.abs(targetProgress - startProgress) < 0.005) {
+        applyYoutubeFrame(targetProgress, customRectSnapshot);
+        settleState();
         return;
       }
 
@@ -1061,8 +1130,6 @@ export const PlaybackPreviewPlayer = forwardRef<
       const distance = Math.abs(targetProgress - startProgress);
       const durationMs = Math.max(190, Math.min(320, Math.round(distance * 300)));
       const startedAt = performance.now();
-      const customRectSnapshot =
-        targetProgress === 0 ? ytCustomMiniRectRef.current : null;
 
       if (cardRef.current) {
         cardRef.current.style.willChange = 'transform';
@@ -1080,26 +1147,18 @@ export const PlaybackPreviewPlayer = forwardRef<
           if (cardRef.current) {
             cardRef.current.style.willChange = 'auto';
           }
-          setIsYtTransitioning(false);
-          if (targetProgress === 0) {
-            ytCustomMiniRectRef.current = null;
-            setIsFloating(false);
-            ytMinimizedChangeRef.current?.(false);
-            onFloatingChange?.(false, 'user');
-            onViewModeChangeRef.current?.('docked');
-          } else {
-            setIsFloating(true);
-            ytMinimizedChangeRef.current?.(true);
-            onFloatingChange?.(true, 'user');
-            onViewModeChangeRef.current?.('mini');
-          }
+          settleState();
         }
       };
       ytAnimRafRef.current = window.requestAnimationFrame(step);
     },
     [
       stopMotionLoops,
+      isFullscreen,
+      applyYoutubeBaseLayout,
       applyYoutubeFrame,
+      applyMiniPixelRect,
+      resolveYoutubeTopOffset,
       hideControlsNow,
       onFloatingChange,
     ]
@@ -1110,7 +1169,8 @@ export const PlaybackPreviewPlayer = forwardRef<
       stopMotionLoops();
       const viewport = getViewportSize();
       const headerH = getHeaderHeight();
-      const topSafeInset = ytModeRef.current ? Math.max(8, resolveYoutubeTopOffset()) : 8;
+      // Allow docking against ANY screen edge (top, bottom, left, right) with elastic bounce-back when crossed
+      const topSafeInset = 8;
       const ar = aspectRatioRef.current || 16 / 9;
       const bounds = getMiniPipBounds(
         startRect.width,
@@ -1869,6 +1929,12 @@ export const PlaybackPreviewPlayer = forwardRef<
   // Single source of truth for YouTube mode base layout & external minimize/expand sync (zero fighting useLayoutEffects!)
   useLayoutEffect(() => {
     if (!youtubeMode || isFullscreen || isDraggingRef.current) return;
+    if (youtubeMinimized && ytProgressRef.current >= 0.99 && !isYtTransitioning) {
+      if (pipRectRef.current) {
+        applyMiniPixelRect(pipRectRef.current);
+      }
+      return;
+    }
     applyYoutubeBaseLayout();
     if (youtubeMinimized && ytProgressRef.current < 0.99) {
       animateYoutubeTo(1);
@@ -2059,6 +2125,16 @@ export const PlaybackPreviewPlayer = forwardRef<
     if (!isFloating && !youtubeMode) return;
     const handleViewportResize = () => {
       if (youtubeMode && !isFullscreen) {
+        if (isFloating && pipRectRef.current) {
+          const clamped = clampPipRect(
+            pipRectRef.current,
+            getViewportSize(),
+            aspectRatioRef.current,
+            0
+          );
+          applyMiniPixelRect(clamped);
+          return;
+        }
         applyYoutubeBaseLayout();
         applyYoutubeFrame(ytProgressRef.current);
         return;
@@ -2724,6 +2800,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       if (card) {
         card.style.transform = '';
         card.style.transformOrigin = '';
+        card.style.backgroundColor = '';
         card.style.willChange = 'auto';
       }
       const wasYoutube = ytModeRef.current;
@@ -3258,7 +3335,7 @@ export const PlaybackPreviewPlayer = forwardRef<
   // - Top-docked YouTube mode: pull down anywhere -> right-edge proportional GPU shrink to mini
   // - Mini floating mode: drag anywhere -> free 1:1 GPU move + soft rubber-band edges + elastic spring bounce
   function handleVideoPointerDown(e: React.PointerEvent<HTMLDivElement>) {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || pinchStateRef.current) return;
     const target = e.target as HTMLElement;
     if (target.closest('button, input, [data-no-yt-drag="true"]')) return;
 
@@ -3313,6 +3390,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             const pull = fsDrag.dy;
             const scale = Math.max(0.86, 1 - pull / 1050);
             const shiftY = pull * 0.78;
+            card.style.backgroundColor = 'transparent';
             card.style.transform = `translate3d(0, ${shiftY.toFixed(1)}px, 0) scale(${scale.toFixed(4)})`;
           }
           if (ytModeRef.current) {
@@ -3332,7 +3410,7 @@ export const PlaybackPreviewPlayer = forwardRef<
               height: Math.round(vp.width / (aspectRatioRef.current || 16 / 9)),
             };
             ytCinemaBackdropRef.current?.({
-              backdropOpacity: 0,
+              backdropOpacity: Math.round(Math.pow(pExit, 0.85) * 1000) / 1000,
               sheetTranslateY: pf.sheetTranslateY,
               sheetScale: pf.sheetScale,
               sheetOpacity: pf.sheetOpacity,
@@ -3370,6 +3448,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                 if (cardRef.current) {
                   cardRef.current.style.transition = '';
                   cardRef.current.style.transform = '';
+                  cardRef.current.style.backgroundColor = '';
                   cardRef.current.style.willChange = 'auto';
                 }
               }, 210);
@@ -3377,7 +3456,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             if (ytModeRef.current) {
               const base = ytBaseRectRef.current;
               ytCinemaBackdropRef.current?.({
-                backdropOpacity: 0,
+                backdropOpacity: 1,
                 sheetTranslateY: 56,
                 sheetScale: 0.94,
                 sheetOpacity: 0,
@@ -3447,7 +3526,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             hideControlsNow();
           }
           if (!drag.moved) return;
-          const topSafeInset = ytModeRef.current ? Math.max(8, resolveYoutubeTopOffset()) : 8;
+          // Allow free docking near ANY screen edge (top/bottom/left/right) with rubber-band resistance past edges
           const banded = applyRubberBandRect(
             {
               x: drag.startRect.x + (ev.clientX - drag.startX),
@@ -3457,7 +3536,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             getViewportSize(),
             aspectRatioRef.current,
             0,
-            topSafeInset
+            8
           );
           applyFloatingRect(banded);
           if (ytModeRef.current) {
@@ -3567,7 +3646,22 @@ export const PlaybackPreviewPlayer = forwardRef<
           }
           return;
         }
-        const shouldMinimize = ytProgressRef.current > 0.22 || ytDrag.vy > 0.35;
+        const viewport = getViewportSize();
+        const frame = computeYoutubeTransitionFrame({
+          progress: ytProgressRef.current,
+          viewport,
+          aspectRatio: aspectRatioRef.current || 16 / 9,
+          topBarBottom: resolveYoutubeTopOffset(),
+          expandedHeaderHeight: 0,
+          miniHeaderHeight: 0,
+          preferredMiniWidth: loadPreferredPipWidth(),
+          customMiniRect: ytCustomMiniRectRef.current,
+        });
+        const shouldMinimize = hasPlayerCrossedScreenCenter(
+          frame.y,
+          frame.videoHeight,
+          viewport.height
+        );
         animateYoutubeTo(shouldMinimize ? 1 : 0);
         window.setTimeout(() => {
           ytVideoSuppressClickRef.current = false;
@@ -3576,14 +3670,30 @@ export const PlaybackPreviewPlayer = forwardRef<
     );
   }
 
-  // Two-finger pinch zoom inside floating video area (aspect-ratio locked)
+  // Two-finger pinch zoom inside floating mini video area (aspect-ratio locked, 1:1 pixel synced)
   function handleVideoTouchStart(e: React.TouchEvent<HTMLDivElement>) {
-    if (!isFloating || e.touches.length !== 2 || !pipRectRef.current) return;
+    if (!isFloating || e.touches.length !== 2) return;
+    // Cancel any active single-finger drag so pinch zoom owns the frame exclusively
+    detachWindowDragRef.current?.();
+    dragStateRef.current = null;
+    isDraggingRef.current = false;
+    ytVideoSuppressClickRef.current = true;
+    stopMotionLoops();
+    const curRect =
+      pipRectRef.current ||
+      ytCustomMiniRectRef.current ||
+      getDefaultPipRect(
+        getViewportSize(),
+        aspectRatioRef.current,
+        loadPreferredPipWidth(),
+        getHeaderHeight()
+      );
     const dx = e.touches[0].clientX - e.touches[1].clientX;
     const dy = e.touches[0].clientY - e.touches[1].clientY;
     const dist = Math.hypot(dx, dy);
-    if (dist > 12) {
-      pinchStateRef.current = { startDist: dist, startRect: pipRectRef.current };
+    if (dist > 10) {
+      pinchStateRef.current = { startDist: dist, startRect: curRect };
+      applyMiniPixelRect(curRect);
     }
   }
 
@@ -3593,31 +3703,37 @@ export const PlaybackPreviewPlayer = forwardRef<
     const dx = e.touches[0].clientX - e.touches[1].clientX;
     const dy = e.touches[0].clientY - e.touches[1].clientY;
     const dist = Math.hypot(dx, dy);
-    if (dist <= 12) return;
+    if (dist <= 10) return;
+    const ar = aspectRatioRef.current || 16 / 9;
     const scale = dist / pinch.startDist;
     const targetWidth = pinch.startRect.width * scale;
+    const startHeight = pinch.startRect.width / ar;
     const centerX = pinch.startRect.x + pinch.startRect.width / 2;
+    const centerY = pinch.startRect.y + startHeight / 2;
     const next = clampPipRect(
       {
         x: centerX - targetWidth / 2,
-        y: pinch.startRect.y,
+        y: centerY - targetWidth / ar / 2,
         width: targetWidth,
       },
       getViewportSize(),
-      aspectRatioRef.current,
-      getHeaderHeight()
+      ar,
+      0
     );
-    applyFloatingRect(next);
+    applyMiniPixelRect(next);
     setResizeIndicator(`${next.width}px${ratioLabel ? ` · ${ratioLabel}` : ''}`);
   }
 
-  function handleVideoTouchEnd() {
-    if (!pinchStateRef.current) return;
+  function handleVideoTouchEnd(e: React.TouchEvent<HTMLDivElement>) {
+    if (!pinchStateRef.current || e.touches.length >= 2) return;
     pinchStateRef.current = null;
     if (pipRectRef.current) {
       savePreferredPipWidth(pipRectRef.current.width);
     }
     setResizeIndicator(null);
+    window.setTimeout(() => {
+      ytVideoSuppressClickRef.current = false;
+    }, 220);
   }
 
   return (
@@ -3817,6 +3933,47 @@ export const PlaybackPreviewPlayer = forwardRef<
               </div>
             )}
 
+            {/* Persistent bright-white mini floating corner controls (same size: top-left Play/Pause, top-right Close) */}
+            {isFloating && !isFullscreen && !errorMsg && !isPhoneOverlayActive && !isSystemPip && (
+              <div
+                data-testid="mini-persistent-controls"
+                className="pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between p-1.5"
+              >
+                <button
+                  type="button"
+                  data-testid="mini-play-pause-btn"
+                  data-no-yt-drag="true"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleTogglePlayPause();
+                  }}
+                  aria-label={isPlaying ? '暂停播放' : '继续播放'}
+                  title={isPlaying ? '暂停' : '播放'}
+                  className="pointer-events-auto h-9 w-9 inline-flex items-center justify-center rounded-full bg-black/50 text-white hover:bg-black/65 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                >
+                  {isPlaying ? (
+                    <Pause className="h-5 w-5" />
+                  ) : (
+                    <Play className="h-5 w-5 ml-0.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  data-testid="mini-close-btn"
+                  data-no-yt-drag="true"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onClose();
+                  }}
+                  aria-label="关闭视频"
+                  title="关闭视频"
+                  className="pointer-events-auto h-9 w-9 inline-flex items-center justify-center rounded-full bg-black/50 text-white hover:bg-black/65 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+            )}
+
             {/* Auto-hiding bright-white minimalist overlay controls (hidden by default until tapped) */}
             {!errorMsg && !isPhoneOverlayActive && !isSystemPip && (
               <div
@@ -3834,7 +3991,10 @@ export const PlaybackPreviewPlayer = forwardRef<
                     : 'opacity-0 pointer-events-none'
                 }`}
               >
-                {/* Top edge minimalist bright-white icons */}
+                {/* Top edge minimalist bright-white icons (hidden in mini mode where persistent corners live) */}
+                {isFloating ? (
+                  <div className="h-10" />
+                ) : (
                 <div className="flex items-center justify-between gap-2 px-2.5 pt-2">
                   <div className="flex items-center gap-1">
                     {isFullscreen ? (
@@ -3850,22 +4010,6 @@ export const PlaybackPreviewPlayer = forwardRef<
                         className="h-8 w-8 inline-flex items-center justify-center rounded-full text-white/95 hover:bg-white/15 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
                       >
                         <Minimize2 className="h-4.5 w-4.5" />
-                      </button>
-                    ) : isFloating ? (
-                      <button
-                        type="button"
-                        data-testid="yt-expand-btn"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          hideControlsNow();
-                          if (youtubeMode) animateYoutubeTo(0);
-                          else handleToggleFloatingPip();
-                        }}
-                        aria-label="展开播放器"
-                        title="展开播放器"
-                        className="h-7 w-7 inline-flex items-center justify-center rounded-full text-white/95 hover:bg-white/15 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
-                      >
-                        <Maximize2 className="h-4 w-4" />
                       </button>
                     ) : youtubeMode ? (
                       <button
@@ -3901,26 +4045,24 @@ export const PlaybackPreviewPlayer = forwardRef<
                   </div>
 
                   <div className="flex items-center gap-0.5">
-                    {!isFloating && (
-                      <button
-                        type="button"
-                        data-testid="preview-subtitle-btn"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          revealControlsBriefly();
-                          handleToggleSubtitle();
-                        }}
-                        aria-label={subtitleEnabled ? '关闭实时字幕' : '开启实时字幕'}
-                        title={subtitleEnabled ? '关闭实时字幕' : '开启实时字幕'}
-                        className={`h-8 w-8 inline-flex items-center justify-center rounded-full active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)] ${
-                          subtitleEnabled
-                            ? 'text-emerald-300 bg-white/15'
-                            : 'text-white/95 hover:bg-white/15'
-                        }`}
-                      >
-                        <Captions className="h-4 w-4" />
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      data-testid="preview-subtitle-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        revealControlsBriefly();
+                        handleToggleSubtitle();
+                      }}
+                      aria-label={subtitleEnabled ? '关闭实时字幕' : '开启实时字幕'}
+                      title={subtitleEnabled ? '关闭实时字幕' : '开启实时字幕'}
+                      className={`h-8 w-8 inline-flex items-center justify-center rounded-full active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)] ${
+                        subtitleEnabled
+                          ? 'text-emerald-300 bg-white/15'
+                          : 'text-white/95 hover:bg-white/15'
+                      }`}
+                    >
+                      <Captions className="h-4 w-4" />
+                    </button>
                     <button
                       type="button"
                       data-testid="preview-mute-btn"
@@ -3943,7 +4085,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                         <Volume2 className="h-4 w-4" />
                       )}
                     </button>
-                    {!isFloating && !isFullscreen && canLaunchPhoneOverlay && (
+                    {!isFullscreen && canLaunchPhoneOverlay && (
                       <button
                         type="button"
                         data-testid="preview-phone-overlay-btn"
@@ -3962,7 +4104,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                         )}
                       </button>
                     )}
-                    {!isFloating && !isFullscreen && !canLaunchPhoneOverlay && systemPipSupported && status === 'ready' && (
+                    {!isFullscreen && !canLaunchPhoneOverlay && systemPipSupported && status === 'ready' && (
                       <button
                         type="button"
                         data-testid="preview-system-pip-btn"
@@ -3991,32 +4133,71 @@ export const PlaybackPreviewPlayer = forwardRef<
                     </button>
                   </div>
                 </div>
+                )}
 
-                {/* Center translucent bright-white Play / Pause */}
-                <div className="flex items-center justify-center pointer-events-none">
-                  <button
-                    type="button"
-                    aria-label={isPlaying ? '暂停' : '播放'}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleTogglePlayPause();
-                      revealControlsBriefly();
-                    }}
-                    className={`pointer-events-auto inline-flex items-center justify-center rounded-full bg-black/45 text-white/95 hover:bg-black/60 active:scale-95 transition-transform ${
-                      isFloating ? 'h-9 w-9' : 'h-12 w-12'
-                    }`}
-                  >
-                    {isPlaying ? (
-                      <Pause className={isFloating ? 'h-4 w-4' : 'h-5.5 w-5.5'} />
-                    ) : (
-                      <Play className={isFloating ? 'h-4 w-4 ml-0.5' : 'h-5.5 w-5.5 ml-0.5'} />
-                    )}
-                  </button>
-                </div>
+                {/* Center translucent bright-white Play / Pause (only outside mini mode, since mini keeps Play/Pause pinned top-left) */}
+                {!isFloating && (
+                  <div className="flex items-center justify-center pointer-events-none">
+                    <button
+                      type="button"
+                      aria-label={isPlaying ? '暂停' : '播放'}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleTogglePlayPause();
+                        revealControlsBriefly();
+                      }}
+                      className="pointer-events-auto h-12 w-12 inline-flex items-center justify-center rounded-full bg-black/45 text-white/95 hover:bg-black/60 active:scale-95 transition-transform"
+                    >
+                      {isPlaying ? (
+                        <Pause className="h-5.5 w-5.5" />
+                      ) : (
+                        <Play className="h-5.5 w-5.5 ml-0.5" />
+                      )}
+                    </button>
+                  </div>
+                )}
 
-                {/* Bottom edge: scrub bar + time + fullscreen icon ONLY in top-docked mode */}
+                {/* Bottom edge: scrub bar + time + fullscreen icon in docked/fullscreen; compact Expand + Mute in mini */}
                 <div className="px-2.5 pb-2 space-y-1">
-                  {!isFloating && (() => {
+                  {isFloating ? (
+                    <div className="flex items-center justify-between gap-2" data-no-yt-drag="true">
+                      <button
+                        type="button"
+                        data-testid="yt-expand-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          hideControlsNow();
+                          if (youtubeMode) animateYoutubeTo(0);
+                          else handleToggleFloatingPip();
+                        }}
+                        aria-label="展开播放器"
+                        title="展开播放器"
+                        className="h-8 w-8 inline-flex items-center justify-center rounded-full bg-black/45 text-white hover:bg-black/65 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                      >
+                        <Maximize2 className="h-4 w-4" />
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="preview-mute-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          revealControlsBriefly();
+                          handleToggleMute();
+                        }}
+                        aria-label={isMuted ? '取消静音' : '静音'}
+                        title={isMuted ? '取消静音' : '静音'}
+                        className={`h-8 w-8 inline-flex items-center justify-center rounded-full bg-black/45 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)] ${
+                          isMuted ? 'text-amber-200' : 'text-white hover:bg-black/65'
+                        }`}
+                      >
+                        {isMuted ? (
+                          <VolumeX className="h-4 w-4" />
+                        ) : (
+                          <Volume2 className="h-4 w-4" />
+                        )}
+                      </button>
+                    </div>
+                  ) : (() => {
                     const curSec = useSingleNativeEngine ? nativePosMs / 1000 : webPosSec;
                     const durSec = useSingleNativeEngine ? nativeDurMs / 1000 : webDurSec;
                     const safeMax = Math.max(1, durSec);

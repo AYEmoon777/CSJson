@@ -461,6 +461,17 @@ export function getTopBarBottomOffset(fallbackDesktop = 56, fallbackMobile = 102
   return bottom > 0 ? bottom : typeof window !== 'undefined' && window.innerWidth >= 768 ? fallbackDesktop : fallbackMobile;
 }
 
+export function hasPlayerCrossedScreenCenter(
+  frameY: number,
+  frameHeight: number,
+  viewportHeight: number
+): boolean {
+  if (!Number.isFinite(frameY) || !Number.isFinite(frameHeight) || !Number.isFinite(viewportHeight)) {
+    return false;
+  }
+  return frameY + frameHeight / 2 >= viewportHeight / 2;
+}
+
 export interface PortraitFullscreenFrame {
   x: number;
   y: number;
@@ -522,7 +533,7 @@ export function computePortraitFullscreenFrame(params: {
     y: Math.round(y * 10) / 10,
     width: Math.round(width * 10) / 10,
     height: Math.round(height * 10) / 10,
-    backdropOpacity: Math.round(clamp01(t * 1.15) * 1000) / 1000,
+    backdropOpacity: Math.round(Math.pow(clamp01(t * 1.25), 0.78) * 1000) / 1000,
     topCurtainOffset: Math.round(-params.topBarBottom * t * 10) / 10,
     sheetTranslateY: Math.round(sheetTranslateY * 10) / 10,
     sheetScale: Math.round(sheetScale * 1000) / 1000,

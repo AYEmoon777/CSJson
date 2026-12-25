@@ -1852,6 +1852,17 @@ export default function App() {
         </div>
       )}
 
+      {/* Full-screen black cinema backdrop in root stacking context above TopBar (z-30) and below player (z-40) */}
+      {historyPlayerState?.youtubeMode && (
+        <div
+          ref={cinemaBackdropRef}
+          aria-hidden="true"
+          data-testid="yt-cinema-backdrop"
+          style={{ opacity: 0, willChange: 'opacity' }}
+          className="fixed inset-0 z-[35] bg-black pointer-events-none"
+        />
+      )}
+
       <main ref={mainContentRef} className="relative flex-1 w-full max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-7">
         {updateCheckResult?.status === 'update_available' &&
           updateCheckResult.latest &&
@@ -2094,16 +2105,6 @@ export default function App() {
           />
         </div>
 
-        {/* Full-screen black cinema curtain driven smoothly by pull-to-portrait-fullscreen */}
-        {historyPlayerState?.youtubeMode && (
-          <div
-            ref={cinemaBackdropRef}
-            aria-hidden="true"
-            style={{ opacity: 0, willChange: 'opacity' }}
-            className="fixed inset-0 z-[31] bg-black pointer-events-none"
-          />
-        )}
-
         {/* Unified GPU-composited sheet: attached VideoTitleInfoCard + remaining Watch History */}
         {historyPlayerState?.youtubeMode && (() => {
           const activeId = historyPlayerState.historyId || historyPlayerState.item?.id || null;
@@ -2124,7 +2125,7 @@ export default function App() {
                   : 'translate3d(0, 0px, 0) scale(1)',
                 willChange: 'transform, opacity',
               }}
-              className="fixed left-0 right-0 bottom-0 z-[32] overflow-y-auto overscroll-contain bg-slate-50"
+              className="fixed left-0 right-0 bottom-0 z-[36] overflow-y-auto overscroll-contain bg-slate-50"
             >
               <VideoTitleInfoCard
                 title={historyPlayerState.title}

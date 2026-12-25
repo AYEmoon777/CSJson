@@ -10,6 +10,7 @@ import {
   formatAspectRatioLabel,
   getDefaultPipRect,
   getMaxPipWidth,
+  hasPlayerCrossedScreenCenter,
   PIP_MIN_WIDTH,
   resizePipFromCorner,
   sanitizeAspectRatio,
@@ -177,7 +178,16 @@ test('computePortraitFullscreenFrame centers video with strict ratio and fades u
   assert.ok(Math.abs(end.width / end.height - 16 / 9) < 0.02);
   assert.equal(end.sheetOpacity, 0);
   assert.equal(end.backdropOpacity, 1);
+  assert.ok(mid.backdropOpacity > 0.5 && mid.backdropOpacity < 1);
   assert.equal(end.topCurtainOffset, -100);
+});
+
+test('hasPlayerCrossedScreenCenter triggers only once player centerline reaches screen center', () => {
+  // Phone viewport height 844 -> centerline is 422
+  assert.equal(hasPlayerCrossedScreenCenter(102, 220, 844), false); // centerY = 212
+  assert.equal(hasPlayerCrossedScreenCenter(311, 220, 844), false); // centerY = 421
+  assert.equal(hasPlayerCrossedScreenCenter(312, 220, 844), true);  // centerY = 422
+  assert.equal(hasPlayerCrossedScreenCenter(420, 180, 844), true);  // centerY = 510
 });
 
 
