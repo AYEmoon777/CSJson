@@ -89,6 +89,7 @@ interface PlaybackPreviewPlayerProps {
   pageUrl?: string;
   useProxy?: boolean;
   globalProxyEnabled?: boolean;
+  initialSeekSeconds?: number;
   onOpenEmbed?: () => void;
   onClose: () => void;
 }
@@ -140,6 +141,7 @@ export function PlaybackPreviewPlayer({
   pageUrl,
   useProxy = true,
   globalProxyEnabled = false,
+  initialSeekSeconds,
   onOpenEmbed,
   onClose,
 }: PlaybackPreviewPlayerProps) {
@@ -741,6 +743,40 @@ export function PlaybackPreviewPlayer({
       }
     };
   }, [src, streamType, useCapacitorLoader, requestHeaders, nativeSeamlessDockAvailable, nativeOverlayPerm, retryNonce, useProxy]);
+
+  const appliedSeekKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      typeof initialSeekSeconds !== 'number' ||
+      !Number.isFinite(initialSeekSeconds) ||
+      initialSeekSeconds < 0
+    ) {
+      return;
+    }
+    const seekKey = `${src}::${initialSeekSeconds}`;
+    if (appliedSeekKeyRef.current === seekKey) return;
+    if (status !== 'ready') return;
+    const video = videoRef.current;
+    if (!video) return;
+    const applySeek = () => {
+      const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : undefined;
+      const target = dur ? Math.min(Math.max(0, initialSeekSeconds), Math.max(0, dur - 0.25)) : initialSeekSeconds;
+      try {
+        video.currentTime = target;
+        appliedSeekKeyRef.current = seekKey;
+        void video.play().catch(() => {});
+      } catch {
+        // ignore seek error before metadata ready
+      }
+    };
+    if (video.readyState >= 1) {
+      applySeek();
+      return;
+    }
+    const onMeta = () => applySeek();
+    video.addEventListener('loadedmetadata', onMeta, { once: true });
+    return () => video.removeEventListener('loadedmetadata', onMeta);
+  }, [src, status, initialSeekSeconds]);
 
   // Sync mute, play/pause, intrinsic aspect ratio, and system PiP state from <video>
   useEffect(() => {

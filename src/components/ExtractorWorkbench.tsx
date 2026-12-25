@@ -120,7 +120,17 @@ import { InAppBrowser, type InAppBrowserCapture } from './InAppBrowser';
 import { PlaybackPreviewPlayer } from './PlaybackPreviewPlayer';
 import { SeriesEpisodePanel } from './SeriesEpisodePanel';
 import { SiteCheckBadges } from './SiteCheckBadges';
+import { SliceLightboxModal } from './SliceLightboxModal';
 import { PannableCoverImage, SmartPosterImage } from './SmartPosterImage';
+import { VideoSliceStrip } from './VideoSliceStrip';
+import { getNativeHttpClient } from '../lib/hlsNativeBridge';
+import {
+  captureVideoFrameSlices,
+  revokeSliceItems,
+  SLICE_INITIAL_COUNT,
+  type SliceCaptureRange,
+  type VideoSliceItem,
+} from '../lib/videoSlices';
 import { matchEpisodeLocation, mergeSeriesCatalogs } from '../lib/seriesTemplate';
 import {
   findMatchingSiteMemory,
@@ -391,7 +401,39 @@ export function ExtractorWorkbench({
     requestHeaders?: CapturedStreamHeaders;
     embedUrl?: string;
     pageUrl?: string;
+    initialSeekSeconds?: number;
   } | null>(null);
+
+  // Silent lossless video frame slices keyed by siteId::detailUrl::streamUrl
+  const [sliceStore, setSliceStore] = useState<
+    Record<
+      string,
+      {
+        items: VideoSliceItem[];
+        durationSeconds?: number;
+        error?: string | null;
+      }
+    >
+  >({});
+  const [sliceActiveKey, setSliceActiveKey] = useState<string | null>(null);
+  const [sliceProgress, setSliceProgress] = useState<{
+    done: number;
+    total: number;
+    timeLabel?: string;
+  } | null>(null);
+  const [sliceLightbox, setSliceLightbox] = useState<{
+    key: string;
+    index: number;
+    title: string;
+    pv: PlaybackVerificationSummary;
+    route: VerifiedStreamRoute;
+    originalIdx: number;
+  } | null>(null);
+  const sliceStoreRef = useRef(sliceStore);
+  sliceStoreRef.current = sliceStore;
+  const sliceAbortRef = useRef<AbortController | null>(null);
+  const autoSliceTimerRef = useRef<number | null>(null);
+  const autoStartedSliceKeysRef = useRef<Set<string>>(new Set());
 
   // Ephemeral session cache: remembers clicked videos' posters and verified routes until app exit
   const [videoPlaybackCache, setVideoPlaybackCache] = useState<Record<string, CachedVideoPlayback>>({});
@@ -479,6 +521,7 @@ export function ExtractorWorkbench({
     setMediaProxyToken(undefined);
     setAppliedPlaybackPatch(false);
     setPreviewRoute(null);
+    setSliceLightbox(null);
     setPlayerPickerRouteIdx(null);
     setPlayerActionNotice(null);
     setResolvedPosters({});
@@ -502,6 +545,17 @@ export function ExtractorWorkbench({
       if (longPressTimerRef.current !== null) {
         window.clearTimeout(longPressTimerRef.current);
       }
+      if (autoSliceTimerRef.current !== null) {
+        window.clearTimeout(autoSliceTimerRef.current);
+        autoSliceTimerRef.current = null;
+      }
+      if (sliceAbortRef.current) {
+        sliceAbortRef.current.abort();
+        sliceAbortRef.current = null;
+      }
+      Object.values(sliceStoreRef.current).forEach((entry) => {
+        revokeSliceItems(entry.items);
+      });
     };
   }, []);
 
@@ -1811,10 +1865,249 @@ export function ExtractorWorkbench({
     setAppliedPlaybackPatch(true);
   }
 
+  const buildSliceKey = (siteId: string, detailUrl: string, streamUrl: string) =>
+    `${siteId}::${detailUrl}::${streamUrl}`;
+
+  const handleStopSlices = () => {
+    if (autoSliceTimerRef.current !== null) {
+      window.clearTimeout(autoSliceTimerRef.current);
+      autoSliceTimerRef.current = null;
+    }
+    if (sliceAbortRef.current) {
+      sliceAbortRef.current.abort();
+      sliceAbortRef.current = null;
+    }
+    setSliceActiveKey(null);
+    setSliceProgress(null);
+  };
+
+  const handleClearSlices = (key: string) => {
+    if (sliceActiveKey === key) {
+      handleStopSlices();
+    }
+    setSliceStore((prev) => {
+      const target = prev[key];
+      if (!target) return prev;
+      revokeSliceItems(target.items);
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    setSliceLightbox((cur) => (cur?.key === key ? null : cur));
+  };
+
+  const startSliceCapture = async (
+    site: ExtractedSiteProfile,
+    pv: PlaybackVerificationSummary,
+    route: VerifiedStreamRoute,
+    originalRouteIdx: number,
+    count: number,
+    range?: SliceCaptureRange
+  ) => {
+    if (route.streamType !== 'hls' && route.streamType !== 'mp4') return;
+    const key = buildSliceKey(site.id, pv.testedDetailUrl || '', route.streamUrl);
+
+    if (autoSliceTimerRef.current !== null) {
+      window.clearTimeout(autoSliceTimerRef.current);
+      autoSliceTimerRef.current = null;
+    }
+    if (sliceAbortRef.current) {
+      sliceAbortRef.current.abort();
+      sliceAbortRef.current = null;
+    }
+
+    const controller = new AbortController();
+    sliceAbortRef.current = controller;
+    setSliceActiveKey(key);
+    setSliceProgress({ done: 0, total: count });
+    setSliceStore((prev) => ({
+      ...prev,
+      [key]: {
+        items: prev[key]?.items || [],
+        durationSeconds: prev[key]?.durationSeconds ?? route.durationSeconds,
+        error: null,
+      },
+    }));
+
+    const pageUrl = pv.testedDetailUrl || route.embedUrl || site.mainUrl || undefined;
+    const normalizedHeaders: CapturedStreamHeaders | undefined = pageUrl
+      ? {
+          ...(route.capturedHeaders || {}),
+          ...resolveBestBrowserStreamHeaders(
+            {
+              url: route.streamUrl,
+              referer: route.capturedHeaders?.referer,
+              origin: route.capturedHeaders?.origin,
+            },
+            pageUrl,
+            route.capturedHeaders?.userAgent
+          ),
+        }
+      : route.capturedHeaders;
+
+    const useNativeDirect = Boolean(getNativeHttpClient()) && route.streamType === 'hls';
+    let captureSrc = route.streamUrl;
+
+    if (!useNativeDirect) {
+      let activeToken = mediaProxyToken;
+      if (!activeToken) {
+        activeToken = await ensureMediaProxySession(
+          pv.routes.map((r) => r.capturedHeaders || {}),
+          isSiteProxyEnabled(site)
+        );
+        if (controller.signal.aborted) return;
+        if (activeToken) {
+          setMediaProxyToken(activeToken);
+          if (pv.testedDetailUrl) {
+            const cKey = cacheKeyFor(site.id, pv.testedDetailUrl);
+            setVideoPlaybackCache((prev) =>
+              prev[cKey] ? { ...prev, [cKey]: { ...prev[cKey], mediaProxyToken: activeToken } } : prev
+            );
+          }
+        }
+      }
+      captureSrc = buildMediaProxyUrl(route.streamUrl, activeToken, originalRouteIdx);
+    }
+
+    const existingEntry = sliceStoreRef.current[key];
+    const existingItems = existingEntry?.items || [];
+
+    const result = await captureVideoFrameSlices({
+      src: captureSrc,
+      streamType: route.streamType,
+      count,
+      durationHintSeconds: existingEntry?.durationSeconds ?? route.durationSeconds,
+      startIndex: existingItems.length,
+      range,
+      existingTimes: existingItems.map((it) => it.timeSeconds),
+      requestHeaders: normalizedHeaders,
+      useProxy: isSiteProxyEnabled(site),
+      signal: controller.signal,
+      onDurationResolved: (dur) => {
+        if (controller.signal.aborted) return;
+        setSliceStore((prev) => ({
+          ...prev,
+          [key]: {
+            items: prev[key]?.items || [],
+            durationSeconds: dur,
+            error: prev[key]?.error ?? null,
+          },
+        }));
+      },
+      onProgress: (done, total, timeLabel) => {
+        if (controller.signal.aborted) return;
+        setSliceProgress({ done, total, timeLabel });
+      },
+      onSlice: (slice, done, total) => {
+        if (controller.signal.aborted) {
+          revokeSliceItems([slice]);
+          return;
+        }
+        setSliceProgress({ done, total, timeLabel: slice.timeLabel });
+        setSliceStore((prev) => {
+          const cur = prev[key];
+          return {
+            ...prev,
+            [key]: {
+              items: [...(cur?.items || []), slice],
+              durationSeconds: cur?.durationSeconds ?? route.durationSeconds,
+              error: null,
+            },
+          };
+        });
+      },
+    });
+
+    if (sliceAbortRef.current === controller) {
+      sliceAbortRef.current = null;
+      setSliceActiveKey((cur) => (cur === key ? null : cur));
+      setSliceProgress(null);
+    }
+
+    if (!result.aborted && (result.error || result.durationSeconds)) {
+      setSliceStore((prev) => {
+        const cur = prev[key];
+        return {
+          ...prev,
+          [key]: {
+            items: cur?.items || [],
+            durationSeconds: result.durationSeconds ?? cur?.durationSeconds,
+            error: result.error || null,
+          },
+        };
+      });
+    }
+  };
+
+  // Auto-trigger silent initial 5 random frame slices whenever a playable direct stream appears
+  const activePvForSlice = selectedSite?.playbackVerification;
+  const activeSliceTarget = (() => {
+    if (!selectedSite || !activePvForSlice) return null;
+    const rawVisible = activePvForSlice.routes
+      .map((route, originalIdx) => ({ route, originalIdx }))
+      .filter(
+        ({ route }) =>
+          !route.isAdSuspect &&
+          !route.isLiveStream &&
+          !route.isShortClip &&
+          !isLikelyAdOrPreviewStreamUrl(route.streamUrl)
+      );
+    const ranked = rankRoutesBySpeedAndQuality(
+      rawVisible.map((item) => item.route),
+      { preferSpeed: true, isDisguised: isDisguisedStreamRoute }
+    ).map((sortedRoute) => {
+      const orig = rawVisible.find((x) => x.route === sortedRoute);
+      return orig || { route: sortedRoute, originalIdx: 0 };
+    });
+    if (ranked.length === 0) return null;
+    const safeIdx = Math.min(Math.max(0, selectedRouteTabIdx), ranked.length - 1);
+    const picked = ranked[safeIdx];
+    if (
+      !picked?.route.playable ||
+      (picked.route.streamType !== 'hls' && picked.route.streamType !== 'mp4')
+    ) {
+      return null;
+    }
+    return {
+      key: buildSliceKey(selectedSite.id, activePvForSlice.testedDetailUrl || '', picked.route.streamUrl),
+      site: selectedSite,
+      pv: activePvForSlice,
+      route: picked.route,
+      originalIdx: picked.originalIdx,
+    };
+  })();
+
+  useEffect(() => {
+    if (!activeSliceTarget) return;
+    const { key, site, pv, route, originalIdx } = activeSliceTarget;
+    if (autoStartedSliceKeysRef.current.has(key)) return;
+    if ((sliceStoreRef.current[key]?.items.length || 0) > 0) {
+      autoStartedSliceKeysRef.current.add(key);
+      return;
+    }
+    if (autoSliceTimerRef.current !== null) {
+      window.clearTimeout(autoSliceTimerRef.current);
+    }
+    autoSliceTimerRef.current = window.setTimeout(() => {
+      autoSliceTimerRef.current = null;
+      if (autoStartedSliceKeysRef.current.has(key)) return;
+      autoStartedSliceKeysRef.current.add(key);
+      void startSliceCapture(site, pv, route, originalIdx, SLICE_INITIAL_COUNT);
+    }, 550);
+    return () => {
+      if (autoSliceTimerRef.current !== null) {
+        window.clearTimeout(autoSliceTimerRef.current);
+        autoSliceTimerRef.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSliceTarget?.key]);
+
   async function handleOpenPreview(
     pv: PlaybackVerificationSummary,
     route: VerifiedStreamRoute,
-    originalRouteIdx: number
+    originalRouteIdx: number,
+    initialSeekSeconds?: number
   ) {
     let activeToken = mediaProxyToken;
     if (!activeToken) {
@@ -1855,6 +2148,7 @@ export function ExtractorWorkbench({
       requestHeaders: normalizedHeaders,
       embedUrl: route.embedUrl,
       pageUrl,
+      initialSeekSeconds,
     });
   }
 
@@ -6407,6 +6701,50 @@ export function ExtractorWorkbench({
                                       <span>KEY={route.capturedKeys.hlsKeyMethod}</span>
                                     )}
                                   </div>
+
+                                  {selectedSite &&
+                                    route.playable &&
+                                    (route.streamType === 'hls' || route.streamType === 'mp4') && (() => {
+                                      const sKey = buildSliceKey(
+                                        selectedSite.id,
+                                        pv.testedDetailUrl || '',
+                                        route.streamUrl
+                                      );
+                                      const sEntry = sliceStore[sKey];
+                                      const sActive = sliceActiveKey === sKey;
+                                      return (
+                                        <VideoSliceStrip
+                                          slices={sEntry?.items || []}
+                                          isCapturing={sActive}
+                                          progress={sActive ? sliceProgress : null}
+                                          error={sEntry?.error}
+                                          durationSeconds={sEntry?.durationSeconds ?? route.durationSeconds}
+                                          onCaptureMore={(count, range) => {
+                                            autoStartedSliceKeysRef.current.add(sKey);
+                                            void startSliceCapture(
+                                              selectedSite,
+                                              pv,
+                                              route,
+                                              originalIdx,
+                                              count,
+                                              range
+                                            );
+                                          }}
+                                          onStop={handleStopSlices}
+                                          onClear={() => handleClearSlices(sKey)}
+                                          onOpenLightbox={(idx) =>
+                                            setSliceLightbox({
+                                              key: sKey,
+                                              index: idx,
+                                              title: `${pv.testedTitle || selectedSite.name || '影片'} · ${route.serverLabel}`,
+                                              pv,
+                                              route,
+                                              originalIdx,
+                                            })
+                                          }
+                                        />
+                                      );
+                                    })()}
                                 </div>
 
                                 {hiddenAdRouteCount > 0 && (
@@ -6476,6 +6814,7 @@ export function ExtractorWorkbench({
                         pageUrl={previewRoute.pageUrl}
                         useProxy={isSiteProxyEnabled(selectedSite)}
                         globalProxyEnabled={globalProxyEnabled}
+                        initialSeekSeconds={previewRoute.initialSeekSeconds}
                         onOpenEmbed={() => {
                           const targetPage =
                             previewRoute.embedUrl &&
@@ -6902,6 +7241,19 @@ export function ExtractorWorkbench({
             }
             if (browserVerifyOnly) return;
             handleApplyBrowserExtract(capture);
+          }}
+        />
+      )}
+      {sliceLightbox && (sliceStore[sliceLightbox.key]?.items.length || 0) > 0 && (
+        <SliceLightboxModal
+          slices={sliceStore[sliceLightbox.key].items}
+          initialIndex={sliceLightbox.index}
+          title={sliceLightbox.title}
+          onClose={() => setSliceLightbox(null)}
+          onJumpToTime={(sec) => {
+            const { pv, route, originalIdx } = sliceLightbox;
+            setSliceLightbox(null);
+            void handleOpenPreview(pv, route, originalIdx, sec);
           }}
         />
       )}
