@@ -467,6 +467,42 @@ export function syncSiteSearchStatusToMemory(
   return next;
 }
 
+/**
+ * Reconciles all workspace sites that already passed playback verification into the
+ * Memory Library, and upgrades searchVerified status on existing records when needed.
+ */
+export function syncWorkspaceSitesToMemory(
+  records: SiteMemoryRecord[],
+  sites: ExtractedSiteProfile[]
+): { records: SiteMemoryRecord[]; addedCount: number; updatedCount: number } {
+  let next = records;
+  let addedCount = 0;
+  let updatedCount = 0;
+
+  for (const site of sites) {
+    if (!site || !isSitePlayableVerified(site)) continue;
+    const host = normalizeSiteHost(site.mainUrl);
+    if (!host) continue;
+    const existing = next.find((r) => r.domain === host.domain) || null;
+    if (!existing) {
+      const built = buildMemoryRecordFromSite(site, null);
+      if (built) {
+        next = [built, ...next];
+        addedCount += 1;
+      }
+      continue;
+    }
+    const siteHasSearch = isSiteSearchVerified(site);
+    const recHasSearch = Boolean(existing.searchVerified || existing.searchConfig?.verified);
+    if (siteHasSearch && !recHasSearch) {
+      next = syncSiteSearchStatusToMemory(next, site);
+      updatedCount += 1;
+    }
+  }
+
+  return { records: next, addedCount, updatedCount };
+}
+
 export function removeSiteMemoryRecord(
   records: SiteMemoryRecord[],
   id: string

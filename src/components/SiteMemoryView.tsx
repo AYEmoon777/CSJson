@@ -27,6 +27,8 @@ interface SiteMemoryViewProps {
   onDeleteRecord: (id: string) => void;
   onGoToExtractor: () => void;
   globalProxyEnabled?: boolean;
+  unsyncedVerifiedCount?: number;
+  onSyncVerifiedSites?: () => void;
 }
 
 function formatShortTime(iso: string): string {
@@ -52,6 +54,8 @@ export function SiteMemoryView({
   onDeleteRecord,
   onGoToExtractor,
   globalProxyEnabled = false,
+  unsyncedVerifiedCount = 0,
+  onSyncVerifiedSites,
 }: SiteMemoryViewProps) {
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'both' | 'playback_only'>('all');
@@ -95,7 +99,18 @@ export function SiteMemoryView({
             </p>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            {unsyncedVerifiedCount > 0 && onSyncVerifiedSites && (
+              <button
+                type="button"
+                onClick={onSyncVerifiedSites}
+                title={`发现 ${unsyncedVerifiedCount} 个仓库中已验证可播但尚未加入记忆库的站点`}
+                className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 transition-colors whitespace-nowrap shrink-0"
+              >
+                <RotateCcw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>同步已验 ({unsyncedVerifiedCount})</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onOpenRestore}
@@ -215,6 +230,16 @@ export function SiteMemoryView({
               <Upload className="w-4 h-4" aria-hidden="true" />
               <span>从备份文件恢复</span>
             </button>
+            {unsyncedVerifiedCount > 0 && onSyncVerifiedSites && (
+              <button
+                type="button"
+                onClick={onSyncVerifiedSites}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 transition-colors"
+              >
+                <RotateCcw className="w-4 h-4" aria-hidden="true" />
+                <span>同步已验站点 ({unsyncedVerifiedCount})</span>
+              </button>
+            )}
           </div>
         </div>
       ) : filteredRecords.length === 0 ? (
@@ -280,33 +305,46 @@ export function SiteMemoryView({
                       rec.dynamicPlayer?.endpoint ||
                       rec.decryptionMethods.length > 0 ||
                       rec.testedTitle) && (
-                      <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-2.5 sm:p-3 grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1.5 text-[11px] sm:text-xs text-slate-600">
+                      <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-2.5 sm:p-3 grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1.5 text-[11px] sm:text-xs text-slate-600 min-w-0">
                         {rec.searchUrlTemplate && (
-                          <div className="truncate">
-                            <span className="text-slate-400">搜索目录：</span>
-                            <span className="font-mono text-slate-700">
-                              {rec.searchConfig?.method || 'GET'} {rec.searchUrlTemplate}
-                            </span>
+                          <div className="flex items-center min-w-0">
+                            <span className="text-slate-400 shrink-0">搜索目录：</span>
+                            <div className="flex-1 min-w-0 overflow-x-auto whitespace-nowrap touch-auto overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                              <span className="font-mono text-slate-700 pr-2">
+                                {rec.searchConfig?.method || 'GET'} {rec.searchUrlTemplate}
+                              </span>
+                            </div>
                           </div>
                         )}
                         {rec.dynamicPlayer?.endpoint && (
-                          <div className="truncate">
-                            <span className="text-slate-400">动态接口：</span>
-                            <span className="font-mono text-slate-700">
-                              {rec.dynamicPlayer.method} {rec.dynamicPlayer.endpoint} ({rec.dynamicPlayer.encryption})
-                            </span>
+                          <div className="flex items-center min-w-0">
+                            <span className="text-slate-400 shrink-0">动态接口：</span>
+                            <div className="flex-1 min-w-0 overflow-x-auto whitespace-nowrap touch-auto overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                              <span className="font-mono text-slate-700 pr-2">
+                                {rec.dynamicPlayer.method} {rec.dynamicPlayer.endpoint} ({rec.dynamicPlayer.encryption})
+                              </span>
+                            </div>
                           </div>
                         )}
                         {rec.decryptionMethods.length > 0 && (
-                          <div className="truncate">
-                            <span className="text-slate-400">解密链路：</span>
-                            <span className="text-slate-700">{rec.decryptionMethods.join(' → ')}</span>
+                          <div className="flex items-center min-w-0 sm:col-span-2">
+                            <span className="text-slate-400 shrink-0">解密链路：</span>
+                            <div
+                              aria-label="左右滑动查看完整解密链路"
+                              className="flex-1 min-w-0 overflow-x-auto whitespace-nowrap touch-auto overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                            >
+                              <span className="text-slate-700 pr-3">
+                                {rec.decryptionMethods.join(' → ')}
+                              </span>
+                            </div>
                           </div>
                         )}
                         {rec.testedTitle && (
-                          <div className="truncate">
-                            <span className="text-slate-400">最近实测：</span>
-                            <span className="text-slate-700">{rec.testedTitle}</span>
+                          <div className="flex items-center min-w-0 sm:col-span-2">
+                            <span className="text-slate-400 shrink-0">最近实测：</span>
+                            <div className="flex-1 min-w-0 overflow-x-auto whitespace-nowrap touch-auto overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                              <span className="text-slate-700 pr-3">{rec.testedTitle}</span>
+                            </div>
                           </div>
                         )}
                       </div>

@@ -192,6 +192,31 @@ export interface VideoDetailMetadata {
   rating?: string;
 }
 
+export interface SeriesEpisodeItem {
+  label: string;
+  rawLabel?: string;
+  url: string;
+  episodeNumber?: number;
+  isSpecial?: boolean;
+  isPreview?: boolean;
+}
+
+export interface SeriesSourceGroup {
+  id: string;
+  label: string;
+  episodes: SeriesEpisodeItem[];
+}
+
+export interface SeriesCatalog {
+  sourceCount: number;
+  totalEpisodes: number;
+  isSeries: boolean;
+  template: 'maccms' | 'dooplay' | 'json-api' | 'generic';
+  sources: SeriesSourceGroup[];
+  activeSourceId?: string;
+  activeEpisodeUrl?: string;
+}
+
 export interface PlaybackVerificationSummary {
   verifiedAt: string;
   status: PlaybackVerificationStatus;
@@ -214,6 +239,7 @@ export interface PlaybackVerificationSummary {
   summaryText: string;
   totalDecryptMs?: number;
   routes: VerifiedStreamRoute[];
+  seriesCatalog?: SeriesCatalog;
   suggestedSitePatch?: {
     autoCookie?: string;
     dynamicPlayer?: DynamicPlayerConfig;

@@ -32,12 +32,17 @@ import {
   extractAdblockBypassSignals,
   isAdblockErrorPayload,
 } from './adblockBypass.ts';
+import {
+  extractSeriesCatalogFromHtml,
+  extractSeriesCatalogFromProxyDetails,
+} from './seriesTemplate.ts';
 import type {
   CapturedDecryptKeys,
   CapturedStreamHeaders,
   DynamicPlayerConfig,
   ExtractedSiteProfile,
   PlaybackVerificationStatus,
+  SeriesCatalog,
   PlaybackVerificationSummary,
   SampleVideoItem,
   SegmentMagicKind,
@@ -1719,6 +1724,7 @@ export async function verifyPlayableStreamsForDetailPage(
     ? undefined
     : options?.testedTitle?.trim();
   let capturedMetadata: VideoDetailMetadata | undefined;
+  let capturedSeriesCatalog: SeriesCatalog | undefined;
 
   let learnedScriptUrls: string[] = [];
   let scriptCacheStatus: PlaybackVerificationSummary['scriptCacheStatus'];
@@ -2050,6 +2056,13 @@ export async function verifyPlayableStreamsForDetailPage(
         };
         const item = j.details?.[0];
         if (item?.name && !capturedTitle) capturedTitle = item.name;
+        const proxySeries = extractSeriesCatalogFromProxyDetails(item?.episodes, detailUrl);
+        if (proxySeries) {
+          capturedSeriesCatalog = proxySeries;
+          logs.push(
+            `已识别剧集结构：${proxySeries.sourceCount} 条线路 · 最多 ${proxySeries.totalEpisodes} 集`
+          );
+        }
         for (const grp of item?.episodes || []) {
           for (const ep of grp.episodes || []) {
             if (ep.url && /^https?:\/\//i.test(ep.url) && isHlsUrl(ep.url)) {
@@ -2208,6 +2221,13 @@ export async function verifyPlayableStreamsForDetailPage(
         capturedMetadata = extractVideoDetailMetadata($det, effectiveDetailUrl, capturedTitle);
         if ((!capturedTitle || isGenericOrLanguageTitle(capturedTitle)) && capturedMetadata?.code) {
           capturedTitle = capturedMetadata.code;
+        }
+        const htmlSeries = extractSeriesCatalogFromHtml(detailHtml, effectiveDetailUrl);
+        if (htmlSeries) {
+          capturedSeriesCatalog = htmlSeries;
+          logs.push(
+            `已识别剧集模板 (${htmlSeries.template})：${htmlSeries.sourceCount} 条线路 · 最多 ${htmlSeries.totalEpisodes} 集`
+          );
         }
       }
 
@@ -3798,6 +3818,7 @@ export async function verifyPlayableStreamsForDetailPage(
       summaryText,
       totalDecryptMs,
       routes: sortedRoutes,
+      ...(capturedSeriesCatalog ? { seriesCatalog: capturedSeriesCatalog } : {}),
       suggestedSitePatch:
         Object.keys(suggestedSitePatch).length > 0 ? suggestedSitePatch : undefined,
     },

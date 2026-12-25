@@ -55,10 +55,13 @@ import {
 } from './lib/proxyConfig';
 import {
   hydrateSiteProfileFromMemory,
+  isSitePlayableVerified,
   loadSiteMemoryRecords,
+  normalizeSiteHost,
   removeSiteMemoryRecord,
   saveSiteMemoryRecords,
   syncSiteSearchStatusToMemory,
+  syncWorkspaceSitesToMemory,
   upsertSiteMemoryRecord,
 } from './lib/siteMemory';
 import {
@@ -156,6 +159,23 @@ export default function App() {
   useEffect(() => {
     saveSiteMemoryRecords(siteMemoryRecords);
   }, [siteMemoryRecords]);
+
+  // One-time backfill for sites that were already decrypted/playable before memory auto-sync fixes
+  useEffect(() => {
+    const BACKFILL_KEY = 'cloudstream_forge_memory_backfill_v1';
+    try {
+      if (window.localStorage.getItem(BACKFILL_KEY) === '1') return;
+      const allSites = workspaces.flatMap((w) => w.sites);
+      setSiteMemoryRecords((prev) => {
+        const res = syncWorkspaceSitesToMemory(prev, allSites);
+        return res.addedCount > 0 || res.updatedCount > 0 ? res.records : prev;
+      });
+      window.localStorage.setItem(BACKFILL_KEY, '1');
+    } catch {
+      // ignore storage errors
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Keep Android native ProxyRouter & WebView split-routing rules in sync whenever config or sites change
   const directHostsSignature = useMemo(() => {
@@ -468,6 +488,33 @@ export default function App() {
 
   function handleSyncSiteMemorySearch(site: ExtractedSiteProfile) {
     setSiteMemoryRecords((prev) => syncSiteSearchStatusToMemory(prev, site));
+  }
+
+  const unsyncedVerifiedCount = useMemo(() => {
+    const memDomains = new Set(siteMemoryRecords.map((r) => r.domain));
+    const seen = new Set<string>();
+    for (const w of workspaces) {
+      for (const s of w.sites) {
+        if (!isSitePlayableVerified(s)) continue;
+        const h = normalizeSiteHost(s.mainUrl);
+        if (!h || memDomains.has(h.domain) || seen.has(h.domain)) continue;
+        seen.add(h.domain);
+      }
+    }
+    return seen.size;
+  }, [workspaces, siteMemoryRecords]);
+
+  function handleSyncVerifiedSites() {
+    const allSites = workspaces.flatMap((w) => w.sites);
+    const result = syncWorkspaceSitesToMemory(siteMemoryRecords, allSites);
+    if (result.addedCount > 0 || result.updatedCount > 0) {
+      setSiteMemoryRecords(result.records);
+      showNotice(
+        `已同步 ${result.addedCount} 个可播站点${result.updatedCount > 0 ? `，并更新 ${result.updatedCount} 个搜索状态` : ''}到历史记忆库`
+      );
+    } else {
+      showNotice('所有已验证站点均已在历史记忆库中');
+    }
   }
 
   function handleApplyMemoryToWorkspace(record: SiteMemoryRecord) {
@@ -874,6 +921,8 @@ export default function App() {
             onDeleteRecord={handleDeleteMemoryRecord}
             onGoToExtractor={() => setActiveTab('extractor')}
             globalProxyEnabled={proxyConfig.enabled}
+            unsyncedVerifiedCount={unsyncedVerifiedCount}
+            onSyncVerifiedSites={handleSyncVerifiedSites}
           />
         )}
 

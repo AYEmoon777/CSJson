@@ -248,34 +248,79 @@ export function PannableCoverImage({
   onTap,
   overlay,
 }: PannableCoverImageProps) {
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const pointerDownRef = useRef<{ x: number; y: number; scrollLeft: number } | null>(null);
-  const draggedRef = useRef(false);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const offsetXRef = useRef(0);
+  const maxOffsetRef = useRef(0);
+  const touchStateRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+    startOffset: number;
+    moved: boolean;
+  }>({ active: false, startX: 0, startY: 0, startOffset: 0, moved: false });
+  const mouseDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startOffset: number;
+    moved: boolean;
+  } | null>(null);
+  const suppressClickRef = useRef(false);
+
   const [canPan, setCanPan] = useState(false);
   const [hasPanned, setHasPanned] = useState(false);
+  const [offsetX, setOffsetX] = useState(0);
   const [thumbMetrics, setThumbMetrics] = useState<{ ratio: number; leftPct: number }>({
     ratio: 1,
     leftPct: 0,
   });
 
-  const measurePanState = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
-    const overflow = maxScroll > 6;
+  const syncThumb = useCallback((nextOffset: number, maxOff: number, viewW: number, contentW: number) => {
+    const overflow = maxOff > 6;
     setCanPan(overflow);
-    if (overflow && el.scrollWidth > 0) {
-      const ratio = Math.max(0.2, Math.min(1, el.clientWidth / el.scrollWidth));
-      const progress = maxScroll > 0 ? Math.max(0, Math.min(1, el.scrollLeft / maxScroll)) : 0;
+    if (overflow && contentW > 0) {
+      const ratio = Math.max(0.2, Math.min(1, viewW / contentW));
+      const progress = maxOff > 0 ? Math.max(0, Math.min(1, nextOffset / maxOff)) : 0;
       setThumbMetrics({ ratio, leftPct: progress * (1 - ratio) * 100 });
     } else {
       setThumbMetrics({ ratio: 1, leftPct: 0 });
     }
   }, []);
 
+  const applyOffset = useCallback(
+    (rawNext: number) => {
+      const vp = viewportRef.current;
+      const tr = trackRef.current;
+      const maxOff = maxOffsetRef.current;
+      const clamped = Math.max(0, Math.min(maxOff, rawNext));
+      offsetXRef.current = clamped;
+      setOffsetX(clamped);
+      if (clamped > 4) setHasPanned(true);
+      if (vp && tr) {
+        syncThumb(clamped, maxOff, vp.clientWidth, tr.scrollWidth);
+      }
+    },
+    [syncThumb]
+  );
+
+  const measurePanState = useCallback(() => {
+    const vp = viewportRef.current;
+    const tr = trackRef.current;
+    if (!vp || !tr) return;
+    const viewW = vp.clientWidth;
+    const contentW = tr.scrollWidth;
+    const maxOff = Math.max(0, contentW - viewW);
+    maxOffsetRef.current = maxOff;
+    const clamped = Math.max(0, Math.min(maxOff, offsetXRef.current));
+    offsetXRef.current = clamped;
+    setOffsetX(clamped);
+    syncThumb(clamped, maxOff, viewW, contentW);
+  }, [syncThumb]);
+
   useEffect(() => {
-    const el = scrollRef.current;
-    if (el) el.scrollLeft = 0;
+    offsetXRef.current = 0;
+    setOffsetX(0);
     setHasPanned(false);
     measurePanState();
     const timer = setTimeout(measurePanState, 80);
@@ -295,62 +340,113 @@ export function PannableCoverImage({
       }`}
     >
       <div
-        ref={scrollRef}
+        ref={viewportRef}
         role="button"
         tabIndex={disabled ? -1 : 0}
         aria-label={`查看 ${alt}`}
-        onScroll={() => {
-          const el = scrollRef.current;
-          if (el && pointerDownRef.current && Math.abs(el.scrollLeft - pointerDownRef.current.scrollLeft) > 4) {
-            draggedRef.current = true;
-            setHasPanned(true);
-          } else if (el && el.scrollLeft > 4) {
-            setHasPanned(true);
+        onTouchStart={(e) => {
+          if (e.touches.length !== 1) {
+            touchStateRef.current.active = false;
+            return;
           }
+          const t = e.touches[0];
           measurePanState();
+          touchStateRef.current = {
+            active: true,
+            startX: t.clientX,
+            startY: t.clientY,
+            startOffset: offsetXRef.current,
+            moved: false,
+          };
+          suppressClickRef.current = false;
+        }}
+        onTouchMove={(e) => {
+          const st = touchStateRef.current;
+          if (!st.active || e.touches.length !== 1) return;
+          const t = e.touches[0];
+          const dx = t.clientX - st.startX;
+          const dy = t.clientY - st.startY;
+          if (Math.abs(dx) > 6 || Math.abs(dy) > 8) {
+            st.moved = true;
+            suppressClickRef.current = true;
+          }
+          // Apply horizontal delta directly without calling preventDefault so native vertical page scroll runs simultaneously
+          if (maxOffsetRef.current > 6 && Math.abs(dx) > 2) {
+            applyOffset(st.startOffset - dx);
+          }
+        }}
+        onTouchEnd={() => {
+          if (touchStateRef.current.moved) {
+            suppressClickRef.current = true;
+          }
+          touchStateRef.current.active = false;
+        }}
+        onTouchCancel={() => {
+          touchStateRef.current.active = false;
+          suppressClickRef.current = true;
         }}
         onPointerDown={(e) => {
-          const el = scrollRef.current;
-          pointerDownRef.current = {
-            x: e.clientX,
-            y: e.clientY,
-            scrollLeft: el?.scrollLeft || 0,
+          if (e.pointerType !== 'mouse' || e.button !== 0) return;
+          measurePanState();
+          mouseDragRef.current = {
+            pointerId: e.pointerId,
+            startX: e.clientX,
+            startY: e.clientY,
+            startOffset: offsetXRef.current,
+            moved: false,
           };
-          draggedRef.current = false;
+          suppressClickRef.current = false;
         }}
         onPointerMove={(e) => {
-          if (!pointerDownRef.current) return;
-          const dx = Math.abs(e.clientX - pointerDownRef.current.x);
-          const dy = Math.abs(e.clientY - pointerDownRef.current.y);
-          if (dx > 8 || dy > 10) {
-            draggedRef.current = true;
+          const md = mouseDragRef.current;
+          if (!md || e.pointerId !== md.pointerId) return;
+          const dx = e.clientX - md.startX;
+          const dy = e.clientY - md.startY;
+          if (Math.abs(dx) > 6 || Math.abs(dy) > 8) {
+            md.moved = true;
+            suppressClickRef.current = true;
+          }
+          if (maxOffsetRef.current > 6) {
+            applyOffset(md.startOffset - dx);
           }
         }}
-        onPointerUp={() => {
-          pointerDownRef.current = null;
+        onPointerUp={(e) => {
+          if (mouseDragRef.current && e.pointerId === mouseDragRef.current.pointerId) {
+            if (mouseDragRef.current.moved) suppressClickRef.current = true;
+            mouseDragRef.current = null;
+          }
         }}
         onPointerCancel={() => {
-          pointerDownRef.current = null;
-          draggedRef.current = true;
+          mouseDragRef.current = null;
         }}
         onKeyDown={(e) => {
           if (disabled) return;
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             onTap?.();
+          } else if (e.key === 'ArrowRight' && maxOffsetRef.current > 6) {
+            e.preventDefault();
+            applyOffset(offsetXRef.current + 48);
+          } else if (e.key === 'ArrowLeft' && maxOffsetRef.current > 6) {
+            e.preventDefault();
+            applyOffset(offsetXRef.current - 48);
           }
         }}
         onClick={() => {
           if (disabled) return;
-          if (draggedRef.current) {
-            draggedRef.current = false;
+          if (suppressClickRef.current) {
+            suppressClickRef.current = false;
             return;
           }
           onTap?.();
         }}
-        className="flex h-full w-full items-center overflow-x-auto overflow-y-hidden overscroll-x-contain touch-pan-x cursor-pointer [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="flex h-full w-full items-center overflow-hidden touch-pan-y cursor-pointer"
       >
-        <div className="flex h-full min-w-full w-max items-center justify-center">
+        <div
+          ref={trackRef}
+          className="flex h-full min-w-full w-max items-center justify-center will-change-transform"
+          style={{ transform: `translate3d(${-offsetX}px, 0, 0)` }}
+        >
           <SmartPosterImage
             src={src}
             alt={alt}
@@ -377,12 +473,12 @@ export function PannableCoverImage({
         <div className="pointer-events-none absolute inset-x-0 bottom-1.5 z-10 flex flex-col items-center gap-1">
           {!hasPanned && (
             <span className="rounded bg-black/55 px-1.5 py-0.5 text-[9px] font-medium leading-none text-white backdrop-blur-[2px]">
-              ← 左右拖看 →
+              ← 左右滑看 →
             </span>
           )}
           <div className="h-1 w-14 overflow-hidden rounded-full bg-black/30 backdrop-blur-[1px]">
             <div
-              className="h-full rounded-full bg-white/95 transition-[margin-left] duration-75"
+              className="h-full rounded-full bg-white/95"
               style={{
                 width: `${thumbMetrics.ratio * 100}%`,
                 marginLeft: `${thumbMetrics.leftPct}%`,
