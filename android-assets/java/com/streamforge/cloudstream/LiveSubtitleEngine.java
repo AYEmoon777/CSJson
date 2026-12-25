@@ -1755,6 +1755,132 @@ public class LiveSubtitleEngine {
         return null;
     }
 
+    private static final long[] sStaticFreeTierCooldownUntilMs = new long[]{0L, 0L, 0L};
+    private static volatile SherpaLocalRecognizer sStaticSherpa = null;
+    private static final Object sStaticSherpaLock = new Object();
+
+    /**
+     * Stateless single-chunk 16kHz Int16 LE PCM transcription & Japanese->Chinese translation.
+     * Used when the Web player extracts CORS-free HLS/MP4 audio segments inside Android WebView,
+     * giving full access to local offline SenseVoice (Sherpa-ONNX), 3-tier free public cloud ASR,
+     * custom backend, and ProxyRouter without any browser CORS restrictions.
+     */
+    public static JSONObject transcribeSinglePcm16Static(
+            Context context,
+            byte[] pcm16Le,
+            String enginePref,
+            String cloudProvider,
+            String cloudEndpoint,
+            String prevContext
+    ) {
+        JSONObject out = new JSONObject();
+        try {
+            if (pcm16Le == null || pcm16Le.length < 3200) {
+                out.put("ja", "");
+                out.put("zh", "");
+                out.put("engine", "");
+                return out;
+            }
+            if (context != null) {
+                ProxyRouter.init(context);
+            }
+            String pref = normalizeEnginePreference(enginePref);
+            String provider = normalizeCloudProvider(cloudProvider);
+            String endpoint = cloudEndpoint != null ? cloudEndpoint.trim() : "";
+
+            boolean preferLocal = PREF_LOCAL.equals(pref)
+                    || (PREF_AUTO.equals(pref) && context != null && SherpaLocalRecognizer.isModelDownloaded(context));
+            if (preferLocal && context != null && SherpaLocalRecognizer.isModelDownloaded(context)) {
+                try {
+                    SherpaLocalRecognizer rec;
+                    synchronized (sStaticSherpaLock) {
+                        if (sStaticSherpa == null) {
+                            sStaticSherpa = new SherpaLocalRecognizer();
+                        }
+                        rec = sStaticSherpa;
+                        if (!rec.isLoaded()) {
+                            rec.ensureLoaded(context);
+                        }
+                    }
+                    if (rec.isLoaded()) {
+                        String rawJa = rec.transcribe16kPcm16(pcm16Le);
+                        String cleanJa = cleanCloudAsrJapanese(rawJa);
+                        String zh = cleanJa.isEmpty() ? "" : translateJaToZh(cleanJa);
+                        out.put("ja", cleanJa);
+                        out.put("zh", zh);
+                        out.put("engine", "本地离线 SenseVoice");
+                        return out;
+                    }
+                } catch (Exception ignored) {
+                    // Fall through to cloud if local model fails to initialize
+                }
+            }
+
+            if (CLOUD_PROVIDER_CUSTOM.equals(provider) && !endpoint.isEmpty()) {
+                CloudResult res = postCloudTranscribe(endpoint, pcm16Le, prevContext);
+                if (res != null) {
+                    String ja = res.ja != null ? res.ja : "";
+                    String zh = res.zh != null ? res.zh : "";
+                    if (!ja.isEmpty() && zh.isEmpty()) {
+                        zh = translateJaToZh(ja);
+                    }
+                    out.put("ja", ja);
+                    out.put("zh", zh);
+                    out.put("engine", "自建云端字幕");
+                    if (res.error != null && !res.error.isEmpty()) {
+                        out.put("error", res.error);
+                    }
+                    return out;
+                }
+            }
+
+            // 3-tier Free Public Cloud ASR cascade (zero API key, zero backend)
+            byte[] wav = wrapPcm16AsWav(pcm16Le, TARGET_SAMPLE_RATE);
+            long now = System.currentTimeMillis();
+            boolean sawQuota = false;
+            for (int tier = 0; tier < FREE_CLOUD_HOSTS.length; tier++) {
+                if (now < sStaticFreeTierCooldownUntilMs[tier]) {
+                    if (sStaticFreeTierCooldownUntilMs[tier] - now > TRANSIENT_COOLDOWN_MS) {
+                        sawQuota = true;
+                    }
+                    continue;
+                }
+                boolean isWhisper = (tier == 2);
+                GradioAsrResponse resp = callGradioSpaceAsr(
+                        FREE_CLOUD_HOSTS[tier],
+                        FREE_CLOUD_ENDPOINTS[tier],
+                        wav,
+                        isWhisper
+                );
+                if (resp.ok) {
+                    String cleanJa = cleanCloudAsrJapanese(resp.text);
+                    String zh = cleanJa.isEmpty() ? "" : translateJaToZh(cleanJa);
+                    out.put("ja", cleanJa);
+                    out.put("zh", zh);
+                    out.put("engine", FREE_CLOUD_LABELS[tier]);
+                    return out;
+                }
+                if (resp.quotaExceeded) {
+                    sawQuota = true;
+                    sStaticFreeTierCooldownUntilMs[tier] = System.currentTimeMillis() + QUOTA_COOLDOWN_MS;
+                } else {
+                    sStaticFreeTierCooldownUntilMs[tier] = System.currentTimeMillis() + TRANSIENT_COOLDOWN_MS;
+                }
+            }
+            if (sawQuota) {
+                out.put("error", "免费公益云端时段额度已满，可点「本地」下载离线模型或稍后自动恢复");
+            } else {
+                out.put("error", "免费云端识别暂时繁忙，正在自动重试");
+            }
+        } catch (Exception e) {
+            try {
+                out.put("error", "云端识别异常：" + (e.getMessage() != null ? e.getMessage() : "网络超时"));
+            } catch (Exception ignored) {
+            }
+        }
+        return out;
+    }
+
     private static GradioAsrResponse callGradioSpaceAsr(
             String host,
             String endpointName,

@@ -237,11 +237,19 @@ export default function App() {
       topPx: number;
       progress: number;
     }) => {
+      const nextTop = Math.round(style.topPx);
+      if (Number.isFinite(nextTop) && nextTop > 0) {
+        lastCompanionTopRef.current = nextTop;
+      }
       const panel = companionPanelRef.current;
-      if (!panel) return;
-      if (Math.abs(lastCompanionTopRef.current - style.topPx) >= 1) {
-        lastCompanionTopRef.current = style.topPx;
-        panel.style.top = `${style.topPx}px`;
+      if (!panel) {
+        if (Number.isFinite(nextTop) && nextTop > 0) {
+          setCompanionTopPx((prev) => (Math.abs(prev - nextTop) >= 1 ? nextTop : prev));
+        }
+        return;
+      }
+      if (Number.isFinite(nextTop) && nextTop > 0) {
+        panel.style.top = `${nextTop}px`;
       }
       panel.style.transform = `translate3d(0, ${style.translateY.toFixed(1)}px, 0) scale(1)`;
       panel.style.opacity = style.opacity.toFixed(3);
@@ -252,15 +260,18 @@ export default function App() {
 
   const handleYoutubeCinemaBackdrop = useCallback(
     (style: YoutubeCinemaBackdropStyle) => {
+      const nextTop = Math.round(style.topPx);
+      if (Number.isFinite(nextTop) && nextTop > 0) {
+        lastCompanionTopRef.current = nextTop;
+      }
       const backdrop = cinemaBackdropRef.current;
       if (backdrop) {
         backdrop.style.opacity = style.backdropOpacity.toFixed(3);
       }
       const panel = companionPanelRef.current;
       if (panel) {
-        if (Math.abs(lastCompanionTopRef.current - style.topPx) >= 1) {
-          lastCompanionTopRef.current = style.topPx;
-          panel.style.top = `${style.topPx}px`;
+        if (Number.isFinite(nextTop) && nextTop > 0) {
+          panel.style.top = `${nextTop}px`;
         }
         panel.style.transform = `translate3d(0, ${style.sheetTranslateY.toFixed(1)}px, 0) scale(${style.sheetScale.toFixed(4)})`;
         panel.style.opacity = style.sheetOpacity.toFixed(3);
@@ -305,7 +316,8 @@ export default function App() {
       const dx = ev.clientX - drag.startX;
       const dy = ev.clientY - drag.startY;
       if (!drag.active) {
-        if (dy > 6 && Math.abs(dy) >= Math.abs(dx) * 0.9) {
+        // Require a clear deliberate downward pull (> 14px) so normal thumb taps on the title strip always open the detail drawer
+        if (dy > 14 && Math.abs(dy) >= Math.abs(dx) * 1.15) {
           drag.active = true;
         } else {
           return;
@@ -406,6 +418,16 @@ export default function App() {
       cinemaBackdropRef.current.style.opacity = '0';
     }
   }, [historyPlayerState?.youtubeMode, historyPlayerState?.youtubeMinimized]);
+
+  // Ensure companion panel topPx is immediately aligned on mount even if player layout effect ran first
+  useEffect(() => {
+    if (!historyPlayerState?.youtubeMode) return;
+    const panel = companionPanelRef.current;
+    const syncedTop = Math.round(lastCompanionTopRef.current);
+    if (panel && Number.isFinite(syncedTop) && syncedTop > 0) {
+      panel.style.top = `${syncedTop}px`;
+    }
+  }, [historyPlayerState?.youtubeMode, historyPlayerState?.youtubeEnterNonce]);
 
   // Lock body scrolling while top-docked YouTube expanded player + companion sheet is open
   const isYoutubeExpandedActive = Boolean(

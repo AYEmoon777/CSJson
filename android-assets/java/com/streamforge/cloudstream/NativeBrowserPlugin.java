@@ -2662,24 +2662,68 @@ public class NativeBrowserPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void transcribeSubtitlePcm(final PluginCall call) {
+        final Context ctx = getContext();
+        final String pcmBase64 = call.getString("pcmBase64", "");
+        final String enginePref = call.getString("enginePref", LiveSubtitleEngine.PREF_AUTO);
+        final String cloudProvider = call.getString("cloudProvider", LiveSubtitleEngine.CLOUD_PROVIDER_FREE);
+        final String cloudEndpoint = call.getString("cloudEndpoint", "");
+        final String prevContext = call.getString("prevContext", "");
+        if (pcmBase64 == null || pcmBase64.isEmpty()) {
+            JSObject empty = new JSObject();
+            empty.put("ja", "");
+            empty.put("zh", "");
+            call.resolve(empty);
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    byte[] pcmBytes = Base64.decode(pcmBase64, Base64.DEFAULT);
+                    org.json.JSONObject res = LiveSubtitleEngine.transcribeSinglePcm16Static(
+                            ctx,
+                            pcmBytes,
+                            enginePref,
+                            cloudProvider,
+                            cloudEndpoint,
+                            prevContext
+                    );
+                    JSObject ret = new JSObject();
+                    ret.put("ja", res.optString("ja", ""));
+                    ret.put("zh", res.optString("zh", ""));
+                    ret.put("engine", res.optString("engine", ""));
+                    if (res.has("error")) {
+                        ret.put("error", res.optString("error", ""));
+                    }
+                    call.resolve(ret);
+                } catch (Exception e) {
+                    JSObject ret = new JSObject();
+                    ret.put("ja", "");
+                    ret.put("zh", "");
+                    ret.put("error", "识别失败：" + (e.getMessage() != null ? e.getMessage() : "未知错误"));
+                    call.resolve(ret);
+                }
+            }
+        }, "SubtitlePcmBridge").start();
+    }
+
+    @PluginMethod
     public void revealFloatingPip(PluginCall call) {
         Context ctx = getContext();
         if (ctx != null && FloatingPipService.isRunning()) {
-            if (call.hasOption("muted")) {
-                FloatingPipService.setMutedStatic(call.getBoolean("muted", false));
-            }
-            if (!FloatingPipService.setModeStatic(
-                    FloatingPipService.MODE_OVERLAY,
-                    false, 0, 0, 0, 0, 0, 0, 0, true, 0
-            )) {
+            boolean hasMuted = call.hasOption("muted");
+            boolean mutedVal = call.getBoolean("muted", false);
+            int posMs = call.hasOption("positionMs") ? Math.max(0, call.getInt("positionMs", 0)) : -1;
+            if (!FloatingPipService.revealFromWarmupStatic(hasMuted, mutedVal, posMs)) {
                 try {
                     Intent svc = new Intent(ctx, FloatingPipService.class);
                     svc.setAction(FloatingPipService.ACTION_REVEAL);
-                    if (call.hasOption("muted")) {
-                        svc.putExtra(FloatingPipService.EXTRA_MUTED, call.getBoolean("muted", false));
+                    if (hasMuted) {
+                        svc.putExtra(FloatingPipService.EXTRA_MUTED, mutedVal);
                     }
-                    if (call.hasOption("positionMs")) {
-                        svc.putExtra(FloatingPipService.EXTRA_START_MS, Math.max(0, call.getInt("positionMs", 0)));
+                    if (posMs >= 0) {
+                        svc.putExtra(FloatingPipService.EXTRA_START_MS, posMs);
                     }
                     ctx.startService(svc);
                 } catch (Exception ignored) {
@@ -2858,6 +2902,7 @@ public class NativeBrowserPlugin extends Plugin {
                 svc.putExtra(FloatingPipService.EXTRA_WIDTH_DP, Math.max(164, Math.min(480, call.getInt("widthDp", 250))));
                 String reqMode = call.getString("mode", FloatingPipService.MODE_OVERLAY);
                 svc.putExtra(FloatingPipService.EXTRA_MODE, reqMode);
+                svc.putExtra(FloatingPipService.EXTRA_WARMUP, call.getBoolean("warmup", false));
                 svc.putExtra(FloatingPipService.EXTRA_USE_PROXY, call.getBoolean("useProxy", true));
 
                 if (call.hasOption("width") && call.hasOption("height")) {

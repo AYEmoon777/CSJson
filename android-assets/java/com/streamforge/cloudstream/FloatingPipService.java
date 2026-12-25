@@ -441,6 +441,22 @@ public class FloatingPipService extends Service {
         return true;
     }
 
+    public static boolean revealFromWarmupStatic(
+            final boolean hasMuted,
+            final boolean mutedVal,
+            final int positionMs
+    ) {
+        final FloatingPipService inst = sInstance;
+        if (inst == null || !sRunning) return false;
+        inst.mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                inst.revealFromWarmupInternal(hasMuted, mutedVal, positionMs);
+            }
+        });
+        return true;
+    }
+
     public static boolean setModeStatic(
             final String mode,
             final boolean hasDockRect,
@@ -670,6 +686,7 @@ public class FloatingPipService extends Service {
     private volatile Map<String, String> currentHeaders = new HashMap<>();
     private volatile boolean liveWindowRetried = false;
     private volatile boolean isMuted = false;
+    private volatile boolean isWarmingUp = false;
     private boolean isDockedMode = false;
     private boolean isAppVisible = true;
     private boolean isHudVisible = true;
@@ -763,17 +780,10 @@ public class FloatingPipService extends Service {
         }
 
         if (ACTION_REVEAL.equals(intent.getAction())) {
-            if (intent.hasExtra(EXTRA_MUTED)) {
-                setMutedInternal(intent.getBooleanExtra(EXTRA_MUTED, isMuted));
-            }
+            boolean hasMuted = intent.hasExtra(EXTRA_MUTED);
+            boolean mutedVal = intent.getBooleanExtra(EXTRA_MUTED, isMuted);
             int syncMs = intent.getIntExtra(EXTRA_START_MS, -1);
-            if (syncMs >= 0 && exoPlayer != null) {
-                long cur = exoPlayer.getCurrentPosition();
-                if (Math.abs(cur - syncMs) > 2500L) {
-                    exoPlayer.seekTo(syncMs);
-                }
-            }
-            switchToMode(MODE_OVERLAY, 0, true);
+            revealFromWarmupInternal(hasMuted, mutedVal, syncMs);
             return START_NOT_STICKY;
         }
 
@@ -816,6 +826,7 @@ public class FloatingPipService extends Service {
         int requestedWidthDp = intent.getIntExtra(EXTRA_WIDTH_DP, 250);
         String requestedMode = intent.getStringExtra(EXTRA_MODE);
         boolean startDocked = MODE_DOCKED.equals(requestedMode);
+        boolean startWarmup = intent.getBooleanExtra(EXTRA_WARMUP, false) && !startDocked;
         boolean nextUseProxy = intent.getBooleanExtra(EXTRA_USE_PROXY, true);
         ProxyRouter.init(this);
         ProxyRouter.ensureWebViewPolicyForUrl(this, nextUrl, nextUseProxy);
@@ -841,6 +852,7 @@ public class FloatingPipService extends Service {
         currentTitle = nextTitle;
         isMuted = nextMuted;
         sMuted = nextMuted;
+        isWarmingUp = startWarmup;
         isDismissing = false;
         isAppVisible = true;
 
@@ -875,7 +887,7 @@ public class FloatingPipService extends Service {
         } else {
             if (titleView != null) titleView.setText(currentTitle);
             if (errorView != null) errorView.setVisibility(View.GONE);
-            if (!sameStreamAlive && loadingSpinner != null && !isDockedMode) {
+            if (!sameStreamAlive && loadingSpinner != null && !isDockedMode && !isWarmingUp) {
                 loadingSpinner.setVisibility(View.VISIBLE);
             }
             updateMuteButton();
@@ -885,13 +897,24 @@ public class FloatingPipService extends Service {
         }
 
         sRunning = true;
-        sRevealed = true;
+        sRevealed = !isWarmingUp;
         mainHandler.removeCallbacks(positionSyncRunnable);
         mainHandler.postDelayed(positionSyncRunnable, 300L);
 
         if (sameStreamAlive) {
-            applyVolume();
-            switchToMode(startDocked ? MODE_DOCKED : MODE_OVERLAY, requestedWidthDp, true);
+            if (isWarmingUp) {
+                applyVolume();
+                applyVisualChromeForCurrentMode(false);
+                if (startMs > 0L && exoPlayer != null && Math.abs(exoPlayer.getCurrentPosition() - startMs) > 1800L) {
+                    exoPlayer.seekTo(startMs);
+                }
+                if (exoPlayer != null && !exoPlayer.isPlaying()) {
+                    exoPlayer.setPlayWhenReady(true);
+                }
+            } else {
+                applyVolume();
+                switchToMode(startDocked ? MODE_DOCKED : MODE_OVERLAY, requestedWidthDp, true);
+            }
         } else {
             pendingSeekMs = startMs;
             sLastPositionMs = startMs;
@@ -913,7 +936,7 @@ public class FloatingPipService extends Service {
 
             isDockedMode = startDocked;
             sMode = isDockedMode ? MODE_DOCKED : MODE_OVERLAY;
-            applyVisualChromeForCurrentMode(false);
+            applyVisualChromeForCurrentMode(isDockedMode);
             if (isDockedMode) {
                 applyDockedBounds(dockX, dockY, dockW, dockH, dockFullH, dockOffsetY, dockRadiusDp, dockVisible);
             }
@@ -923,6 +946,31 @@ public class FloatingPipService extends Service {
     }
 
     // --- Single-engine seamless Docked <-> Overlay switching (0ms reload!) ---
+
+    private void revealFromWarmupInternal(boolean hasMuted, boolean mutedVal, int positionMs) {
+        isWarmingUp = false;
+        if (hasMuted) {
+            isMuted = mutedVal;
+            sMuted = mutedVal;
+            updateMuteButton();
+            updateRatioLabel();
+        }
+        applyVolume();
+        if (positionMs >= 0 && exoPlayer != null) {
+            try {
+                long cur = exoPlayer.getCurrentPosition();
+                // Skip seek if warmup already landed close to live playback (prevents rebuffer pause!)
+                if (Math.abs(cur - positionMs) > 1800L) {
+                    exoPlayer.seekTo(positionMs);
+                }
+                if (!exoPlayer.isPlaying()) {
+                    exoPlayer.setPlayWhenReady(true);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        switchToMode(MODE_OVERLAY, 0, true);
+    }
 
     private void switchToMode(String targetMode, int requestedOverlayWidthDp, boolean animate) {
         if (rootView == null || wmParams == null || windowManager == null) return;
@@ -934,6 +982,8 @@ public class FloatingPipService extends Service {
             return;
         }
 
+        boolean wasWarmingUp = isWarmingUp;
+        isWarmingUp = false;
         boolean wasDocked = isDockedMode;
         if (!wasDocked && toDocked) {
             // Remember where user placed the floating overlay window
@@ -946,6 +996,16 @@ public class FloatingPipService extends Service {
         isDockedMode = toDocked;
         sMode = toDocked ? MODE_DOCKED : MODE_OVERLAY;
         sRevealed = true;
+        applyVolume();
+
+        // If emerging from silent warmup with a known top-docked slot, morph directly out of that slot!
+        if (!toDocked && wasWarmingUp && dockW > 4 && dockH > 4) {
+            wmParams.x = dockX;
+            wmParams.y = dockY;
+            wmParams.width = dockW;
+            wmParams.height = dockH;
+            safeUpdateLayout();
+        }
 
         final int startX = wmParams.x;
         final int startY = wmParams.y;
@@ -996,8 +1056,13 @@ public class FloatingPipService extends Service {
             currentWidthPx = endW;
             applyVisualChromeForCurrentMode(false);
             resetTextureFill();
-            rootView.setAlpha(1f);
             rootView.setVisibility(View.VISIBLE);
+            if (wasWarmingUp || rootView.getAlpha() < 0.98f) {
+                rootView.animate().cancel();
+                rootView.animate().alpha(1f).setDuration(90L).start();
+            } else {
+                rootView.setAlpha(1f);
+            }
 
             if (!animate || (Math.abs(startX - endX) < 3 && Math.abs(startY - endY) < 3 && Math.abs(startW - endW) < 3)) {
                 wmParams.x = endX;
@@ -1009,7 +1074,7 @@ public class FloatingPipService extends Service {
                 setHudVisible(true, true);
                 return;
             }
-            morphWindow(startX, startY, startW, startH, endX, endY, endW, endH, 220L, new Runnable() {
+            morphWindow(startX, startY, startW, startH, endX, endY, endW, endH, 200L, new Runnable() {
                 @Override
                 public void run() {
                     if (!isDockedMode) {
@@ -1070,6 +1135,21 @@ public class FloatingPipService extends Service {
 
     private void applyVisualChromeForCurrentMode(boolean docked) {
         if (rootView == null || wmParams == null) return;
+        if (isWarmingUp) {
+            wmParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            rootView.setAlpha(0f);
+            if (hudLayer != null) {
+                hudLayer.animate().cancel();
+                hudLayer.setAlpha(0f);
+                hudLayer.setVisibility(View.GONE);
+            }
+            if (progressBar != null) progressBar.setVisibility(View.GONE);
+            if (loadingSpinner != null) loadingSpinner.setVisibility(View.GONE);
+            if (errorView != null) errorView.setVisibility(View.GONE);
+            mainHandler.removeCallbacks(hideHudRunnable);
+            safeUpdateLayout();
+            return;
+        }
         if (docked) {
             wmParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
             rootView.setBackground(roundedBg(Color.BLACK, Color.TRANSPARENT, Math.max(0, dockRadiusDp)));
@@ -2701,15 +2781,15 @@ public class FloatingPipService extends Service {
         int winFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                 | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
-        if (isDockedMode) {
+        if (isDockedMode || isWarmingUp) {
             winFlags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
         }
 
-        boolean hasValidDockRect = isDockedMode && dockW > 4 && dockH > 4;
-        int initW = isDockedMode ? (hasValidDockRect ? dockW : 1) : currentWidthPx;
-        int initH = isDockedMode ? (hasValidDockRect ? dockH : 1) : videoH;
-        int initX = isDockedMode ? (hasValidDockRect ? dockX : 0) : Math.max(dp(SAFE_MARGIN_DP), screenW - currentWidthPx - dp(12));
-        int initY = isDockedMode ? (hasValidDockRect ? dockY : 0) : Math.max(dp(56), screenH - videoH - dp(104));
+        boolean hasValidDockRect = (isDockedMode || isWarmingUp) && dockW > 4 && dockH > 4;
+        int initW = (isDockedMode || isWarmingUp) ? (hasValidDockRect ? dockW : 1) : currentWidthPx;
+        int initH = (isDockedMode || isWarmingUp) ? (hasValidDockRect ? dockH : 1) : videoH;
+        int initX = (isDockedMode || isWarmingUp) ? (hasValidDockRect ? dockX : 0) : Math.max(dp(SAFE_MARGIN_DP), screenW - currentWidthPx - dp(12));
+        int initY = (isDockedMode || isWarmingUp) ? (hasValidDockRect ? dockY : 0) : Math.max(dp(56), screenH - videoH - dp(104));
 
         wmParams = new WindowManager.LayoutParams(
                 initW,
@@ -2728,17 +2808,17 @@ public class FloatingPipService extends Service {
         rootView = new FrameLayout(this);
         rootView.setClipChildren(true);
         rootView.setClipToPadding(true);
-        if (isDockedMode && !hasValidDockRect) {
+        if (isWarmingUp || (isDockedMode && !hasValidDockRect)) {
             rootView.setAlpha(0f);
         }
         rootView.setBackground(roundedBg(
                 Color.BLACK,
-                isDockedMode ? Color.TRANSPARENT : Color.parseColor("#40FFFFFF"),
-                isDockedMode ? Math.max(0, dockRadiusDp) : 14
+                (isDockedMode || isWarmingUp) ? Color.TRANSPARENT : Color.parseColor("#40FFFFFF"),
+                (isDockedMode || isWarmingUp) ? Math.max(0, dockRadiusDp) : 14
         ));
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             rootView.setClipToOutline(true);
-            rootView.setElevation(isDockedMode ? 0f : dp(14));
+            rootView.setElevation((isDockedMode || isWarmingUp) ? 0f : dp(14));
         }
 
         // 1. Full-bleed TextureView (shared seamlessly between docked and overlay modes!)
@@ -2764,7 +2844,7 @@ public class FloatingPipService extends Service {
         loadingSpinner = new ProgressBar(this);
         FrameLayout.LayoutParams spinParams = new FrameLayout.LayoutParams(dp(28), dp(28));
         spinParams.gravity = Gravity.CENTER;
-        loadingSpinner.setVisibility(isDockedMode ? View.GONE : View.VISIBLE);
+        loadingSpinner.setVisibility((isDockedMode || isWarmingUp) ? View.GONE : View.VISIBLE);
         rootView.addView(loadingSpinner, spinParams);
 
         // 4. Auto-hiding Frosted Glass HUD Overlay (overlay mode only)
@@ -3301,7 +3381,7 @@ public class FloatingPipService extends Service {
             }
 
             player.setVideoTextureView(textureView);
-            player.setVolume(isMuted ? 0f : 1f);
+            player.setVolume((isMuted || isWarmingUp) ? 0f : 1f);
             player.addListener(new Player.Listener() {
                 @Override
                 public void onRenderedFirstFrame() {
@@ -3323,7 +3403,7 @@ public class FloatingPipService extends Service {
                         sVideoHeight = videoSize.height;
                         float raw = (float) videoSize.width / (float) videoSize.height;
                         aspectRatio = Math.max(0.45f, Math.min(2.8f, raw));
-                        if (!isDockedMode) {
+                        if (!isDockedMode && !isWarmingUp) {
                             applyOverlayWidth(currentWidthPx, wmParams.x, wmParams.y);
                         }
                     }
@@ -3341,13 +3421,13 @@ public class FloatingPipService extends Service {
                             syncShadowLookAheadState(false);
                         }
                     } else if (playbackState == Player.STATE_BUFFERING) {
-                        if (!isDockedMode && loadingSpinner != null) {
+                        if (!isDockedMode && !isWarmingUp && loadingSpinner != null) {
                             loadingSpinner.setVisibility(View.VISIBLE);
                         }
                     } else if (playbackState == Player.STATE_ENDED) {
                         sPlaying = false;
                         updatePlayPauseButton();
-                        if (!isDockedMode) setHudVisible(true, true);
+                        if (!isDockedMode && !isWarmingUp) setHudVisible(true, true);
                     }
                 }
 
@@ -3502,7 +3582,7 @@ public class FloatingPipService extends Service {
     private void applyVolume() {
         if (exoPlayer == null) return;
         try {
-            exoPlayer.setVolume(isMuted ? 0f : 1f);
+            exoPlayer.setVolume((isMuted || isWarmingUp) ? 0f : 1f);
         } catch (Exception ignored) {
         }
     }
@@ -4239,6 +4319,7 @@ public class FloatingPipService extends Service {
     }
 
     private void stopSelfClean() {
+        isWarmingUp = false;
         sRunning = false;
         sReady = false;
         sRevealed = false;
@@ -4266,6 +4347,7 @@ public class FloatingPipService extends Service {
 
     @Override
     public void onDestroy() {
+        isWarmingUp = false;
         sInstance = null;
         sRunning = false;
         sReady = false;

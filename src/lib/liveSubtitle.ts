@@ -1,4 +1,8 @@
-import { proxyAwareFetch } from './nativeBrowser';
+import {
+  isNativeSubtitleTranscribeAvailable,
+  proxyAwareFetch,
+  transcribeNativeSubtitlePcm,
+} from './nativeBrowser';
 
 export type SubtitleDisplayMode = 'bilingual' | 'zh' | 'ja';
 export type SubtitleFontSize = 'sm' | 'md' | 'lg';
@@ -635,9 +639,26 @@ export interface WebSubtitleTapCallbacks {
   onStatus: (status: string, engine?: string) => void;
 }
 
+export interface IngestedMediaSegment {
+  key: string;
+  startSec: number;
+  durationSec: number;
+  bytes: Uint8Array;
+  initBytes?: Uint8Array | null;
+  isAudioOnly?: boolean;
+}
+
 export interface WebSubtitleTapOptions {
   endpointUrl?: string;
   syncEnabled?: boolean;
+  /** When true (HLS.js streams), decodes audio directly from in-memory media segments (zero CORS, zero Android WebView MediaCodec silence) */
+  segmentCaptureMode?: boolean;
+  enginePref?: SubtitleEnginePref;
+  cloudProvider?: SubtitleCloudProvider;
+  hasCustomBackend?: boolean;
+  isNativeApp?: boolean;
+  /** Optional same-origin proxy URL for non-HLS cross-origin MP4 shadow capture on Web */
+  proxyMediaUrl?: string;
   /** Optional media loader to attach HLS/MP4 stream onto the hidden silent look-ahead <video> */
   attachShadowMedia?: (shadowVideo: HTMLVideoElement) => (() => void) | void;
 }
@@ -646,16 +667,277 @@ export interface WebSubtitleTapController {
   stop: () => void;
   reset: () => void;
   skipSyncWait: () => void;
+  ingestMediaSegment: (seg: IngestedMediaSegment) => void;
 }
 
 /**
- * Low-overhead Web Audio PCM capture with RMS VAD + optional VOD Look-Ahead Sync
- * & 60fps Energy-Aligned Japanese Karaoke highlighting.
- *
- * When `syncEnabled` is true on a VOD stream (`duration > 15s`), spins up a silent
- * hidden shadow `<video>` running `leadMs` ahead of the visible `<video>`, briefly
- * pre-buffers the first speech cue (auto-calibrating latency), and renders every
- * cue at the exact millisecond matching `video.currentTime` with KTV karaoke sync.
+ * Pure TypeScript 188-byte MPEG-TS audio elementary stream demuxer.
+ * Extracts raw ADTS AAC / MP3 payloads from audio PES packets (stream_id 0xC0..0xDF)
+ * so Web Audio `decodeAudioData` can decode HLS `.ts` segments completely in-memory
+ * with zero CORS taint and zero Android WebView hardware MediaCodec silence.
+ */
+export function extractAudioTrackFromMpegTs(tsBytes: Uint8Array): Uint8Array | null {
+  if (!tsBytes || tsBytes.byteLength < 188) return null;
+
+  // Locate TS sync byte 0x47 aligned to 188-byte packet stride
+  let startOffset = -1;
+  const maxProbe = Math.min(tsBytes.byteLength - 188, 188 * 4);
+  for (let i = 0; i <= maxProbe; i++) {
+    if (tsBytes[i] === 0x47 && (i + 188 >= tsBytes.byteLength || tsBytes[i + 188] === 0x47)) {
+      startOffset = i;
+      break;
+    }
+  }
+  if (startOffset < 0) return null;
+
+  let audioPid = -1;
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  for (let p = startOffset; p + 188 <= tsBytes.byteLength; p += 188) {
+    if (tsBytes[p] !== 0x47) continue;
+    const b1 = tsBytes[p + 1];
+    const b2 = tsBytes[p + 2];
+    const b3 = tsBytes[p + 3];
+    const pusi = (b1 & 0x40) !== 0;
+    const pid = ((b1 & 0x1f) << 8) | b2;
+    if (pid === 0x1fff) continue; // null stuffing packet
+
+    const afc = (b3 >> 4) & 0x03;
+    if (afc === 0 || afc === 2) continue; // no payload
+    let payloadOffset = p + 4;
+    if (afc === 3) {
+      const afLen = tsBytes[payloadOffset];
+      payloadOffset += 1 + afLen;
+    }
+    const packetEnd = p + 188;
+    if (payloadOffset >= packetEnd) continue;
+
+    if (pusi && payloadOffset + 9 <= packetEnd) {
+      if (
+        tsBytes[payloadOffset] === 0x00 &&
+        tsBytes[payloadOffset + 1] === 0x00 &&
+        tsBytes[payloadOffset + 2] === 0x01
+      ) {
+        const streamId = tsBytes[payloadOffset + 3];
+        if (streamId >= 0xc0 && streamId <= 0xdf) {
+          if (audioPid < 0) {
+            audioPid = pid;
+          }
+          if (pid === audioPid) {
+            const pesHeaderDataLen = tsBytes[payloadOffset + 8];
+            const esStart = payloadOffset + 9 + pesHeaderDataLen;
+            if (esStart < packetEnd) {
+              const slice = tsBytes.subarray(esStart, packetEnd);
+              chunks.push(slice);
+              totalBytes += slice.byteLength;
+            }
+          }
+          continue;
+        }
+      }
+    }
+
+    if (audioPid >= 0 && pid === audioPid) {
+      const slice = tsBytes.subarray(payloadOffset, packetEnd);
+      chunks.push(slice);
+      totalBytes += slice.byteLength;
+    }
+  }
+
+  if (totalBytes < 64) return null;
+  const out = new Uint8Array(totalBytes);
+  let pos = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, pos);
+    pos += chunk.byteLength;
+  }
+  return out;
+}
+
+const DIRECT_FREE_CLOUD_TIERS = [
+  { host: 'https://funaudiollm-sensevoice.hf.space', endpoint: 'recognize_cpu', label: '免费云端 SenseVoice', isWhisper: false },
+  { host: 'https://funaudiollm-sensevoice.hf.space', endpoint: 'model_inference', label: '免费云端 GPU 备用', isWhisper: false },
+  { host: 'https://hf-audio-whisper-large-v3.hf.space', endpoint: 'transcribe', label: '免费云端 Whisper', isWhisper: true },
+] as const;
+
+const directTierCooldownUntil = [0, 0, 0];
+
+async function translateJaToZhDirect(jaText: string): Promise<string> {
+  const cleaned = jaText.trim();
+  if (!cleaned) return '';
+  try {
+    const gtxUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=ja&tl=zh-CN&dt=t&q=${encodeURIComponent(cleaned)}`;
+    const r = await proxyAwareFetch(gtxUrl, { method: 'GET' }, true);
+    if (r.ok) {
+      const data = (await r.json().catch(() => null)) as unknown;
+      if (Array.isArray(data) && Array.isArray(data[0])) {
+        const joined = (data[0] as unknown[])
+          .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+          .join('');
+        const norm = normalizeSubtitleLine(joined);
+        if (norm) return norm;
+      }
+    }
+  } catch {
+    // fallback to MyMemory below
+  }
+  try {
+    const mmUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(cleaned)}&langpair=ja|zh-CN`;
+    const r = await proxyAwareFetch(mmUrl, { method: 'GET' }, true);
+    if (r.ok) {
+      const data = (await r.json().catch(() => null)) as { responseData?: { translatedText?: string } } | null;
+      const norm = normalizeSubtitleLine(data?.responseData?.translatedText || '');
+      if (norm) return norm;
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+async function transcribeWavDirectFreeCloud(wavBytes: Uint8Array): Promise<{
+  ja: string;
+  zh: string;
+  engine: string;
+  error?: string;
+}> {
+  const now = Date.now();
+  let sawQuota = false;
+
+  for (let i = 0; i < DIRECT_FREE_CLOUD_TIERS.length; i++) {
+    const tier = DIRECT_FREE_CLOUD_TIERS[i];
+    if (now < directTierCooldownUntil[i]) {
+      if (directTierCooldownUntil[i] - now > 60_000) sawQuota = true;
+      continue;
+    }
+    try {
+      const form = new FormData();
+      const wavCopy = new Uint8Array(wavBytes.byteLength);
+      wavCopy.set(wavBytes);
+      form.append('files', new Blob([wavCopy], { type: 'audio/wav' }), 'chunk.wav');
+      const uploadResp = await fetch(`${tier.host}/gradio_api/upload`, {
+        method: 'POST',
+        body: form,
+      });
+      if (uploadResp.status === 429) {
+        sawQuota = true;
+        directTierCooldownUntil[i] = Date.now() + 10 * 60_000;
+        continue;
+      }
+      if (!uploadResp.ok) {
+        directTierCooldownUntil[i] = Date.now() + 45_000;
+        continue;
+      }
+      const uploaded = (await uploadResp.json().catch(() => null)) as string[] | null;
+      const remotePath = Array.isArray(uploaded) && uploaded[0] ? String(uploaded[0]) : '';
+      if (!remotePath) {
+        directTierCooldownUntil[i] = Date.now() + 45_000;
+        continue;
+      }
+
+      const callResp = await fetch(`${tier.host}/gradio_api/call/${tier.endpoint}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          data: [
+            {
+              path: remotePath,
+              orig_name: 'chunk.wav',
+              mime_type: 'audio/wav',
+              meta: { _type: 'gradio.FileData' },
+            },
+            tier.isWhisper ? 'transcribe' : 'ja',
+          ],
+        }),
+      });
+      if (callResp.status === 429) {
+        sawQuota = true;
+        directTierCooldownUntil[i] = Date.now() + 10 * 60_000;
+        continue;
+      }
+      if (!callResp.ok) {
+        directTierCooldownUntil[i] = Date.now() + 45_000;
+        continue;
+      }
+      const callJson = (await callResp.json().catch(() => null)) as { event_id?: string } | null;
+      const eventId = callJson?.event_id?.trim();
+      if (!eventId) {
+        directTierCooldownUntil[i] = Date.now() + 45_000;
+        continue;
+      }
+
+      const sseResp = await fetch(`${tier.host}/gradio_api/call/${tier.endpoint}/${eventId}`, {
+        method: 'GET',
+        headers: { Accept: 'text/event-stream' },
+      });
+      if (sseResp.status === 429) {
+        sawQuota = true;
+        directTierCooldownUntil[i] = Date.now() + 10 * 60_000;
+        continue;
+      }
+      if (!sseResp.ok) {
+        directTierCooldownUntil[i] = Date.now() + 45_000;
+        continue;
+      }
+      const sseText = await sseResp.text();
+      let lastEvent = '';
+      let rawText = '';
+      let completed = false;
+      let hitQuotaErr = false;
+      for (const line of sseText.split(/\r?\n/)) {
+        if (line.startsWith('event:')) {
+          lastEvent = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          const payload = line.slice(5).trim();
+          if (lastEvent === 'complete') {
+            completed = true;
+            try {
+              const parsed = JSON.parse(payload) as unknown;
+              rawText = Array.isArray(parsed) && typeof parsed[0] === 'string' ? parsed[0] : String(parsed ?? '');
+            } catch {
+              rawText = payload;
+            }
+            break;
+          } else if (lastEvent === 'error') {
+            if (/quota|exceeded|rate|429|limit|gpu/i.test(payload)) {
+              hitQuotaErr = true;
+            }
+            break;
+          }
+        }
+      }
+      if (completed) {
+        const cleanJa = cleanCloudSubtitleJapanese(rawText);
+        const zh = cleanJa ? await translateJaToZhDirect(cleanJa) : '';
+        return { ja: cleanJa, zh, engine: tier.label };
+      }
+      if (hitQuotaErr) {
+        sawQuota = true;
+        directTierCooldownUntil[i] = Date.now() + 10 * 60_000;
+      } else {
+        directTierCooldownUntil[i] = Date.now() + 45_000;
+      }
+    } catch {
+      directTierCooldownUntil[i] = Date.now() + 30_000;
+    }
+  }
+
+  return {
+    ja: '',
+    zh: '',
+    engine: '',
+    error: sawQuota
+      ? '免费公益云端时段额度已满，可稍后重试或配置自建后端'
+      : '免费云端识别暂时繁忙，正在自动重试',
+  };
+}
+
+/**
+ * Low-overhead Web Audio PCM capture with:
+ * 1) CORS-free HLS.js in-memory segment audio demux + `decodeAudioData` (immune to CORS & Android WebView MediaCodec silence)
+ * 2) Native Android `LiveSubtitleEngine` PCM bridge (local Sherpa-ONNX + 3-tier Free Cloud + Custom Backend + ProxyRouter)
+ * 3) Direct Free Cloud fallback + VOD Look-Ahead Sync & 60fps Energy-Aligned Japanese Karaoke highlighting
  */
 export function startWebVideoSubtitleTap(
   video: HTMLVideoElement,
@@ -668,6 +950,11 @@ export function startWebVideoSubtitleTap(
       : endpointOrOptions;
   const endpointUrl = opts.endpointUrl || '/api/subtitle/transcribe-ja';
   const wantSync = opts.syncEnabled !== false;
+  const segmentCaptureMode = Boolean(opts.segmentCaptureMode);
+  const enginePref = opts.enginePref || 'auto';
+  const cloudProvider = opts.cloudProvider || 'free_cloud';
+  const hasCustomBackend = opts.hasCustomBackend !== false;
+  const isNativeApp = Boolean(opts.isNativeApp);
 
   let stopped = false;
   let processor: ScriptProcessorNode | null = null;
@@ -675,12 +962,14 @@ export function startWebVideoSubtitleTap(
   let shadowVideo: HTMLVideoElement | null = null;
   let shadowCleanup: (() => void) | null = null;
   let shadowAudioCtx: AudioContext | null = null;
+  let decodeAudioCtx: AudioContext | null = null;
   let lookAheadActive = false;
   let syncBuffering = false;
   let pausedMainForSync = false;
   let prebufferDeadlineTimer: number | null = null;
   let shadowSyncInterval: number | null = null;
   let rafId: number | null = null;
+  let fellBackFromShadow = false;
 
   let targetLeadMs = 4800;
   let measuredLatencyMs = 0;
@@ -701,6 +990,17 @@ export function startWebVideoSubtitleTap(
   let nonZeroSeen = false;
   let playingSilentFrames = 0;
   let seekGeneration = 0;
+
+  // Segment-decoded utterance pipeline (CORS-free HLS mode)
+  interface PendingUtterance {
+    pcm16: Int16Array;
+    startMs: number;
+    endMs: number;
+    rmsFrames: number[];
+    gen: number;
+  }
+  const processedSegmentKeys = new Set<string>();
+  let pendingUtterances: PendingUtterance[] = [];
 
   const TARGET_RATE = 16000;
   const VAD_THRESHOLD = 0.008;
@@ -752,7 +1052,6 @@ export function startWebVideoSubtitleTap(
     lastDispatchedCueId = '';
     clearBuffers();
     const safeSec = Math.max(0, fromSec);
-    // Silent background look-ahead catch-up: never pause main playback or flash intermittent sync prompts
     syncBuffering = false;
     pausedMainForSync = false;
     try {
@@ -763,6 +1062,196 @@ export function startWebVideoSubtitleTap(
       // ignore seek before ready
     }
     emitSyncState();
+  };
+
+  const transcribePcm16Unified = async (
+    mergedPcm16: Int16Array,
+    prevCtx: string
+  ): Promise<{ ja: string; zh: string; engine?: string; error?: string }> => {
+    // 1) Native Android APK bridge -> uses LiveSubtitleEngine (Local Sherpa-ONNX / 3-tier Free Cloud / Custom Backend / ProxyRouter)
+    if (isNativeSubtitleTranscribeAvailable()) {
+      const rawBytes = new Uint8Array(
+        mergedPcm16.buffer,
+        mergedPcm16.byteOffset,
+        mergedPcm16.byteLength
+      );
+      const nativeRes = await transcribeNativeSubtitlePcm({
+        pcmBase64: bytesToBase64(rawBytes),
+        enginePref,
+        cloudProvider,
+        cloudEndpoint: hasCustomBackend ? endpointUrl : '',
+        prevContext: prevCtx,
+      });
+      if (nativeRes) {
+        return nativeRes;
+      }
+    }
+
+    const wavBytes = encodePcm16ToWavBytes(mergedPcm16, TARGET_RATE);
+
+    // 2) Configured backend server `/api/subtitle/transcribe-ja` (Web app or Custom Backend on APK)
+    const shouldTryBackend = !isNativeApp || (cloudProvider === 'custom_backend' && hasCustomBackend);
+    if (shouldTryBackend) {
+      try {
+        const audioBase64 = bytesToBase64(wavBytes);
+        const resp = await proxyAwareFetch(
+          endpointUrl,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              audioBase64,
+              mimeType: 'audio/wav',
+              prevContext: prevCtx,
+            }),
+          },
+          true
+        );
+        const data = (await resp.json().catch(() => ({}))) as {
+          ja?: string;
+          zh?: string;
+          engine?: string;
+          error?: string;
+        };
+        if (resp.ok) {
+          return {
+            ja: data.ja || '',
+            zh: data.zh || '',
+            engine: data.engine,
+          };
+        }
+        // If relative endpoint 404s on static/APK build, fall through to direct Free Cloud ASR
+        if (resp.status !== 404 && resp.status !== 405 && data.error) {
+          return { ja: '', zh: '', error: data.error };
+        }
+      } catch {
+        // Fall through to direct Free Cloud ASR if backend unreachable
+      }
+    }
+
+    // 3) Direct Free Public Cloud ASR fallback (zero backend, zero API key)
+    return transcribeWavDirectFreeCloud(wavBytes);
+  };
+
+  const commitTranscribedCue = (
+    data: { ja: string; zh: string; engine?: string; error?: string },
+    rttMs: number,
+    chunkDurationMs: number,
+    capturedStartMs: number,
+    capturedEndMs: number,
+    capturedRms: number[],
+    isFromDirectMainTap: boolean
+  ) => {
+    if (data.error && !data.ja && !data.zh) {
+      callbacks.onStatus(data.error);
+      return;
+    }
+
+    measuredLatencyMs = measuredLatencyMs > 0 ? Math.round(measuredLatencyMs * 0.6 + rttMs * 0.4) : rttMs;
+    targetLeadMs = computeOptimalSyncLeadMs(measuredLatencyMs, chunkDurationMs, targetLeadMs);
+    emitSyncState();
+
+    const ja = normalizeSubtitleLine(data.ja || '');
+    const zh = normalizeSubtitleLine(data.zh || '');
+    if (!ja && !zh) return;
+    if (ja) lastContextJa = ja;
+
+    const energyCurve = buildNormalizedEnergyCurve(capturedRms, 32);
+    const effectiveStartMs = Math.max(0, capturedStartMs - 60);
+    const effectiveEndMs = Math.max(effectiveStartMs + chunkDurationMs, capturedEndMs + 160);
+
+    if (lookAheadActive) {
+      const cue: SubtitleSyncCue = {
+        id: `${effectiveStartMs}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        startMs: effectiveStartMs,
+        endMs: effectiveEndMs,
+        ja,
+        zh,
+        energyCurve,
+        engine: data.engine || '免费云端同步字幕',
+        asrLatencyMs: rttMs,
+      };
+      cueQueue = [...cueQueue.filter((c) => c.endMs > video.currentTime * 1000 - 4000), cue]
+        .sort((a, b) => a.startMs - b.startMs)
+        .slice(-50);
+
+      if (syncBuffering) {
+        finishSyncPrebuffer();
+      }
+      const playMs = isFromDirectMainTap ? capturedEndMs : video.currentTime * 1000;
+      if (playMs >= cue.startMs - 240 && playMs <= cue.endMs + 520) {
+        lastDispatchedCueId = cue.id;
+        const normT = Math.max(0, Math.min(1, (playMs - cue.startMs) / Math.max(300, cue.endMs - cue.startMs)));
+        callbacks.onCaption({
+          ja,
+          zh,
+          engine: cue.engine || '云端同步字幕',
+          latencyMs: rttMs,
+          cueStartMs: cue.startMs,
+          cueEndMs: cue.endMs,
+          karaoke: computeJapaneseKaraokeState(ja, normT, energyCurve),
+        });
+      }
+    } else {
+      directCue = {
+        ja,
+        zh,
+        startedAt: Date.now(),
+        durationMs: chunkDurationMs,
+        energyCurve,
+      };
+      callbacks.onCaption({
+        ja,
+        zh,
+        engine: data.engine || '云端日语字幕',
+        latencyMs: rttMs,
+        karaoke: computeJapaneseKaraokeState(ja, 0.25, energyCurve),
+      });
+    }
+  };
+
+  const drainPendingUtterances = () => {
+    if (stopped || inFlightCount >= MAX_CONCURRENT_REQUESTS) return;
+    const playMs = Math.round((Number.isFinite(video.currentTime) ? video.currentTime : 0) * 1000);
+    // Drop utterances that have already passed playhead by > 2.2s so subtitles catch up fast after seek
+    pendingUtterances = pendingUtterances
+      .filter((u) => u.gen === seekGeneration && u.endMs >= playMs - 2200)
+      .sort((a, b) => a.startMs - b.startMs);
+
+    while (!stopped && inFlightCount < MAX_CONCURRENT_REQUESTS && pendingUtterances.length > 0) {
+      // Only transcribe utterances within 28s ahead of playhead so we never burn quota on far-buffered segments
+      const next = pendingUtterances[0];
+      if (next.startMs > playMs + 28000) break;
+      pendingUtterances.shift();
+
+      inFlightCount++;
+      const reqStartedAt = Date.now();
+      const chunkDurationMs = Math.max(650, Math.round((next.pcm16.length * 1000) / TARGET_RATE));
+      void (async () => {
+        try {
+          const res = await transcribePcm16Unified(next.pcm16, lastContextJa);
+          if (stopped || next.gen !== seekGeneration) return;
+          commitTranscribedCue(
+            res,
+            Date.now() - reqStartedAt,
+            chunkDurationMs,
+            next.startMs,
+            next.endMs,
+            next.rmsFrames,
+            false
+          );
+        } catch {
+          if (!stopped) {
+            callbacks.onStatus('云端字幕暂时繁忙，正在自动重试');
+          }
+        } finally {
+          inFlightCount = Math.max(0, inFlightCount - 1);
+          if (!stopped) {
+            drainPendingUtterances();
+          }
+        }
+      })();
+    }
   };
 
   const flushToServer = async (
@@ -790,112 +1279,109 @@ export function startWebVideoSubtitleTap(
     inFlightCount++;
     const reqStartedAt = Date.now();
     try {
-      const wavBytes = encodePcm16ToWavBytes(merged, TARGET_RATE);
-      const audioBase64 = bytesToBase64(wavBytes);
-      const resp = await proxyAwareFetch(
-        endpointUrl,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            audioBase64,
-            mimeType: 'audio/wav',
-            prevContext: lastContextJa,
-          }),
-        },
-        true
-      );
+      const data = await transcribePcm16Unified(merged, lastContextJa);
       if (stopped || genAtSend !== seekGeneration) return;
-      const data = (await resp.json().catch(() => ({}))) as {
-        ja?: string;
-        zh?: string;
-        engine?: string;
-        latencyMs?: number;
-        error?: string;
-      };
-      if (!resp.ok) {
-        if (data.error) {
-          callbacks.onStatus(data.error);
-        }
-        return;
-      }
-      const rttMs = Date.now() - reqStartedAt;
-      measuredLatencyMs = measuredLatencyMs > 0 ? Math.round(measuredLatencyMs * 0.6 + rttMs * 0.4) : rttMs;
-      targetLeadMs = computeOptimalSyncLeadMs(measuredLatencyMs, chunkDurationMs, targetLeadMs);
-      emitSyncState();
-
-      const ja = normalizeSubtitleLine(data.ja || '');
-      const zh = normalizeSubtitleLine(data.zh || '');
-      if (!ja && !zh) return;
-      if (ja) lastContextJa = ja;
-
-      const energyCurve = buildNormalizedEnergyCurve(capturedRms, 32);
-      const effectiveStartMs = Math.max(0, capturedStartMs - 60);
-      const effectiveEndMs = Math.max(effectiveStartMs + chunkDurationMs, capturedEndMs + 160);
-
-      if (lookAheadActive) {
-        const cue: SubtitleSyncCue = {
-          id: `${effectiveStartMs}_${Date.now()}`,
-          startMs: effectiveStartMs,
-          endMs: effectiveEndMs,
-          ja,
-          zh,
-          energyCurve,
-          engine: data.engine || '免费云端同步字幕',
-          asrLatencyMs: rttMs,
-        };
-        cueQueue = [...cueQueue.filter((c) => c.endMs > video.currentTime * 1000 - 4000), cue]
-          .sort((a, b) => a.startMs - b.startMs)
-          .slice(-40);
-
-        // First speech cue arrived during pre-buffer -> immediately resume main playback in sync!
-        if (syncBuffering) {
-          finishSyncPrebuffer();
-        }
-        // If cue already covers current playhead, emit immediately
-        const playMs = tapSource === shadowVideo ? video.currentTime * 1000 : capturedEndMs;
-        if (playMs >= cue.startMs - 200 && playMs <= cue.endMs + 480) {
-          lastDispatchedCueId = cue.id;
-          const normT = Math.max(0, Math.min(1, (playMs - cue.startMs) / Math.max(300, cue.endMs - cue.startMs)));
-          callbacks.onCaption({
-            ja,
-            zh,
-            engine: cue.engine || '云端同步字幕',
-            latencyMs: rttMs,
-            cueStartMs: cue.startMs,
-            cueEndMs: cue.endMs,
-            karaoke: computeJapaneseKaraokeState(ja, normT, energyCurve),
-          });
-        }
-      } else {
-        directCue = {
-          ja,
-          zh,
-          startedAt: Date.now(),
-          durationMs: chunkDurationMs,
-          energyCurve,
-        };
-        callbacks.onCaption({
-          ja,
-          zh,
-          engine: data.engine || '云端日语字幕',
-          latencyMs: rttMs,
-          karaoke: computeJapaneseKaraokeState(ja, 0.25, energyCurve),
-        });
-      }
+      commitTranscribedCue(
+        data,
+        Date.now() - reqStartedAt,
+        chunkDurationMs,
+        capturedStartMs,
+        capturedEndMs,
+        capturedRms,
+        tapSource !== shadowVideo
+      );
     } catch {
       if (!stopped) {
-        callbacks.onStatus('字幕接口暂不可达（请在网络畅通环境或 Android 客户端使用）');
+        callbacks.onStatus('云端字幕接口暂不可达，请检查网络连接');
       }
     } finally {
       inFlightCount = Math.max(0, inFlightCount - 1);
     }
   };
 
+  const teardownShadowVideo = () => {
+    if (shadowSyncInterval !== null) {
+      window.clearInterval(shadowSyncInterval);
+      shadowSyncInterval = null;
+    }
+    video.removeEventListener('pause', onMainPause);
+    video.removeEventListener('play', onMainPlay);
+    video.removeEventListener('seeked', onMainSeeked);
+    try {
+      if (processor) {
+        processor.onaudioprocess = null;
+        processor.disconnect();
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      muteSink?.disconnect();
+    } catch {
+      // ignore
+    }
+    processor = null;
+    muteSink = null;
+    try {
+      shadowCleanup?.();
+    } catch {
+      // ignore
+    }
+    shadowCleanup = null;
+    if (shadowVideo) {
+      try {
+        shadowVideo.pause();
+        shadowVideo.removeAttribute('src');
+        shadowVideo.load();
+      } catch {
+        // ignore
+      }
+      shadowVideo = null;
+    }
+    if (shadowAudioCtx) {
+      try {
+        void shadowAudioCtx.close().catch(() => {});
+      } catch {
+        // ignore
+      }
+      shadowAudioCtx = null;
+    }
+  };
+
+  const attachMainVideoTap = (AudioCtx: typeof AudioContext) => {
+    lookAheadActive = false;
+    nonZeroSeen = false;
+    playingSilentFrames = 0;
+    clearBuffers();
+    try {
+      let graph = videoAudioGraphCache.get(video);
+      if (!graph) {
+        const ctx = new AudioCtx();
+        const source = ctx.createMediaElementSource(video);
+        source.connect(ctx.destination);
+        graph = { ctx, source };
+        videoAudioGraphCache.set(video, graph);
+      }
+      if (graph.ctx.state === 'suspended') {
+        void graph.ctx.resume().catch(() => {});
+      }
+      attachProcessorToSource(graph.ctx, graph.source, video, AudioCtx);
+      callbacks.onStatus('监听日语语音中...', '云端日语字幕');
+      emitSyncState();
+    } catch {
+      callbacks.onStatus(
+        isNativeApp
+          ? '当前直连视频受限，点右上角置顶悬浮即可原生识别'
+          : '该跨域视频轨受浏览器安全限制，建议切换 HLS 线路或使用客户端'
+      );
+    }
+  };
+
   const attachProcessorToSource = (
     ctx: AudioContext,
     source: MediaElementAudioSourceNode,
-    tapVideo: HTMLVideoElement
+    tapVideo: HTMLVideoElement,
+    AudioCtxCtor: typeof AudioContext
   ) => {
     processor = ctx.createScriptProcessor(4096, 1, 1);
     muteSink = ctx.createGain();
@@ -913,8 +1399,19 @@ export function startWebVideoSubtitleTap(
         playingSilentFrames = 0;
       } else if (!tapVideo.muted && tapVideo.volume > 0 && !nonZeroSeen) {
         playingSilentFrames++;
-        if (playingSilentFrames === 42) {
-          callbacks.onStatus('该跨域视频轨受浏览器安全限制无法抓取音频，Android 端原生播放器可无限制识别');
+        // If hidden shadowVideo produces silent frames (CORS / autoplay / decoder limit), auto-fallback to main video!
+        if (tapVideo === shadowVideo && playingSilentFrames === 24 && !fellBackFromShadow) {
+          fellBackFromShadow = true;
+          teardownShadowVideo();
+          attachMainVideoTap(AudioCtxCtor);
+          return;
+        }
+        if (tapVideo !== shadowVideo && playingSilentFrames === 42) {
+          callbacks.onStatus(
+            isNativeApp
+              ? '当前直连视频受限，点右上角置顶悬浮即可原生识别'
+              : '该跨域视频轨受浏览器安全限制，建议切换 HLS 线路或使用客户端'
+          );
         }
       }
 
@@ -967,9 +1464,156 @@ export function startWebVideoSubtitleTap(
     muteSink.connect(ctx.destination);
   };
 
+  // Decode an in-memory HLS segment (MPEG-TS / fMP4 / AAC) into exact timestamped VAD speech chunks
+  const ingestMediaSegment = (seg: IngestedMediaSegment) => {
+    if (stopped || !segmentCaptureMode || !decodeAudioCtx) return;
+    if (!seg.bytes || seg.bytes.byteLength < 64) return;
+    if (processedSegmentKeys.has(seg.key)) return;
+    processedSegmentKeys.add(seg.key);
+    if (processedSegmentKeys.size > 160) {
+      const oldest = processedSegmentKeys.values().next().value;
+      if (oldest) processedSegmentKeys.delete(oldest);
+    }
+
+    const genAtIngest = seekGeneration;
+    const segStartMs = Math.max(0, Math.round(seg.startSec * 1000));
+
+    let audioBytes: Uint8Array | null = null;
+    // Detect MPEG-TS sync byte 0x47 (first byte or within first 188 bytes)
+    const looksLikeMpegTs =
+      !seg.isAudioOnly &&
+      ((seg.bytes[0] === 0x47 && (seg.bytes.byteLength < 189 || seg.bytes[188] === 0x47)) ||
+        (seg.bytes.byteLength >= 376 && seg.bytes[188] === 0x47));
+    if (looksLikeMpegTs) {
+      audioBytes = extractAudioTrackFromMpegTs(seg.bytes);
+    } else if (seg.initBytes && seg.initBytes.byteLength > 0) {
+      const combined = new Uint8Array(seg.initBytes.byteLength + seg.bytes.byteLength);
+      combined.set(seg.initBytes, 0);
+      combined.set(seg.bytes, seg.initBytes.byteLength);
+      audioBytes = combined;
+    } else {
+      audioBytes = seg.bytes;
+    }
+
+    if (!audioBytes || audioBytes.byteLength < 64) return;
+    // Copy to a detached ArrayBuffer because decodeAudioData neuters the buffer it receives
+    const copyBuf = new ArrayBuffer(audioBytes.byteLength);
+    new Uint8Array(copyBuf).set(audioBytes);
+
+    void decodeAudioCtx
+      .decodeAudioData(copyBuf)
+      .then((audioBuffer) => {
+        if (stopped || genAtIngest !== seekGeneration) return;
+        const rate = audioBuffer.sampleRate || 48000;
+        const len = audioBuffer.length;
+        if (len < Math.round(rate * 0.25)) return;
+
+        // Mix down to mono Float32Array
+        const ch0 = audioBuffer.getChannelData(0);
+        let mono: Float32Array;
+        if (audioBuffer.numberOfChannels > 1) {
+          const ch1 = audioBuffer.getChannelData(1);
+          mono = new Float32Array(len);
+          for (let i = 0; i < len; i++) {
+            mono[i] = (ch0[i] + ch1[i]) * 0.5;
+          }
+        } else {
+          mono = ch0;
+        }
+
+        // Run frame-by-frame VAD over the decoded segment to emit crisp natural utterances
+        const frameSize = Math.max(512, Math.round(rate * 0.08)); // 80ms analysis frames
+        const frameDurMs = (frameSize * 1000) / rate;
+        let localChunks: Int16Array[] = [];
+        let localRms: number[] = [];
+        let localSamples = 0;
+        let localStartMs = 0;
+        let localEndMs = 0;
+        let silentTailMs = 0;
+        let softDipMs = 0;
+
+        const emitLocalUtterance = () => {
+          if (localSamples >= Math.round(TARGET_RATE * 0.58)) {
+            const merged = new Int16Array(localSamples);
+            let off = 0;
+            for (const c of localChunks) {
+              merged.set(c, off);
+              off += c.length;
+            }
+            pendingUtterances.push({
+              pcm16: merged,
+              startMs: localStartMs,
+              endMs: Math.max(localStartMs + 650, localEndMs),
+              rmsFrames: localRms.slice(),
+              gen: genAtIngest,
+            });
+          }
+          localChunks = [];
+          localRms = [];
+          localSamples = 0;
+          silentTailMs = 0;
+          softDipMs = 0;
+        };
+
+        for (let offset = 0; offset < len; offset += frameSize) {
+          const slice = mono.subarray(offset, Math.min(len, offset + frameSize));
+          const rms = computeFloatRms(slice);
+          const frameStartMs = segStartMs + Math.round((offset * 1000) / rate);
+          const frameEndMs = Math.round(frameStartMs + frameDurMs);
+
+          if (rms >= VAD_THRESHOLD) {
+            if (localSamples === 0) {
+              localStartMs = frameStartMs;
+              softDipMs = 0;
+            }
+            silentTailMs = 0;
+            localEndMs = frameEndMs;
+            localRms.push(rms);
+            const pcm16 = downsampleFloat32ToInt16(slice, rate, TARGET_RATE);
+            localChunks.push(pcm16);
+            localSamples += pcm16.length;
+            if (rms < SOFT_DIP_THRESHOLD) {
+              softDipMs += frameDurMs;
+            } else {
+              softDipMs = 0;
+            }
+          } else if (localSamples > 0) {
+            silentTailMs += frameDurMs;
+            softDipMs += frameDurMs;
+            if (silentTailMs < PAUSE_FLUSH_MS) {
+              localRms.push(rms);
+              const pcm16 = downsampleFloat32ToInt16(slice, rate, TARGET_RATE);
+              localChunks.push(pcm16);
+              localSamples += pcm16.length;
+            }
+          }
+
+          const pausedDone = localSamples >= MIN_SPEECH_SAMPLES && silentTailMs >= PAUSE_FLUSH_MS;
+          const softSplit = localSamples >= SOFT_SPLIT_SAMPLES && softDipMs >= SOFT_DIP_FLUSH_MS;
+          const maxCap = localSamples >= MAX_SPEECH_SAMPLES;
+          if (pausedDone || softSplit || maxCap) {
+            emitLocalUtterance();
+          }
+        }
+        // Flush trailing utterance at segment boundary if meaningful
+        emitLocalUtterance();
+
+        drainPendingUtterances();
+      })
+      .catch(() => {
+        // Skip undecodable/non-audio init fragment silently
+      });
+  };
+
   // 60fps KTV karaoke & millisecond cue renderer
+  let karaokeTickCount = 0;
   const runKaraokeLoop = () => {
     if (stopped) return;
+    karaokeTickCount++;
+    // Periodically drain queued segment utterances as playhead advances
+    if (segmentCaptureMode && karaokeTickCount % 20 === 0 && pendingUtterances.length > 0) {
+      drainPendingUtterances();
+    }
     if (lookAheadActive) {
       const playMs = Math.round(video.currentTime * 1000);
       const cue = pickActiveSubtitleCue(cueQueue, playMs, 560, 220);
@@ -1021,7 +1665,6 @@ export function startWebVideoSubtitleTap(
 
   const onMainPause = () => {
     if (!lookAheadActive || !shadowVideo || pausedMainForSync) return;
-    // Allow shadow video to finish filling targetLeadMs ahead, then pause to save quota
     const leadSec = (targetLeadMs + 1200) / 1000;
     if (shadowVideo.currentTime >= video.currentTime + leadSec) {
       shadowVideo.pause();
@@ -1036,6 +1679,10 @@ export function startWebVideoSubtitleTap(
   };
 
   const onMainSeeked = () => {
+    if (segmentCaptureMode) {
+      drainPendingUtterances();
+      return;
+    }
     if (!lookAheadActive || !shadowVideo) return;
     beginSyncPrebuffer(video.currentTime);
   };
@@ -1046,111 +1693,132 @@ export function startWebVideoSubtitleTap(
       (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) {
       callbacks.onStatus('当前浏览器不支持实时音频轨捕获');
-      return { stop: () => {}, reset: () => {}, skipSyncWait: () => {} };
+      return { stop: () => {}, reset: () => {}, skipSyncWait: () => {}, ingestMediaSegment: () => {} };
     }
 
-    const isVod = Number.isFinite(video.duration) && video.duration > 15;
-    if (wantSync && isVod && typeof opts.attachShadowMedia === 'function') {
-      try {
-        const sv = document.createElement('video');
-        sv.playsInline = true;
-        sv.muted = false; // Silent via GainNode(0) so Web Audio captures full PCM
-        sv.crossOrigin = video.crossOrigin || 'anonymous';
-        sv.preload = 'auto';
-        const cleanupFn = opts.attachShadowMedia(sv);
-        shadowCleanup = typeof cleanupFn === 'function' ? cleanupFn : null;
-        shadowVideo = sv;
-
-        const sCtx = new AudioCtx();
-        shadowAudioCtx = sCtx;
-        if (sCtx.state === 'suspended') {
-          void sCtx.resume().catch(() => {});
-        }
-        const sSource = sCtx.createMediaElementSource(sv);
-        // NOTE: Do NOT connect shadow source to sCtx.destination directly -> 100% silent!
-        attachProcessorToSource(sCtx, sSource, sv);
-        lookAheadActive = true;
-
-        video.addEventListener('pause', onMainPause);
-        video.addEventListener('play', onMainPlay);
-        video.addEventListener('seeked', onMainSeeked);
-
-        // Drift-lock controller keeps shadow video steadily `targetLeadMs` ahead of visible video
-        // using gentle 1.26x catch-up without pausing main playback or skipping dialogue audio
-        shadowSyncInterval = window.setInterval(() => {
-          if (stopped || !shadowVideo || !lookAheadActive) return;
-          const mainMs = video.currentTime * 1000;
-          const shadowMs = shadowVideo.currentTime * 1000;
-          const lead = shadowMs - mainMs;
-
-          if (video.paused && !pausedMainForSync) {
-            if (lead >= targetLeadMs + 1200 && !shadowVideo.paused) {
-              shadowVideo.playbackRate = 1.0;
-              shadowVideo.pause();
-            }
-            return;
+    if (segmentCaptureMode) {
+      // Pure CORS-free HLS segment audio decoding! Zero createMediaElementSource, zero shadow <video>!
+      decodeAudioCtx = new AudioCtx();
+      lookAheadActive = true;
+      video.addEventListener('seeked', onMainSeeked);
+      callbacks.onStatus('正在实时识别...', '云端免费识别');
+      emitSyncState();
+    } else {
+      const isVod = Number.isFinite(video.duration) && video.duration > 15;
+      if (wantSync && isVod && (typeof opts.attachShadowMedia === 'function' || opts.proxyMediaUrl)) {
+        try {
+          const sv = document.createElement('video');
+          sv.playsInline = true;
+          sv.muted = false; // Silent via GainNode(0) so Web Audio captures full PCM
+          sv.crossOrigin = 'anonymous';
+          sv.preload = 'auto';
+          if (opts.proxyMediaUrl) {
+            sv.src = opts.proxyMediaUrl;
+            shadowCleanup = () => {
+              sv.removeAttribute('src');
+              sv.load();
+            };
+          } else if (typeof opts.attachShadowMedia === 'function') {
+            const cleanupFn = opts.attachShadowMedia(sv);
+            shadowCleanup = typeof cleanupFn === 'function' ? cleanupFn : null;
           }
-          if (lead < -1800 || lead > targetLeadMs + 4200) {
-            try {
-              shadowVideo.currentTime = Math.max(0, (mainMs + Math.min(1800, targetLeadMs)) / 1000);
+          shadowVideo = sv;
+
+          // If shadowVideo fails to load (e.g. CORS reject on cross-origin MP4), immediately fall back to main video
+          sv.addEventListener(
+            'error',
+            () => {
+              if (!stopped && !fellBackFromShadow) {
+                fellBackFromShadow = true;
+                teardownShadowVideo();
+                attachMainVideoTap(AudioCtx);
+              }
+            },
+            { once: true }
+          );
+
+          const sCtx = new AudioCtx();
+          shadowAudioCtx = sCtx;
+          if (sCtx.state === 'suspended') {
+            void sCtx.resume().catch(() => {});
+          }
+          const sSource = sCtx.createMediaElementSource(sv);
+          attachProcessorToSource(sCtx, sSource, sv, AudioCtx);
+          lookAheadActive = true;
+
+          video.addEventListener('pause', onMainPause);
+          video.addEventListener('play', onMainPlay);
+          video.addEventListener('seeked', onMainSeeked);
+
+          shadowSyncInterval = window.setInterval(() => {
+            if (stopped || !shadowVideo || !lookAheadActive) return;
+            const mainMs = video.currentTime * 1000;
+            const shadowMs = shadowVideo.currentTime * 1000;
+            const lead = shadowMs - mainMs;
+
+            if (video.paused && !pausedMainForSync) {
+              if (lead >= targetLeadMs + 1200 && !shadowVideo.paused) {
+                shadowVideo.playbackRate = 1.0;
+                shadowVideo.pause();
+              }
+              return;
+            }
+            if (lead < -1800 || lead > targetLeadMs + 4200) {
+              try {
+                shadowVideo.currentTime = Math.max(0, (mainMs + Math.min(1800, targetLeadMs)) / 1000);
+                shadowVideo.playbackRate = 1.26;
+                if (shadowVideo.paused && !shadowVideo.ended) {
+                  void shadowVideo.play().catch(() => {});
+                }
+              } catch {
+                // ignore
+              }
+            } else if (lead > targetLeadMs + 1100) {
+              shadowVideo.playbackRate = 1.0;
+              if (!shadowVideo.paused) shadowVideo.pause();
+            } else if (lead < targetLeadMs - 350) {
               shadowVideo.playbackRate = 1.26;
               if (shadowVideo.paused && !shadowVideo.ended) {
                 void shadowVideo.play().catch(() => {});
               }
-            } catch {
-              // ignore
+            } else {
+              shadowVideo.playbackRate = 1.0;
+              if (shadowVideo.paused && !shadowVideo.ended) {
+                void shadowVideo.play().catch(() => {});
+              }
             }
-          } else if (lead > targetLeadMs + 1100) {
-            shadowVideo.playbackRate = 1.0;
-            if (!shadowVideo.paused) shadowVideo.pause();
-          } else if (lead < targetLeadMs - 350) {
-            shadowVideo.playbackRate = 1.26;
-            if (shadowVideo.paused && !shadowVideo.ended) {
-              void shadowVideo.play().catch(() => {});
-            }
-          } else {
-            shadowVideo.playbackRate = 1.0;
-            if (shadowVideo.paused && !shadowVideo.ended) {
-              void shadowVideo.play().catch(() => {});
-            }
-          }
-        }, 350);
+          }, 350);
 
-        beginSyncPrebuffer(video.currentTime);
-      } catch {
-        lookAheadActive = false;
+          beginSyncPrebuffer(video.currentTime);
+        } catch {
+          lookAheadActive = false;
+        }
       }
-    }
 
-    if (!lookAheadActive) {
-      let graph = videoAudioGraphCache.get(video);
-      if (!graph) {
-        const ctx = new AudioCtx();
-        const source = ctx.createMediaElementSource(video);
-        source.connect(ctx.destination);
-        graph = { ctx, source };
-        videoAudioGraphCache.set(video, graph);
+      if (!lookAheadActive) {
+        attachMainVideoTap(AudioCtx);
       }
-      if (graph.ctx.state === 'suspended') {
-        void graph.ctx.resume().catch(() => {});
-      }
-      attachProcessorToSource(graph.ctx, graph.source, video);
-      callbacks.onStatus('监听日语语音中...', '云端日语字幕');
-      emitSyncState();
     }
 
     rafId = window.requestAnimationFrame(runKaraokeLoop);
   } catch {
-    callbacks.onStatus('无法接入视频音轨（跨域视频请使用 Android 客户端原生播放器）');
+    callbacks.onStatus(
+      isNativeApp
+        ? '当前直连视频受限，点右上角置顶悬浮即可原生识别'
+        : '无法接入视频音轨，建议切换 HLS 线路或使用客户端'
+    );
   }
 
   return {
+    ingestMediaSegment,
     skipSyncWait: () => {
       finishSyncPrebuffer();
     },
     reset: () => {
       seekGeneration++;
       clearBuffers();
+      pendingUtterances = [];
+      processedSegmentKeys.clear();
       cueQueue = [];
       directCue = null;
       lastDispatchedCueId = '';
@@ -1163,58 +1831,24 @@ export function startWebVideoSubtitleTap(
         window.clearTimeout(prebufferDeadlineTimer);
         prebufferDeadlineTimer = null;
       }
-      if (shadowSyncInterval !== null) {
-        window.clearInterval(shadowSyncInterval);
-        shadowSyncInterval = null;
-      }
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
         rafId = null;
       }
-      video.removeEventListener('pause', onMainPause);
-      video.removeEventListener('play', onMainPlay);
       video.removeEventListener('seeked', onMainSeeked);
+      teardownShadowVideo();
       clearBuffers();
+      pendingUtterances = [];
+      processedSegmentKeys.clear();
       cueQueue = [];
       directCue = null;
-      try {
-        if (processor) {
-          processor.onaudioprocess = null;
-          processor.disconnect();
-        }
-      } catch {
-        // ignore disconnect errors
-      }
-      try {
-        muteSink?.disconnect();
-      } catch {
-        // ignore disconnect errors
-      }
-      processor = null;
-      muteSink = null;
-      try {
-        shadowCleanup?.();
-      } catch {
-        // ignore
-      }
-      shadowCleanup = null;
-      if (shadowVideo) {
+      if (decodeAudioCtx) {
         try {
-          shadowVideo.pause();
-          shadowVideo.removeAttribute('src');
-          shadowVideo.load();
+          void decodeAudioCtx.close().catch(() => {});
         } catch {
           // ignore
         }
-        shadowVideo = null;
-      }
-      if (shadowAudioCtx) {
-        try {
-          void shadowAudioCtx.close().catch(() => {});
-        } catch {
-          // ignore
-        }
-        shadowAudioCtx = null;
+        decodeAudioCtx = null;
       }
     },
   };

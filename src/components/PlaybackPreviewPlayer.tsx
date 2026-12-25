@@ -55,6 +55,7 @@ import {
   resolveAutoSubtitlePlan,
   saveSubtitlePrefs,
   startWebVideoSubtitleTap,
+  type IngestedMediaSegment,
   type KaraokeProgressState,
   type SubtitleActiveEngine,
   type SubtitleCloudProvider,
@@ -69,6 +70,7 @@ import {
   getNativeOverlayStatus,
   isNativeFloatingPipAvailable,
   isNativeSeamlessDockAvailable,
+  isNativeSubtitleTranscribeAvailable,
   manageNativeSubtitleModel,
   proxyAwareFetch,
   revealNativeFloatingPip,
@@ -348,6 +350,8 @@ export const PlaybackPreviewPlayer = forwardRef<
   const pipRectRef = useRef<PipRect | null>(null);
   const flipPrevRectRef = useRef<DOMRect | null>(null);
   const warmupAttemptIdRef = useRef(0);
+  const hlsInitSegmentRef = useRef<Uint8Array | null>(null);
+  const hlsSegmentCacheRef = useRef<IngestedMediaSegment[]>([]);
   const isPhoneOverlayActiveRef = useRef(false);
   const suppressNativeMuteEchoRef = useRef(false);
   const nativeDockedStartedRef = useRef(false);
@@ -1813,8 +1817,56 @@ export const PlaybackPreviewPlayer = forwardRef<
             }
           : {}),
       });
+      hlsInitSegmentRef.current = null;
+      hlsSegmentCacheRef.current = [];
+      const captureHlsSegment = (
+        frag: { sn?: number | string; start?: number; duration?: number; type?: string; decryptdata?: { key?: unknown } | null },
+        payload: ArrayBuffer | Uint8Array | undefined,
+        fromDecryptedEvent: boolean
+      ) => {
+        if (!payload) return;
+        const bytes =
+          payload instanceof Uint8Array
+            ? new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength)
+            : new Uint8Array(payload);
+        if (bytes.byteLength < 64) return;
+        if (frag.sn === 'initSegment') {
+          hlsInitSegmentRef.current = new Uint8Array(bytes);
+          return;
+        }
+        // If AES-128 encrypted, wait for FRAG_DECRYPTED so bytes are plaintext TS/fMP4
+        if (!fromDecryptedEvent && frag.decryptdata && frag.decryptdata.key) {
+          return;
+        }
+        const startSec = typeof frag.start === 'number' && Number.isFinite(frag.start) ? frag.start : 0;
+        const durationSec = typeof frag.duration === 'number' && Number.isFinite(frag.duration) ? frag.duration : 4;
+        const segType = frag.type || 'main';
+        const seg: IngestedMediaSegment = {
+          key: `${segType}:${String(frag.sn ?? '')}:${Math.round(startSec * 10)}`,
+          startSec,
+          durationSec,
+          bytes: new Uint8Array(bytes),
+          initBytes: hlsInitSegmentRef.current,
+          isAudioOnly: segType === 'audio',
+        };
+        const cache = hlsSegmentCacheRef.current;
+        if (!cache.some((item) => item.key === seg.key)) {
+          cache.push(seg);
+          // Cap rolling in-memory cache at 6 recent segments (~6-12MB max) to keep RAM cool
+          if (cache.length > 6) {
+            cache.splice(0, cache.length - 6);
+          }
+        }
+        webSubtitleTapRef.current?.ingestMediaSegment(seg);
+      };
       hls.loadSource(src);
       hls.attachMedia(video);
+      hls.on(Hls.Events.FRAG_LOADED, (_event, data) => {
+        captureHlsSegment(data.frag, data.payload, false);
+      });
+      hls.on(Hls.Events.FRAG_DECRYPTED, (_event, data) => {
+        captureHlsSegment(data.frag, data.payload, true);
+      });
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         setStatus('ready');
         void video.play().catch(() => {});
@@ -2608,6 +2660,18 @@ export const PlaybackPreviewPlayer = forwardRef<
       }, 5500);
     };
 
+    const isHlsJsStream = streamType === 'hls' && Hls.isSupported();
+    const isNativeApp = nativeFloatingPipAvailable || isNativeSubtitleTranscribeAvailable();
+    const hasCustomBackend = Boolean(getApiBaseUrl());
+    const proxyMediaUrl =
+      !isHlsJsStream && !isNativeApp && /^https?:\/\//i.test(displayStreamUrl)
+        ? apiUrl(
+            `/api/media-proxy?url=${encodeURIComponent(displayStreamUrl)}${
+              requestHeaders?.referer ? `&referer=${encodeURIComponent(requestHeaders.referer)}` : ''
+            }`
+          )
+        : undefined;
+
     const controller = startWebVideoSubtitleTap(
       video,
       {
@@ -2616,7 +2680,7 @@ export const PlaybackPreviewPlayer = forwardRef<
           setSubtitleZh(zh);
           setSubtitleStatus('');
           if (engine) setSubtitleEngine(engine);
-          setSubtitleActiveEngine('cloud');
+          setSubtitleActiveEngine(engine?.includes('本地') ? 'sherpa_local' : 'cloud');
           if (ja || zh) {
             setSubtitleHistory((prev) => appendSubtitleHistory(prev, ja, zh));
             bumpAutoFade();
@@ -2646,8 +2710,14 @@ export const PlaybackPreviewPlayer = forwardRef<
       {
         endpointUrl: apiUrl('/api/subtitle/transcribe-ja'),
         syncEnabled: subtitleSyncEnabled,
+        segmentCaptureMode: isHlsJsStream,
+        enginePref: subtitleEnginePref,
+        cloudProvider: subtitleCloudProvider,
+        hasCustomBackend,
+        isNativeApp,
+        proxyMediaUrl,
         attachShadowMedia: (shadowVideo) => {
-          if (streamType === 'hls' && Hls.isSupported()) {
+          if (isHlsJsStream) {
             const CustomLoader = useCapacitorLoader
               ? createCapacitorHlsLoaderClass(requestHeaders, undefined, { useProxy })
               : undefined;
@@ -2666,7 +2736,7 @@ export const PlaybackPreviewPlayer = forwardRef<
               shadowVideo.load();
             };
           }
-          shadowVideo.src = src;
+          shadowVideo.src = proxyMediaUrl || src;
           return () => {
             shadowVideo.removeAttribute('src');
             shadowVideo.load();
@@ -2676,12 +2746,30 @@ export const PlaybackPreviewPlayer = forwardRef<
     );
     webSubtitleTapRef.current = controller;
 
+    // Immediately feed any already-buffered HLS segments covering current/upcoming playback
+    if (isHlsJsStream && hlsSegmentCacheRef.current.length > 0) {
+      const curSec = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+      for (const cachedSeg of hlsSegmentCacheRef.current) {
+        if (cachedSeg.startSec + cachedSeg.durationSec >= curSec - 1.5) {
+          controller.ingestMediaSegment(cachedSeg);
+        }
+      }
+    }
+
     const onSeeking = () => {
       controller.reset();
       setSubtitleJa('');
       setSubtitleZh('');
       setWebKaraokeState(null);
       setSubtitleVisible(false);
+      if (isHlsJsStream && hlsSegmentCacheRef.current.length > 0) {
+        const targetSec = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+        for (const cachedSeg of hlsSegmentCacheRef.current) {
+          if (cachedSeg.startSec + cachedSeg.durationSec >= targetSec - 1.5) {
+            controller.ingestMediaSegment(cachedSeg);
+          }
+        }
+      }
     };
     video.addEventListener('seeking', onSeeking);
 
@@ -2696,6 +2784,11 @@ export const PlaybackPreviewPlayer = forwardRef<
     isPhoneOverlayActive,
     subtitleEnabled,
     subtitleSyncEnabled,
+    subtitleEnginePref,
+    subtitleCloudProvider,
+    cloudBackendVersion,
+    nativeFloatingPipAvailable,
+    displayStreamUrl,
     src,
     streamType,
     useCapacitorLoader,
@@ -3381,14 +3474,62 @@ export const PlaybackPreviewPlayer = forwardRef<
     }
 
     if (isPhoneOverlayActive) {
+      // Seamless return: pre-seek & silently pre-roll Web <video> BEFORE stopping FloatingPipService so there is zero pause/black gap!
+      const liveStatus = await getNativeOverlayStatus().catch(() => null);
+      const localVideo = videoRef.current;
+      const targetPosMs =
+        liveStatus && typeof liveStatus.positionMs === 'number' && liveStatus.positionMs > 0
+          ? liveStatus.positionMs
+          : 0;
+      const targetMuted =
+        liveStatus && typeof liveStatus.muted === 'boolean' ? liveStatus.muted : isMuted;
+
+      if (localVideo) {
+        const prevMuted = localVideo.muted;
+        localVideo.muted = true; // Keep silent during handoff overlap so there is no double-audio echo
+        if (targetPosMs > 0) {
+          applyLocalPositionFromOverlay(targetPosMs);
+        }
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            localVideo.removeEventListener('playing', finish);
+            localVideo.removeEventListener('canplay', finish);
+            localVideo.removeEventListener('seeked', finish);
+            window.clearTimeout(timer);
+            resolve();
+          };
+          const timer = window.setTimeout(finish, 320);
+          localVideo.addEventListener('playing', finish, { once: true });
+          localVideo.addEventListener('canplay', finish, { once: true });
+          localVideo.addEventListener('seeked', finish, { once: true });
+          void localVideo.play().catch(() => finish());
+          if (localVideo.readyState >= 3 && !localVideo.seeking && !localVideo.paused) {
+            finish();
+          }
+        });
+        localVideo.muted = prevMuted;
+      }
+
       const lastState = await stopNativeFloatingPip();
       isPhoneOverlayActiveRef.current = false;
       setIsPhoneOverlayActive(false);
-      if (typeof lastState.muted === 'boolean') {
-        applyLocalMuteFromOverlay(lastState.muted);
+      const finalMuted =
+        typeof lastState.muted === 'boolean' ? lastState.muted : targetMuted;
+      applyLocalMuteFromOverlay(finalMuted);
+      if (
+        typeof lastState.positionMs === 'number' &&
+        lastState.positionMs > 0 &&
+        localVideo &&
+        Math.abs(localVideo.currentTime * 1000 - lastState.positionMs) > 1600
+      ) {
+        applyLocalPositionFromOverlay(lastState.positionMs);
       }
-      applyLocalPositionFromOverlay(lastState.positionMs);
-      void videoRef.current?.play().catch(() => {});
+      if (localVideo && localVideo.paused) {
+        void localVideo.play().catch(() => {});
+      }
       return;
     }
 
@@ -3408,11 +3549,14 @@ export const PlaybackPreviewPlayer = forwardRef<
     const preferredW = loadPreferredPipWidth();
     const widthDp = Math.max(180, Math.min(340, Math.round(preferredW ?? 250)));
     const effectiveMuted = Boolean(video?.muted || video?.volume === 0 || isMuted);
+    const dockRectNow = computeDockRect();
 
-    // Keep inline <video> playing continuously while FloatingPipService warms up silently in background!
+    // Keep inline <video> playing uninterrupted while FloatingPipService buffers silently & invisibly at exact docked slot!
     const attemptId = ++warmupAttemptIdRef.current;
     setPhoneOverlayStarting(true);
     try {
+      // Compensate ~700ms warmup lead when playing so ExoPlayer lands dead-even with live playback (zero seek pause on reveal!)
+      const leadCompMs = video && !video.paused ? 700 : 0;
       const res = await startNativeFloatingPip({
         url: displayStreamUrl,
         streamType,
@@ -3422,8 +3566,9 @@ export const PlaybackPreviewPlayer = forwardRef<
         userAgent: requestHeaders?.userAgent,
         cookie: requestHeaders?.cookie,
         muted: effectiveMuted,
-        startPositionMs,
+        startPositionMs: startPositionMs + leadCompMs,
         widthDp,
+        dockRect: dockRectNow,
         warmup: true,
         useProxy,
       });
@@ -3439,10 +3584,10 @@ export const PlaybackPreviewPlayer = forwardRef<
         return;
       }
 
-      // Poll silently until native MediaPlayer decodes & renders its first frame (max 12s)
+      // Poll rapidly (50ms) until native ExoPlayer decodes & renders its first frame (max 12s)
       const deadline = Date.now() + 12000;
       while (Date.now() < deadline) {
-        await new Promise((r) => window.setTimeout(r, 180));
+        await new Promise((r) => window.setTimeout(r, 50));
         if (attemptId !== warmupAttemptIdRef.current) return;
         const st = await getNativeOverlayStatus();
         if (attemptId !== warmupAttemptIdRef.current) return;
@@ -3464,9 +3609,16 @@ export const PlaybackPreviewPlayer = forwardRef<
               : startPositionMs;
           const liveMuted = Boolean(liveVideo?.muted || liveVideo?.volume === 0 || isMuted);
 
+          // Mute inline video at exact handoff millisecond so zero double-audio overlap while overlay morphs out
+          if (liveVideo) {
+            liveVideo.muted = true;
+          }
           await revealNativeFloatingPip({ muted: liveMuted, positionMs: livePosMs });
-          if (liveVideo && !liveVideo.paused) {
-            liveVideo.pause();
+          if (liveVideo) {
+            if (!liveVideo.paused) {
+              liveVideo.pause();
+            }
+            liveVideo.muted = liveMuted;
           }
           isPhoneOverlayActiveRef.current = true;
           setIsPhoneOverlayActive(true);
@@ -4921,13 +5073,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                 </div>
               )}
 
-            {/* Subtle status badge when warming up screen-top overlay on legacy fallback */}
-            {phoneOverlayStarting && !isPhoneOverlayActive && (
-              <div className="pointer-events-none absolute top-2 right-2 inline-flex items-center gap-1.5 rounded-full bg-black/70 px-2.5 py-1 text-[10px] text-white shadow-lg backdrop-blur-sm">
-                <Loader2 className="h-3 w-3 animate-spin" />
-                <span>同步置顶中</span>
-              </div>
-            )}
+            {/* Warmup stays completely invisible over the borderless video; only the Layers button shows a crisp subtle ring */}
 
             {/* Minimal translucent status overlay when popped out into Android screen-top floating overlay */}
             {isPhoneOverlayActive && (
@@ -4999,7 +5145,8 @@ export const PlaybackPreviewPlayer = forwardRef<
 
       {/* Floating Real-Time Translation Settings Panel (portaled above player so never clipped by borderless cardRef; closable after setup) */}
       {showSubtitlePanel && !errorMsg && typeof document !== 'undefined' && (() => {
-          const isNativeSubtitle = useSingleNativeEngine || isPhoneOverlayActive;
+          const isNativeSubtitle =
+            useSingleNativeEngine || isPhoneOverlayActive || isNativeSubtitleTranscribeAvailable();
           const savedCloudBase = cloudBackendVersion >= 0 ? getApiBaseUrl() : '';
           const hasCloudBackend = Boolean(savedCloudBase);
           const plan = resolveAutoSubtitlePlan({

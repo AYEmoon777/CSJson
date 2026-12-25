@@ -96,13 +96,23 @@ export function VideoTitleInfoCard({
 
   const stripRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const tapTrackRef = useRef<{ pointerId: number; x: number; y: number; moved: boolean } | null>(null);
+  const tapTrackRef = useRef<{
+    pointerId: number;
+    x: number;
+    y: number;
+    startedAt: number;
+    moved: boolean;
+  } | null>(null);
+  const lastPullEndAtRef = useRef(0);
+  const lastOpenedAtRef = useRef(0);
 
   // Drawer GPU animation & drag refs (zero React re-renders during drag/animation!)
   const drawerSheetRef = useRef<HTMLDivElement | null>(null);
   const drawerBackdropRef = useRef<HTMLDivElement | null>(null);
   const drawerScrollRef = useRef<HTMLDivElement | null>(null);
   const drawerOffsetYRef = useRef(0);
+  const drawerOpacityRef = useRef(0);
+  const drawerScaleRef = useRef(0.986);
   const drawerTopPxRef = useRef(280);
   const drawerRafRef = useRef<number | null>(null);
   const drawerClosingRef = useRef(false);
@@ -210,39 +220,84 @@ export function VideoTitleInfoCard({
 
   const getRegionHeight = useCallback(() => {
     const vh = typeof window !== 'undefined' ? window.innerHeight : 760;
-    return Math.max(180, vh - drawerTopPxRef.current);
+    return Math.max(200, vh - drawerTopPxRef.current);
   }, []);
 
+  // Gentle near-title travel distance (starts just below the 2-line video title strip rather than the far screen bottom)
+  const getNearTitleStartY = useCallback(() => {
+    const regionH = getRegionHeight();
+    return Math.min(132, Math.max(76, Math.round(regionH * 0.22)));
+  }, [getRegionHeight]);
+
   const applyDrawerVisual = useCallback(
-    (offsetY: number) => {
+    (offsetY: number, sheetOpacityOverride?: number, scaleOverride?: number, backdropOpacityOverride?: number) => {
       const regionH = getRegionHeight();
       const clampedY = Math.max(0, Math.min(regionH, offsetY));
       drawerOffsetYRef.current = clampedY;
+
+      const dragProgress = Math.max(0, Math.min(1, clampedY / regionH));
+      const sheetOpacity =
+        typeof sheetOpacityOverride === 'number'
+          ? Math.max(0, Math.min(1, sheetOpacityOverride))
+          : dragProgress > 0.42
+            ? Math.max(0.15, 1 - ((dragProgress - 0.42) / 0.58) * 0.85)
+            : 1;
+      const scale =
+        typeof scaleOverride === 'number'
+          ? scaleOverride
+          : 1 - dragProgress * 0.014;
+      const backdropOpacity =
+        typeof backdropOpacityOverride === 'number'
+          ? Math.max(0, Math.min(1, backdropOpacityOverride))
+          : Math.max(0, Math.min(1, 1 - dragProgress * 1.15));
+
+      drawerOpacityRef.current = sheetOpacity;
+      drawerScaleRef.current = scale;
+
       const sheet = drawerSheetRef.current;
       if (sheet) {
-        sheet.style.transform = `translate3d(0, ${clampedY.toFixed(1)}px, 0)`;
+        sheet.style.transform = `translate3d(0, ${clampedY.toFixed(1)}px, 0) scale(${scale.toFixed(4)})`;
+        sheet.style.opacity = sheetOpacity.toFixed(3);
       }
       const backdrop = drawerBackdropRef.current;
       if (backdrop) {
-        const progress = Math.max(0, Math.min(1, 1 - clampedY / regionH));
-        backdrop.style.opacity = progress.toFixed(3);
+        backdrop.style.opacity = backdropOpacity.toFixed(3);
       }
     },
     [getRegionHeight]
   );
 
   const animateDrawerTo = useCallback(
-    (targetY: number, opts?: { closeOnDone?: boolean; durationMs?: number }) => {
+    (
+      targetY: number,
+      opts?: {
+        closeOnDone?: boolean;
+        durationMs?: number;
+        targetOpacity?: number;
+        targetScale?: number;
+        targetBackdropOpacity?: number;
+        gentleEnter?: boolean;
+      }
+    ) => {
       stopDrawerAnim();
       const startY = drawerOffsetYRef.current;
+      const startOpacity = drawerOpacityRef.current;
+      const startScale = drawerScaleRef.current;
+      const startBackdrop = drawerBackdropRef.current
+        ? parseFloat(drawerBackdropRef.current.style.opacity || '0') || 0
+        : 0;
+      const targetOpacity = opts?.targetOpacity ?? (opts?.closeOnDone ? 0 : 1);
+      const targetScale = opts?.targetScale ?? (opts?.closeOnDone ? 0.985 : 1);
+      const targetBackdrop = opts?.targetBackdropOpacity ?? (opts?.closeOnDone ? 0 : 1);
+
       const regionH = getRegionHeight();
       const distance = Math.abs(targetY - startY);
       const durationMs =
         opts?.durationMs ??
-        Math.max(180, Math.min(280, Math.round((distance / Math.max(1, regionH)) * 280 + 80)));
+        Math.max(280, Math.min(400, Math.round((distance / Math.max(1, regionH)) * 240 + 210)));
 
-      if (distance < 0.5) {
-        applyDrawerVisual(targetY);
+      if (distance < 0.5 && Math.abs(targetOpacity - startOpacity) < 0.01) {
+        applyDrawerVisual(targetY, targetOpacity, targetScale, targetBackdrop);
         if (opts?.closeOnDone) {
           drawerClosingRef.current = false;
           setDrawerMounted(false);
@@ -253,16 +308,24 @@ export function VideoTitleInfoCard({
       drawerClosingRef.current = Boolean(opts?.closeOnDone);
       const sheet = drawerSheetRef.current;
       if (sheet) {
-        sheet.style.willChange = 'transform';
+        sheet.style.willChange = 'transform, opacity';
       }
       const startedAt = performance.now();
 
       const step = (now: number) => {
         const rawT = Math.min(1, (now - startedAt) / durationMs);
-        // Smooth cubic-out curve (zero bounce overshoot jitter, crisp native YouTube feel)
-        const eased = 1 - Math.pow(1 - rawT, 3.2);
+        // Velvety unhurried ease-out curve (soft launch, silky settle, zero abrupt snap)
+        const eased = 1 - Math.pow(1 - rawT, opts?.gentleEnter ? 2.65 : 2.5);
         const curY = startY + (targetY - startY) * eased;
-        applyDrawerVisual(curY);
+        const curScale = startScale + (targetScale - startScale) * eased;
+        const opacityT = opts?.gentleEnter
+          ? Math.min(1, Math.pow(rawT, 0.72) * 1.16)
+          : opts?.closeOnDone
+            ? Math.min(1, Math.pow(rawT, 0.85))
+            : eased;
+        const curOpacity = startOpacity + (targetOpacity - startOpacity) * opacityT;
+        const curBackdrop = startBackdrop + (targetBackdrop - startBackdrop) * eased;
+        applyDrawerVisual(curY, curOpacity, curScale, curBackdrop);
         if (rawT < 1) {
           drawerRafRef.current = window.requestAnimationFrame(step);
         } else {
@@ -282,32 +345,77 @@ export function VideoTitleInfoCard({
   );
 
   const openDetailsDrawer = useCallback(() => {
+    const now = performance.now();
+    if (now - lastOpenedAtRef.current < 220) return;
+    lastOpenedAtRef.current = now;
+
+    const stripTop = stripRef.current?.getBoundingClientRect().top;
+    const providedTop = getDrawerTopPx?.();
     const measuredTop =
-      getDrawerTopPx?.() ??
-      Math.round(stripRef.current?.getBoundingClientRect().top ?? 280);
+      typeof providedTop === 'number' && Number.isFinite(providedTop) && providedTop > 40
+        ? providedTop
+        : typeof stripTop === 'number' && Number.isFinite(stripTop) && stripTop > 40
+          ? Math.round(stripTop)
+          : 280;
     const safeTop = Math.max(56, Math.min(window.innerHeight - 200, measuredTop));
     drawerTopPxRef.current = safeTop;
     setDrawerTopPx(safeTop);
     drawerClosingRef.current = false;
+    if (drawerMounted) {
+      animateDrawerTo(0, {
+        durationMs: 360,
+        targetOpacity: 1,
+        targetScale: 1,
+        targetBackdropOpacity: 1,
+        gentleEnter: true,
+      });
+      return;
+    }
     setDrawerMounted(true);
-  }, [getDrawerTopPx]);
+  }, [getDrawerTopPx, drawerMounted, animateDrawerTo]);
 
   const closeDetailsDrawer = useCallback(() => {
     if (!drawerMounted) return;
     detachDrawerDragRef.current?.();
-    animateDrawerTo(getRegionHeight(), { closeOnDone: true, durationMs: 240 });
+    const gentleExitY = Math.min(168, Math.max(96, Math.round(getRegionHeight() * 0.28)));
+    animateDrawerTo(gentleExitY, {
+      closeOnDone: true,
+      durationMs: 340,
+      targetOpacity: 0,
+      targetScale: 0.984,
+      targetBackdropOpacity: 0,
+    });
   }, [drawerMounted, animateDrawerTo, getRegionHeight]);
 
-  // Synchronous offscreen placement BEFORE first paint when drawer mounts -> zero 1-frame flash!
+  // Synchronous placement just beneath the video title strip BEFORE first paint -> soft, unhurried upward emergence!
   useLayoutEffect(() => {
     if (!drawerMounted) return;
-    const regionH = getRegionHeight();
-    applyDrawerVisual(regionH);
+    const startY = getNearTitleStartY();
+    applyDrawerVisual(startY, 0, 0.986, 0);
     const raf = window.requestAnimationFrame(() => {
-      animateDrawerTo(0, { durationMs: 270 });
+      animateDrawerTo(0, {
+        durationMs: 420,
+        targetOpacity: 1,
+        targetScale: 1,
+        targetBackdropOpacity: 1,
+        gentleEnter: true,
+      });
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [drawerMounted, getRegionHeight, applyDrawerVisual, animateDrawerTo]);
+  }, [drawerMounted, getNearTitleStartY, applyDrawerVisual, animateDrawerTo]);
+
+  // Close cleanly on Escape key
+  useEffect(() => {
+    if (!drawerMounted) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeDetailsDrawer();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [drawerMounted, closeDetailsDrawer]);
 
   // Keep drawer aligned if viewport resizes while open
   useEffect(() => {
@@ -459,9 +567,20 @@ export function VideoTitleInfoCard({
         const regionH = getRegionHeight();
         const shouldClose = hasDrawerCrossedRegionCenter(drawerOffsetYRef.current, regionH);
         if (shouldClose) {
-          animateDrawerTo(regionH, { closeOnDone: true });
+          animateDrawerTo(regionH, {
+            closeOnDone: true,
+            durationMs: 340,
+            targetOpacity: 0,
+            targetScale: 0.985,
+            targetBackdropOpacity: 0,
+          });
         } else {
-          animateDrawerTo(0);
+          animateDrawerTo(0, {
+            durationMs: 320,
+            targetOpacity: 1,
+            targetScale: 1,
+            targetBackdropOpacity: 1,
+          });
         }
       };
 
@@ -529,6 +648,7 @@ export function VideoTitleInfoCard({
         pointerId: e.pointerId,
         x: e.clientX,
         y: e.clientY,
+        startedAt: performance.now(),
         moved: false,
       };
     }
@@ -538,7 +658,8 @@ export function VideoTitleInfoCard({
   function handleStripPointerMove(e: React.PointerEvent<HTMLDivElement>) {
     const track = tapTrackRef.current;
     if (track && track.pointerId === e.pointerId && !track.moved) {
-      if (Math.hypot(e.clientX - track.x, e.clientY - track.y) > 6) {
+      // Generous 14px touch slop so normal thumb taps on Android 11 never misfire as drags
+      if (Math.hypot(e.clientX - track.x, e.clientY - track.y) > 14) {
         track.moved = true;
       }
     }
@@ -549,17 +670,31 @@ export function VideoTitleInfoCard({
     const track = tapTrackRef.current;
     tapTrackRef.current = null;
     onPullDownEnd?.(e);
-    if (track && track.pointerId === e.pointerId && !track.moved) {
-      const target = e.target as HTMLElement;
-      if (!target.closest('button, input, a')) {
-        openDetailsDrawer();
+    if (track && track.pointerId === e.pointerId) {
+      if (track.moved) {
+        lastPullEndAtRef.current = performance.now();
+      } else if (performance.now() - track.startedAt < 500) {
+        const target = e.target as HTMLElement;
+        if (!target.closest('button, input, a')) {
+          openDetailsDrawer();
+        }
       }
     }
   }
 
   function handleStripPointerCancel(e: React.PointerEvent<HTMLDivElement>) {
+    if (tapTrackRef.current?.moved) {
+      lastPullEndAtRef.current = performance.now();
+    }
     tapTrackRef.current = null;
     onPullDownEnd?.(e);
+  }
+
+  function handleStripClick(e: React.MouseEvent<HTMLDivElement>) {
+    if (performance.now() - lastPullEndAtRef.current < 280) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('button, input, a')) return;
+    openDetailsDrawer();
   }
 
   const detailDrawer =
@@ -568,23 +703,23 @@ export function VideoTitleInfoCard({
           <div
             data-testid="yt-video-detail-drawer-root"
             style={{ top: `${drawerTopPx}px` }}
-            className="fixed left-0 right-0 bottom-0 z-[45] overflow-hidden"
+            className="fixed left-0 right-0 bottom-0 z-[46] overflow-hidden"
           >
-            {/* Subtle scrim over history region below docked player */}
+            {/* Soft scrim over history region below docked player */}
             <div
               ref={drawerBackdropRef}
               onClick={closeDetailsDrawer}
-              className="absolute inset-0 bg-slate-950/35"
+              className="absolute inset-0 bg-slate-950/32"
               style={{ opacity: 0 }}
             />
 
-            {/* Sliding bottom sheet card (anchored flush from player bottom to screen bottom) */}
+            {/* Smoothly emerging detail sheet anchored flush beneath the docked video player */}
             <div
               ref={drawerSheetRef}
               data-testid="yt-video-detail-drawer"
               onPointerDown={handleDrawerPointerDown}
-              className="relative h-full w-full bg-white rounded-t-2xl shadow-[0_-10px_32px_rgba(15,23,42,0.16)] flex flex-col overflow-hidden select-none"
-              style={{ transform: 'translate3d(0, 100%, 0)' }}
+              className="relative h-full w-full bg-white rounded-t-2xl border-t border-slate-200/75 shadow-[0_-10px_34px_rgba(15,23,42,0.14)] flex flex-col overflow-hidden select-none origin-top"
+              style={{ transform: 'translate3d(0, 96px, 0) scale(0.986)', opacity: 0 }}
             >
               {/* Top grab handle & header */}
               <div className="shrink-0 px-4 sm:px-6 pt-2.5 pb-2.5 border-b border-slate-100 touch-none cursor-grab active:cursor-grabbing">
@@ -877,6 +1012,7 @@ export function VideoTitleInfoCard({
         tabIndex={0}
         aria-expanded={drawerMounted}
         aria-label="点击展开视频完整详情，下拉进入竖屏全屏"
+        onClick={handleStripClick}
         onPointerDown={handleStripPointerDown}
         onPointerMove={handleStripPointerMove}
         onPointerUp={handleStripPointerUp}
@@ -887,13 +1023,19 @@ export function VideoTitleInfoCard({
             openDetailsDrawer();
           }
         }}
-        className="relative bg-white border-b border-slate-200/90 px-3.5 sm:px-6 py-2.5 select-none touch-none cursor-pointer active:bg-slate-50/90 transition-colors"
+        className="relative z-10 bg-white border-b border-slate-200/90 px-3.5 sm:px-6 py-2.5 select-none touch-none cursor-pointer hover:bg-slate-50/70 active:bg-slate-100/80 transition-colors"
       >
         <div className="max-w-7xl mx-auto flex items-start justify-between gap-2.5">
           <h2 className="min-w-0 flex-1 text-[14.5px] sm:text-[15.5px] font-bold text-slate-900 leading-[1.35] line-clamp-2 break-words">
             {displayTitle}
           </h2>
-          <ChevronDown className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+          <span
+            aria-hidden="true"
+            className="h-6 w-6 inline-flex items-center justify-center rounded-full bg-slate-100/80 text-slate-500 shrink-0 mt-0.5 transition-transform duration-300"
+            style={{ transform: drawerMounted ? 'rotate(180deg)' : 'rotate(0deg)' }}
+          >
+            <ChevronDown className="w-3.5 h-3.5" />
+          </span>
         </div>
       </div>
 

@@ -10,6 +10,7 @@ import {
   computeOptimalSyncLeadMs,
   downsampleFloat32ToInt16,
   encodePcm16ToWavBytes,
+  extractAudioTrackFromMpegTs,
   normalizeSubtitleLine,
   pickActiveSubtitleCue,
   resolveAutoSubtitlePlan,
@@ -225,5 +226,57 @@ describe('liveSubtitle utilities', () => {
     });
     assert.equal(manualCustomNoUrl.recommendedEngine, 'cloud');
     assert.equal(manualCustomNoUrl.needsCloudConfig, true);
+  });
+
+  it('demuxes audio elementary stream cleanly from 188-byte MPEG-TS packets with adaptation fields', () => {
+    // Build 3 MPEG-TS packets:
+    // Packet 0: video PES on PID 0x0100 (stream_id 0xE0) -> must be ignored
+    // Packet 1: audio PES start on PID 0x0101 (stream_id 0xC0) with 2-byte adaptation field + 5-byte PTS
+    // Packet 2: audio PES continuation on PID 0x0101
+    const ts = new Uint8Array(188 * 3);
+
+    // Packet 0 (video PID 0x0100, PUSI=1, AFC=1)
+    ts[0] = 0x47;
+    ts[1] = 0x41; // PUSI + PID high 0x01
+    ts[2] = 0x00; // PID low 0x00
+    ts[3] = 0x10; // payload only
+    ts.set([0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x80, 0x00, 0x00], 4);
+    ts.fill(0xaa, 13, 188);
+
+    // Packet 1 (audio PID 0x0101, PUSI=1, AFC=3 with 2-byte adaptation field)
+    const p1 = 188;
+    ts[p1] = 0x47;
+    ts[p1 + 1] = 0x41; // PUSI + PID high 0x01
+    ts[p1 + 2] = 0x01; // PID low 0x01
+    ts[p1 + 3] = 0x31; // adaptation + payload
+    ts[p1 + 4] = 0x02; // adaptation field length = 2 (takes bytes p1+4..p1+6)
+    const pesStart = p1 + 4 + 1 + 2; // p1 + 7
+    // PES header: 00 00 01 C0 00 00 80 80 05 + 5 PTS bytes -> 14 bytes total
+    ts.set([0x00, 0x00, 0x01, 0xc0, 0x00, 0x00, 0x80, 0x80, 0x05, 0x21, 0x00, 0x01, 0x00, 0x01], pesStart);
+    const es1Start = pesStart + 14;
+    const es1Len = p1 + 188 - es1Start; // 167 bytes
+    for (let i = 0; i < es1Len; i++) {
+      ts[es1Start + i] = (i & 0xff) === 0 ? 0xff : (i & 0xff);
+    }
+
+    // Packet 2 (audio PID 0x0101, PUSI=0, AFC=1 continuation)
+    const p2 = 188 * 2;
+    ts[p2] = 0x47;
+    ts[p2 + 1] = 0x01; // PUSI=0 + PID high 0x01
+    ts[p2 + 2] = 0x01; // PID low 0x01
+    ts[p2 + 3] = 0x12; // payload only
+    const es2Len = 184;
+    ts.fill(0x55, p2 + 4, p2 + 188);
+
+    const extracted = extractAudioTrackFromMpegTs(ts);
+    assert.ok(extracted, 'Expected audio bytes to be extracted');
+    assert.equal(extracted.byteLength, es1Len + es2Len);
+    assert.equal(extracted[0], 0xff);
+    assert.equal(extracted[1], 1);
+    assert.equal(extracted[es1Len], 0x55);
+    assert.equal(extracted[extracted.byteLength - 1], 0x55);
+
+    // Invalid/non-TS input returns null cleanly
+    assert.equal(extractAudioTrackFromMpegTs(new Uint8Array([1, 2, 3, 4])), null);
   });
 });

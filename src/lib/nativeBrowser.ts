@@ -242,6 +242,18 @@ interface NativeBrowserPluginInterface {
     status?: string;
     sizeBytes?: number;
   } | null>;
+  transcribeSubtitlePcm?: (options: {
+    pcmBase64: string;
+    enginePref?: 'auto' | 'local' | 'cloud';
+    cloudProvider?: 'free_cloud' | 'custom_backend';
+    cloudEndpoint?: string;
+    prevContext?: string;
+  }) => Promise<{
+    ja?: string;
+    zh?: string;
+    engine?: string;
+    error?: string;
+  } | null>;
   webViewFetch?: (options: {
     url: string;
     baseUrl?: string;
@@ -1706,6 +1718,39 @@ export async function requestNativeOverlayPermission(): Promise<{ canDrawOverlay
     return { canDrawOverlays: Boolean(res?.canDrawOverlays) };
   } catch {
     return { canDrawOverlays: false };
+  }
+}
+
+export function isNativeSubtitleTranscribeAvailable(): boolean {
+  const plugin = getNativeBrowserPlugin();
+  return Boolean(plugin && typeof plugin.transcribeSubtitlePcm === 'function');
+}
+
+export async function transcribeNativeSubtitlePcm(options: {
+  pcmBase64: string;
+  enginePref?: 'auto' | 'local' | 'cloud';
+  cloudProvider?: 'free_cloud' | 'custom_backend';
+  cloudEndpoint?: string;
+  prevContext?: string;
+}): Promise<{
+  ja: string;
+  zh: string;
+  engine?: string;
+  error?: string;
+} | null> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.transcribeSubtitlePcm !== 'function') return null;
+  try {
+    const res = await plugin.transcribeSubtitlePcm(options);
+    if (!res) return null;
+    return {
+      ja: typeof res.ja === 'string' ? res.ja : '',
+      zh: typeof res.zh === 'string' ? res.zh : '',
+      engine: typeof res.engine === 'string' ? res.engine : undefined,
+      error: typeof res.error === 'string' ? res.error : undefined,
+    };
+  } catch {
+    return null;
   }
 }
 
