@@ -394,6 +394,41 @@ interface CapacitorWindow extends Window {
 
 // Ephemeral in-memory host cookie/UA cache (cleared on app exit; never persisted to disk/JSON/GitHub)
 const ephemeralHostSessions = new Map<string, EphemeralHostSession>();
+const hostSessionRevisions = new Map<string, number>();
+const hostSessionListeners = new Set<(host: string, revision: number) => void>();
+
+export function getNormalizedHost(rawUrl?: string): string {
+  const host = extractHostname(rawUrl || '') || '';
+  return host.replace(/^www\./i, '').toLowerCase();
+}
+
+export function getHostSessionRevision(rawUrlOrHost?: string): number {
+  const key = getNormalizedHost(rawUrlOrHost);
+  return key ? hostSessionRevisions.get(key) || 0 : 0;
+}
+
+export function subscribeHostSessionChange(
+  listener: (host: string, revision: number) => void
+): () => void {
+  hostSessionListeners.add(listener);
+  return () => {
+    hostSessionListeners.delete(listener);
+  };
+}
+
+function notifyHostSessionUpdated(rawHost: string): void {
+  const norm = rawHost.replace(/^www\./i, '').toLowerCase();
+  if (!norm) return;
+  const nextRev = (hostSessionRevisions.get(norm) || 0) + 1;
+  hostSessionRevisions.set(norm, nextRev);
+  hostSessionListeners.forEach((cb) => {
+    try {
+      cb(norm, nextRev);
+    } catch {
+      // ignore subscriber errors
+    }
+  });
+}
 const lastHostSessionMeta = new Map<
   string,
   { solvedAt: number; expiresAt?: number; isExactExpiry: boolean; hasCfClearance: boolean }
@@ -551,6 +586,7 @@ export function saveEphemeralHostSession(
     isExactExpiry,
     hasCfClearance,
   });
+  notifyHostSessionUpdated(host);
 }
 
 export function updateHostSessionExpiryFromHeaders(

@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  ChevronDown,
   ChevronUp,
-  Clock,
   Copy,
   Download,
   ExternalLink,
@@ -32,7 +32,8 @@ import {
   type WatchHistoryLayout,
 } from '../lib/watchHistory';
 import {
-  blobToDataUrl,
+  deleteCachedPoster,
+  fetchPosterDataUrl,
   getCachedPoster,
   getCachedPosterSync,
   setCachedPoster,
@@ -40,8 +41,11 @@ import {
 import {
   fetchNativePageHtml,
   getEphemeralHostSession,
+  getHostSessionRevision,
+  getNormalizedHost,
   isNativePageHtmlAvailable,
   proxyAwareFetch,
+  subscribeHostSessionChange,
 } from '../lib/nativeBrowser';
 import { SmartPosterImage } from './SmartPosterImage';
 
@@ -56,6 +60,7 @@ interface WatchHistoryViewProps {
   globalProxyEnabled?: boolean;
   activePlayingId?: string | null;
   resumeStatus?: WatchHistoryResumeStatus | null;
+  posterSyncVersionByHost?: Record<string, number>;
   onResumePlay: (
     item: WatchHistoryItem,
     options?: { fromStart?: boolean; forceRefresh?: boolean }
@@ -76,35 +81,14 @@ const FILTER_OPTIONS: { id: WatchHistoryFilter; label: string }[] = [
   { id: 'series', label: '剧集' },
 ];
 
-// Track in-flight poster fetches across renders so scrolling back/forth never duplicates requests
+// Track in-flight poster fetches & last failed sync stamp so scrolling never spams requests,
+// while any new cookie/verification/search-catalog event automatically retries broken covers.
 const inFlightPosterResolutions = new Set<string>();
-
-async function tryPersistPosterBytes(
-  id: string,
-  posterUrl: string,
-  useProxy?: boolean
-): Promise<string | null> {
-  try {
-    const res = await proxyAwareFetch(
-      posterUrl,
-      { method: 'GET', headers: { Accept: 'image/*,*/*;q=0.8' } },
-      useProxy !== false
-    );
-    if (!res.ok) return null;
-    const blob = await res.blob();
-    const dataUrl = await blobToDataUrl(blob);
-    if (dataUrl) {
-      await setCachedPoster(id, dataUrl, posterUrl);
-      return dataUrl;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
+const lastFailedSyncKeyById = new Map<string, string>();
 
 interface HistoryLazyPosterProps {
   item: WatchHistoryItem;
+  syncToken: string;
   className?: string;
   fallbackClassName?: string;
   showLabel?: boolean;
@@ -113,13 +97,12 @@ interface HistoryLazyPosterProps {
 }
 
 /**
- * Streams & persists cover images strictly when the card enters the viewport.
- * - Already cached in memory/IndexedDB => instant render, ZERO repeat network fetch.
- * - Missing posterUrl (e.g., restored from image-free export) => silently fetches detail HTML
- *   reusing ephemeral site cookies, extracts og:image/poster, saves URL & persists image bytes.
+ * Streams, validates & persists cover images lazily on viewport entry and auto-heals
+ * broken/missing covers whenever matching search catalog entries or site cookies arrive.
  */
 function HistoryLazyPoster({
   item,
+  syncToken,
   className,
   fallbackClassName,
   showLabel = true,
@@ -133,6 +116,18 @@ function HistoryLazyPoster({
   const [remoteUrl, setRemoteUrl] = useState<string | undefined>(item.posterUrl);
   const [inView, setInView] = useState(false);
   const [isLoadingMeta, setIsLoadingMeta] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const prevSyncTokenRef = useRef(syncToken);
+
+  // When host cookies / verification / search catalog update, clear stale failures and retry automatically
+  useEffect(() => {
+    if (prevSyncTokenRef.current === syncToken) return;
+    prevSyncTokenRef.current = syncToken;
+    lastFailedSyncKeyById.delete(item.id);
+    if (!cachedSrc) {
+      setRetryNonce((n) => n + 1);
+    }
+  }, [syncToken, item.id, cachedSrc]);
 
   useEffect(() => {
     const syncHit = getCachedPosterSync(item.id);
@@ -157,22 +152,21 @@ function HistoryLazyPoster({
   useEffect(() => {
     if (item.posterUrl && item.posterUrl !== remoteUrl) {
       setRemoteUrl(item.posterUrl);
+      lastFailedSyncKeyById.delete(item.id);
+      setRetryNonce((n) => n + 1);
     }
   }, [item.posterUrl, remoteUrl]);
 
   useEffect(() => {
     if (cachedSrc) {
       onResolvedSrc?.(cachedSrc);
-      return;
-    }
-    if (remoteUrl) {
+    } else if (remoteUrl) {
       onResolvedSrc?.(remoteUrl);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cachedSrc, remoteUrl]);
 
   useEffect(() => {
-    // Already persisted — no observer or repeat fetch needed at all
     if (cachedSrc) return;
     const node = containerRef.current;
     if (!node) return;
@@ -187,7 +181,7 @@ function HistoryLazyPoster({
           obs.disconnect();
         }
       },
-      { rootMargin: '180px 0px' }
+      { rootMargin: '200px 0px' }
     );
     obs.observe(node);
     return () => obs.disconnect();
@@ -195,24 +189,37 @@ function HistoryLazyPoster({
 
   useEffect(() => {
     if (!inView || cachedSrc) return;
+    const attemptKey = `${syncToken}::${remoteUrl || ''}::${retryNonce}`;
+    if (lastFailedSyncKeyById.get(item.id) === attemptKey) return;
     if (inFlightPosterResolutions.has(item.id)) return;
+
     let cancelled = false;
+    const siteBase = item.siteUrl || item.detailUrl || item.pageUrl;
 
     const run = async () => {
       inFlightPosterResolutions.add(item.id);
       try {
-        // Case 1: Already have remote poster URL — persist bytes once into IndexedDB
+        // Path 1: Have remote posterUrl — fetch validated image bytes (with Referer + Cookie + Proxy) & persist
         if (remoteUrl && /^https?:\/\//i.test(remoteUrl)) {
-          const persisted = await tryPersistPosterBytes(item.id, remoteUrl, item.useProxy);
-          if (!cancelled && persisted) {
-            setCachedSrc(persisted);
+          const dataUrl = await fetchPosterDataUrl(remoteUrl, {
+            siteUrl: siteBase,
+            useProxy: item.useProxy,
+          });
+          if (dataUrl) {
+            await setCachedPoster(item.id, dataUrl, remoteUrl);
+            lastFailedSyncKeyById.delete(item.id);
+            if (!cancelled) setCachedSrc(dataUrl);
+            return;
           }
-          return;
+          // Fall through to refresh detail page HTML only if we don't have a fresh valid image yet
         }
 
-        // Case 2: Exported/restored record without cover image — fetch detail page lazily on scroll
+        // Path 2: Missing or expired poster — fetch detail HTML reusing ephemeral site cookies to recover og:image
         const targetPage = getResumeTargetPageUrl(item);
-        if (!targetPage) return;
+        if (!targetPage) {
+          lastFailedSyncKeyById.set(item.id, attemptKey);
+          return;
+        }
         if (!cancelled) setIsLoadingMeta(true);
 
         let html = '';
@@ -241,18 +248,31 @@ function HistoryLazyPoster({
           if (res.ok) html = await res.text();
         }
 
-        if (cancelled || !html) return;
+        if (cancelled || !html) {
+          lastFailedSyncKeyById.set(item.id, attemptKey);
+          return;
+        }
         const extracted = extractPosterUrlFromHtml(html, targetPage);
-        if (!extracted) return;
+        if (!extracted) {
+          lastFailedSyncKeyById.set(item.id, attemptKey);
+          return;
+        }
 
         setRemoteUrl(extracted);
         onPosterResolved?.(item.id, extracted);
-        const persisted = await tryPersistPosterBytes(item.id, extracted, item.useProxy);
-        if (!cancelled && persisted) {
-          setCachedSrc(persisted);
+        const persisted = await fetchPosterDataUrl(extracted, {
+          siteUrl: siteBase || targetPage,
+          useProxy: item.useProxy,
+        });
+        if (persisted) {
+          await setCachedPoster(item.id, persisted, extracted);
+          lastFailedSyncKeyById.delete(item.id);
+          if (!cancelled) setCachedSrc(persisted);
+        } else {
+          lastFailedSyncKeyById.set(item.id, attemptKey);
         }
       } catch {
-        // Silent lazy-load failure falls back gracefully to clean placeholder
+        lastFailedSyncKeyById.set(item.id, attemptKey);
       } finally {
         inFlightPosterResolutions.delete(item.id);
         if (!cancelled) setIsLoadingMeta(false);
@@ -264,7 +284,7 @@ function HistoryLazyPoster({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [inView, cachedSrc, remoteUrl, item.id]);
+  }, [inView, cachedSrc, remoteUrl, item.id, syncToken, retryNonce]);
 
   return (
     <div ref={containerRef} className="w-full h-full flex items-center justify-center">
@@ -273,10 +293,19 @@ function HistoryLazyPoster({
           src={cachedSrc}
           alt={item.title}
           draggable={false}
+          onError={() => {
+            // Self-heal immediately if cached bytes ever fail browser decoding
+            void deleteCachedPoster(item.id);
+            lastFailedSyncKeyById.delete(item.id);
+            setCachedSrc(undefined);
+            onResolvedSrc?.(undefined);
+            setRetryNonce((n) => n + 1);
+          }}
           className={className}
         />
       ) : inView && remoteUrl ? (
         <SmartPosterImage
+          key={`${remoteUrl}::${syncToken}::${retryNonce}`}
           src={remoteUrl}
           alt={item.title}
           siteUrl={item.siteUrl || item.detailUrl}
@@ -294,8 +323,12 @@ function HistoryLazyPoster({
             </>
           ) : (
             <>
-              <Film className="h-5 w-5 opacity-60" />
-              {showLabel && <span className="text-[10px]">{inView ? '暂无封面' : '滑入加载'}</span>}
+              <Film className="h-5 w-5 opacity-55" />
+              {showLabel && (
+                <span className="text-[10px] text-slate-400">
+                  {inView ? '待验证后自动补全' : '滑入加载'}
+                </span>
+              )}
             </>
           )}
         </div>
@@ -331,9 +364,7 @@ function formatDateTime(iso: string): string {
   if (!Number.isFinite(ts)) return '-';
   const d = new Date(ts);
   const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(
-    d.getHours()
-  )}:${pad(d.getMinutes())}`;
+  return `${d.getMonth() + 1}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 function formatCaptureMethodLabel(method?: string): string {
@@ -359,6 +390,7 @@ export function WatchHistoryView({
   globalProxyEnabled = false,
   activePlayingId = null,
   resumeStatus = null,
+  posterSyncVersionByHost = {},
   onResumePlay,
   onOpenInWorkbench,
   onOpenInBrowser,
@@ -381,11 +413,34 @@ export function WatchHistoryView({
   const [hintId, setHintId] = useState<string | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [resolvedBgById, setResolvedBgById] = useState<Record<string, string>>({});
+  const [failedBgById, setFailedBgById] = useState<Record<string, string>>({});
+  const [sessionRevByHost, setSessionRevByHost] = useState<Record<string, number>>({});
 
   const lastTapRef = useRef<{ id: string; time: number; x: number; y: number } | null>(null);
   const touchMoveRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const singleTapHintTimerRef = useRef<number | null>(null);
   const pulseTimerRef = useRef<number | null>(null);
+
+  // Subscribe to live host cookie / verification events so broken covers heal instantly
+  useEffect(() => {
+    return subscribeHostSessionChange((host, rev) => {
+      setSessionRevByHost((prev) => (prev[host] === rev ? prev : { ...prev, [host]: rev }));
+      setFailedBgById((prev) => {
+        if (Object.keys(prev).length === 0) return prev;
+        return {};
+      });
+    });
+  }, []);
+
+  const getSyncTokenForItem = (item: WatchHistoryItem): string => {
+    const siteHost = getNormalizedHost(item.siteUrl || item.detailUrl || item.pageUrl);
+    const liveCookieRev = Math.max(
+      siteHost ? sessionRevByHost[siteHost] || 0 : 0,
+      getHostSessionRevision(siteHost)
+    );
+    const catalogRev = siteHost ? posterSyncVersionByHost[siteHost] || 0 : 0;
+    return `${liveCookieRev}:${catalogRev}`;
+  };
 
   const filteredItems = useMemo(
     () => filterWatchHistory(items, query, filter),
@@ -539,31 +594,30 @@ export function WatchHistoryView({
   }
 
   return (
-    <section aria-label="自动观看历史" className="space-y-3.5">
-      {/* Header & controls */}
-      <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+    <section aria-label="自动观看历史" className="space-y-3">
+      {/* Compact Header & Controls */}
+      <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              <h1 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight">
+              <h1 className="text-base sm:text-lg font-bold text-slate-900 tracking-tight">
                 观看历史
               </h1>
-              <span className="px-2 py-0.5 text-[11px] font-mono tabular-nums rounded-md bg-slate-100 text-slate-700 border border-slate-200">
+              <span className="px-1.5 py-0.5 text-[11px] font-mono tabular-nums rounded-md bg-slate-100 text-slate-600">
                 {items.length} 条
               </span>
               {counts.in_progress > 0 && (
-                <span className="px-2 py-0.5 text-[11px] font-medium rounded-md bg-blue-50 text-blue-700 border border-blue-200">
+                <span className="px-1.5 py-0.5 text-[11px] font-medium rounded-md bg-blue-50 text-blue-700">
                   待续播 {counts.in_progress}
                 </span>
               )}
             </div>
-            <p className="mt-0.5 text-xs text-slate-500">
-              双击封面继续观看；删除记录仅清理该视频与封面缓存，不会清除同站点 Cookie（短时间免重复验证）。导出不含封面与视频文件，通过右上角「恢复」导入后滑动自动流式补全封面并持久化。
+            <p className="mt-0.5 text-[11px] text-slate-500">
+              双击封面续播 · 删记录保留站点 Cookie · 拿到搜索目录或过验证后自动修复封面
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-            {/* Layout switch */}
             <div
               role="group"
               aria-label="封面布局切换"
@@ -603,11 +657,11 @@ export function WatchHistoryView({
               <button
                 type="button"
                 onClick={onExportHistory}
-                title="仅导出轻量化历史记录 JSON（不含封面图片、视频文件与 Cookie）"
+                title="导出轻量化历史记录 JSON（不含封面图片、视频文件与 Cookie）"
                 className="inline-flex items-center gap-1 h-8 px-2.5 text-xs font-medium rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 transition-colors whitespace-nowrap"
               >
                 <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>导出历史</span>
+                <span>导出</span>
               </button>
             )}
 
@@ -637,7 +691,7 @@ export function WatchHistoryView({
                 <button
                   type="button"
                   onClick={() => setConfirmClearAll(true)}
-                  title="清空全部观看记录与封面缓存（保留各站点临时 Cookie）"
+                  title="清空全部观看记录与封面缓存（保留各站点 Cookie）"
                   className="inline-flex items-center gap-1 h-8 px-2.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-600 hover:text-red-600 hover:border-red-200 hover:bg-red-50 transition-colors"
                 >
                   <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
@@ -649,18 +703,18 @@ export function WatchHistoryView({
 
         {/* Search & Filter Row */}
         {items.length > 0 && (
-          <div className="mt-3 pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center gap-2.5">
+          <div className="mt-2.5 pt-2.5 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center gap-2">
             <div className="relative flex-1 min-w-0">
               <Search
-                className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
                 aria-hidden="true"
               />
               <input
                 type="search"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索影片标题、站点、集数或链接..."
-                className="w-full h-9 pl-9 pr-8 rounded-lg border border-slate-200 bg-slate-50/70 focus:bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 transition-colors"
+                placeholder="搜索标题、站点、集数或链接..."
+                className="w-full h-8 pl-8 pr-8 rounded-lg border border-slate-200 bg-slate-50/70 focus:bg-white text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/25 focus:border-blue-500 transition-colors"
               />
               {query && (
                 <button
@@ -743,7 +797,7 @@ export function WatchHistoryView({
         <div
           className={
             layout === 'large'
-              ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4'
+              ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5'
               : 'grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3'
           }
         >
@@ -766,7 +820,13 @@ export function WatchHistoryView({
             const hostLabel = formatHostLabel(item.siteUrl || item.detailUrl, item.siteName);
             const showPulse = pulseId === item.id;
             const showHint = hintId === item.id && !isBusy && !showPulse;
-            const ambientPoster = resolvedBgById[item.id] || getCachedPosterSync(item.id) || item.posterUrl;
+            const syncToken = getSyncTokenForItem(item);
+            const candidateAmbient =
+              resolvedBgById[item.id] || getCachedPosterSync(item.id) || item.posterUrl;
+            const ambientPoster =
+              candidateAmbient && failedBgById[item.id] !== candidateAmbient
+                ? candidateAmbient
+                : undefined;
 
             return (
               <article
@@ -794,7 +854,7 @@ export function WatchHistoryView({
                       triggerResumeWithFeedback(item);
                     }
                   }}
-                  className={`relative w-full overflow-hidden bg-slate-900 select-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500 ${
+                  className={`relative w-full overflow-hidden bg-gradient-to-br from-slate-900 via-slate-950 to-slate-900 select-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500 ${
                     layout === 'large' ? 'aspect-[16/10]' : 'aspect-[4/3]'
                   }`}
                 >
@@ -804,25 +864,35 @@ export function WatchHistoryView({
                       alt=""
                       aria-hidden="true"
                       referrerPolicy="no-referrer"
-                      onError={(e) => {
-                        e.currentTarget.classList.add('hidden');
+                      onError={() => {
+                        setFailedBgById((prev) =>
+                          prev[item.id] === ambientPoster
+                            ? prev
+                            : { ...prev, [item.id]: ambientPoster }
+                        );
                       }}
-                      className="pointer-events-none absolute inset-0 w-full h-full object-cover scale-110 blur-xl opacity-45"
+                      className="pointer-events-none absolute inset-0 w-full h-full object-cover scale-110 blur-xl opacity-40"
                     />
                   )}
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/65 via-transparent to-black/15 pointer-events-none" />
+                  <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-black/15 pointer-events-none" />
 
                   <div className="relative z-[1] w-full h-full">
                     <HistoryLazyPoster
                       item={item}
+                      syncToken={syncToken}
                       className="block max-w-full max-h-full w-auto h-full object-contain pointer-events-none select-none"
-                      fallbackClassName="flex w-full h-full flex-col items-center justify-center gap-1.5 px-3 text-slate-400 bg-slate-900"
+                      fallbackClassName="flex w-full h-full flex-col items-center justify-center gap-1.5 px-3 text-slate-400"
                       onPosterResolved={onPosterResolved}
                       onResolvedSrc={(src) => {
-                        if (!src) return;
-                        setResolvedBgById((prev) =>
-                          prev[item.id] === src ? prev : { ...prev, [item.id]: src }
-                        );
+                        setResolvedBgById((prev) => {
+                          if (!src) {
+                            if (!(item.id in prev)) return prev;
+                            const next = { ...prev };
+                            delete next[item.id];
+                            return next;
+                          }
+                          return prev[item.id] === src ? prev : { ...prev, [item.id]: src };
+                        });
                       }}
                     />
                   </div>
@@ -836,7 +906,7 @@ export function WatchHistoryView({
                       </span>
                     )}
                     {item.episodeLabel && (
-                      <span className="px-1.5 py-0.5 rounded bg-slate-900/80 backdrop-blur-xs text-[10px] font-medium text-white">
+                      <span className="px-1.5 py-0.5 rounded bg-slate-900/80 backdrop-blur-xs text-[10px] font-medium text-white leading-none">
                         {item.episodeLabel}
                       </span>
                     )}
@@ -846,7 +916,7 @@ export function WatchHistoryView({
                       </span>
                     )}
                     {item.requiresChallenge && (
-                      <span className="px-1.5 py-0.5 rounded bg-amber-500/90 text-[10px] font-semibold text-slate-950 leading-none">
+                      <span className="px-1.5 py-0.5 rounded bg-amber-400/95 text-[10px] font-semibold text-slate-950 leading-none">
                         需验证
                       </span>
                     )}
@@ -926,7 +996,7 @@ export function WatchHistoryView({
                 </div>
 
                 {/* Simple title row below cover + inline collapse/expand chevron on the right */}
-                <div className="px-3 py-2.5 flex items-center gap-2">
+                <div className="px-3 py-2 flex items-center gap-2">
                   <div className="min-w-0 flex-1">
                     <h2
                       title={item.title}
@@ -945,7 +1015,7 @@ export function WatchHistoryView({
                       {pct > 0 && !item.completed && layout === 'large' && (
                         <>
                           <span className="text-slate-300 shrink-0">·</span>
-                          <span className="font-mono tabular-nums text-blue-600 shrink-0">
+                          <span className="font-mono tabular-nums text-blue-600 font-medium shrink-0">
                             {pct}%
                           </span>
                         </>
@@ -978,68 +1048,151 @@ export function WatchHistoryView({
         </div>
       )}
 
-      {/* Pull-up Floating Card showing ALL video details */}
-      {sheetMounted && expandedItem && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={`${expandedItem.title} 详细信息`}
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setExpandedId(null);
-          }}
-          className={`fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 transition-opacity duration-200 ease-out bg-slate-950/45 backdrop-blur-[2px] ${
-            sheetVisible ? 'opacity-100' : 'opacity-0'
-          }`}
-        >
+      {/* Redesigned Crisp, Compact, Clean Pull-up Detail Sheet */}
+      {sheetMounted && expandedItem && (() => {
+        const pct = Math.round(expandedItem.progressRatio * 100);
+        const remaining =
+          expandedItem.durationSeconds > expandedItem.currentTimeSeconds && !expandedItem.completed
+            ? expandedItem.durationSeconds - expandedItem.currentTimeSeconds
+            : 0;
+        const pageUrl = getResumeTargetPageUrl(expandedItem);
+        const siteLabel = formatHostLabel(
+          expandedItem.siteUrl || expandedItem.detailUrl,
+          expandedItem.siteName
+        );
+        const lineSummary = [expandedItem.lineName, expandedItem.serverLabel, expandedItem.episodeLabel]
+          .filter(Boolean)
+          .join(' · ');
+        const links: Array<{
+          key: string;
+          label: string;
+          value: string;
+          canOpenBrowser?: boolean;
+        }> = [];
+        if (pageUrl) links.push({ key: 'pageUrl', label: '原页面', value: pageUrl, canOpenBrowser: true });
+        if (expandedItem.streamUrl)
+          links.push({ key: 'streamUrl', label: '直链', value: expandedItem.streamUrl });
+        if (expandedItem.referer)
+          links.push({ key: 'referer', label: 'Referer', value: expandedItem.referer });
+
+        return (
           <div
-            className={`w-full sm:max-w-lg max-h-[86vh] flex flex-col bg-white rounded-t-2xl sm:rounded-2xl border border-slate-200 shadow-2xl overflow-hidden will-change-transform transition-[transform,opacity] duration-220 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-              sheetVisible
-                ? 'translate-y-0 opacity-100 sm:scale-100'
-                : 'translate-y-full opacity-95 sm:translate-y-4 sm:scale-[0.98]'
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${expandedItem.title} 详细信息`}
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) setExpandedId(null);
+            }}
+            className={`fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 transition-opacity duration-200 ease-out bg-slate-950/50 backdrop-blur-[2px] ${
+              sheetVisible ? 'opacity-100' : 'opacity-0'
             }`}
           >
-            <div className="sm:hidden flex justify-center pt-2 pb-1 shrink-0" aria-hidden="true">
-              <span className="w-10 h-1 rounded-full bg-slate-200" />
-            </div>
-
-            <div className="px-4 py-2.5 border-b border-slate-100 flex items-center justify-between gap-3 shrink-0">
-              <div className="min-w-0 flex-1">
-                <h3 className="text-sm sm:text-base font-bold text-slate-900 leading-snug line-clamp-2">
-                  {expandedItem.title}
-                </h3>
-                <p className="mt-0.5 text-[11px] text-slate-500 truncate">
-                  {formatHostLabel(
-                    expandedItem.siteUrl || expandedItem.detailUrl,
-                    expandedItem.siteName
-                  )}
-                  {expandedItem.lineName ? ` · ${expandedItem.lineName}` : ''}
-                  {expandedItem.episodeLabel ? ` · ${expandedItem.episodeLabel}` : ''}
-                </p>
+            <div
+              className={`w-full sm:max-w-[440px] max-h-[84dvh] flex flex-col bg-white rounded-t-2xl sm:rounded-2xl shadow-2xl shadow-slate-950/25 overflow-hidden will-change-transform transition-[transform,opacity] duration-220 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                sheetVisible
+                  ? 'translate-y-0 opacity-100 sm:scale-100'
+                  : 'translate-y-full opacity-95 sm:translate-y-4 sm:scale-[0.98]'
+              }`}
+            >
+              {/* Mobile sheet grab handle */}
+              <div className="sm:hidden flex justify-center pt-2 pb-0.5 shrink-0" aria-hidden="true">
+                <span className="w-9 h-1 rounded-full bg-slate-200" />
               </div>
-              <button
-                type="button"
-                aria-label="折叠视频详情卡片"
-                onClick={() => setExpandedId(null)}
-                className="w-8 h-8 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 flex items-center justify-center shrink-0 transition-colors"
-              >
-                <ChevronUp className="w-4 h-4 rotate-180" aria-hidden="true" />
-              </button>
-            </div>
 
-            <div className="p-4 overflow-y-auto space-y-4">
-              <div className="flex gap-3">
-                <div className="relative w-28 sm:w-32 aspect-[16/10] shrink-0 rounded-lg overflow-hidden bg-slate-900">
+              {/* 1. Unified Hero Header: Poster + Title + Crisp Meta Tags + Collapse Chevron */}
+              <div className="px-4 pt-3 pb-3 flex items-start gap-3 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExpandedId(null);
+                    onResumePlay(expandedItem, { fromStart: expandedItem.completed });
+                  }}
+                  aria-label="继续播放"
+                  className="group relative w-[92px] aspect-[16/10] shrink-0 rounded-xl overflow-hidden bg-slate-950 ring-1 ring-slate-200/80 shadow-xs"
+                >
                   <HistoryLazyPoster
                     item={expandedItem}
+                    syncToken={getSyncTokenForItem(expandedItem)}
                     className="block w-full h-full object-contain"
-                    fallbackClassName="flex w-full h-full items-center justify-center text-slate-500 bg-slate-900"
+                    fallbackClassName="flex w-full h-full items-center justify-center text-slate-500 bg-slate-950"
                     showLabel={false}
                     onPosterResolved={onPosterResolved}
                   />
-                  <div className="absolute inset-x-0 bottom-0 h-[3px] bg-white/25">
+                  <span className="absolute inset-0 flex items-center justify-center bg-black/25 group-hover:bg-black/40 transition-colors">
+                    <span className="w-7 h-7 rounded-full bg-white/90 text-slate-900 shadow flex items-center justify-center">
+                      <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                    </span>
+                  </span>
+                  <div className="absolute inset-x-0 bottom-0 h-[2.5px] bg-white/25">
                     <div
-                      className={`h-full ${
-                        expandedItem.completed ? 'bg-emerald-400' : 'bg-blue-500'
+                      className={expandedItem.completed ? 'h-full bg-emerald-400' : 'h-full bg-blue-500'}
+                      style={{
+                        width: `${Math.max(
+                          expandedItem.currentTimeSeconds > 0 ? 4 : 0,
+                          Math.min(100, expandedItem.progressRatio * 100)
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                </button>
+
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-start justify-between gap-2">
+                    <h3 className="text-[14px] font-bold text-slate-900 leading-snug line-clamp-2">
+                      {expandedItem.title}
+                    </h3>
+                    <button
+                      type="button"
+                      aria-label="折叠视频详情卡片"
+                      onClick={() => setExpandedId(null)}
+                      className="w-7 h-7 -mr-1 -mt-0.5 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center shrink-0 transition-colors"
+                    >
+                      <ChevronDown className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  </div>
+
+                  <div className="mt-1.5 flex items-center flex-wrap gap-1">
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-semibold leading-none ${
+                        expandedItem.completed
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : 'bg-blue-50 text-blue-700'
+                      }`}
+                    >
+                      {expandedItem.completed ? '已看完' : `进度 ${pct}%`}
+                    </span>
+                    {expandedItem.resolutionLabel && (
+                      <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-mono leading-none">
+                        {expandedItem.resolutionLabel}
+                      </span>
+                    )}
+                    {expandedItem.streamType && (
+                      <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-mono uppercase leading-none">
+                        {expandedItem.streamType}
+                      </span>
+                    )}
+                    {globalProxyEnabled && expandedItem.useProxy !== false && (
+                      <span className="px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 text-[10px] font-semibold leading-none">
+                        代理
+                      </span>
+                    )}
+                    {expandedItem.requiresChallenge && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 text-[10px] font-semibold leading-none">
+                        需验证
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Scrollable Middle Details */}
+              <div className="px-4 pb-3 overflow-y-auto space-y-2.5">
+                {/* 2. Slim Unified Progress Track */}
+                <div className="space-y-1">
+                  <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-[width] duration-300 ${
+                        expandedItem.completed ? 'bg-emerald-500' : 'bg-blue-600'
                       }`}
                       style={{
                         width: `${Math.max(
@@ -1049,184 +1202,104 @@ export function WatchHistoryView({
                       }}
                     />
                   </div>
+                  <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-500">
+                    <span className="text-slate-800 font-semibold">
+                      {formatHistoryTime(expandedItem.currentTimeSeconds)}
+                    </span>
+                    {remaining > 0 && (
+                      <span className="font-sans text-[10px] text-slate-400">
+                        剩余 {formatHistoryTime(remaining)}
+                      </span>
+                    )}
+                    <span>
+                      {expandedItem.durationSeconds > 0
+                        ? formatHistoryTime(expandedItem.durationSeconds)
+                        : '--:--'}
+                    </span>
+                  </div>
                 </div>
 
-                <div className="min-w-0 flex-1 flex flex-col justify-between gap-1.5 text-xs">
-                  <div className="flex items-center flex-wrap gap-1.5">
-                    <span
-                      className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                        expandedItem.completed
-                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                          : 'bg-blue-50 text-blue-700 border border-blue-200'
-                      }`}
-                    >
-                      {expandedItem.completed
-                        ? '已看完'
-                        : `已观看 ${Math.round(expandedItem.progressRatio * 100)}%`}
-                    </span>
-                    {expandedItem.resolutionLabel && (
-                      <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 text-[10px] font-mono">
-                        {expandedItem.resolutionLabel}
-                      </span>
-                    )}
-                    {expandedItem.streamType && (
-                      <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 text-[10px] font-mono uppercase">
-                        {expandedItem.streamType}
-                      </span>
-                    )}
+                {/* 3. Single Borderless Tonal Meta Panel (no nested box clutter) */}
+                <div className="rounded-xl bg-slate-50/90 border border-slate-100 px-3 py-2 grid grid-cols-2 gap-x-4 gap-y-2 text-[11px]">
+                  <div className="min-w-0">
+                    <div className="text-[10px] text-slate-400">来源站点</div>
+                    <div className="font-medium text-slate-800 truncate">{siteLabel}</div>
                   </div>
-
-                  <div className="space-y-0.5 text-[11px] text-slate-600 tabular-nums">
-                    <div className="flex items-center gap-1">
-                      <Clock className="w-3 h-3 text-slate-400 shrink-0" />
-                      <span>
-                        进度：{formatHistoryTime(expandedItem.currentTimeSeconds)}
-                        {expandedItem.durationSeconds > 0
-                          ? ` / ${formatHistoryTime(expandedItem.durationSeconds)}`
-                          : ''}
-                      </span>
+                  <div className="min-w-0">
+                    <div className="text-[10px] text-slate-400">解密方式</div>
+                    <div className="font-medium text-slate-800 truncate">
+                      {formatCaptureMethodLabel(expandedItem.captureMethod)}
                     </div>
-                    {expandedItem.durationSeconds > expandedItem.currentTimeSeconds &&
-                      !expandedItem.completed && (
-                        <div className="text-slate-500">
-                          剩余约{' '}
-                          {formatHistoryTime(
-                            expandedItem.durationSeconds - expandedItem.currentTimeSeconds
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[10px] text-slate-400">最近观看</div>
+                    <div className="font-mono text-slate-800 tabular-nums truncate">
+                      {formatDateTime(expandedItem.lastWatchedAt)}
+                    </div>
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[10px] text-slate-400">次数 · 网络</div>
+                    <div className="font-medium text-slate-800 tabular-nums truncate">
+                      {expandedItem.watchCount} 次 ·{' '}
+                      {globalProxyEnabled && expandedItem.useProxy !== false ? '代理' : '直连'}
+                    </div>
+                  </div>
+                  {lineSummary && (
+                    <div className="col-span-2 pt-1.5 border-t border-slate-200/70 min-w-0 flex items-center justify-between gap-2">
+                      <span className="text-[10px] text-slate-400 shrink-0">线路与集数</span>
+                      <span className="font-medium text-slate-800 truncate">{lineSummary}</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* 4. Grouped Single-Row Links (compact horizontal scroll + crisp actions) */}
+                {links.length > 0 && (
+                  <div className="rounded-xl border border-slate-200/80 divide-y divide-slate-100 bg-white overflow-hidden">
+                    {links.map((lk) => (
+                      <div key={lk.key} className="flex items-center gap-2 px-3 py-2 text-[11px]">
+                        <span className="w-11 shrink-0 text-[10px] font-medium text-slate-400">
+                          {lk.label}
+                        </span>
+                        <div className="flex-1 min-w-0 overflow-x-auto whitespace-nowrap font-mono text-slate-700">
+                          {lk.value}
+                        </div>
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void handleCopy(lk.key, lk.value)}
+                            aria-label={`复制${lk.label}`}
+                            title={`复制${lk.label}`}
+                            className={`h-6 px-1.5 inline-flex items-center gap-0.5 rounded-md text-[10px] font-medium transition-colors ${
+                              copiedField === lk.key
+                                ? 'bg-emerald-50 text-emerald-700'
+                                : 'text-blue-600 hover:bg-blue-50'
+                            }`}
+                          >
+                            {copiedField === lk.key ? (
+                              <Check className="w-3 h-3" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                          </button>
+                          {lk.canOpenBrowser && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenInBrowser(lk.value, expandedItem.useProxy)}
+                              aria-label="在内置浏览器中打开"
+                              title="在内置浏览器中打开"
+                              className="h-6 w-6 inline-flex items-center justify-center rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                            </button>
                           )}
                         </div>
-                      )}
-                  </div>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-2.5 py-2">
-                  <div className="text-[10px] text-slate-400">来源站点</div>
-                  <div className="mt-0.5 font-medium text-slate-800 truncate">
-                    {formatHostLabel(
-                      expandedItem.siteUrl || expandedItem.detailUrl,
-                      expandedItem.siteName
-                    )}
-                  </div>
-                </div>
-                <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-2.5 py-2">
-                  <div className="text-[10px] text-slate-400">解密方式</div>
-                  <div className="mt-0.5 font-medium text-slate-800 truncate">
-                    {formatCaptureMethodLabel(expandedItem.captureMethod)}
-                  </div>
-                </div>
-                <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-2.5 py-2">
-                  <div className="text-[10px] text-slate-400">最近观看</div>
-                  <div className="mt-0.5 font-mono text-[11px] text-slate-800 tabular-nums">
-                    {formatDateTime(expandedItem.lastWatchedAt)}
-                  </div>
-                </div>
-                <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-2.5 py-2">
-                  <div className="text-[10px] text-slate-400">观看次数 / 网络</div>
-                  <div className="mt-0.5 font-medium text-slate-800 tabular-nums">
-                    {expandedItem.watchCount} 次 ·{' '}
-                    {globalProxyEnabled && expandedItem.useProxy !== false ? 'SOCKS5 代理' : '默认直连'}
-                  </div>
-                </div>
-                {(expandedItem.serverLabel || expandedItem.lineName) && (
-                  <div className="col-span-2 rounded-lg bg-slate-50 border border-slate-200/80 px-2.5 py-2">
-                    <div className="text-[10px] text-slate-400">线路与剧集</div>
-                    <div className="mt-0.5 font-medium text-slate-800 truncate">
-                      {[expandedItem.lineName, expandedItem.serverLabel, expandedItem.episodeLabel]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              <div className="space-y-2">
-                {getResumeTargetPageUrl(expandedItem) && (
-                  <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2">
-                    <div className="flex items-center justify-between gap-2 mb-1">
-                      <span className="text-[10px] font-medium text-slate-500">
-                        原视频播放/详情页
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void handleCopy('pageUrl', getResumeTargetPageUrl(expandedItem) || '')
-                          }
-                          className="inline-flex items-center gap-0.5 text-[10px] text-blue-600 hover:text-blue-700 font-medium"
-                        >
-                          {copiedField === 'pageUrl' ? (
-                            <>
-                              <Check className="w-3 h-3" />
-                              已复制
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-3 h-3" />
-                              复制
-                            </>
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const url = getResumeTargetPageUrl(expandedItem);
-                            if (url) onOpenInBrowser(url, expandedItem.useProxy);
-                          }}
-                          className="inline-flex items-center gap-0.5 text-[10px] text-slate-600 hover:text-slate-900 font-medium"
-                        >
-                          <ExternalLink className="w-3 h-3" />
-                          浏览器打开
-                        </button>
                       </div>
-                    </div>
-                    <div className="overflow-x-auto whitespace-nowrap text-[11px] font-mono text-slate-700 pb-0.5">
-                      {getResumeTargetPageUrl(expandedItem)}
-                    </div>
-                  </div>
-                )}
-
-                {expandedItem.streamUrl && (
-                  <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2">
-                    <div className="flex items-center justify-between gap-2 mb-1">
-                      <span className="text-[10px] font-medium text-slate-500">
-                        最近播放直链（临时）
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void handleCopy('streamUrl', expandedItem.streamUrl)}
-                        className="inline-flex items-center gap-0.5 text-[10px] text-blue-600 hover:text-blue-700 font-medium"
-                      >
-                        {copiedField === 'streamUrl' ? (
-                          <>
-                            <Check className="w-3 h-3" />
-                            已复制
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3 h-3" />
-                            复制直链
-                          </>
-                        )}
-                      </button>
-                    </div>
-                    <div className="overflow-x-auto whitespace-nowrap text-[11px] font-mono text-slate-700 pb-0.5">
-                      {expandedItem.streamUrl}
-                    </div>
-                  </div>
-                )}
-
-                {expandedItem.referer && (
-                  <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2">
-                    <div className="text-[10px] font-medium text-slate-500 mb-1">所需 Referer</div>
-                    <div className="overflow-x-auto whitespace-nowrap text-[11px] font-mono text-slate-600 pb-0.5">
-                      {expandedItem.referer}
-                    </div>
+                    ))}
                   </div>
                 )}
 
                 {expandedItem.notes && expandedItem.notes.length > 0 && (
-                  <div className="rounded-lg bg-amber-50/70 border border-amber-200/80 px-2.5 py-2 text-[11px] text-amber-900 space-y-0.5">
+                  <div className="rounded-lg bg-amber-50/80 border border-amber-200/70 px-3 py-1.5 text-[11px] text-amber-900 space-y-0.5">
                     {expandedItem.notes.map((n, idx) => (
                       <div key={idx}>{n}</div>
                     ))}
@@ -1234,22 +1307,23 @@ export function WatchHistoryView({
                 )}
               </div>
 
-              <div className="pt-1 space-y-2">
-                <div className="grid grid-cols-2 gap-2">
+              {/* 5. Clean Sticky Action Footer */}
+              <div className="px-4 pt-2.5 pb-3 border-t border-slate-100 bg-slate-50/50 space-y-2 shrink-0">
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
                     onClick={() => {
                       setExpandedId(null);
                       onResumePlay(expandedItem, { fromStart: expandedItem.completed });
                     }}
-                    className="col-span-2 inline-flex items-center justify-center gap-1.5 h-10 px-4 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 active:scale-[0.99] transition-all"
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 h-9 px-3 rounded-xl bg-blue-600 text-white text-xs sm:text-sm font-semibold hover:bg-blue-700 active:scale-[0.99] transition-all shadow-xs"
                   >
-                    <Play className="w-4 h-4 fill-current" aria-hidden="true" />
-                    <span>
+                    <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                    <span className="truncate">
                       {expandedItem.completed
-                        ? '从头重新播放'
+                        ? '从头重播'
                         : expandedItem.currentTimeSeconds > 2
-                          ? `从 ${formatHistoryTime(expandedItem.currentTimeSeconds)} 继续观看`
+                          ? `续播 ${formatHistoryTime(expandedItem.currentTimeSeconds)}`
                           : '立即播放'}
                     </span>
                   </button>
@@ -1261,10 +1335,11 @@ export function WatchHistoryView({
                         setExpandedId(null);
                         onResumePlay(expandedItem, { fromStart: true });
                       }}
-                      className="inline-flex items-center justify-center gap-1.5 h-9 px-3 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50"
+                      title="从头播放"
+                      className="inline-flex items-center justify-center gap-1 h-9 px-2.5 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100 transition-colors shrink-0"
                     >
                       <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>从头播放</span>
+                      <span>重头</span>
                     </button>
                   )}
 
@@ -1274,32 +1349,29 @@ export function WatchHistoryView({
                       setExpandedId(null);
                       onResumePlay(expandedItem, { forceRefresh: true });
                     }}
-                    className={`inline-flex items-center justify-center gap-1.5 h-9 px-3 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50 ${
-                      expandedItem.currentTimeSeconds > 2 && !expandedItem.completed
-                        ? ''
-                        : 'col-span-2'
-                    }`}
+                    title="强制过人机验证并重抓直链"
+                    className="inline-flex items-center justify-center gap-1 h-9 px-2.5 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100 transition-colors shrink-0"
                   >
                     {expandedItem.requiresChallenge ? (
                       <ShieldCheck className="w-3.5 h-3.5 text-amber-600" aria-hidden="true" />
                     ) : (
                       <RefreshCw className="w-3.5 h-3.5 text-blue-600" aria-hidden="true" />
                     )}
-                    <span>过验证 / 重抓流</span>
+                    <span>重抓</span>
                   </button>
                 </div>
 
-                <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
                   <button
                     type="button"
                     onClick={() => {
                       setExpandedId(null);
                       onOpenInWorkbench(expandedItem);
                     }}
-                    className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-slate-600 hover:text-blue-600 rounded-md hover:bg-slate-50 transition-colors"
+                    className="inline-flex items-center gap-1 px-1.5 py-1 font-medium text-slate-600 hover:text-blue-600 rounded-md hover:bg-slate-100 transition-colors"
                   >
-                    <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>在提取工坊中打开</span>
+                    <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                    <span>提取工坊打开</span>
                   </button>
 
                   {confirmDeleteId === expandedItem.id ? (
@@ -1311,14 +1383,14 @@ export function WatchHistoryView({
                           setConfirmDeleteId(null);
                           setExpandedId(null);
                         }}
-                        className="px-2.5 py-1 text-xs font-semibold rounded-md bg-red-600 text-white hover:bg-red-700"
+                        className="px-2 py-0.5 text-[11px] font-semibold rounded-md bg-red-600 text-white hover:bg-red-700"
                       >
-                        确认删除（保留站点 Cookie）
+                        确认删除（留 Cookie）
                       </button>
                       <button
                         type="button"
                         onClick={() => setConfirmDeleteId(null)}
-                        className="px-2 py-1 text-xs text-slate-600 hover:text-slate-900"
+                        className="px-1.5 py-0.5 text-[11px] text-slate-500 hover:text-slate-900"
                       >
                         取消
                       </button>
@@ -1327,10 +1399,10 @@ export function WatchHistoryView({
                     <button
                       type="button"
                       onClick={() => setConfirmDeleteId(expandedItem.id)}
-                      title="清除此条视频记录与本地封面缓存（不会清除同站点 Cookie）"
-                      className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-slate-500 hover:text-red-600 rounded-md hover:bg-red-50 transition-colors"
+                      title="仅删除本条记录与封面缓存，保留同站点 Cookie"
+                      className="inline-flex items-center gap-1 px-1.5 py-1 font-medium text-slate-500 hover:text-red-600 rounded-md hover:bg-red-50 transition-colors"
                     >
-                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <Trash2 className="w-3 h-3" aria-hidden="true" />
                       <span>删除此条</span>
                     </button>
                   )}
@@ -1338,8 +1410,8 @@ export function WatchHistoryView({
               </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </section>
   );
 }

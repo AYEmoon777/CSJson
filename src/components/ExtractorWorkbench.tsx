@@ -218,6 +218,10 @@ interface ExtractorWorkbenchProps {
     durationSeconds?: number,
     extras?: { resolutionLabel?: string }
   ) => void;
+  onCatalogPostersResolved?: (
+    siteUrl: string,
+    entries: Array<{ url?: string; title?: string; posterUrl?: string }>
+  ) => void;
   pendingHistoryInspect?: { detailUrl?: string; siteUrl?: string; triggerId: number } | null;
   onConsumePendingHistoryInspect?: () => void;
   onOpenGlobalPlayer?: (session: {
@@ -272,6 +276,7 @@ export function ExtractorWorkbench({
   onToggleSiteProxy,
   onRecordWatchHistory,
   onUpdateWatchProgress,
+  onCatalogPostersResolved,
   pendingHistoryInspect = null,
   onConsumePendingHistoryInspect,
   onOpenGlobalPlayer,
@@ -612,6 +617,22 @@ export function ExtractorWorkbench({
   useEffect(() => {
     setKeywordBatchIndex(0);
   }, [selectedSite?.extractedAt]);
+
+  useEffect(() => {
+    if (!onCatalogPostersResolved || !selectedSite?.mainUrl || !searchTestResult?.items?.length) {
+      return;
+    }
+    const entries = searchTestResult.items
+      .map((item) => ({
+        url: item.url,
+        title: item.title,
+        posterUrl: resolvedPosters[item.url] || item.posterUrl || undefined,
+      }))
+      .filter((e) => Boolean(e.posterUrl || e.url));
+    if (entries.length > 0) {
+      onCatalogPostersResolved(selectedSite.mainUrl, entries);
+    }
+  }, [searchTestResult, resolvedPosters, selectedSite?.mainUrl, onCatalogPostersResolved]);
 
   useEffect(() => {
     return () => {
@@ -1699,6 +1720,15 @@ export function ExtractorWorkbench({
             ...(effectiveDetailUrl ? { [effectiveDetailUrl]: meta.posterUrl! } : {}),
             ...(resolvedDetailUrl ? { [resolvedDetailUrl]: meta.posterUrl! } : {}),
           }));
+          if (selectedSite?.mainUrl) {
+            onCatalogPostersResolved?.(selectedSite.mainUrl, [
+              {
+                url: resolvedDetailUrl || effectiveDetailUrl,
+                title: result.verification.testedTitle || opts?.query,
+                posterUrl: meta.posterUrl,
+              },
+            ]);
+          }
         }
 
         const pickBestDisplayTitle = (

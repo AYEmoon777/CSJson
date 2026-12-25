@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { TopBar, type WorkspaceTab } from './components/TopBar';
 import { RepoSwitcherBar } from './components/RepoSwitcherBar';
 import { ExtractorWorkbench } from './components/ExtractorWorkbench';
@@ -75,6 +75,7 @@ import {
   type WatchHistoryUpsertInput,
 } from './lib/watchHistory';
 import { clearAllCachedPosters, deleteCachedPoster } from './lib/posterCache';
+import { getNormalizedHost } from './lib/nativeBrowser';
 import { isLikelyAdOrPreviewStreamUrl } from './lib/autoDecrypt';
 import {
   collectDirectHostList,
@@ -144,6 +145,7 @@ export default function App() {
     triggerId: number;
   } | null>(null);
   const [watchHistory, setWatchHistory] = useState<WatchHistoryItem[]>(() => loadWatchHistory());
+  const [posterSyncVersionByHost, setPosterSyncVersionByHost] = useState<Record<string, number>>({});
   const [pendingHistoryInspect, setPendingHistoryInspect] = useState<{
     detailUrl?: string;
     siteUrl?: string;
@@ -696,6 +698,53 @@ export default function App() {
       return copy;
     });
   }
+
+  const handleCatalogPostersResolved = useCallback(
+    (
+      siteUrl: string,
+      entries: Array<{ url?: string; title?: string; posterUrl?: string }>
+    ) => {
+      const siteHost = getNormalizedHost(siteUrl);
+      if (siteHost) {
+        setPosterSyncVersionByHost((prev) => ({
+          ...prev,
+          [siteHost]: (prev[siteHost] || 0) + 1,
+        }));
+      }
+      const valid = entries.filter((e) => e.posterUrl && /^https?:\/\//i.test(e.posterUrl));
+      if (valid.length === 0) return;
+
+      const normalizeUrlKey = (u?: string) =>
+        (u || '').trim().split('#')[0].replace(/\/+$/, '').toLowerCase();
+      const normalizeTitleKey = (t?: string) =>
+        (t || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      const byUrl = new Map<string, string>();
+      const byTitle = new Map<string, string>();
+      for (const e of valid) {
+        const uk = normalizeUrlKey(e.url);
+        if (uk && e.posterUrl) byUrl.set(uk, e.posterUrl);
+        const tk = normalizeTitleKey(e.title);
+        if (tk && e.posterUrl && !byTitle.has(tk)) byTitle.set(tk, e.posterUrl);
+      }
+
+      setWatchHistory((prev) => {
+        let changed = false;
+        const next = prev.map((item) => {
+          const itemHost = getNormalizedHost(item.siteUrl || item.detailUrl || item.pageUrl);
+          if (siteHost && itemHost && itemHost !== siteHost) return item;
+          const matchedPoster =
+            byUrl.get(normalizeUrlKey(item.detailUrl)) ||
+            byUrl.get(normalizeUrlKey(item.pageUrl)) ||
+            byTitle.get(normalizeTitleKey(item.title));
+          if (!matchedPoster || item.posterUrl === matchedPoster) return item;
+          changed = true;
+          return { ...item, posterUrl: matchedPoster };
+        });
+        return changed ? next : prev;
+      });
+    },
+    []
+  );
 
   async function handleExportWatchHistory() {
     if (watchHistory.length === 0) {
@@ -1542,6 +1591,7 @@ export default function App() {
             onOpenProxySettings={() => setProxyModalOpen(true)}
             onRecordWatchHistory={handleRecordWatchHistory}
             onUpdateWatchProgress={handleUpdateWatchProgress}
+            onCatalogPostersResolved={handleCatalogPostersResolved}
             pendingHistoryInspect={pendingHistoryInspect}
             onConsumePendingHistoryInspect={() => setPendingHistoryInspect(null)}
             onOpenGlobalPlayer={handleOpenGlobalPlayer}
@@ -1554,6 +1604,7 @@ export default function App() {
             globalProxyEnabled={proxyConfig.enabled}
             activePlayingId={historyPlayerState?.historyId || historyPlayerState?.item?.id || null}
             resumeStatus={historyResumeStatus}
+            posterSyncVersionByHost={posterSyncVersionByHost}
             onResumePlay={(item, opts) => void handleResumeWatchHistory(item, opts)}
             onOpenInWorkbench={handleOpenHistoryInWorkbench}
             onOpenInBrowser={(url, useProxy) => void handleOpenHistoryInBrowser(url, useProxy)}
