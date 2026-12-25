@@ -13,6 +13,7 @@ import {
   GripHorizontal,
   Layers,
   Loader2,
+  Lock,
   Maximize2,
   Minimize2,
   Music2,
@@ -26,6 +27,7 @@ import {
   Square,
   Timer,
   Trash2,
+  Unlock,
   Volume2,
   VolumeX,
   Wifi,
@@ -168,6 +170,7 @@ export function PlaybackPreviewPlayer({
   const cardRef = useRef<HTMLDivElement | null>(null);
   const headerRef = useRef<HTMLDivElement | null>(null);
   const footerRef = useRef<HTMLDivElement | null>(null);
+  const fullscreenStageRef = useRef<HTMLDivElement | null>(null);
   const videoWrapRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
@@ -180,6 +183,7 @@ export function PlaybackPreviewPlayer({
   const [isPlaying, setIsPlaying] = useState(false);
   const [isFloating, setIsFloating] = useState(Boolean(forceFloating));
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [orientationMode, setOrientationMode] = useState<'auto' | 'landscape' | 'portrait'>('auto');
   const [isSystemPip, setIsSystemPip] = useState(false);
   const [isPhoneOverlayActive, setIsPhoneOverlayActive] = useState(false);
   const [phoneOverlayStarting, setPhoneOverlayStarting] = useState(false);
@@ -244,6 +248,8 @@ export function PlaybackPreviewPlayer({
   const [copiedTranscript, setCopiedTranscript] = useState(false);
 
   const aspectRatioRef = useRef(16 / 9);
+  const prevForceFloatingRef = useRef<boolean | undefined>(forceFloating);
+  const nativeFsEnteredRef = useRef(false);
   const pipRectRef = useRef<PipRect | null>(null);
   const flipPrevRectRef = useRef<DOMRect | null>(null);
   const warmupAttemptIdRef = useRef(0);
@@ -384,9 +390,38 @@ export function PlaybackPreviewPlayer({
   }, [isFloating]);
 
   const applyAspectRatio = useCallback(() => {
-    if (videoWrapRef.current) {
-      videoWrapRef.current.style.aspectRatio = isFullscreen ? '' : String(aspectRatioRef.current);
+    const wrap = videoWrapRef.current;
+    if (!wrap) return;
+    const ar = Number.isFinite(aspectRatioRef.current) && aspectRatioRef.current > 0
+      ? aspectRatioRef.current
+      : 16 / 9;
+
+    if (!isFullscreen) {
+      wrap.style.width = '';
+      wrap.style.height = '';
+      wrap.style.aspectRatio = String(ar);
+      return;
     }
+
+    // Strict letterbox fit inside fullscreen stage so neither Web <video> nor native ExoPlayer ever stretches
+    const stage = fullscreenStageRef.current;
+    const stageW = stage ? stage.clientWidth : window.innerWidth;
+    const stageH = stage ? stage.clientHeight : window.innerHeight;
+    if (stageW <= 0 || stageH <= 0) {
+      wrap.style.width = '';
+      wrap.style.height = '';
+      wrap.style.aspectRatio = String(ar);
+      return;
+    }
+    let fitW = stageW;
+    let fitH = stageW / ar;
+    if (fitH > stageH) {
+      fitH = stageH;
+      fitW = stageH * ar;
+    }
+    wrap.style.width = `${Math.floor(fitW)}px`;
+    wrap.style.height = `${Math.floor(fitH)}px`;
+    wrap.style.aspectRatio = String(ar);
   }, [isFullscreen]);
 
   const applyFloatingRect = useCallback(
@@ -996,42 +1031,108 @@ export function PlaybackPreviewPlayer({
     };
   }, [title, streamType, status]);
 
-  // Keep player smoothly floating when parent requests cross-tab persistence
+  // Helper to apply/release ScreenOrientation lock gracefully
+  const applyOrientationPreference = useCallback(
+    (mode: 'auto' | 'landscape' | 'portrait') => {
+      try {
+        const ori = (typeof screen !== 'undefined' ? screen.orientation : undefined) as
+          | (ScreenOrientation & {
+              lock?: (type: 'landscape' | 'portrait') => Promise<void>;
+              unlock?: () => void;
+            })
+          | undefined;
+        if (!ori) return;
+        if (mode === 'auto') {
+          ori.unlock?.();
+        } else if (typeof ori.lock === 'function') {
+          void ori.lock(mode).catch(() => {});
+        }
+      } catch {
+        // Orientation lock is optional and restricted on some desktop browsers/WebViews
+      }
+    },
+    []
+  );
+
+  // Sync cross-tab auto-floating ONLY on transitions so manual PiP toggle always works freely
   useEffect(() => {
-    if (forceFloating === undefined) return;
-    setIsFloating((prev) => {
-      if (prev === forceFloating) return prev;
+    const prevForced = prevForceFloatingRef.current;
+    prevForceFloatingRef.current = forceFloating;
+    if (forceFloating === true && prevForced !== true) {
       if (cardRef.current) {
         flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
       }
-      if (forceFloating && isFullscreen) {
+      if (isFullscreen) {
         setIsFullscreen(false);
+        setOrientationMode('auto');
+        applyOrientationPreference('auto');
       }
-      return forceFloating;
-    });
-    if (useSingleNativeEngine) {
-      window.setTimeout(() => scheduleDockedBoundsSync(), 260);
+      setIsFloating(true);
+      if (useSingleNativeEngine) {
+        window.setTimeout(() => scheduleDockedBoundsSync(), 260);
+      }
+    } else if (forceFloating === false && prevForced === true) {
+      if (cardRef.current) {
+        flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
+      }
+      setIsFloating(false);
+      if (useSingleNativeEngine) {
+        window.setTimeout(() => scheduleDockedBoundsSync(), 260);
+      }
     }
-  }, [forceFloating, isFullscreen, useSingleNativeEngine, scheduleDockedBoundsSync]);
+  }, [forceFloating, isFullscreen, useSingleNativeEngine, scheduleDockedBoundsSync, applyOrientationPreference]);
 
-  // Sync native browser Fullscreen API exit (Escape / system gesture)
+  // Refit strict aspect-ratio fullscreen box on resize / gravity-sensor rotation
+  useEffect(() => {
+    applyAspectRatio();
+    if (!isFullscreen) return;
+    const onRefit = () => {
+      window.requestAnimationFrame(() => {
+        applyAspectRatio();
+        if (useSingleNativeEngine) {
+          scheduleDockedBoundsSync();
+        }
+      });
+    };
+    window.addEventListener('resize', onRefit, { passive: true });
+    window.addEventListener('orientationchange', onRefit, { passive: true });
+    const stage = fullscreenStageRef.current;
+    const ro = typeof ResizeObserver !== 'undefined' && stage ? new ResizeObserver(onRefit) : null;
+    if (ro && stage) ro.observe(stage);
+    onRefit();
+    return () => {
+      window.removeEventListener('resize', onRefit);
+      window.removeEventListener('orientationchange', onRefit);
+      ro?.disconnect();
+    };
+  }, [isFullscreen, videoDims.w, videoDims.h, applyAspectRatio, useSingleNativeEngine, scheduleDockedBoundsSync]);
+
+  // Sync native browser Fullscreen API exit (Escape / system back gesture)
   useEffect(() => {
     const onFsChange = () => {
       const fsEl =
         document.fullscreenElement ||
         (document as Document & { webkitFullscreenElement?: Element }).webkitFullscreenElement;
-      if (!fsEl && isFullscreen) {
-        // Keep CSS fallback active only when user explicitly toggled it without native FS
-        // If native FS exited externally, reflect it immediately
+      if (!fsEl && nativeFsEnteredRef.current) {
+        nativeFsEnteredRef.current = false;
+        setIsFullscreen(false);
+        setOrientationMode('auto');
+        applyOrientationPreference('auto');
       }
-      if (useSingleNativeEngine) {
-        window.setTimeout(() => scheduleDockedBoundsSync(), 120);
-      }
+      window.requestAnimationFrame(() => {
+        applyAspectRatio();
+        if (useSingleNativeEngine) {
+          window.setTimeout(() => scheduleDockedBoundsSync(), 120);
+        }
+      });
     };
     const onKeyEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && isFullscreen) {
         e.preventDefault();
+        nativeFsEnteredRef.current = false;
         setIsFullscreen(false);
+        setOrientationMode('auto');
+        applyOrientationPreference('auto');
         const doc = document as Document & {
           webkitFullscreenElement?: Element;
           webkitExitFullscreen?: () => Promise<void> | void;
@@ -1040,9 +1141,6 @@ export function PlaybackPreviewPlayer({
           void document.exitFullscreen?.().catch(() => {});
         } else if (doc.webkitFullscreenElement) {
           void doc.webkitExitFullscreen?.();
-        }
-        if (useSingleNativeEngine) {
-          window.setTimeout(() => scheduleDockedBoundsSync(), 120);
         }
       }
     };
@@ -1054,7 +1152,7 @@ export function PlaybackPreviewPlayer({
       document.removeEventListener('webkitfullscreenchange', onFsChange);
       window.removeEventListener('keydown', onKeyEsc);
     };
-  }, [isFullscreen, useSingleNativeEngine, scheduleDockedBoundsSync]);
+  }, [isFullscreen, useSingleNativeEngine, scheduleDockedBoundsSync, applyAspectRatio, applyOrientationPreference]);
 
   // Lock body scroll while in immersive fullscreen
   useEffect(() => {
@@ -1116,7 +1214,7 @@ export function PlaybackPreviewPlayer({
         }
       }
     }
-  }, [isFloating, applyFloatingRect, clearFloatingStyles, getHeaderHeight]);
+  }, [isFloating, isFullscreen, applyFloatingRect, clearFloatingStyles, getHeaderHeight]);
 
   // Keep floating PiP safely inside viewport on window resize / rotation
   useEffect(() => {
@@ -1450,6 +1548,14 @@ export function PlaybackPreviewPlayer({
       ) {
         void document.exitPictureInPicture().catch(() => {});
       }
+      try {
+        const ori = (typeof screen !== 'undefined' ? screen.orientation : undefined) as
+          | (ScreenOrientation & { unlock?: () => void })
+          | undefined;
+        ori?.unlock?.();
+      } catch {
+        // ignore orientation unlock restrictions
+      }
     };
   }, []);
 
@@ -1665,6 +1771,21 @@ export function PlaybackPreviewPlayer({
     }
   }
 
+  function handleCycleOrientationMode() {
+    const next: 'auto' | 'landscape' | 'portrait' =
+      orientationMode === 'auto'
+        ? 'landscape'
+        : orientationMode === 'landscape'
+          ? 'portrait'
+          : 'auto';
+    setOrientationMode(next);
+    applyOrientationPreference(next);
+    window.setTimeout(() => {
+      applyAspectRatio();
+      if (useSingleNativeEngine) scheduleDockedBoundsSync();
+    }, 180);
+  }
+
   function handleToggleFullscreen() {
     setResizeIndicator(null);
     const nextFs = !isFullscreen;
@@ -1672,6 +1793,15 @@ export function PlaybackPreviewPlayer({
       setIsFloating(false);
     }
     setIsFullscreen(nextFs);
+    if (nextFs) {
+      // Default to gravity-sensor auto rotation when entering fullscreen
+      setOrientationMode('auto');
+      applyOrientationPreference('auto');
+    } else {
+      nativeFsEnteredRef.current = false;
+      setOrientationMode('auto');
+      applyOrientationPreference('auto');
+    }
     const el = cardRef.current as
       | (HTMLDivElement & {
           webkitRequestFullscreen?: () => Promise<void> | void;
@@ -1684,9 +1814,15 @@ export function PlaybackPreviewPlayer({
     try {
       if (nextFs) {
         if (el?.requestFullscreen) {
-          void el.requestFullscreen().catch(() => {});
+          void el
+            .requestFullscreen()
+            .then(() => {
+              nativeFsEnteredRef.current = true;
+            })
+            .catch(() => {});
         } else if (el?.webkitRequestFullscreen) {
           void el.webkitRequestFullscreen();
+          nativeFsEnteredRef.current = true;
         }
       } else {
         if (document.fullscreenElement) {
@@ -1698,15 +1834,19 @@ export function PlaybackPreviewPlayer({
     } catch {
       // CSS immersive fullscreen fallback still stays active seamlessly
     }
-    if (useSingleNativeEngine) {
-      window.setTimeout(() => scheduleDockedBoundsSync(), 180);
-    }
+    window.setTimeout(() => {
+      applyAspectRatio();
+      if (useSingleNativeEngine) scheduleDockedBoundsSync();
+    }, 180);
   }
 
   function handleToggleFloatingPip() {
     setResizeIndicator(null);
     if (isFullscreen) {
+      nativeFsEnteredRef.current = false;
       setIsFullscreen(false);
+      setOrientationMode('auto');
+      applyOrientationPreference('auto');
       if (document.fullscreenElement) {
         void document.exitFullscreen?.().catch(() => {});
       }
@@ -1765,7 +1905,10 @@ export function PlaybackPreviewPlayer({
       await handleToggleSystemPip();
     }
     if (isFullscreen) {
+      nativeFsEnteredRef.current = false;
       setIsFullscreen(false);
+      setOrientationMode('auto');
+      applyOrientationPreference('auto');
       if (document.fullscreenElement) {
         void document.exitFullscreen?.().catch(() => {});
       }
@@ -2218,7 +2361,7 @@ export function PlaybackPreviewPlayer({
         data-fullscreen={isFullscreen ? 'true' : 'false'}
         className={
           isFullscreen
-            ? 'fixed inset-0 z-[70] w-screen h-screen bg-black text-white flex flex-col overflow-hidden focus:outline-none'
+            ? 'fixed inset-0 z-[70] h-[100dvh] w-full bg-black text-white flex flex-col overflow-hidden focus:outline-none'
             : isFloating
               ? 'fixed z-50 rounded-2xl border border-white/15 bg-slate-950/95 text-white overflow-hidden shadow-2xl shadow-slate-950/80 ring-1 ring-sky-400/20 focus:outline-none'
               : 'rounded-xl border border-slate-800 bg-slate-950 text-white overflow-hidden shadow-sm focus:outline-none focus:ring-2 focus:ring-sky-500/40'
@@ -2347,8 +2490,71 @@ export function PlaybackPreviewPlayer({
               )}
             </button>
 
-            {/* Unified 3-mode icon-only segmented window switcher (Inline | In-App PiP | Top-Layer/Desktop) */}
+            {/* Orientation lock toggle (visible inside fullscreen: Auto gravity sensor / Landscape / Portrait) */}
+            {isFullscreen && !errorMsg && (
+              <button
+                type="button"
+                data-testid="preview-orientation-lock-btn"
+                onClick={handleCycleOrientationMode}
+                aria-label={
+                  orientationMode === 'auto'
+                    ? '当前自动随重力旋转，点击锁定横屏'
+                    : orientationMode === 'landscape'
+                      ? '当前已锁定横屏，点击锁定竖屏'
+                      : '当前已锁定竖屏，点击恢复自动旋转'
+                }
+                title={
+                  orientationMode === 'auto'
+                    ? '自动随重力感应旋转（点击锁定横屏）'
+                    : orientationMode === 'landscape'
+                      ? '已锁定横屏（点击锁定竖屏）'
+                      : '已锁定竖屏（点击恢复自动旋转）'
+                }
+                className={`h-6 px-2 inline-flex items-center gap-1 rounded-md text-[10px] font-medium transition-all ${
+                  orientationMode === 'auto'
+                    ? 'bg-slate-800/90 text-slate-200 hover:bg-slate-700 border border-white/10'
+                    : 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/45 hover:bg-amber-500/30'
+                }`}
+              >
+                {orientationMode === 'auto' ? (
+                  <Unlock className="h-3 w-3 shrink-0" />
+                ) : (
+                  <Lock className="h-3 w-3 shrink-0" />
+                )}
+                <span>
+                  {orientationMode === 'auto'
+                    ? '自动'
+                    : orientationMode === 'landscape'
+                      ? '横屏'
+                      : '竖屏'}
+                </span>
+              </button>
+            )}
+
+            {/* Standalone Fullscreen toggle (keeps original 3-mode switcher design clean and intact) */}
             {!errorMsg && (
+              <button
+                type="button"
+                data-testid="preview-fullscreen-btn"
+                onClick={handleToggleFullscreen}
+                aria-label={isFullscreen ? '退出全屏' : '全屏播放'}
+                title={isFullscreen ? '退出全屏 (F / Esc)' : '全屏播放 (F)'}
+                className={`h-6 w-6 inline-flex items-center justify-center rounded-md transition-all duration-150 ${
+                  isFullscreen
+                    ? 'bg-blue-600 text-white shadow-sm shadow-blue-500/40'
+                    : 'text-slate-300 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                {isFullscreen ? (
+                  <Minimize2 className="h-3.5 w-3.5" />
+                ) : (
+                  <Maximize2 className="h-3.5 w-3.5" />
+                )}
+              </button>
+            )}
+
+            {/* Restored original 3-mode icon-only segmented window switcher (Inline | In-App PiP | Top-Layer/Desktop) */}
+            {!errorMsg && !isFullscreen && (
               <div
                 className="inline-flex items-center rounded-lg bg-slate-800/90 border border-white/10 p-0.5 gap-0.5"
                 role="group"
@@ -2361,31 +2567,12 @@ export function PlaybackPreviewPlayer({
                   aria-label="内嵌播放"
                   title="内嵌播放"
                   className={`h-6 w-6 inline-flex items-center justify-center rounded-md transition-all duration-150 ${
-                    !isFloating && !isFullscreen && !isPhoneOverlayActive && !isSystemPip
+                    !isFloating && !isPhoneOverlayActive && !isSystemPip
                       ? 'bg-slate-600/90 text-white shadow-sm'
                       : 'text-slate-400 hover:text-white hover:bg-white/5'
                   }`}
                 >
                   <Square className="h-3 w-3" />
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="preview-fullscreen-btn"
-                  onClick={handleToggleFullscreen}
-                  aria-label={isFullscreen ? '退出全屏' : '全屏播放'}
-                  title={isFullscreen ? '退出全屏 (F / Esc)' : '全屏播放 (F)'}
-                  className={`h-6 w-6 inline-flex items-center justify-center rounded-md transition-all duration-150 ${
-                    isFullscreen
-                      ? 'bg-blue-600 text-white shadow-sm shadow-blue-500/40'
-                      : 'text-slate-400 hover:text-white hover:bg-white/5'
-                  }`}
-                >
-                  {isFullscreen ? (
-                    <Minimize2 className="h-3.5 w-3.5" />
-                  ) : (
-                    <Maximize2 className="h-3.5 w-3.5" />
-                  )}
                 </button>
 
                 <button
@@ -2596,17 +2783,25 @@ export function PlaybackPreviewPlayer({
           </div>
         ) : (
           <div
-            ref={videoWrapRef}
-            onTouchStart={handleVideoTouchStart}
-            onTouchMove={handleVideoTouchMove}
-            onTouchEnd={handleVideoTouchEnd}
-            onTouchCancel={handleVideoTouchEnd}
+            ref={fullscreenStageRef}
             className={
               isFullscreen
-                ? 'relative flex-1 min-h-0 w-full bg-black flex items-center justify-center'
-                : 'relative aspect-video bg-black'
+                ? 'relative flex-1 min-h-0 w-full bg-black flex items-center justify-center overflow-hidden'
+                : 'w-full'
             }
-            onClick={() => {
+          >
+            <div
+              ref={videoWrapRef}
+              onTouchStart={handleVideoTouchStart}
+              onTouchMove={handleVideoTouchMove}
+              onTouchEnd={handleVideoTouchEnd}
+              onTouchCancel={handleVideoTouchEnd}
+              className={
+                isFullscreen
+                  ? 'relative bg-black shrink-0 overflow-hidden'
+                  : 'relative aspect-video bg-black'
+              }
+              onClick={() => {
               if (useSingleNativeEngine && !isPhoneOverlayActive) {
                 handleTogglePlayPause();
               }
@@ -2763,6 +2958,7 @@ export function PlaybackPreviewPlayer({
                 </span>
               </div>
             )}
+            </div>
           </div>
         )}
 
