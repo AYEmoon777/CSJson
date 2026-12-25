@@ -220,6 +220,19 @@ interface ExtractorWorkbenchProps {
   ) => void;
   pendingHistoryInspect?: { detailUrl?: string; siteUrl?: string; triggerId: number } | null;
   onConsumePendingHistoryInspect?: () => void;
+  onOpenGlobalPlayer?: (session: {
+    src: string;
+    rawUrl: string;
+    streamType: 'hls' | 'mp4' | 'dash';
+    title: string;
+    requestHeaders?: CapturedStreamHeaders;
+    embedUrl?: string;
+    pageUrl?: string;
+    useProxy: boolean;
+    initialSeekSeconds?: number;
+    historyId?: string;
+    historyItem?: import('../lib/watchHistory').WatchHistoryItem;
+  }) => void;
 }
 
 type InputMode = 'auto' | 'url' | 'html';
@@ -261,6 +274,7 @@ export function ExtractorWorkbench({
   onUpdateWatchProgress,
   pendingHistoryInspect = null,
   onConsumePendingHistoryInspect,
+  onOpenGlobalPlayer,
 }: ExtractorWorkbenchProps) {
   const [newCatName, setNewCatName] = useState('');
   const [newCatPath, setNewCatPath] = useState('');
@@ -2405,11 +2419,30 @@ export function ExtractorWorkbench({
           : undefined,
       incrementWatchCount: true,
     });
+    const streamSrc = buildMediaProxyUrl(route.streamUrl, activeToken, originalRouteIdx);
+    const playerTitle = `${pv.testedTitle || selectedSite?.name || '影片'} · ${route.serverLabel}`;
+    const useProxyFlag = isSiteProxyEnabled(selectedSite);
+    if (onOpenGlobalPlayer) {
+      setPreviewRoute(null);
+      onOpenGlobalPlayer({
+        src: streamSrc,
+        rawUrl: route.streamUrl,
+        streamType: route.streamType,
+        title: playerTitle,
+        requestHeaders: normalizedHeaders,
+        embedUrl: route.embedUrl,
+        pageUrl,
+        useProxy: useProxyFlag,
+        initialSeekSeconds,
+        historyId,
+      });
+      return;
+    }
     setPreviewRoute({
-      src: buildMediaProxyUrl(route.streamUrl, activeToken, originalRouteIdx),
+      src: streamSrc,
       rawUrl: route.streamUrl,
       streamType: route.streamType,
-      title: `${pv.testedTitle || selectedSite?.name || '影片'} · ${route.serverLabel}`,
+      title: playerTitle,
       requestHeaders: normalizedHeaders,
       embedUrl: route.embedUrl,
       pageUrl,

@@ -469,3 +469,258 @@ export function saveWatchHistoryLayout(layout: WatchHistoryLayout): void {
     // ignore
   }
 }
+
+export const WATCH_HISTORY_EXPORT_FORMAT = 'watch-history' as const;
+export const WATCH_HISTORY_EXPORT_SCHEMA_VERSION = 1 as const;
+
+export interface WatchHistoryExportItem {
+  id: string;
+  title: string;
+  siteName?: string;
+  siteUrl?: string;
+  detailUrl?: string;
+  pageUrl?: string;
+  embedUrl?: string;
+  streamType?: 'hls' | 'mp4' | 'dash';
+  serverLabel?: string;
+  referer?: string;
+  origin?: string;
+  resolutionLabel?: string;
+  captureMethod?: string;
+  episodeLabel?: string;
+  lineName?: string;
+  isSeries?: boolean;
+  useProxy?: boolean;
+  requiresChallenge?: boolean;
+  currentTimeSeconds: number;
+  durationSeconds: number;
+  progressRatio: number;
+  completed: boolean;
+  watchCount: number;
+  firstWatchedAt: string;
+  lastWatchedAt: string;
+  notes?: string[];
+}
+
+export interface WatchHistoryExportFile {
+  schemaVersion: 1;
+  app: 'CloudStreamForge';
+  format: 'watch-history';
+  exportedAt: string;
+  includesCovers: false;
+  includesMedia: false;
+  count: number;
+  items: WatchHistoryExportItem[];
+}
+
+/**
+ * Exports lightweight watch history JSON containing ONLY metadata and playback positions.
+ * Explicitly excludes cover images, data URLs, video files/streams, and temporary cookies.
+ */
+export function buildWatchHistoryExportPayload(
+  items: WatchHistoryItem[],
+  nowIso = new Date().toISOString()
+): WatchHistoryExportFile {
+  const cleanItems: WatchHistoryExportItem[] = items.slice(0, MAX_WATCH_HISTORY_ITEMS).map((item) => {
+    const metrics = computeProgressMetrics(item.currentTimeSeconds, item.durationSeconds);
+    return {
+      id: item.id,
+      title: item.title,
+      ...(item.siteName ? { siteName: item.siteName } : {}),
+      ...(item.siteUrl ? { siteUrl: item.siteUrl } : {}),
+      ...(item.detailUrl ? { detailUrl: item.detailUrl } : {}),
+      ...(item.pageUrl ? { pageUrl: item.pageUrl } : {}),
+      ...(item.embedUrl ? { embedUrl: item.embedUrl } : {}),
+      ...(item.streamType ? { streamType: item.streamType } : {}),
+      ...(item.serverLabel ? { serverLabel: item.serverLabel } : {}),
+      ...(item.referer ? { referer: item.referer } : {}),
+      ...(item.origin ? { origin: item.origin } : {}),
+      ...(item.resolutionLabel ? { resolutionLabel: item.resolutionLabel } : {}),
+      ...(item.captureMethod ? { captureMethod: item.captureMethod } : {}),
+      ...(item.episodeLabel ? { episodeLabel: item.episodeLabel } : {}),
+      ...(item.lineName ? { lineName: item.lineName } : {}),
+      ...(item.isSeries !== undefined ? { isSeries: item.isSeries } : {}),
+      ...(item.useProxy !== undefined ? { useProxy: item.useProxy } : {}),
+      ...(item.requiresChallenge !== undefined ? { requiresChallenge: item.requiresChallenge } : {}),
+      currentTimeSeconds: metrics.currentTimeSeconds,
+      durationSeconds: metrics.durationSeconds,
+      progressRatio: metrics.progressRatio,
+      completed: metrics.completed,
+      watchCount: Math.max(1, Math.floor(item.watchCount || 1)),
+      firstWatchedAt: item.firstWatchedAt || nowIso,
+      lastWatchedAt: item.lastWatchedAt || nowIso,
+      ...(item.notes && item.notes.length > 0 ? { notes: item.notes.slice(0, 8) } : {}),
+    };
+  });
+
+  return {
+    schemaVersion: WATCH_HISTORY_EXPORT_SCHEMA_VERSION,
+    app: 'CloudStreamForge',
+    format: WATCH_HISTORY_EXPORT_FORMAT,
+    exportedAt: nowIso,
+    includesCovers: false,
+    includesMedia: false,
+    count: cleanItems.length,
+    items: cleanItems,
+  };
+}
+
+export function buildWatchHistoryExportFilename(date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `cloudstream-watch-history-${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(
+    date.getDate()
+  )}-${pad(date.getHours())}${pad(date.getMinutes())}.json`;
+}
+
+export function serializeWatchHistoryExport(items: WatchHistoryItem[]): string {
+  return JSON.stringify(buildWatchHistoryExportPayload(items), null, 2);
+}
+
+export function parseWatchHistoryImportText(rawText: string):
+  | { ok: true; items: WatchHistoryItem[]; exportedAt?: string }
+  | { ok: false; error: string } {
+  try {
+    const parsed = JSON.parse(rawText) as Partial<WatchHistoryExportFile>;
+    if (!parsed || typeof parsed !== 'object') {
+      return { ok: false, error: '无效的历史记录 JSON 文件' };
+    }
+    if (parsed.format !== WATCH_HISTORY_EXPORT_FORMAT || !Array.isArray(parsed.items)) {
+      return { ok: false, error: '不是有效的观看历史导出文件' };
+    }
+    const items: WatchHistoryItem[] = [];
+    for (const raw of parsed.items) {
+      if (!raw || typeof raw !== 'object' || typeof raw.title !== 'string' || !raw.title.trim()) {
+        continue;
+      }
+      const metrics = computeProgressMetrics(raw.currentTimeSeconds ?? 0, raw.durationSeconds ?? 0);
+      items.push({
+        id:
+          typeof raw.id === 'string' && raw.id.trim()
+            ? raw.id.trim()
+            : buildWatchHistoryKey(raw),
+        title: raw.title.trim(),
+        siteName: sanitizeOptionalString(raw.siteName),
+        siteUrl: sanitizeOptionalString(raw.siteUrl),
+        detailUrl: sanitizeOptionalString(raw.detailUrl),
+        pageUrl: sanitizeOptionalString(raw.pageUrl),
+        embedUrl: sanitizeOptionalString(raw.embedUrl),
+        streamType:
+          raw.streamType === 'mp4' || raw.streamType === 'dash' || raw.streamType === 'hls'
+            ? raw.streamType
+            : undefined,
+        serverLabel: sanitizeOptionalString(raw.serverLabel),
+        referer: sanitizeOptionalString(raw.referer),
+        origin: sanitizeOptionalString(raw.origin),
+        resolutionLabel: sanitizeOptionalString(raw.resolutionLabel),
+        captureMethod: sanitizeOptionalString(raw.captureMethod),
+        episodeLabel: sanitizeOptionalString(raw.episodeLabel),
+        lineName: sanitizeOptionalString(raw.lineName),
+        isSeries: typeof raw.isSeries === 'boolean' ? raw.isSeries : undefined,
+        useProxy: typeof raw.useProxy === 'boolean' ? raw.useProxy : undefined,
+        requiresChallenge:
+          typeof raw.requiresChallenge === 'boolean' ? raw.requiresChallenge : undefined,
+        currentTimeSeconds: metrics.currentTimeSeconds,
+        durationSeconds: metrics.durationSeconds,
+        progressRatio: metrics.progressRatio,
+        completed: metrics.completed,
+        watchCount: Math.max(1, Math.floor(raw.watchCount || 1)),
+        firstWatchedAt: sanitizeOptionalString(raw.firstWatchedAt) || new Date().toISOString(),
+        lastWatchedAt: sanitizeOptionalString(raw.lastWatchedAt) || new Date().toISOString(),
+        notes: mergeUniqueNotes(Array.isArray(raw.notes) ? raw.notes : undefined),
+      });
+    }
+    return {
+      ok: true,
+      items: items.slice(0, MAX_WATCH_HISTORY_ITEMS),
+      exportedAt: typeof parsed.exportedAt === 'string' ? parsed.exportedAt : undefined,
+    };
+  } catch {
+    return { ok: false, error: '历史记录文件 JSON 解析失败' };
+  }
+}
+
+export function mergeWatchHistoryItems(
+  existing: WatchHistoryItem[],
+  incoming: WatchHistoryItem[],
+  mode: 'merge' | 'replace' = 'merge'
+): WatchHistoryItem[] {
+  if (mode === 'replace') {
+    return [...incoming]
+      .sort((a, b) => (Date.parse(b.lastWatchedAt) || 0) - (Date.parse(a.lastWatchedAt) || 0))
+      .slice(0, MAX_WATCH_HISTORY_ITEMS);
+  }
+  const byId = new Map<string, WatchHistoryItem>();
+  for (const item of existing) {
+    byId.set(item.id, item);
+  }
+  for (const inc of incoming) {
+    const prev = byId.get(inc.id);
+    if (!prev) {
+      byId.set(inc.id, inc);
+      continue;
+    }
+    const prevTs = Date.parse(prev.lastWatchedAt) || 0;
+    const incTs = Date.parse(inc.lastWatchedAt) || 0;
+    const newer = incTs >= prevTs ? inc : prev;
+    const older = incTs >= prevTs ? prev : inc;
+    byId.set(inc.id, {
+      ...older,
+      ...newer,
+      // Preserve any already-resolved posterUrl or streamUrl on merge
+      posterUrl: newer.posterUrl || older.posterUrl,
+      streamUrl: newer.streamUrl || older.streamUrl,
+      watchCount: Math.max(prev.watchCount, inc.watchCount),
+    });
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => (Date.parse(b.lastWatchedAt) || 0) - (Date.parse(a.lastWatchedAt) || 0))
+    .slice(0, MAX_WATCH_HISTORY_ITEMS);
+}
+
+/**
+ * Extracts a remote cover/poster URL from a detail page HTML snippet so exported
+ * image-free watch history records can lazily restore covers when scrolled into view.
+ */
+export function extractPosterUrlFromHtml(html: string, baseUrl: string): string | null {
+  if (!html) return null;
+  const resolve = (raw?: string): string | null => {
+    const cleaned = (raw || '').trim().replace(/&amp;/g, '&');
+    if (!cleaned || cleaned.startsWith('data:') || cleaned.startsWith('javascript:')) return null;
+    if (/logo|icon|avatar|favicon|placeholder|loading|spinner|blank\./i.test(cleaned)) return null;
+    try {
+      const abs = new URL(cleaned, baseUrl).toString();
+      return /^https?:\/\//i.test(abs) ? abs : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const metaPatterns = [
+    /<meta[^>]+(?:property|name)=["'](?:og:image|og:image:secure_url|twitter:image|twitter:image:src)["'][^>]+content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["'](?:og:image|og:image:secure_url|twitter:image|twitter:image:src)["']/i,
+  ];
+  for (const re of metaPatterns) {
+    const m = html.match(re);
+    const url = resolve(m?.[1]);
+    if (url) return url;
+  }
+
+  // Fallback: JSON-LD thumbnailUrl / image
+  const jsonThumb = html.match(/"(?:thumbnailUrl|poster|image)"\s*:\s*"(https?:[^"]+)"/i);
+  if (jsonThumb?.[1]) {
+    const url = resolve(jsonThumb[1].replace(/\\\//g, '/'));
+    if (url) return url;
+  }
+
+  // Fallback: first plausible poster/cover <img>
+  const imgMatches = html.matchAll(
+    /<img[^>]+(?:data-src|data-original|data-lazy-src|src)=["']([^"']+)["'][^>]*>/gi
+  );
+  for (const m of imgMatches) {
+    const url = resolve(m[1]);
+    if (url && /\.(?:jpe?g|png|webp|avif)(?:[?#]|$)/i.test(url)) {
+      return url;
+    }
+  }
+  return null;
+}

@@ -160,3 +160,68 @@ test('formatting helpers and smart resume detection behave as expected', () => {
   }).record;
   assert.equal(shouldAutoResumeViaSniff(freshDirect), false);
 });
+
+test('export excludes cover images and video streams; import + merge restores cleanly', async () => {
+  const {
+    buildWatchHistoryExportPayload,
+    serializeWatchHistoryExport,
+    parseWatchHistoryImportText,
+    mergeWatchHistoryItems,
+    extractPosterUrlFromHtml,
+  } = await import('./watchHistory.ts');
+
+  const source = upsertWatchHistory([], {
+    title: '轻量化导出测试',
+    siteName: 'DemoSite',
+    siteUrl: 'https://demo.example.com',
+    detailUrl: 'https://demo.example.com/vod/42',
+    posterUrl: 'data:image/jpeg;base64,FAKEIMAGE',
+    streamUrl: 'https://cdn.example.com/secret/video.m3u8?token=xyz',
+    streamType: 'hls',
+    currentTimeSeconds: 320,
+    durationSeconds: 1200,
+    nowIso: '2026-12-25T05:00:00.000Z',
+  }).items;
+
+  const payload = buildWatchHistoryExportPayload(source, '2026-12-25T06:00:00.000Z');
+  assert.equal(payload.includesCovers, false);
+  assert.equal(payload.includesMedia, false);
+  assert.equal(payload.count, 1);
+
+  const json = serializeWatchHistoryExport(source);
+  assert.equal(json.includes('FAKEIMAGE'), false);
+  assert.equal(json.includes('video.m3u8'), false);
+  assert.equal(json.includes('posterUrl'), false);
+  assert.equal(json.includes('streamUrl'), false);
+
+  const parsed = parseWatchHistoryImportText(json);
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+  assert.equal(parsed.items.length, 1);
+  assert.equal(parsed.items[0].currentTimeSeconds, 320);
+  assert.equal(parsed.items[0].posterUrl, undefined);
+
+  const existingWithPoster = upsertWatchHistory([], {
+    title: '轻量化导出测试',
+    detailUrl: 'https://demo.example.com/vod/42',
+    posterUrl: 'https://img.example.com/poster42.jpg',
+    currentTimeSeconds: 100,
+    durationSeconds: 1200,
+    nowIso: '2026-12-25T04:00:00.000Z',
+  }).items;
+
+  const merged = mergeWatchHistoryItems(existingWithPoster, parsed.items, 'merge');
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].currentTimeSeconds, 320);
+  assert.equal(merged[0].posterUrl, 'https://img.example.com/poster42.jpg');
+
+  const html = `
+    <html><head>
+      <meta property="og:image" content="/uploads/cover-42.jpg?v=1" />
+    </head><body></body></html>
+  `;
+  assert.equal(
+    extractPosterUrlFromHtml(html, 'https://demo.example.com/vod/42'),
+    'https://demo.example.com/uploads/cover-42.jpg?v=1'
+  );
+});

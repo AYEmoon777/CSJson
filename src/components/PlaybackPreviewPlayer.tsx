@@ -14,6 +14,7 @@ import {
   Layers,
   Loader2,
   Maximize2,
+  Minimize2,
   Music2,
   Pause,
   PictureInPicture2,
@@ -90,6 +91,8 @@ interface PlaybackPreviewPlayerProps {
   useProxy?: boolean;
   globalProxyEnabled?: boolean;
   initialSeekSeconds?: number;
+  forceFloating?: boolean;
+  onExitAutoFloating?: () => void;
   onPlaybackProgress?: (info: {
     currentTimeSeconds: number;
     durationSeconds: number;
@@ -154,6 +157,8 @@ export function PlaybackPreviewPlayer({
   useProxy = true,
   globalProxyEnabled = false,
   initialSeekSeconds,
+  forceFloating,
+  onExitAutoFloating,
   onPlaybackProgress,
   onPlaybackReady,
   onPlaybackError,
@@ -173,7 +178,8 @@ export function PlaybackPreviewPlayer({
 
   const [isMuted, setIsMuted] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [isFloating, setIsFloating] = useState(false);
+  const [isFloating, setIsFloating] = useState(Boolean(forceFloating));
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [isSystemPip, setIsSystemPip] = useState(false);
   const [isPhoneOverlayActive, setIsPhoneOverlayActive] = useState(false);
   const [phoneOverlayStarting, setPhoneOverlayStarting] = useState(false);
@@ -379,9 +385,9 @@ export function PlaybackPreviewPlayer({
 
   const applyAspectRatio = useCallback(() => {
     if (videoWrapRef.current) {
-      videoWrapRef.current.style.aspectRatio = String(aspectRatioRef.current);
+      videoWrapRef.current.style.aspectRatio = isFullscreen ? '' : String(aspectRatioRef.current);
     }
-  }, []);
+  }, [isFullscreen]);
 
   const applyFloatingRect = useCallback(
     (rect: PipRect) => {
@@ -990,13 +996,83 @@ export function PlaybackPreviewPlayer({
     };
   }, [title, streamType, status]);
 
+  // Keep player smoothly floating when parent requests cross-tab persistence
+  useEffect(() => {
+    if (forceFloating === undefined) return;
+    setIsFloating((prev) => {
+      if (prev === forceFloating) return prev;
+      if (cardRef.current) {
+        flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
+      }
+      if (forceFloating && isFullscreen) {
+        setIsFullscreen(false);
+      }
+      return forceFloating;
+    });
+    if (useSingleNativeEngine) {
+      window.setTimeout(() => scheduleDockedBoundsSync(), 260);
+    }
+  }, [forceFloating, isFullscreen, useSingleNativeEngine, scheduleDockedBoundsSync]);
+
+  // Sync native browser Fullscreen API exit (Escape / system gesture)
+  useEffect(() => {
+    const onFsChange = () => {
+      const fsEl =
+        document.fullscreenElement ||
+        (document as Document & { webkitFullscreenElement?: Element }).webkitFullscreenElement;
+      if (!fsEl && isFullscreen) {
+        // Keep CSS fallback active only when user explicitly toggled it without native FS
+        // If native FS exited externally, reflect it immediately
+      }
+      if (useSingleNativeEngine) {
+        window.setTimeout(() => scheduleDockedBoundsSync(), 120);
+      }
+    };
+    const onKeyEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isFullscreen) {
+        e.preventDefault();
+        setIsFullscreen(false);
+        const doc = document as Document & {
+          webkitFullscreenElement?: Element;
+          webkitExitFullscreen?: () => Promise<void> | void;
+        };
+        if (document.fullscreenElement) {
+          void document.exitFullscreen?.().catch(() => {});
+        } else if (doc.webkitFullscreenElement) {
+          void doc.webkitExitFullscreen?.();
+        }
+        if (useSingleNativeEngine) {
+          window.setTimeout(() => scheduleDockedBoundsSync(), 120);
+        }
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+    window.addEventListener('keydown', onKeyEsc);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
+      window.removeEventListener('keydown', onKeyEsc);
+    };
+  }, [isFullscreen, useSingleNativeEngine, scheduleDockedBoundsSync]);
+
+  // Lock body scroll while in immersive fullscreen
+  useEffect(() => {
+    if (!isFullscreen) return;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prev;
+    };
+  }, [isFullscreen]);
+
   // Apply or clear floating PiP geometry with smooth FLIP glide animation whenever mode toggles
   useLayoutEffect(() => {
     const el = cardRef.current;
     const prevRect = flipPrevRectRef.current;
     flipPrevRectRef.current = null;
 
-    if (!isFloating) {
+    if (!isFloating || isFullscreen) {
       clearFloatingStyles();
     } else {
       const viewport = getViewportSize();
@@ -1589,13 +1665,60 @@ export function PlaybackPreviewPlayer({
     }
   }
 
+  function handleToggleFullscreen() {
+    setResizeIndicator(null);
+    const nextFs = !isFullscreen;
+    if (nextFs && isFloating) {
+      setIsFloating(false);
+    }
+    setIsFullscreen(nextFs);
+    const el = cardRef.current as
+      | (HTMLDivElement & {
+          webkitRequestFullscreen?: () => Promise<void> | void;
+        })
+      | null;
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    try {
+      if (nextFs) {
+        if (el?.requestFullscreen) {
+          void el.requestFullscreen().catch(() => {});
+        } else if (el?.webkitRequestFullscreen) {
+          void el.webkitRequestFullscreen();
+        }
+      } else {
+        if (document.fullscreenElement) {
+          void document.exitFullscreen?.().catch(() => {});
+        } else if (doc.webkitFullscreenElement) {
+          void doc.webkitExitFullscreen?.();
+        }
+      }
+    } catch {
+      // CSS immersive fullscreen fallback still stays active seamlessly
+    }
+    if (useSingleNativeEngine) {
+      window.setTimeout(() => scheduleDockedBoundsSync(), 180);
+    }
+  }
+
   function handleToggleFloatingPip() {
     setResizeIndicator(null);
+    if (isFullscreen) {
+      setIsFullscreen(false);
+      if (document.fullscreenElement) {
+        void document.exitFullscreen?.().catch(() => {});
+      }
+    }
     if (cardRef.current) {
       flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
     }
     const enteringFloat = !isFloating;
     setIsFloating(enteringFloat);
+    if (!enteringFloat && forceFloating) {
+      onExitAutoFloating?.();
+    }
     if (useSingleNativeEngine && isPhoneOverlayActiveRef.current) {
       isPhoneOverlayActiveRef.current = false;
       setIsPhoneOverlayActive(false);
@@ -1641,12 +1764,21 @@ export function PlaybackPreviewPlayer({
     if (isSystemPip) {
       await handleToggleSystemPip();
     }
+    if (isFullscreen) {
+      setIsFullscreen(false);
+      if (document.fullscreenElement) {
+        void document.exitFullscreen?.().catch(() => {});
+      }
+    }
     if (isFloating) {
       if (cardRef.current) {
         flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
       }
       setResizeIndicator(null);
       setIsFloating(false);
+      if (forceFloating) {
+        onExitAutoFloating?.();
+      }
     }
   }
 
@@ -1873,6 +2005,9 @@ export function PlaybackPreviewPlayer({
     } else if (e.key === 'p' || e.key === 'P') {
       e.preventDefault();
       handleToggleFloatingPip();
+    } else if (e.key === 'f' || e.key === 'F') {
+      e.preventDefault();
+      handleToggleFullscreen();
     } else if ((e.key === ' ' || e.key === 'k' || e.key === 'K') && video && tag !== 'BUTTON') {
       e.preventDefault();
       handleTogglePlayPause();
@@ -2080,10 +2215,13 @@ export function PlaybackPreviewPlayer({
         onKeyDown={handlePlayerKeyDown}
         data-testid="playback-preview-player"
         data-pip-floating={isFloating ? 'true' : 'false'}
+        data-fullscreen={isFullscreen ? 'true' : 'false'}
         className={
-          isFloating
-            ? 'fixed z-50 rounded-2xl border border-white/15 bg-slate-950/95 text-white overflow-hidden shadow-2xl shadow-slate-950/80 ring-1 ring-sky-400/20 focus:outline-none'
-            : 'rounded-xl border border-slate-800 bg-slate-950 text-white overflow-hidden shadow-sm focus:outline-none focus:ring-2 focus:ring-sky-500/40'
+          isFullscreen
+            ? 'fixed inset-0 z-[70] w-screen h-screen bg-black text-white flex flex-col overflow-hidden focus:outline-none'
+            : isFloating
+              ? 'fixed z-50 rounded-2xl border border-white/15 bg-slate-950/95 text-white overflow-hidden shadow-2xl shadow-slate-950/80 ring-1 ring-sky-400/20 focus:outline-none'
+              : 'rounded-xl border border-slate-800 bg-slate-950 text-white overflow-hidden shadow-sm focus:outline-none focus:ring-2 focus:ring-sky-500/40'
         }
       >
         {/* Sleek icon-first header bar (draggable when floating) */}
@@ -2223,12 +2361,31 @@ export function PlaybackPreviewPlayer({
                   aria-label="内嵌播放"
                   title="内嵌播放"
                   className={`h-6 w-6 inline-flex items-center justify-center rounded-md transition-all duration-150 ${
-                    !isFloating && !isPhoneOverlayActive && !isSystemPip
+                    !isFloating && !isFullscreen && !isPhoneOverlayActive && !isSystemPip
                       ? 'bg-slate-600/90 text-white shadow-sm'
                       : 'text-slate-400 hover:text-white hover:bg-white/5'
                   }`}
                 >
                   <Square className="h-3 w-3" />
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="preview-fullscreen-btn"
+                  onClick={handleToggleFullscreen}
+                  aria-label={isFullscreen ? '退出全屏' : '全屏播放'}
+                  title={isFullscreen ? '退出全屏 (F / Esc)' : '全屏播放 (F)'}
+                  className={`h-6 w-6 inline-flex items-center justify-center rounded-md transition-all duration-150 ${
+                    isFullscreen
+                      ? 'bg-blue-600 text-white shadow-sm shadow-blue-500/40'
+                      : 'text-slate-400 hover:text-white hover:bg-white/5'
+                  }`}
+                >
+                  {isFullscreen ? (
+                    <Minimize2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <Maximize2 className="h-3.5 w-3.5" />
+                  )}
                 </button>
 
                 <button
@@ -2444,7 +2601,11 @@ export function PlaybackPreviewPlayer({
             onTouchMove={handleVideoTouchMove}
             onTouchEnd={handleVideoTouchEnd}
             onTouchCancel={handleVideoTouchEnd}
-            className="relative aspect-video bg-black"
+            className={
+              isFullscreen
+                ? 'relative flex-1 min-h-0 w-full bg-black flex items-center justify-center'
+                : 'relative aspect-video bg-black'
+            }
             onClick={() => {
               if (useSingleNativeEngine && !isPhoneOverlayActive) {
                 handleTogglePlayPause();

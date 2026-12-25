@@ -111,27 +111,6 @@ export function SiteMemoryView({
                 <span>同步已验 ({unsyncedVerifiedCount})</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={onOpenRestore}
-              disabled={isRestoringBackup}
-              title="从统一备份恢复仓库与记忆库（支持 .json 与旧版 .zip）"
-              className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Upload className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span>{isRestoringBackup ? '读取中...' : '恢复备份'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onExportBackup}
-              disabled={isExportingBackup || !canBackup}
-              title={`一键备份：${nonEmptyRepoCount} 个非空仓库（共 ${totalSiteCount} 站）及 ${records.length} 条记忆`}
-              className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-500 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span>{isExportingBackup ? '备份中...' : '一键备份'}</span>
-            </button>
           </div>
         </div>
 

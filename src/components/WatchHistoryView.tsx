@@ -4,6 +4,7 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  Download,
   ExternalLink,
   Film,
   Grid2x2,
@@ -19,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  extractPosterUrlFromHtml,
   filterWatchHistory,
   formatHistoryTime,
   formatRelativeWatchTime,
@@ -29,6 +31,18 @@ import {
   type WatchHistoryItem,
   type WatchHistoryLayout,
 } from '../lib/watchHistory';
+import {
+  blobToDataUrl,
+  getCachedPoster,
+  getCachedPosterSync,
+  setCachedPoster,
+} from '../lib/posterCache';
+import {
+  fetchNativePageHtml,
+  getEphemeralHostSession,
+  isNativePageHtmlAvailable,
+  proxyAwareFetch,
+} from '../lib/nativeBrowser';
 import { SmartPosterImage } from './SmartPosterImage';
 
 export interface WatchHistoryResumeStatus {
@@ -40,6 +54,7 @@ export interface WatchHistoryResumeStatus {
 interface WatchHistoryViewProps {
   items: WatchHistoryItem[];
   globalProxyEnabled?: boolean;
+  activePlayingId?: string | null;
   resumeStatus?: WatchHistoryResumeStatus | null;
   onResumePlay: (
     item: WatchHistoryItem,
@@ -47,6 +62,8 @@ interface WatchHistoryViewProps {
   ) => void;
   onOpenInWorkbench: (item: WatchHistoryItem) => void;
   onOpenInBrowser: (url: string, useProxy?: boolean) => void;
+  onPosterResolved?: (id: string, posterUrl: string) => void;
+  onExportHistory?: () => void;
   onDeleteItem: (id: string) => void;
   onClearAll: () => void;
   onGoToExtractor: () => void;
@@ -58,6 +75,234 @@ const FILTER_OPTIONS: { id: WatchHistoryFilter; label: string }[] = [
   { id: 'completed', label: '已看完' },
   { id: 'series', label: '剧集' },
 ];
+
+// Track in-flight poster fetches across renders so scrolling back/forth never duplicates requests
+const inFlightPosterResolutions = new Set<string>();
+
+async function tryPersistPosterBytes(
+  id: string,
+  posterUrl: string,
+  useProxy?: boolean
+): Promise<string | null> {
+  try {
+    const res = await proxyAwareFetch(
+      posterUrl,
+      { method: 'GET', headers: { Accept: 'image/*,*/*;q=0.8' } },
+      useProxy !== false
+    );
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    const dataUrl = await blobToDataUrl(blob);
+    if (dataUrl) {
+      await setCachedPoster(id, dataUrl, posterUrl);
+      return dataUrl;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+interface HistoryLazyPosterProps {
+  item: WatchHistoryItem;
+  className?: string;
+  fallbackClassName?: string;
+  showLabel?: boolean;
+  onPosterResolved?: (id: string, posterUrl: string) => void;
+  onResolvedSrc?: (src: string | undefined) => void;
+}
+
+/**
+ * Streams & persists cover images strictly when the card enters the viewport.
+ * - Already cached in memory/IndexedDB => instant render, ZERO repeat network fetch.
+ * - Missing posterUrl (e.g., restored from image-free export) => silently fetches detail HTML
+ *   reusing ephemeral site cookies, extracts og:image/poster, saves URL & persists image bytes.
+ */
+function HistoryLazyPoster({
+  item,
+  className,
+  fallbackClassName,
+  showLabel = true,
+  onPosterResolved,
+  onResolvedSrc,
+}: HistoryLazyPosterProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [cachedSrc, setCachedSrc] = useState<string | undefined>(() =>
+    getCachedPosterSync(item.id)
+  );
+  const [remoteUrl, setRemoteUrl] = useState<string | undefined>(item.posterUrl);
+  const [inView, setInView] = useState(false);
+  const [isLoadingMeta, setIsLoadingMeta] = useState(false);
+
+  useEffect(() => {
+    const syncHit = getCachedPosterSync(item.id);
+    if (syncHit) {
+      setCachedSrc(syncHit);
+      onResolvedSrc?.(syncHit);
+      return;
+    }
+    let active = true;
+    void getCachedPoster(item.id).then((persisted) => {
+      if (active && persisted) {
+        setCachedSrc(persisted);
+        onResolvedSrc?.(persisted);
+      }
+    });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [item.id]);
+
+  useEffect(() => {
+    if (item.posterUrl && item.posterUrl !== remoteUrl) {
+      setRemoteUrl(item.posterUrl);
+    }
+  }, [item.posterUrl, remoteUrl]);
+
+  useEffect(() => {
+    if (cachedSrc) {
+      onResolvedSrc?.(cachedSrc);
+      return;
+    }
+    if (remoteUrl) {
+      onResolvedSrc?.(remoteUrl);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cachedSrc, remoteUrl]);
+
+  useEffect(() => {
+    // Already persisted — no observer or repeat fetch needed at all
+    if (cachedSrc) return;
+    const node = containerRef.current;
+    if (!node) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      setInView(true);
+      return;
+    }
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setInView(true);
+          obs.disconnect();
+        }
+      },
+      { rootMargin: '180px 0px' }
+    );
+    obs.observe(node);
+    return () => obs.disconnect();
+  }, [cachedSrc]);
+
+  useEffect(() => {
+    if (!inView || cachedSrc) return;
+    if (inFlightPosterResolutions.has(item.id)) return;
+    let cancelled = false;
+
+    const run = async () => {
+      inFlightPosterResolutions.add(item.id);
+      try {
+        // Case 1: Already have remote poster URL — persist bytes once into IndexedDB
+        if (remoteUrl && /^https?:\/\//i.test(remoteUrl)) {
+          const persisted = await tryPersistPosterBytes(item.id, remoteUrl, item.useProxy);
+          if (!cancelled && persisted) {
+            setCachedSrc(persisted);
+          }
+          return;
+        }
+
+        // Case 2: Exported/restored record without cover image — fetch detail page lazily on scroll
+        const targetPage = getResumeTargetPageUrl(item);
+        if (!targetPage) return;
+        if (!cancelled) setIsLoadingMeta(true);
+
+        let html = '';
+        const session = getEphemeralHostSession(targetPage);
+        if (isNativePageHtmlAvailable()) {
+          const res = await fetchNativePageHtml({
+            url: targetPage,
+            ua: 'mobile',
+            cookie: session?.cookies,
+            useProxy: item.useProxy !== false,
+            timeoutMs: 9000,
+          });
+          if (res?.html) html = res.html;
+        } else {
+          const res = await proxyAwareFetch(
+            targetPage,
+            {
+              method: 'GET',
+              headers: {
+                Accept: 'text/html,application/xhtml+xml',
+                ...(session?.cookies ? { Cookie: session.cookies } : {}),
+              },
+            },
+            item.useProxy !== false
+          );
+          if (res.ok) html = await res.text();
+        }
+
+        if (cancelled || !html) return;
+        const extracted = extractPosterUrlFromHtml(html, targetPage);
+        if (!extracted) return;
+
+        setRemoteUrl(extracted);
+        onPosterResolved?.(item.id, extracted);
+        const persisted = await tryPersistPosterBytes(item.id, extracted, item.useProxy);
+        if (!cancelled && persisted) {
+          setCachedSrc(persisted);
+        }
+      } catch {
+        // Silent lazy-load failure falls back gracefully to clean placeholder
+      } finally {
+        inFlightPosterResolutions.delete(item.id);
+        if (!cancelled) setIsLoadingMeta(false);
+      }
+    };
+
+    void run();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inView, cachedSrc, remoteUrl, item.id]);
+
+  return (
+    <div ref={containerRef} className="w-full h-full flex items-center justify-center">
+      {cachedSrc ? (
+        <img
+          src={cachedSrc}
+          alt={item.title}
+          draggable={false}
+          className={className}
+        />
+      ) : inView && remoteUrl ? (
+        <SmartPosterImage
+          src={remoteUrl}
+          alt={item.title}
+          siteUrl={item.siteUrl || item.detailUrl}
+          useProxy={item.useProxy}
+          className={className}
+          fallbackClassName={fallbackClassName}
+          showLabel={showLabel}
+        />
+      ) : (
+        <div className={fallbackClassName}>
+          {isLoadingMeta ? (
+            <>
+              <Loader2 className="h-5 w-5 animate-spin opacity-60" />
+              {showLabel && <span className="text-[10px]">加载封面中</span>}
+            </>
+          ) : (
+            <>
+              <Film className="h-5 w-5 opacity-60" />
+              {showLabel && <span className="text-[10px]">{inView ? '暂无封面' : '滑入加载'}</span>}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 async function copyTextSafe(text: string): Promise<boolean> {
   if (!text) return false;
@@ -112,10 +357,13 @@ function formatHostLabel(url?: string, fallbackName?: string): string {
 export function WatchHistoryView({
   items,
   globalProxyEnabled = false,
+  activePlayingId = null,
   resumeStatus = null,
   onResumePlay,
   onOpenInWorkbench,
   onOpenInBrowser,
+  onPosterResolved,
+  onExportHistory,
   onDeleteItem,
   onClearAll,
   onGoToExtractor,
@@ -132,6 +380,7 @@ export function WatchHistoryView({
   const [pulseId, setPulseId] = useState<string | null>(null);
   const [hintId, setHintId] = useState<string | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [resolvedBgById, setResolvedBgById] = useState<Record<string, string>>({});
 
   const lastTapRef = useRef<{ id: string; time: number; x: number; y: number } | null>(null);
   const touchMoveRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
@@ -158,7 +407,6 @@ export function WatchHistoryView({
     return items.find((i) => i.id === expandedId) || sheetItemSnapshot;
   }, [expandedId, items, sheetItemSnapshot]);
 
-  // Smooth enter/exit lifecycle for the pull-up floating info card
   useEffect(() => {
     if (expandedId) {
       const found = items.find((i) => i.id === expandedId);
@@ -310,11 +558,11 @@ export function WatchHistoryView({
               )}
             </div>
             <p className="mt-0.5 text-xs text-slate-500">
-              自动记录试播影片与进度；双击封面图可继续观看（失效直链将自动静默抓流或弹框过人机验证后返回）。
+              双击封面继续观看；删除记录仅清理该视频与封面缓存，不会清除同站点 Cookie（短时间免重复验证）。导出不含封面与视频文件，通过右上角「恢复」导入后滑动自动流式补全封面并持久化。
             </p>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
             {/* Layout switch */}
             <div
               role="group"
@@ -351,8 +599,20 @@ export function WatchHistoryView({
               </button>
             </div>
 
-            {items.length > 0 && (
-              confirmClearAll ? (
+            {items.length > 0 && onExportHistory && (
+              <button
+                type="button"
+                onClick={onExportHistory}
+                title="仅导出轻量化历史记录 JSON（不含封面图片、视频文件与 Cookie）"
+                className="inline-flex items-center gap-1 h-8 px-2.5 text-xs font-medium rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 transition-colors whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>导出历史</span>
+              </button>
+            )}
+
+            {items.length > 0 &&
+              (confirmClearAll ? (
                 <div className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-1.5 py-1">
                   <button
                     type="button"
@@ -377,13 +637,13 @@ export function WatchHistoryView({
                 <button
                   type="button"
                   onClick={() => setConfirmClearAll(true)}
+                  title="清空全部观看记录与封面缓存（保留各站点临时 Cookie）"
                   className="inline-flex items-center gap-1 h-8 px-2.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-600 hover:text-red-600 hover:border-red-200 hover:bg-red-50 transition-colors"
                 >
                   <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>清空</span>
                 </button>
-              )
-            )}
+              ))}
           </div>
         </div>
 
@@ -489,6 +749,7 @@ export function WatchHistoryView({
         >
           {filteredItems.map((item) => {
             const isExpanded = expandedId === item.id;
+            const isNowPlaying = activePlayingId === item.id;
             const isBusy = resumeStatus?.itemId === item.id && resumeStatus.phase !== 'error';
             const isResumeErr = resumeStatus?.itemId === item.id && resumeStatus.phase === 'error';
             const pct = Math.round(item.progressRatio * 100);
@@ -505,6 +766,7 @@ export function WatchHistoryView({
             const hostLabel = formatHostLabel(item.siteUrl || item.detailUrl, item.siteName);
             const showPulse = pulseId === item.id;
             const showHint = hintId === item.id && !isBusy && !showPulse;
+            const ambientPoster = resolvedBgById[item.id] || getCachedPosterSync(item.id) || item.posterUrl;
 
             return (
               <article
@@ -512,7 +774,9 @@ export function WatchHistoryView({
                 className={`group bg-white border rounded-xl overflow-hidden transition-shadow flex flex-col ${
                   isExpanded
                     ? 'border-blue-400 ring-2 ring-blue-500/20 shadow-md'
-                    : 'border-slate-200 hover:shadow-sm'
+                    : isNowPlaying
+                      ? 'border-sky-400 ring-1 ring-sky-400/40 shadow-sm'
+                      : 'border-slate-200 hover:shadow-sm'
                 }`}
               >
                 {/* Large Poster Cover with slim bottom-edge progress bar & double-tap resume */}
@@ -534,10 +798,9 @@ export function WatchHistoryView({
                     layout === 'large' ? 'aspect-[16/10]' : 'aspect-[4/3]'
                   }`}
                 >
-                  {/* Soft blurred ambient background prevents harsh letterboxing for portrait or ultrawide posters */}
-                  {item.posterUrl && (
+                  {ambientPoster && (
                     <img
-                      src={item.posterUrl}
+                      src={ambientPoster}
                       alt=""
                       aria-hidden="true"
                       referrerPolicy="no-referrer"
@@ -549,19 +812,29 @@ export function WatchHistoryView({
                   )}
                   <div className="absolute inset-0 bg-gradient-to-t from-black/65 via-transparent to-black/15 pointer-events-none" />
 
-                  <div className="relative z-[1] w-full h-full flex items-center justify-center">
-                    <SmartPosterImage
-                      src={item.posterUrl}
-                      alt={item.title}
-                      siteUrl={item.siteUrl || item.detailUrl}
-                      useProxy={item.useProxy}
+                  <div className="relative z-[1] w-full h-full">
+                    <HistoryLazyPoster
+                      item={item}
                       className="block max-w-full max-h-full w-auto h-full object-contain pointer-events-none select-none"
                       fallbackClassName="flex w-full h-full flex-col items-center justify-center gap-1.5 px-3 text-slate-400 bg-slate-900"
+                      onPosterResolved={onPosterResolved}
+                      onResolvedSrc={(src) => {
+                        if (!src) return;
+                        setResolvedBgById((prev) =>
+                          prev[item.id] === src ? prev : { ...prev, [item.id]: src }
+                        );
+                      }}
                     />
                   </div>
 
                   {/* Subtle top-left meta badges */}
                   <div className="pointer-events-none absolute top-2 left-2 z-[2] flex items-center gap-1 flex-wrap">
+                    {isNowPlaying && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500 text-[10px] font-semibold text-white leading-none shadow-xs">
+                        <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
+                        播放中
+                      </span>
+                    )}
                     {item.episodeLabel && (
                       <span className="px-1.5 py-0.5 rounded bg-slate-900/80 backdrop-blur-xs text-[10px] font-medium text-white">
                         {item.episodeLabel}
@@ -594,8 +867,8 @@ export function WatchHistoryView({
 
                   {/* Double-tap play ripple feedback */}
                   {showPulse && (
-                    <div className="pointer-events-none absolute inset-0 z-[3] flex flex-col items-center justify-center gap-1.5 bg-black/45 animate-in fade-in duration-150">
-                      <span className="w-12 h-12 rounded-full bg-blue-600/95 text-white shadow-lg flex items-center justify-center scale-100">
+                    <div className="pointer-events-none absolute inset-0 z-[3] flex flex-col items-center justify-center gap-1.5 bg-black/45">
+                      <span className="w-12 h-12 rounded-full bg-blue-600/95 text-white shadow-lg flex items-center justify-center">
                         <Play className="w-5 h-5 fill-current ml-0.5" />
                       </span>
                       <span className="px-2 py-0.5 rounded-full bg-black/75 text-[11px] font-medium text-white tabular-nums">
@@ -643,7 +916,10 @@ export function WatchHistoryView({
                         item.completed ? 'bg-emerald-400' : 'bg-blue-500'
                       }`}
                       style={{
-                        width: `${Math.max(item.currentTimeSeconds > 0 ? 3 : 0, Math.min(100, item.progressRatio * 100))}%`,
+                        width: `${Math.max(
+                          item.currentTimeSeconds > 0 ? 3 : 0,
+                          Math.min(100, item.progressRatio * 100)
+                        )}%`,
                       }}
                     />
                   </div>
@@ -702,7 +978,7 @@ export function WatchHistoryView({
         </div>
       )}
 
-      {/* Pull-up Floating Card showing ALL video details (toggled open/closed by the chevron arrow) */}
+      {/* Pull-up Floating Card showing ALL video details */}
       {sheetMounted && expandedItem && (
         <div
           role="dialog"
@@ -722,19 +998,20 @@ export function WatchHistoryView({
                 : 'translate-y-full opacity-95 sm:translate-y-4 sm:scale-[0.98]'
             }`}
           >
-            {/* Grab bar */}
             <div className="sm:hidden flex justify-center pt-2 pb-1 shrink-0" aria-hidden="true">
               <span className="w-10 h-1 rounded-full bg-slate-200" />
             </div>
 
-            {/* Header row mirrors title + collapse chevron so clicking it again folds cleanly */}
             <div className="px-4 py-2.5 border-b border-slate-100 flex items-center justify-between gap-3 shrink-0">
               <div className="min-w-0 flex-1">
                 <h3 className="text-sm sm:text-base font-bold text-slate-900 leading-snug line-clamp-2">
                   {expandedItem.title}
                 </h3>
                 <p className="mt-0.5 text-[11px] text-slate-500 truncate">
-                  {formatHostLabel(expandedItem.siteUrl || expandedItem.detailUrl, expandedItem.siteName)}
+                  {formatHostLabel(
+                    expandedItem.siteUrl || expandedItem.detailUrl,
+                    expandedItem.siteName
+                  )}
                   {expandedItem.lineName ? ` · ${expandedItem.lineName}` : ''}
                   {expandedItem.episodeLabel ? ` · ${expandedItem.episodeLabel}` : ''}
                 </p>
@@ -749,19 +1026,15 @@ export function WatchHistoryView({
               </button>
             </div>
 
-            {/* Scrollable full info body */}
             <div className="p-4 overflow-y-auto space-y-4">
-              {/* Cover thumbnail + progress summary */}
               <div className="flex gap-3">
                 <div className="relative w-28 sm:w-32 aspect-[16/10] shrink-0 rounded-lg overflow-hidden bg-slate-900">
-                  <SmartPosterImage
-                    src={expandedItem.posterUrl}
-                    alt={expandedItem.title}
-                    siteUrl={expandedItem.siteUrl || expandedItem.detailUrl}
-                    useProxy={expandedItem.useProxy}
+                  <HistoryLazyPoster
+                    item={expandedItem}
                     className="block w-full h-full object-contain"
                     fallbackClassName="flex w-full h-full items-center justify-center text-slate-500 bg-slate-900"
                     showLabel={false}
+                    onPosterResolved={onPosterResolved}
                   />
                   <div className="absolute inset-x-0 bottom-0 h-[3px] bg-white/25">
                     <div
@@ -826,7 +1099,6 @@ export function WatchHistoryView({
                 </div>
               </div>
 
-              {/* Metadata grid */}
               <div className="grid grid-cols-2 gap-2 text-xs">
                 <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-2.5 py-2">
                   <div className="text-[10px] text-slate-400">来源站点</div>
@@ -868,7 +1140,6 @@ export function WatchHistoryView({
                 )}
               </div>
 
-              {/* Scrollable URLs */}
               <div className="space-y-2">
                 {getResumeTargetPageUrl(expandedItem) && (
                   <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2">
@@ -963,7 +1234,6 @@ export function WatchHistoryView({
                 )}
               </div>
 
-              {/* Action buttons */}
               <div className="pt-1 space-y-2">
                 <div className="grid grid-cols-2 gap-2">
                   <button
@@ -1043,7 +1313,7 @@ export function WatchHistoryView({
                         }}
                         className="px-2.5 py-1 text-xs font-semibold rounded-md bg-red-600 text-white hover:bg-red-700"
                       >
-                        确认删除
+                        确认删除（保留站点 Cookie）
                       </button>
                       <button
                         type="button"
@@ -1057,6 +1327,7 @@ export function WatchHistoryView({
                     <button
                       type="button"
                       onClick={() => setConfirmDeleteId(expandedItem.id)}
+                      title="清除此条视频记录与本地封面缓存（不会清除同站点 Cookie）"
                       className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-slate-500 hover:text-red-600 rounded-md hover:bg-red-50 transition-colors"
                     >
                       <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />

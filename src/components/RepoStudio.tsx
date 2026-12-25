@@ -152,28 +152,6 @@ export function RepoStudio({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {onImportRepoFile && (
-            <>
-              <input
-                ref={importInputRef}
-                type="file"
-                accept=".json,.zip,application/json,application/zip"
-                onChange={handleImportChange}
-                className="hidden"
-                aria-label="选择统一备份或旧版仓库包"
-              />
-              <button
-                type="button"
-                onClick={() => importInputRef.current?.click()}
-                disabled={isImportingRepo}
-                title="从统一备份恢复仓库与记忆库（支持 .json 与旧版 .zip）"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
-              >
-                <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>{isImportingRepo ? '读取中...' : '恢复备份'}</span>
-              </button>
-            </>
-          )}
           <button
             type="button"
             onClick={onGoToAndroid}
