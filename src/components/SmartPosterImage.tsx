@@ -79,6 +79,13 @@ export function SmartPosterImage({
   onDataUrlResolved,
 }: SmartPosterImageProps) {
   const cleanSrc = (src || '').trim();
+  const onGiveUpRef = useRef(onGiveUp);
+  const onImageLoadRef = useRef(onImageLoad);
+  const onDataUrlResolvedRef = useRef(onDataUrlResolved);
+  onGiveUpRef.current = onGiveUp;
+  onImageLoadRef.current = onImageLoad;
+  onDataUrlResolvedRef.current = onDataUrlResolved;
+
   const [stage, setStage] = useState<'direct' | 'alt-ref' | 'native' | 'failed'>(() => {
     if (!cleanSrc) return 'failed';
     if (getCachedPosterByUrlSync(cleanSrc)) return 'native';
@@ -90,6 +97,7 @@ export function SmartPosterImage({
   const [imgLoaded, setImgLoaded] = useState<boolean>(() =>
     Boolean(cleanSrc && getCachedPosterByUrlSync(cleanSrc))
   );
+  const imgRef = useRef<HTMLImageElement | null>(null);
 
   useEffect(() => {
     if (!cleanSrc) {
@@ -103,45 +111,76 @@ export function SmartPosterImage({
       setDataUrl(cached);
       setStage('native');
       setImgLoaded(true);
-      onDataUrlResolved?.(cached);
+      onDataUrlResolvedRef.current?.(cached);
     } else {
       setDataUrl(undefined);
       setImgLoaded(false);
       setStage(shouldPreferNativeStage(cleanSrc, siteUrl, useProxy) ? 'native' : 'direct');
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cleanSrc, siteUrl, useProxy]);
 
+  // Native HTTP/SOCKS5 fetch stage (stable deps — parent re-renders NEVER cancel in-flight fetch!)
   useEffect(() => {
     if (stage !== 'native' || !cleanSrc || dataUrl) return;
     let cancelled = false;
     if (!isNativePosterHttpReady()) {
-      setStage('failed');
-      onGiveUp?.();
+      setStage('alt-ref');
       return;
     }
+
+    const timeoutId = window.setTimeout(() => {
+      if (!cancelled) {
+        cancelled = true;
+        setStage('alt-ref');
+      }
+    }, 11500);
 
     void fetchPosterDataUrl(cleanSrc, { siteUrl, useProxy })
       .then((resolved) => {
         if (cancelled) return;
+        window.clearTimeout(timeoutId);
         if (resolved) {
           setCachedPosterByUrl(cleanSrc, resolved);
           setDataUrl(resolved);
-          onDataUrlResolved?.(resolved);
+          onDataUrlResolvedRef.current?.(resolved);
         } else {
-          // If native proxy/HTTP didn't succeed, fall back once to direct WebView load before giving up
+          // Fall back once to WebView <img> load (uses Chromium TLS + WebView CookieManager)
           setStage('alt-ref');
         }
       })
       .catch(() => {
         if (cancelled) return;
+        window.clearTimeout(timeoutId);
         setStage('alt-ref');
       });
 
     return () => {
       cancelled = true;
+      window.clearTimeout(timeoutId);
     };
-  }, [stage, cleanSrc, dataUrl, siteUrl, useProxy, onGiveUp, onDataUrlResolved]);
+  }, [stage, cleanSrc, dataUrl, siteUrl, useProxy]);
+
+  // Watchdog for WebView <img> stages (direct / alt-ref) so stalled image requests never spin forever
+  useEffect(() => {
+    if ((stage !== 'direct' && stage !== 'alt-ref') || imgLoaded || !cleanSrc) return;
+    const el = imgRef.current;
+    if (el && el.complete && el.naturalWidth > 0) {
+      setImgLoaded(true);
+      onImageLoadRef.current?.(el.naturalWidth, el.naturalHeight);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (stage === 'direct' && isNativePosterHttpReady()) {
+        setStage('native');
+      } else if (stage === 'direct') {
+        setStage('alt-ref');
+      } else {
+        setStage('failed');
+        onGiveUpRef.current?.();
+      }
+    }, 10500);
+    return () => window.clearTimeout(timer);
+  }, [stage, imgLoaded, cleanSrc]);
 
   if (!cleanSrc || stage === 'failed') {
     return (
@@ -170,6 +209,7 @@ export function SmartPosterImage({
         </div>
       )}
       <img
+        ref={imgRef}
         src={effectiveSrc}
         alt={alt}
         draggable={false}
@@ -178,7 +218,7 @@ export function SmartPosterImage({
           const img = e.currentTarget;
           setImgLoaded(true);
           if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-            onImageLoad?.(img.naturalWidth, img.naturalHeight);
+            onImageLoadRef.current?.(img.naturalWidth, img.naturalHeight);
           }
         }}
         onError={() => {
@@ -191,7 +231,7 @@ export function SmartPosterImage({
             }
           } else {
             setStage('failed');
-            onGiveUp?.();
+            onGiveUpRef.current?.();
           }
         }}
         className={`${className} transition-opacity duration-200 ${imgLoaded ? 'opacity-100' : 'opacity-0'}`}

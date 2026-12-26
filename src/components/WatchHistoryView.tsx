@@ -1,22 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Check,
   ChevronDown,
-  ChevronUp,
-  Copy,
   Download,
-  ExternalLink,
   Film,
   Grid2x2,
   History,
   LayoutList,
   Loader2,
   Play,
-  Plus,
   RefreshCw,
-  RotateCcw,
   Search,
-  ShieldCheck,
   Tag,
   Trash2,
   X,
@@ -24,7 +17,6 @@ import {
 import {
   collectHistorySites,
   collectHistoryTags,
-  DEFAULT_HISTORY_PRESET_TAGS,
   extractPosterUrlFromHtml,
   filterWatchHistory,
   formatHistoryTime,
@@ -34,7 +26,6 @@ import {
   loadTagColorMap,
   loadWatchHistoryLayout,
   normalizeTagKey,
-  normalizeTagName,
   resolveTagColorIndex,
   saveTagColorMap,
   saveWatchHistoryLayout,
@@ -62,6 +53,7 @@ import {
   subscribeHostSessionChange,
 } from '../lib/nativeBrowser';
 import { SmartPosterImage } from './SmartPosterImage';
+import { VideoDetailDrawer } from './VideoDetailDrawer';
 
 export interface WatchHistoryResumeStatus {
   itemId: string;
@@ -92,6 +84,10 @@ interface WatchHistoryViewProps {
   onGoToExtractor: () => void;
   companionMode?: boolean;
   excludeItemId?: string | null;
+  /** Incremented whenever a persistent drawer (e.g. HistoryBottomSheet) reopens so missing covers immediately stream */
+  openRevision?: number;
+  /** Optional anchor top px when opening a detail drawer while docked player is active */
+  getDetailAnchorTopPx?: () => number | undefined;
 }
 
 const FILTER_OPTIONS: { id: WatchHistoryFilter; label: string }[] = [
@@ -100,14 +96,41 @@ const FILTER_OPTIONS: { id: WatchHistoryFilter; label: string }[] = [
   { id: 'completed', label: '已看完' },
 ];
 
-// Track in-flight poster fetch promises & last failed sync stamp so scrolling never spams requests,
-// while unmount/remount or new cookie/verification/search-catalog events never strand a cover.
+// Bounded concurrency queue (max 2 simultaneous HTML poster scrapes) so opening History never
+// starves WebView or leaves multiple cards spinning indefinitely.
+const MAX_CONCURRENT_HTML_POSTER_FETCHES = 2;
+let activeHtmlPosterFetches = 0;
+const htmlPosterQueue: Array<() => void> = [];
+
+function runQueuedHtmlPosterTask<T>(fn: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const start = () => {
+      activeHtmlPosterFetches += 1;
+      fn()
+        .then(resolve, reject)
+        .finally(() => {
+          activeHtmlPosterFetches = Math.max(0, activeHtmlPosterFetches - 1);
+          const next = htmlPosterQueue.shift();
+          if (next) next();
+        });
+    };
+    if (activeHtmlPosterFetches < MAX_CONCURRENT_HTML_POSTER_FETCHES) {
+      start();
+    } else {
+      htmlPosterQueue.push(start);
+    }
+  });
+}
+
+// Track in-flight HTML recovery tasks & last failed sync stamp so scrolling never spams requests,
+// while sheet reopen or new cookie/verification/search-catalog events cleanly retry missing covers.
 const inFlightPosterPromises = new Map<string, Promise<void>>();
 const lastFailedSyncKeyById = new Map<string, string>();
 
 interface HistoryLazyPosterProps {
   item: WatchHistoryItem;
   syncToken: string;
+  openRevision?: number;
   className?: string;
   fallbackClassName?: string;
   showLabel?: boolean;
@@ -123,6 +146,7 @@ interface HistoryLazyPosterProps {
 function HistoryLazyPoster({
   item,
   syncToken,
+  openRevision = 0,
   className,
   fallbackClassName,
   showLabel = true,
@@ -130,6 +154,11 @@ function HistoryLazyPoster({
   onResolvedSrc,
 }: HistoryLazyPosterProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const onPosterResolvedRef = useRef(onPosterResolved);
+  const onResolvedSrcRef = useRef(onResolvedSrc);
+  onPosterResolvedRef.current = onPosterResolved;
+  onResolvedSrcRef.current = onResolvedSrc;
+
   const [cachedSrc, setCachedSrc] = useState<string | undefined>(() =>
     bindCachedPosterFromUrlSync(item.id, item.posterUrl)
   );
@@ -139,6 +168,7 @@ function HistoryLazyPoster({
   const [smartGiveUp, setSmartGiveUp] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
   const prevSyncTokenRef = useRef(syncToken);
+  const prevOpenRevRef = useRef(openRevision);
   const forceHtmlRefreshRef = useRef(false);
   const htmlAutoTriedRef = useRef(false);
 
@@ -154,36 +184,39 @@ function HistoryLazyPoster({
     });
   }, [item.id]);
 
-  // When host cookies / verification / search catalog update, clear stale failures and retry automatically
+  // When host cookies / verification / search catalog update OR the history bottom sheet reopens,
+  // clear stale failure markers and retry uncached covers cleanly.
   useEffect(() => {
-    if (prevSyncTokenRef.current === syncToken) return;
+    const tokenChanged = prevSyncTokenRef.current !== syncToken;
+    const reopened = prevOpenRevRef.current !== openRevision;
+    if (!tokenChanged && !reopened) return;
     prevSyncTokenRef.current = syncToken;
+    prevOpenRevRef.current = openRevision;
     lastFailedSyncKeyById.delete(item.id);
     htmlAutoTriedRef.current = false;
     setSmartGiveUp(false);
     if (!cachedSrc) {
       setRetryNonce((n) => n + 1);
     }
-  }, [syncToken, item.id, cachedSrc]);
+  }, [syncToken, openRevision, item.id, cachedSrc]);
 
   useEffect(() => {
     const syncHit = bindCachedPosterFromUrlSync(item.id, item.posterUrl);
     if (syncHit) {
       setCachedSrc(syncHit);
-      onResolvedSrc?.(syncHit);
+      onResolvedSrcRef.current?.(syncHit);
       return;
     }
     let active = true;
     void getCachedPoster(item.id).then((persisted) => {
       if (active && persisted) {
         setCachedSrc(persisted);
-        onResolvedSrc?.(persisted);
+        onResolvedSrcRef.current?.(persisted);
       }
     });
     return () => {
       active = false;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [item.id, item.posterUrl]);
 
   useEffect(() => {
@@ -202,13 +235,13 @@ function HistoryLazyPoster({
 
   useEffect(() => {
     if (cachedSrc) {
-      onResolvedSrc?.(cachedSrc);
+      onResolvedSrcRef.current?.(cachedSrc);
     } else if (remoteUrl && item.useProxy === false) {
-      onResolvedSrc?.(remoteUrl);
+      onResolvedSrcRef.current?.(remoteUrl);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cachedSrc, remoteUrl, item.useProxy]);
 
+  // Observe viewport entry; re-observe when sheet reopens so previously-hidden cards trigger immediately
   useEffect(() => {
     if (cachedSrc) return;
     const node = containerRef.current;
@@ -217,28 +250,54 @@ function HistoryLazyPoster({
       setInView(true);
       return;
     }
-    const obs = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setInView(true);
-          obs.disconnect();
-        }
-      },
-      { rootMargin: '240px 0px' }
-    );
-    obs.observe(node);
-    return () => obs.disconnect();
-  }, [cachedSrc]);
+    let obs: IntersectionObserver | null = null;
+    const startObserve = () => {
+      obs?.disconnect();
+      obs = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((e) => e.isIntersecting)) {
+            setInView(true);
+            obs?.disconnect();
+          }
+        },
+        { rootMargin: '280px 0px' }
+      );
+      obs.observe(node);
+    };
+    startObserve();
+    // After a sheet reveal animation begins, re-check bounding rect directly as a fallback
+    const recheckTimer = window.setTimeout(() => {
+      const rect = node.getBoundingClientRect();
+      const vh = window.innerHeight || 800;
+      if (rect.height > 0 && rect.bottom >= -260 && rect.top <= vh + 260) {
+        setInView(true);
+      }
+    }, 140);
+    return () => {
+      window.clearTimeout(recheckTimer);
+      obs?.disconnect();
+    };
+  }, [cachedSrc, openRevision]);
 
+  // Path 2: HTML detail-page cover recovery — runs ONLY when posterUrl is missing, SmartPosterImage
+  // already gave up on remoteUrl, or user requested a manual force refresh. Uses bounded concurrency
+  // queue + hard 12s timeout so cards never spin forever on "加载封面中".
   useEffect(() => {
     if (!inView || cachedSrc) return;
+    const forceHtmlRefresh = forceHtmlRefreshRef.current;
+    const hasRemoteCandidate = Boolean(remoteUrl && /^https?:\/\//i.test(remoteUrl));
+    // If we have a remoteUrl and SmartPosterImage is actively streaming it, let SmartPosterImage finish first!
+    if (hasRemoteCandidate && !smartGiveUp && !forceHtmlRefresh) {
+      return;
+    }
+
     const syncHit = bindCachedPosterFromUrlSync(item.id, remoteUrl || item.posterUrl);
     if (syncHit) {
       setCachedSrc(syncHit);
       return;
     }
 
-    const attemptKey = `${syncToken}::${remoteUrl || ''}::${retryNonce}`;
+    const attemptKey = `${syncToken}::${openRevision}::${remoteUrl || ''}::${retryNonce}`;
     if (lastFailedSyncKeyById.get(item.id) === attemptKey) return;
 
     let cancelled = false;
@@ -260,38 +319,24 @@ function HistoryLazyPoster({
     }
 
     const siteBase = item.siteUrl || item.detailUrl || item.pageUrl;
-    const forceHtmlRefresh = forceHtmlRefreshRef.current;
     forceHtmlRefreshRef.current = false;
 
-    const task = (async () => {
+    const targetPage = getResumeTargetPageUrl(item);
+    if (!targetPage) {
+      lastFailedSyncKeyById.set(item.id, attemptKey);
+      return;
+    }
+
+    setIsLoadingMeta(true);
+    const watchdogTimer = window.setTimeout(() => {
+      if (!cancelled) {
+        setIsLoadingMeta(false);
+      }
+    }, 12500);
+
+    const task = runQueuedHtmlPosterTask(async () => {
       try {
-        // Path 1: Have remote posterUrl — fetch validated image bytes (with Referer + Cookie + Proxy) & persist
-        if (!forceHtmlRefresh && remoteUrl && /^https?:\/\//i.test(remoteUrl)) {
-          const dataUrl = await fetchPosterDataUrl(remoteUrl, {
-            siteUrl: siteBase,
-            useProxy: item.useProxy,
-          });
-          if (dataUrl) {
-            await setCachedPoster(item.id, dataUrl, remoteUrl);
-            lastFailedSyncKeyById.delete(item.id);
-            if (!cancelled) {
-              setCachedSrc(dataUrl);
-              setSmartGiveUp(false);
-            }
-            return;
-          }
-          // Fall through to refresh detail page HTML when remote posterUrl failed or expired
-        }
-
-        // Path 2: Missing or expired poster — fetch detail HTML reusing ephemeral site cookies to recover cover
         htmlAutoTriedRef.current = true;
-        const targetPage = getResumeTargetPageUrl(item);
-        if (!targetPage) {
-          lastFailedSyncKeyById.set(item.id, attemptKey);
-          return;
-        }
-        if (!cancelled) setIsLoadingMeta(true);
-
         let html = '';
         const session = getEphemeralHostSession(targetPage);
         if (isNativePageHtmlAvailable()) {
@@ -300,7 +345,7 @@ function HistoryLazyPoster({
             ua: 'mobile',
             cookie: session?.cookies,
             useProxy: item.useProxy !== false,
-            timeoutMs: 9500,
+            timeoutMs: 8500,
           });
           if (res?.html) html = res.html;
         } else {
@@ -319,7 +364,7 @@ function HistoryLazyPoster({
         }
 
         if (!html) {
-          // If forced HTML refresh failed to load HTML, fall back once to retrying remoteUrl directly
+          // If HTML fetch failed on a manual retry, try direct poster URL once more
           if (forceHtmlRefresh && remoteUrl && /^https?:\/\//i.test(remoteUrl)) {
             const retryDirect = await fetchPosterDataUrl(remoteUrl, {
               siteUrl: siteBase,
@@ -338,14 +383,15 @@ function HistoryLazyPoster({
           lastFailedSyncKeyById.set(item.id, attemptKey);
           return;
         }
+
         const extracted = extractPosterUrlFromHtml(html, targetPage);
         if (!extracted) {
           lastFailedSyncKeyById.set(item.id, attemptKey);
           return;
         }
 
-        if (!cancelled) setRemoteUrl(extracted);
-        onPosterResolved?.(item.id, extracted);
+        const isNewUrl = extracted !== remoteUrl;
+        onPosterResolvedRef.current?.(item.id, extracted);
         const persisted = await fetchPosterDataUrl(extracted, {
           siteUrl: siteBase || targetPage,
           useProxy: item.useProxy,
@@ -354,32 +400,40 @@ function HistoryLazyPoster({
           await setCachedPoster(item.id, persisted, extracted);
           lastFailedSyncKeyById.delete(item.id);
           if (!cancelled) {
+            setRemoteUrl(extracted);
             setCachedSrc(persisted);
             setSmartGiveUp(false);
           }
+        } else if (isNewUrl && !cancelled) {
+          // Even if Java HTTP couldn't decode the image, allow SmartPosterImage WebView <img> to display the fresh URL
+          lastFailedSyncKeyById.delete(item.id);
+          setRemoteUrl(extracted);
+          setSmartGiveUp(false);
         } else {
           lastFailedSyncKeyById.set(item.id, attemptKey);
         }
       } catch {
         lastFailedSyncKeyById.set(item.id, attemptKey);
       } finally {
+        window.clearTimeout(watchdogTimer);
         inFlightPosterPromises.delete(item.id);
         if (!cancelled) setIsLoadingMeta(false);
       }
-    })();
+    });
 
     inFlightPosterPromises.set(item.id, task);
     void task;
     return () => {
       cancelled = true;
+      window.clearTimeout(watchdogTimer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [inView, cachedSrc, remoteUrl, item.id, syncToken, retryNonce]);
+  }, [inView, cachedSrc, remoteUrl, smartGiveUp, item.id, syncToken, openRevision, retryNonce]);
 
   function handleManualRetryPoster(e: React.MouseEvent | React.TouchEvent) {
     e.stopPropagation();
     lastFailedSyncKeyById.delete(item.id);
-    forceHtmlRefreshRef.current = Boolean(remoteUrl || smartGiveUp);
+    forceHtmlRefreshRef.current = Boolean(smartGiveUp || !remoteUrl);
     htmlAutoTriedRef.current = false;
     setSmartGiveUp(false);
     setInView(true);
@@ -398,21 +452,24 @@ function HistoryLazyPoster({
             void deleteCachedPoster(item.id);
             lastFailedSyncKeyById.delete(item.id);
             setCachedSrc(undefined);
-            onResolvedSrc?.(undefined);
+            onResolvedSrcRef.current?.(undefined);
             setRetryNonce((n) => n + 1);
           }}
           className={className}
         />
       ) : inView && remoteUrl && !smartGiveUp ? (
         <SmartPosterImage
-          key={`${remoteUrl}::${syncToken}::${retryNonce}`}
+          key={`${remoteUrl}::${syncToken}::${openRevision}::${retryNonce}`}
           src={remoteUrl}
           alt={item.title}
-          siteUrl={item.siteUrl || item.detailUrl}
+          siteUrl={item.siteUrl || item.detailUrl || item.pageUrl}
           useProxy={item.useProxy}
           className={className}
           fallbackClassName={fallbackClassName}
           showLabel={showLabel}
+          onImageLoad={() => {
+            onResolvedSrcRef.current?.(remoteUrl);
+          }}
           onDataUrlResolved={(dataUrl) => {
             void setCachedPoster(item.id, dataUrl, remoteUrl);
             setCachedSrc(dataUrl);
@@ -462,44 +519,6 @@ function HistoryLazyPoster({
   );
 }
 
-async function copyTextSafe(text: string): Promise<boolean> {
-  if (!text) return false;
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    try {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      const ok = document.execCommand('copy');
-      document.body.removeChild(ta);
-      return ok;
-    } catch {
-      return false;
-    }
-  }
-}
-
-function formatDateTime(iso: string): string {
-  const ts = Date.parse(iso);
-  if (!Number.isFinite(ts)) return '-';
-  const d = new Date(ts);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getMonth() + 1}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-function formatCaptureMethodLabel(method?: string): string {
-  if (!method) return '自动捕获';
-  if (/browser|sniff/i.test(method)) return '后台静默抓流';
-  if (/verify/i.test(method)) return '人机验证捕获';
-  if (/static|direct/i.test(method)) return '直链解析';
-  return method;
-}
-
 function formatHostLabel(url?: string, fallbackName?: string): string {
   if (fallbackName && fallbackName.trim()) return fallbackName.trim();
   if (!url) return '未知站点';
@@ -530,6 +549,8 @@ export function WatchHistoryView({
   onGoToExtractor,
   companionMode = false,
   excludeItemId = null,
+  openRevision = 0,
+  getDetailAnchorTopPx,
 }: WatchHistoryViewProps) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<WatchHistoryFilter>('all');
@@ -537,17 +558,11 @@ export function WatchHistoryView({
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [tagMatchMode, setTagMatchMode] = useState<WatchHistoryTagMatchMode>('all');
   const [tagColorMap, setTagColorMap] = useState<Record<string, number>>(() => loadTagColorMap());
-  const [customTagDraft, setCustomTagDraft] = useState('');
   const [layout, setLayout] = useState<WatchHistoryLayout>(() => loadWatchHistoryLayout());
   const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [sheetMounted, setSheetMounted] = useState(false);
-  const [sheetVisible, setSheetVisible] = useState(false);
-  const [sheetItemSnapshot, setSheetItemSnapshot] = useState<WatchHistoryItem | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [pulseId, setPulseId] = useState<string | null>(null);
   const [hintId, setHintId] = useState<string | null>(null);
-  const [copiedField, setCopiedField] = useState<string | null>(null);
   const [resolvedBgById, setResolvedBgById] = useState<Record<string, string>>({});
   const [failedBgById, setFailedBgById] = useState<Record<string, string>>({});
   const [sessionRevByHost, setSessionRevByHost] = useState<Record<string, number>>({});
@@ -634,66 +649,6 @@ export function WatchHistoryView({
     [items]
   );
 
-  const quickTagCandidates = useMemo(() => {
-    const seen = new Set<string>();
-    const list: string[] = [];
-    for (const existing of allTagOptions) {
-      if (!seen.has(existing.key)) {
-        seen.add(existing.key);
-        list.push(existing.tag);
-      }
-    }
-    for (const preset of DEFAULT_HISTORY_PRESET_TAGS) {
-      const key = normalizeTagKey(preset);
-      if (!seen.has(key)) {
-        seen.add(key);
-        list.push(preset);
-      }
-    }
-    return list;
-  }, [allTagOptions]);
-
-  function ensureTagColor(tagName: string) {
-    setTagColorMap((prev) => {
-      const res = resolveTagColorIndex(tagName, prev);
-      if (res.changed) {
-        saveTagColorMap(res.updatedMap);
-        return res.updatedMap;
-      }
-      return prev;
-    });
-  }
-
-  function handleToggleTagOnItem(item: WatchHistoryItem, rawTag: string) {
-    if (!onUpdateTags) return;
-    const clean = normalizeTagName(rawTag);
-    if (!clean) return;
-    const key = normalizeTagKey(clean);
-    const current = item.tags || [];
-    const exists = current.some((t) => normalizeTagKey(t) === key);
-    if (exists) {
-      onUpdateTags(
-        item.id,
-        current.filter((t) => normalizeTagKey(t) !== key)
-      );
-      return;
-    }
-    ensureTagColor(clean);
-    onUpdateTags(item.id, [...current, clean]);
-  }
-
-  function handleAddCustomTag(item: WatchHistoryItem) {
-    const clean = normalizeTagName(customTagDraft);
-    if (!clean || !onUpdateTags) return;
-    const key = normalizeTagKey(clean);
-    const current = item.tags || [];
-    ensureTagColor(clean);
-    if (!current.some((t) => normalizeTagKey(t) === key)) {
-      onUpdateTags(item.id, [...current, clean]);
-    }
-    setCustomTagDraft('');
-  }
-
   function handleToggleFilterTag(tag: string) {
     const key = normalizeTagKey(tag);
     setSelectedTags((prev) =>
@@ -707,37 +662,9 @@ export function WatchHistoryView({
     Boolean(query.trim()) || filter !== 'all' || siteFilter !== 'all' || selectedTags.length > 0;
 
   const expandedItem = useMemo(() => {
-    if (!expandedId) return sheetItemSnapshot;
-    return items.find((i) => i.id === expandedId) || sheetItemSnapshot;
-  }, [expandedId, items, sheetItemSnapshot]);
-
-  useEffect(() => {
-    if (expandedId) {
-      const found = items.find((i) => i.id === expandedId);
-      if (found) setSheetItemSnapshot(found);
-      setSheetMounted(true);
-      setConfirmDeleteId(null);
-      let raf1 = 0;
-      let raf2 = 0;
-      raf1 = window.requestAnimationFrame(() => {
-        raf2 = window.requestAnimationFrame(() => {
-          setSheetVisible(true);
-        });
-      });
-      return () => {
-        window.cancelAnimationFrame(raf1);
-        window.cancelAnimationFrame(raf2);
-      };
-    }
-
-    setSheetVisible(false);
-    const timer = window.setTimeout(() => {
-      setSheetMounted(false);
-      setSheetItemSnapshot(null);
-    }, 220);
-    return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [expandedId]);
+    if (!expandedId) return null;
+    return items.find((i) => i.id === expandedId) || null;
+  }, [expandedId, items]);
 
   useEffect(() => {
     if (!expandedId) return;
@@ -745,18 +672,6 @@ export function WatchHistoryView({
       setExpandedId(null);
     }
   }, [items, expandedId]);
-
-  useEffect(() => {
-    if (!expandedId) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setExpandedId(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [expandedId]);
 
   useEffect(() => {
     return () => {
@@ -829,17 +744,6 @@ export function WatchHistoryView({
     }
     lastTapRef.current = { id: item.id, time: now, x, y };
     showSingleTapHint(item.id);
-  }
-
-  async function handleCopy(field: string, value?: string) {
-    if (!value) return;
-    const ok = await copyTextSafe(value);
-    if (ok) {
-      setCopiedField(field);
-      window.setTimeout(() => {
-        setCopiedField((cur) => (cur === field ? null : cur));
-      }, 1800);
-    }
   }
 
   return (
@@ -1297,6 +1201,7 @@ export function WatchHistoryView({
                     <HistoryLazyPoster
                       item={item}
                       syncToken={syncToken}
+                      openRevision={openRevision}
                       className="block max-w-full max-h-full w-auto h-full object-contain pointer-events-none select-none"
                       fallbackClassName="flex w-full h-full flex-col items-center justify-center gap-1.5 px-3 text-slate-400"
                       onPosterResolved={onPosterResolved}
@@ -1424,18 +1329,32 @@ export function WatchHistoryView({
                 </div>
                 )}
 
-                {/* Simple title row below cover + inline collapse/expand chevron on the right */}
-                <div className="px-3 py-2 flex items-center gap-2">
+                {/* Full-width tappable title row (consistent with top-docked VideoTitleInfoCard) */}
+                <div
+                  role="button"
+                  tabIndex={0}
+                  data-no-drawer-drag="true"
+                  aria-label={isExpanded ? '关闭视频详情' : `展开 ${item.title} 完整详情`}
+                  aria-expanded={isExpanded}
+                  onClick={() => setExpandedId((cur) => (cur === item.id ? null : item.id))}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setExpandedId((cur) => (cur === item.id ? null : item.id));
+                    }
+                  }}
+                  className="px-3 py-2.5 flex items-center gap-2.5 cursor-pointer select-none hover:bg-slate-50/80 active:bg-slate-100/90 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500"
+                >
                   <div className="min-w-0 flex-1">
                     <h2
                       title={item.title}
-                      className={`font-semibold text-slate-900 leading-snug truncate ${
+                      className={`font-semibold text-slate-900 leading-snug line-clamp-2 break-words ${
                         layout === 'large' ? 'text-sm' : 'text-xs'
                       }`}
                     >
                       {item.title}
                     </h2>
-                    <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-500 min-w-0">
+                    <div className="mt-1 flex items-center gap-1.5 text-[11px] text-slate-500 min-w-0">
                       <span className="truncate">{hostLabel}</span>
                       <span className="text-slate-300 shrink-0">·</span>
                       <span className="tabular-nums whitespace-nowrap shrink-0">
@@ -1452,24 +1371,20 @@ export function WatchHistoryView({
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    aria-label={isExpanded ? '折叠详情卡片' : '展开全部视频信息'}
-                    aria-expanded={isExpanded}
-                    onClick={() => setExpandedId((cur) => (cur === item.id ? null : item.id))}
-                    className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 border transition-all active:scale-95 ${
+                  <span
+                    aria-hidden="true"
+                    className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 transition-all ${
                       isExpanded
-                        ? 'border-blue-300 bg-blue-50 text-blue-700'
-                        : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                        ? 'bg-blue-50 text-blue-700'
+                        : 'bg-slate-100 text-slate-600'
                     }`}
                   >
-                    <ChevronUp
-                      className={`w-4 h-4 transition-transform duration-200 ${
+                    <ChevronDown
+                      className={`w-4 h-4 transition-transform duration-300 ${
                         isExpanded ? 'rotate-180' : 'rotate-0'
                       }`}
-                      aria-hidden="true"
                     />
-                  </button>
+                  </span>
                 </div>
               </article>
             );
@@ -1477,455 +1392,60 @@ export function WatchHistoryView({
         </div>
       )}
 
-      {/* Redesigned Crisp, Compact, Clean Pull-up Detail Sheet */}
-      {sheetMounted && expandedItem && (() => {
-        const pct = Math.round(expandedItem.progressRatio * 100);
-        const remaining =
-          expandedItem.durationSeconds > expandedItem.currentTimeSeconds && !expandedItem.completed
-            ? expandedItem.durationSeconds - expandedItem.currentTimeSeconds
-            : 0;
-        const pageUrl = getResumeTargetPageUrl(expandedItem);
-        const siteLabel = formatHostLabel(
-          expandedItem.siteUrl || expandedItem.detailUrl,
-          expandedItem.siteName
-        );
-        const lineSummary = [expandedItem.lineName, expandedItem.serverLabel, expandedItem.episodeLabel]
-          .filter(Boolean)
-          .join(' · ');
-        const links: Array<{
-          key: string;
-          label: string;
-          value: string;
-          canOpenBrowser?: boolean;
-        }> = [];
-        if (pageUrl) links.push({ key: 'pageUrl', label: '原页面', value: pageUrl, canOpenBrowser: true });
-        if (expandedItem.streamUrl)
-          links.push({ key: 'streamUrl', label: '直链', value: expandedItem.streamUrl });
-        if (expandedItem.referer)
-          links.push({ key: 'referer', label: 'Referer', value: expandedItem.referer });
-
-        return (
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label={`${expandedItem.title} 详细信息`}
-            onMouseDown={(e) => {
-              if (e.target === e.currentTarget) setExpandedId(null);
-            }}
-            className={`fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 transition-opacity duration-200 ease-out bg-slate-950/50 backdrop-blur-[2px] ${
-              sheetVisible ? 'opacity-100' : 'opacity-0'
-            }`}
-          >
-            <div
-              className={`w-full sm:max-w-[440px] max-h-[84dvh] flex flex-col bg-white rounded-t-2xl sm:rounded-2xl shadow-2xl shadow-slate-950/25 overflow-hidden will-change-transform transition-[transform,opacity] duration-220 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-                sheetVisible
-                  ? 'translate-y-0 opacity-100 sm:scale-100'
-                  : 'translate-y-full opacity-95 sm:translate-y-4 sm:scale-[0.98]'
-              }`}
+      {/* Unified portal-rendered VideoDetailDrawer (identical layout & gestures to top-docked player) */}
+      <VideoDetailDrawer
+        open={Boolean(expandedId && expandedItem)}
+        onClose={() => setExpandedId(null)}
+        title={expandedItem?.title || ''}
+        item={expandedItem}
+        allItems={items}
+        globalProxyEnabled={globalProxyEnabled}
+        getAnchorTopPx={getDetailAnchorTopPx}
+        onUpdateTags={onUpdateTags}
+        onResumePlay={onResumePlay}
+        onOpenInWorkbench={onOpenInWorkbench}
+        onOpenInBrowser={onOpenInBrowser}
+        onDeleteItem={onDeleteItem}
+        posterPreview={
+          expandedItem ? (
+            <button
+              type="button"
+              onClick={() => {
+                setExpandedId(null);
+                onResumePlay(expandedItem, { fromStart: expandedItem.completed });
+              }}
+              aria-label="继续播放"
+              className="group relative w-[96px] aspect-[16/10] shrink-0 rounded-xl overflow-hidden bg-slate-950 ring-1 ring-slate-200/80 shadow-xs"
             >
-              {/* Mobile sheet grab handle */}
-              <div className="sm:hidden flex justify-center pt-2 pb-0.5 shrink-0" aria-hidden="true">
-                <span className="w-9 h-1 rounded-full bg-slate-200" />
-              </div>
-
-              {/* 1. Unified Hero Header: Poster + Title + Crisp Meta Tags + Collapse Chevron */}
-              <div className="px-4 pt-3 pb-3 flex items-start gap-3 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExpandedId(null);
-                    onResumePlay(expandedItem, { fromStart: expandedItem.completed });
+              <HistoryLazyPoster
+                item={expandedItem}
+                syncToken={getSyncTokenForItem(expandedItem)}
+                openRevision={openRevision}
+                className="block w-full h-full object-contain"
+                fallbackClassName="flex w-full h-full items-center justify-center text-slate-500 bg-slate-950"
+                showLabel={false}
+                onPosterResolved={onPosterResolved}
+              />
+              <span className="absolute inset-0 flex items-center justify-center bg-black/25 group-hover:bg-black/40 transition-colors">
+                <span className="w-7 h-7 rounded-full bg-white/90 text-slate-900 shadow flex items-center justify-center">
+                  <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                </span>
+              </span>
+              <div className="absolute inset-x-0 bottom-0 h-[2.5px] bg-white/25">
+                <div
+                  className={expandedItem.completed ? 'h-full bg-emerald-400' : 'h-full bg-blue-500'}
+                  style={{
+                    width: `${Math.max(
+                      expandedItem.currentTimeSeconds > 0 ? 4 : 0,
+                      Math.min(100, expandedItem.progressRatio * 100)
+                    )}%`,
                   }}
-                  aria-label="继续播放"
-                  className="group relative w-[92px] aspect-[16/10] shrink-0 rounded-xl overflow-hidden bg-slate-950 ring-1 ring-slate-200/80 shadow-xs"
-                >
-                  <HistoryLazyPoster
-                    item={expandedItem}
-                    syncToken={getSyncTokenForItem(expandedItem)}
-                    className="block w-full h-full object-contain"
-                    fallbackClassName="flex w-full h-full items-center justify-center text-slate-500 bg-slate-950"
-                    showLabel={false}
-                    onPosterResolved={onPosterResolved}
-                  />
-                  <span className="absolute inset-0 flex items-center justify-center bg-black/25 group-hover:bg-black/40 transition-colors">
-                    <span className="w-7 h-7 rounded-full bg-white/90 text-slate-900 shadow flex items-center justify-center">
-                      <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
-                    </span>
-                  </span>
-                  <div className="absolute inset-x-0 bottom-0 h-[2.5px] bg-white/25">
-                    <div
-                      className={expandedItem.completed ? 'h-full bg-emerald-400' : 'h-full bg-blue-500'}
-                      style={{
-                        width: `${Math.max(
-                          expandedItem.currentTimeSeconds > 0 ? 4 : 0,
-                          Math.min(100, expandedItem.progressRatio * 100)
-                        )}%`,
-                      }}
-                    />
-                  </div>
-                </button>
-
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-start justify-between gap-2">
-                    <h3 className="text-[14px] font-bold text-slate-900 leading-snug line-clamp-2">
-                      {expandedItem.title}
-                    </h3>
-                    <button
-                      type="button"
-                      aria-label="折叠视频详情卡片"
-                      onClick={() => setExpandedId(null)}
-                      className="w-7 h-7 -mr-1 -mt-0.5 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center shrink-0 transition-colors"
-                    >
-                      <ChevronDown className="w-4 h-4" aria-hidden="true" />
-                    </button>
-                  </div>
-
-                  <div className="mt-1.5 flex items-center flex-wrap gap-1">
-                    <span
-                      className={`px-1.5 py-0.5 rounded text-[10px] font-semibold leading-none ${
-                        expandedItem.completed
-                          ? 'bg-emerald-50 text-emerald-700'
-                          : 'bg-blue-50 text-blue-700'
-                      }`}
-                    >
-                      {expandedItem.completed ? '已看完' : `进度 ${pct}%`}
-                    </span>
-                    {expandedItem.resolutionLabel && (
-                      <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-mono leading-none">
-                        {expandedItem.resolutionLabel}
-                      </span>
-                    )}
-                    {expandedItem.streamType && (
-                      <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-mono uppercase leading-none">
-                        {expandedItem.streamType}
-                      </span>
-                    )}
-                    {globalProxyEnabled && expandedItem.useProxy !== false && (
-                      <span className="px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 text-[10px] font-semibold leading-none">
-                        代理
-                      </span>
-                    )}
-                    {expandedItem.requiresChallenge && (
-                      <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 text-[10px] font-semibold leading-none">
-                        需验证
-                      </span>
-                    )}
-                  </div>
-                </div>
+                />
               </div>
-
-              {/* Scrollable Middle Details */}
-              <div className="px-4 pb-3 overflow-y-auto space-y-2.5">
-                {/* 2. Slim Unified Progress Track */}
-                <div className="space-y-1">
-                  <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
-                    <div
-                      className={`h-full rounded-full transition-[width] duration-300 ${
-                        expandedItem.completed ? 'bg-emerald-500' : 'bg-blue-600'
-                      }`}
-                      style={{
-                        width: `${Math.max(
-                          expandedItem.currentTimeSeconds > 0 ? 3 : 0,
-                          Math.min(100, expandedItem.progressRatio * 100)
-                        )}%`,
-                      }}
-                    />
-                  </div>
-                  <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-500">
-                    <span className="text-slate-800 font-semibold">
-                      {formatHistoryTime(expandedItem.currentTimeSeconds)}
-                    </span>
-                    {remaining > 0 && (
-                      <span className="font-sans text-[10px] text-slate-400">
-                        剩余 {formatHistoryTime(remaining)}
-                      </span>
-                    )}
-                    <span>
-                      {expandedItem.durationSeconds > 0
-                        ? formatHistoryTime(expandedItem.durationSeconds)
-                        : '--:--'}
-                    </span>
-                  </div>
-                </div>
-
-                {/* 3. Manual Colored Category Tag Editor */}
-                <div className="rounded-xl bg-slate-50/75 border border-slate-100 px-3 py-2.5 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-500">
-                      <Tag className="w-3 h-3 text-slate-400" aria-hidden="true" />
-                      分类标签
-                    </span>
-                    <span className="text-[10px] text-slate-400">同名称自动同色 · 显示在封面左上角</span>
-                  </div>
-
-                  {/* Attached tags on this item */}
-                  {(expandedItem.tags || []).length > 0 && (
-                    <div className="flex items-center flex-wrap gap-1.5">
-                      {(expandedItem.tags || []).map((tag) => {
-                        const token = getTagColorToken(tag, tagColorMap);
-                        return (
-                          <span
-                            key={normalizeTagKey(tag)}
-                            className={`inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-md text-[11px] font-semibold border ${token.pillActive}`}
-                          >
-                            <span>{tag}</span>
-                            <button
-                              type="button"
-                              aria-label={`移除标签 ${tag}`}
-                              onClick={() => handleToggleTagOnItem(expandedItem, tag)}
-                              className="w-3.5 h-3.5 rounded-full inline-flex items-center justify-center hover:bg-black/15 transition-colors"
-                            >
-                              <X className="w-2.5 h-2.5" />
-                            </button>
-                          </span>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {/* Quick-pick presets & previously used custom tags */}
-                  <div className="flex items-center flex-wrap gap-1">
-                    {quickTagCandidates.map((tag) => {
-                      const key = normalizeTagKey(tag);
-                      const attached = (expandedItem.tags || []).some(
-                        (t) => normalizeTagKey(t) === key
-                      );
-                      if (attached) return null;
-                      const token = getTagColorToken(tag, tagColorMap);
-                      return (
-                        <button
-                          key={key}
-                          type="button"
-                          onClick={() => handleToggleTagOnItem(expandedItem, tag)}
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] font-medium border transition-colors ${token.pill}`}
-                        >
-                          <span className={`w-1.5 h-1.5 rounded-full ${token.dot}`} />
-                          <span>{tag}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {/* Custom tag input */}
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      handleAddCustomTag(expandedItem);
-                    }}
-                    className="flex items-center gap-1.5 pt-0.5"
-                  >
-                    <input
-                      type="text"
-                      value={customTagDraft}
-                      onChange={(e) => setCustomTagDraft(e.target.value)}
-                      maxLength={16}
-                      placeholder="输入自定义标签名..."
-                      className="flex-1 min-w-0 h-7 px-2.5 rounded-lg border border-slate-200 bg-white text-[11px] text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/25 focus:border-blue-500"
-                    />
-                    <button
-                      type="submit"
-                      disabled={!customTagDraft.trim()}
-                      className="inline-flex items-center gap-0.5 h-7 px-2.5 rounded-lg bg-slate-800 text-white text-[11px] font-medium hover:bg-slate-900 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
-                    >
-                      <Plus className="w-3 h-3" aria-hidden="true" />
-                      <span>添加</span>
-                    </button>
-                  </form>
-                </div>
-
-                {/* 4. Single Borderless Tonal Meta Panel (no nested box clutter) */}
-                <div className="rounded-xl bg-slate-50/90 border border-slate-100 px-3 py-2 grid grid-cols-2 gap-x-4 gap-y-2 text-[11px]">
-                  <div className="min-w-0">
-                    <div className="text-[10px] text-slate-400">来源站点</div>
-                    <div className="font-medium text-slate-800 truncate">{siteLabel}</div>
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-[10px] text-slate-400">解密方式</div>
-                    <div className="font-medium text-slate-800 truncate">
-                      {formatCaptureMethodLabel(expandedItem.captureMethod)}
-                    </div>
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-[10px] text-slate-400">最近观看</div>
-                    <div className="font-mono text-slate-800 tabular-nums truncate">
-                      {formatDateTime(expandedItem.lastWatchedAt)}
-                    </div>
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-[10px] text-slate-400">次数 · 网络</div>
-                    <div className="font-medium text-slate-800 tabular-nums truncate">
-                      {expandedItem.watchCount} 次 ·{' '}
-                      {globalProxyEnabled && expandedItem.useProxy !== false ? '代理' : '直连'}
-                    </div>
-                  </div>
-                  {lineSummary && (
-                    <div className="col-span-2 pt-1.5 border-t border-slate-200/70 min-w-0 flex items-center justify-between gap-2">
-                      <span className="text-[10px] text-slate-400 shrink-0">线路与集数</span>
-                      <span className="font-medium text-slate-800 truncate">{lineSummary}</span>
-                    </div>
-                  )}
-                </div>
-
-                {/* 5. Grouped Single-Row Links (compact horizontal scroll + crisp actions) */}
-                {links.length > 0 && (
-                  <div className="rounded-xl border border-slate-200/80 divide-y divide-slate-100 bg-white overflow-hidden">
-                    {links.map((lk) => (
-                      <div key={lk.key} className="flex items-center gap-2 px-3 py-2 text-[11px]">
-                        <span className="w-11 shrink-0 text-[10px] font-medium text-slate-400">
-                          {lk.label}
-                        </span>
-                        <div className="flex-1 min-w-0 overflow-x-auto whitespace-nowrap font-mono text-slate-700">
-                          {lk.value}
-                        </div>
-                        <div className="flex items-center gap-0.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => void handleCopy(lk.key, lk.value)}
-                            aria-label={`复制${lk.label}`}
-                            title={`复制${lk.label}`}
-                            className={`h-6 px-1.5 inline-flex items-center gap-0.5 rounded-md text-[10px] font-medium transition-colors ${
-                              copiedField === lk.key
-                                ? 'bg-emerald-50 text-emerald-700'
-                                : 'text-blue-600 hover:bg-blue-50'
-                            }`}
-                          >
-                            {copiedField === lk.key ? (
-                              <Check className="w-3 h-3" />
-                            ) : (
-                              <Copy className="w-3 h-3" />
-                            )}
-                          </button>
-                          {lk.canOpenBrowser && (
-                            <button
-                              type="button"
-                              onClick={() => onOpenInBrowser(lk.value, expandedItem.useProxy)}
-                              aria-label="在内置浏览器中打开"
-                              title="在内置浏览器中打开"
-                              className="h-6 w-6 inline-flex items-center justify-center rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors"
-                            >
-                              <ExternalLink className="w-3 h-3" />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {expandedItem.notes && expandedItem.notes.length > 0 && (
-                  <div className="rounded-lg bg-amber-50/80 border border-amber-200/70 px-3 py-1.5 text-[11px] text-amber-900 space-y-0.5">
-                    {expandedItem.notes.map((n, idx) => (
-                      <div key={idx}>{n}</div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* 5. Clean Sticky Action Footer */}
-              <div className="px-4 pt-2.5 pb-3 border-t border-slate-100 bg-slate-50/50 space-y-2 shrink-0">
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setExpandedId(null);
-                      onResumePlay(expandedItem, { fromStart: expandedItem.completed });
-                    }}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 h-9 px-3 rounded-xl bg-blue-600 text-white text-xs sm:text-sm font-semibold hover:bg-blue-700 active:scale-[0.99] transition-all shadow-xs"
-                  >
-                    <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
-                    <span className="truncate">
-                      {expandedItem.completed
-                        ? '从头重播'
-                        : expandedItem.currentTimeSeconds > 2
-                          ? `续播 ${formatHistoryTime(expandedItem.currentTimeSeconds)}`
-                          : '立即播放'}
-                    </span>
-                  </button>
-
-                  {expandedItem.currentTimeSeconds > 2 && !expandedItem.completed && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setExpandedId(null);
-                        onResumePlay(expandedItem, { fromStart: true });
-                      }}
-                      title="从头播放"
-                      className="inline-flex items-center justify-center gap-1 h-9 px-2.5 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100 transition-colors shrink-0"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>重头</span>
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setExpandedId(null);
-                      onResumePlay(expandedItem, { forceRefresh: true });
-                    }}
-                    title="强制过人机验证并重抓直链"
-                    className="inline-flex items-center justify-center gap-1 h-9 px-2.5 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100 transition-colors shrink-0"
-                  >
-                    {expandedItem.requiresChallenge ? (
-                      <ShieldCheck className="w-3.5 h-3.5 text-amber-600" aria-hidden="true" />
-                    ) : (
-                      <RefreshCw className="w-3.5 h-3.5 text-blue-600" aria-hidden="true" />
-                    )}
-                    <span>重抓</span>
-                  </button>
-                </div>
-
-                <div className="flex items-center justify-between gap-2 text-[11px]">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setExpandedId(null);
-                      onOpenInWorkbench(expandedItem);
-                    }}
-                    className="inline-flex items-center gap-1 px-1.5 py-1 font-medium text-slate-600 hover:text-blue-600 rounded-md hover:bg-slate-100 transition-colors"
-                  >
-                    <ExternalLink className="w-3 h-3" aria-hidden="true" />
-                    <span>提取工坊打开</span>
-                  </button>
-
-                  {confirmDeleteId === expandedItem.id ? (
-                    <div className="inline-flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onDeleteItem(expandedItem.id);
-                          setConfirmDeleteId(null);
-                          setExpandedId(null);
-                        }}
-                        className="px-2 py-0.5 text-[11px] font-semibold rounded-md bg-red-600 text-white hover:bg-red-700"
-                      >
-                        确认删除（留 Cookie）
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(null)}
-                        className="px-1.5 py-0.5 text-[11px] text-slate-500 hover:text-slate-900"
-                      >
-                        取消
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeleteId(expandedItem.id)}
-                      title="仅删除本条记录与封面缓存，保留同站点 Cookie"
-                      className="inline-flex items-center gap-1 px-1.5 py-1 font-medium text-slate-500 hover:text-red-600 rounded-md hover:bg-red-50 transition-colors"
-                    >
-                      <Trash2 className="w-3 h-3" aria-hidden="true" />
-                      <span>删除此条</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-          </div>
-        );
-      })()}
+            </button>
+          ) : undefined
+        }
+      />
     </section>
   );
 }

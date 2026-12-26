@@ -10,13 +10,13 @@ import type {
 
 const GITHUB_API_BASE = 'https://api.github.com';
 
-function defaultGitHubFetch(): typeof fetch {
+export function defaultGitHubFetch(): typeof fetch {
   const hook = (globalThis as { __sfProxyFetch?: typeof fetch }).__sfProxyFetch;
   return typeof hook === 'function' ? hook : fetch;
 }
 
 export const GITHUB_CREATE_TOKEN_URL =
-  'https://github.com/settings/tokens/new?scopes=public_repo,workflow&description=CloudStreamForge';
+  'https://github.com/settings/tokens/new?scopes=repo,workflow&description=CloudStreamForge';
 
 /**
  * Encodes arbitrary UTF-8 strings (including Chinese titles & JSON) to Base64
@@ -32,7 +32,21 @@ export function utf8ToBase64(text: string): string {
   return btoa(binary);
 }
 
-function directGitHubHeaders(token: string): Record<string, string> {
+/**
+ * Decodes Base64-encoded UTF-8 strings (including multi-byte Chinese characters)
+ * cleanly in browsers, Android WebView, and Node.js.
+ */
+export function base64ToUtf8(b64: string): string {
+  const clean = b64.replace(/\s+/g, '');
+  const binary = atob(clean);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new TextDecoder('utf-8').decode(bytes);
+}
+
+export function directGitHubHeaders(token: string): Record<string, string> {
   const clean = token
     .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .trim()
@@ -45,14 +59,14 @@ function directGitHubHeaders(token: string): Record<string, string> {
   };
 }
 
-function encodeRepoPath(filePath: string): string {
+export function encodeRepoPath(filePath: string): string {
   return filePath
     .split('/')
     .map((segment) => encodeURIComponent(segment))
     .join('/');
 }
 
-async function waitForBranchReady(
+export async function waitForBranchReady(
   token: string,
   owner: string,
   repoName: string,
@@ -71,7 +85,7 @@ async function waitForBranchReady(
   }
 }
 
-async function upsertFileDirect(params: {
+export async function upsertFileDirect(params: {
   token: string;
   owner: string;
   repoName: string;
@@ -413,7 +427,7 @@ export async function startGitHubDeviceFlow(params: {
     },
     body: new URLSearchParams({
       client_id: clientId,
-      scope: 'public_repo workflow',
+      scope: 'repo workflow',
     }),
   });
 

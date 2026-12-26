@@ -64,6 +64,12 @@ import {
   verifyGitHubToken,
 } from './src/lib/githubDirectSync.ts';
 import {
+  DEFAULT_CLOUD_SYNC_REPO_NAME,
+  inspectCloudSyncOnGitHubDirect,
+  pullCloudSyncFromGitHubDirect,
+  pushCloudSyncToGitHubDirect,
+} from './src/lib/githubCloudSync.ts';
+import {
   SESSION_COOKIE_NAME,
   SESSION_TTL_MS,
   STATE_COOKIE_NAME,
@@ -957,7 +963,7 @@ const CAPACITOR_ALLOWED_ORIGINS = new Set([
 const GITHUB_AUTHORIZE_URL = 'https://github.com/login/oauth/authorize';
 const GITHUB_TOKEN_URL = 'https://github.com/login/oauth/access_token';
 const GITHUB_API_BASE = 'https://api.github.com';
-const GITHUB_OAUTH_SCOPE = 'public_repo workflow';
+const GITHUB_OAUTH_SCOPE = 'repo workflow';
 
 const BASE_COOKIE_OPTIONS = {
   httpOnly: true,
@@ -1828,6 +1834,101 @@ async function createServer(): Promise<void> {
       const code = err instanceof GitHubAuthError ? err.status : 502;
       res.status(code).json({
         error: err instanceof Error ? err.message : '查询 .cs3 编译状态失败',
+      });
+    }
+  });
+
+  app.get('/api/github/cloud-sync/inspect', async (req, res) => {
+    const session = await ensureFreshServerSession(req, res, false);
+    if (!session) {
+      res.status(401).json({ error: '请先登录 GitHub 账号' });
+      return;
+    }
+    const rawRepo =
+      typeof req.query['repo'] === 'string' && req.query['repo'].trim()
+        ? req.query['repo'].trim()
+        : DEFAULT_CLOUD_SYNC_REPO_NAME;
+    try {
+      const result = await inspectCloudSyncOnGitHubDirect({
+        token: session.accessToken,
+        owner: session.user.login,
+        repoName: rawRepo,
+        fetchImpl: serverFetch as typeof fetch,
+      });
+      res.json(result);
+    } catch (err) {
+      const code = err instanceof GitHubAuthError ? err.status : 500;
+      res.status(code).json({
+        error: err instanceof Error ? err.message : '检查云同步仓库失败',
+      });
+    }
+  });
+
+  app.post('/api/github/cloud-sync/push', async (req, res) => {
+    const session = await ensureFreshServerSession(req, res, false);
+    if (!session) {
+      res.status(401).json({ error: '请先登录 GitHub 账号' });
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      repoName?: string;
+      isPrivate?: boolean;
+      workspaces?: unknown[];
+      activeWorkspaceId?: string;
+      memoryRecords?: unknown[];
+      watchHistory?: unknown[];
+      tagColorMap?: Record<string, number>;
+      deviceLabel?: string;
+    };
+    const repoName =
+      typeof body.repoName === 'string' && body.repoName.trim()
+        ? body.repoName.trim()
+        : DEFAULT_CLOUD_SYNC_REPO_NAME;
+    try {
+      const result = await pushCloudSyncToGitHubDirect({
+        token: session.accessToken,
+        owner: session.user.login,
+        repoName,
+        isPrivate: typeof body.isPrivate === 'boolean' ? body.isPrivate : true,
+        workspaces: Array.isArray(body.workspaces) ? (body.workspaces as never[]) : [],
+        activeWorkspaceId: typeof body.activeWorkspaceId === 'string' ? body.activeWorkspaceId : '',
+        memoryRecords: Array.isArray(body.memoryRecords) ? (body.memoryRecords as never[]) : [],
+        watchHistory: Array.isArray(body.watchHistory) ? (body.watchHistory as never[]) : [],
+        tagColorMap: body.tagColorMap,
+        deviceLabel: typeof body.deviceLabel === 'string' ? body.deviceLabel : undefined,
+        fetchImpl: serverFetch as typeof fetch,
+      });
+      res.json(result);
+    } catch (err) {
+      const code = err instanceof GitHubAuthError ? err.status : 500;
+      res.status(code).json({
+        error: err instanceof Error ? err.message : '推送云同步数据失败',
+      });
+    }
+  });
+
+  app.get('/api/github/cloud-sync/pull', async (req, res) => {
+    const session = await ensureFreshServerSession(req, res, false);
+    if (!session) {
+      res.status(401).json({ error: '请先登录 GitHub 账号' });
+      return;
+    }
+    const rawRepo =
+      typeof req.query['repo'] === 'string' && req.query['repo'].trim()
+        ? req.query['repo'].trim()
+        : DEFAULT_CLOUD_SYNC_REPO_NAME;
+    try {
+      const result = await pullCloudSyncFromGitHubDirect({
+        token: session.accessToken,
+        owner: session.user.login,
+        repoName: rawRepo,
+        fetchImpl: serverFetch as typeof fetch,
+      });
+      res.json(result);
+    } catch (err) {
+      const code = err instanceof GitHubAuthError ? err.status : 500;
+      res.status(code).json({
+        error: err instanceof Error ? err.message : '拉取云同步数据失败',
       });
     }
   });

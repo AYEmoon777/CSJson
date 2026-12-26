@@ -51,6 +51,7 @@ import {
   type ParsedUnifiedBackup,
   type UnifiedRestoreMode,
 } from './lib/fullBackup';
+import { applyCloudSyncPull, type GitHubCloudPullResult } from './lib/githubCloudSync';
 import type { RepoImportMode } from './lib/repoImporter';
 import {
   clearEphemeralHostSession,
@@ -70,10 +71,12 @@ import {
   extractPosterUrlFromHtml,
   formatHistoryTime,
   getResumeTargetPageUrl,
+  loadTagColorMap,
   loadWatchHistory,
   mergeWatchHistoryItems,
   parseWatchHistoryImportText,
   removeWatchHistoryItem,
+  saveTagColorMap,
   saveWatchHistory,
   serializeWatchHistoryExport,
   shouldAutoResumeViaSniff,
@@ -204,6 +207,7 @@ export default function App() {
     active: boolean;
   } | null>(null);
   const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
+  const [historyDrawerOpenRev, setHistoryDrawerOpenRev] = useState(0);
   const [topBarBottom, setTopBarBottom] = useState<number>(() => getTopBarBottomOffset());
   const [companionTopPx, setCompanionTopPx] = useState<number>(() => getTopBarBottomOffset() + 260);
   const historySlotRef = useRef<{ id: string; el: HTMLDivElement | null }>({ id: '', el: null });
@@ -323,8 +327,8 @@ export default function App() {
       const dx = ev.clientX - drag.startX;
       const dy = ev.clientY - drag.startY;
       if (!drag.active) {
-        // Require a clear deliberate downward pull (> 14px) so normal thumb taps on the title strip always open the detail drawer
-        if (dy > 14 && Math.abs(dy) >= Math.abs(dx) * 1.15) {
+        // Require a clear deliberate downward pull (> 18px) so normal thumb taps on the title strip always open the detail drawer
+        if (dy > 18 && Math.abs(dy) >= Math.abs(dx) * 1.2) {
           drag.active = true;
         } else {
           return;
@@ -2205,7 +2209,10 @@ export default function App() {
             onConsumePendingHistoryInspect={() => setPendingHistoryInspect(null)}
             onOpenGlobalPlayer={handleOpenGlobalPlayer}
             historyCount={watchHistory.length}
-            onOpenHistoryDrawer={() => setHistoryDrawerOpen(true)}
+            onOpenHistoryDrawer={() => {
+              setHistoryDrawerOpen(true);
+              setHistoryDrawerOpenRev((n) => n + 1);
+            }}
           />
         </div>
 
@@ -2235,6 +2242,7 @@ export default function App() {
                 title={historyPlayerState.title}
                 item={liveItem}
                 allItems={watchHistory}
+                globalProxyEnabled={proxyConfig.enabled}
                 isActiveDocked={Boolean(
                   historyPlayerState.youtubeMode && !historyPlayerState.youtubeMinimized
                 )}
@@ -2276,6 +2284,13 @@ export default function App() {
                   activePlayingId={activeId}
                   resumeStatus={historyResumeStatus}
                   posterSyncVersionByHost={posterSyncVersionByHost}
+                  getDetailAnchorTopPx={() => {
+                    const panelTop = companionPanelRef.current
+                      ? parseFloat(companionPanelRef.current.style.top)
+                      : NaN;
+                    if (Number.isFinite(panelTop) && panelTop > 0) return Math.round(panelTop);
+                    return Math.round(lastCompanionTopRef.current || companionTopPx);
+                  }}
                   onResumePlay={(item, opts) => void handleResumeWatchHistory(item, opts)}
                   onOpenInWorkbench={(it) => {
                     setHistoryPlayerState((prev) =>
@@ -2368,6 +2383,55 @@ export default function App() {
               onCheckNow: (repoOverride) => void runAppUpdateCheck({ repoOverride, silent: false }),
               onOpenUpdateModal: () => setUpdateModalOpen(true),
             }}
+            cloudSync={{
+              workspaces,
+              activeWorkspaceId,
+              memoryRecords: siteMemoryRecords,
+              watchHistory,
+              onApplyPullResult: ({
+                pulled,
+                mode,
+                includeWorkspaces,
+                includeMemory,
+                includeHistory,
+              }: {
+                pulled: GitHubCloudPullResult;
+                mode: UnifiedRestoreMode;
+                includeWorkspaces: boolean;
+                includeMemory: boolean;
+                includeHistory: boolean;
+              }) => {
+                const applied = applyCloudSyncPull({
+                  localWorkspaces: workspaces,
+                  localActiveWorkspaceId: activeWorkspaceId,
+                  localMemoryRecords: siteMemoryRecords,
+                  localWatchHistory: watchHistory,
+                  localTagColorMap: loadTagColorMap(),
+                  pulled,
+                  mode,
+                  includeWorkspaces,
+                  includeMemory,
+                  includeHistory,
+                });
+                if (includeWorkspaces) {
+                  setWorkspaces(applied.workspaces);
+                  setActiveWorkspaceId(applied.activeWorkspaceId);
+                  const nextActive =
+                    applied.workspaces.find((w) => w.id === applied.activeWorkspaceId) ||
+                    applied.workspaces[0];
+                  setSelectedSiteId(nextActive?.sites[0]?.id ?? null);
+                }
+                if (includeMemory) {
+                  setSiteMemoryRecords(applied.memoryRecords);
+                }
+                if (includeHistory) {
+                  setWatchHistory(applied.watchHistory);
+                  saveTagColorMap(applied.tagColorMap);
+                }
+                return applied.summary;
+              },
+              onNotify: (msg) => showNotice(msg, true),
+            }}
           />
         </div>
       </main>
@@ -2410,6 +2474,7 @@ export default function App() {
       >
         <WatchHistoryView
           items={watchHistory}
+          openRevision={historyDrawerOpenRev}
           globalProxyEnabled={proxyConfig.enabled}
           activePlayingId={historyPlayerState?.historyId || historyPlayerState?.item?.id || null}
           resumeStatus={historyResumeStatus}

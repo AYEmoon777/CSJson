@@ -3168,8 +3168,23 @@ public class NativeBrowserPlugin extends Plugin {
                         conn.setRequestMethod(currentMethod);
                         conn.setRequestProperty("Accept-Encoding", "gzip, deflate");
 
+                        String existingCookieKey = null;
+                        String existingCookieVal = "";
                         for (Map.Entry<String, String> entry : reqHeaders.entrySet()) {
-                            conn.setRequestProperty(entry.getKey(), entry.getValue());
+                            if ("cookie".equalsIgnoreCase(entry.getKey())) {
+                                existingCookieKey = entry.getKey();
+                                existingCookieVal = entry.getValue() != null ? entry.getValue() : "";
+                            } else {
+                                conn.setRequestProperty(entry.getKey(), entry.getValue());
+                            }
+                        }
+                        String webViewCookies = readCookiesForUrl(currentUrl);
+                        String mergedCookie = mergeCookies(webViewCookies, existingCookieVal);
+                        if (mergedCookie != null && !mergedCookie.isEmpty()) {
+                            conn.setRequestProperty(
+                                    existingCookieKey != null ? existingCookieKey : "Cookie",
+                                    mergedCookie
+                            );
                         }
 
                         if (currentBody != null && !"GET".equals(currentMethod) && !"HEAD".equals(currentMethod)) {

@@ -363,7 +363,8 @@ export function blobToDataUrl(blob: Blob): Promise<string | null> {
 async function runNativeImageRequest(
   cleanSrc: string,
   headers: Record<string, string>,
-  useProxy?: boolean
+  useProxy?: boolean,
+  forceDirectOverride?: boolean
 ): Promise<string | null> {
   const cap =
     typeof window !== 'undefined'
@@ -375,35 +376,37 @@ async function runNativeImageRequest(
   }
 
   try {
-    const useSocks5 = shouldUseProxyForRequest(useProxy);
+    const useSocks5 = forceDirectOverride ? false : shouldUseProxyForRequest(useProxy);
     const res =
       useSocks5 && isNativeProxyHttpAvailable()
         ? await nativeProxyHttpRequest({
             url: cleanSrc,
             method: 'GET',
             headers,
-            connectTimeout: 10000,
-            readTimeout: 10000,
+            connectTimeout: 7500,
+            readTimeout: 8000,
             responseType: 'arraybuffer',
             useProxy: true,
           })
-        : nativeHttp?.get
-          ? await nativeHttp.get({
-              url: cleanSrc,
-              headers,
-              connectTimeout: 10000,
-              readTimeout: 10000,
-              responseType: 'arraybuffer',
-            })
-          : await nativeProxyHttpRequest({
+        : isNativeProxyHttpAvailable()
+          ? await nativeProxyHttpRequest({
               url: cleanSrc,
               method: 'GET',
               headers,
-              connectTimeout: 10000,
-              readTimeout: 10000,
+              connectTimeout: 7500,
+              readTimeout: 8000,
               responseType: 'arraybuffer',
               useProxy: false,
-            });
+            })
+          : nativeHttp?.get
+            ? await nativeHttp.get({
+                url: cleanSrc,
+                headers,
+                connectTimeout: 7500,
+                readTimeout: 8000,
+                responseType: 'arraybuffer',
+              })
+            : null;
     if (!res || res.status < 200 || res.status >= 400 || typeof res.data !== 'string' || !res.data) {
       return null;
     }
@@ -430,7 +433,7 @@ async function runNativeImageRequest(
 /**
  * Fetches a poster URL using the site's Referer, User-Agent, ephemeral Cookies, and proxy setting,
  * returning a validated base64 image data URL ready to persist in IndexedDB.
- * Deduplicates concurrent requests for the same URL and retries without Referer if a CDN rejects it.
+ * Deduplicates concurrent requests for the same URL and retries without Referer or via direct fallback if a CDN rejects it.
  */
 export async function fetchPosterDataUrl(
   posterUrl: string,
@@ -493,6 +496,19 @@ export async function fetchPosterDataUrl(
         if (attempt2) {
           setCachedPosterByUrl(cleanSrc, attempt2);
           return attempt2;
+        }
+      }
+      // If proxy channel failed on a public/CDN image host, try one direct native fallback
+      if (shouldUseProxyForRequest(options?.useProxy)) {
+        const attempt3 = await runNativeImageRequest(
+          cleanSrc,
+          primaryOrigin ? { ...baseHeaders, Referer: `${primaryOrigin}/` } : baseHeaders,
+          false,
+          true
+        );
+        if (attempt3) {
+          setCachedPosterByUrl(cleanSrc, attempt3);
+          return attempt3;
         }
       }
       return null;

@@ -56,8 +56,13 @@ import { DEFAULT_GITHUB_REPO_NAME, validateGitHubRepoName } from '../lib/githubS
 import { isTrustedOAuthOrigin } from '../lib/oauthOrigin';
 import { KeystoreGeneratorCard } from './KeystoreGeneratorCard';
 import { AppUpdateCard } from './AppUpdateCard';
+import { GitHubCloudSyncCard } from './GitHubCloudSyncCard';
 import type { AppUpdateCheckResult, AppVersionInfo } from '../lib/appUpdater';
 import { proxyAwareFetch } from '../lib/nativeBrowser';
+import type { RepoWorkspace, SiteMemoryRecord } from '../types/cloudstream';
+import type { WatchHistoryItem } from '../lib/watchHistory';
+import type { UnifiedRestoreMode } from '../lib/fullBackup';
+import type { GitHubCloudPullResult } from '../lib/githubCloudSync';
 
 const STORAGE_REPO_NAME_KEY = 'cloudstream_forge_github_repo_name_v1';
 const STORAGE_DIRECT_TOKEN_KEY = 'cloudstream_forge_gh_token_v1';
@@ -202,6 +207,25 @@ interface AndroidImportGuideProps {
     onCheckNow: (repoOverride?: string) => void;
     onOpenUpdateModal: () => void;
   };
+  cloudSync?: {
+    workspaces: RepoWorkspace[];
+    activeWorkspaceId: string;
+    memoryRecords: SiteMemoryRecord[];
+    watchHistory: WatchHistoryItem[];
+    onApplyPullResult: (params: {
+      pulled: GitHubCloudPullResult;
+      mode: UnifiedRestoreMode;
+      includeWorkspaces: boolean;
+      includeMemory: boolean;
+      includeHistory: boolean;
+    }) => {
+      restoredRepoCount: number;
+      restoredSiteCount: number;
+      restoredMemoryCount: number;
+      restoredHistoryCount: number;
+    };
+    onNotify?: (msg: string) => void;
+  };
 }
 
 function loadSavedRepoName(): string {
@@ -228,6 +252,7 @@ export function AndroidImportGuide({
   onExportZip,
   isExporting,
   appUpdate,
+  cloudSync,
 }: AndroidImportGuideProps) {
   // GitHub OAuth + Sync state
   const [authStatus, setAuthStatus] = useState<GitHubAuthStatus | null>(null);
@@ -2407,6 +2432,48 @@ export function AndroidImportGuide({
           </div>
         </div>
       </section>
+
+      {cloudSync && (() => {
+        const useDirect = backendOffline || (!authStatus?.connected && Boolean(directToken && directUser));
+        const activeUser = useDirect ? directUser : authStatus?.connected ? authStatus.user : null;
+        const isConnected = Boolean(activeUser && (useDirect ? directToken : authStatus?.connected));
+        return (
+          <GitHubCloudSyncCard
+            connected={isConnected}
+            user={activeUser || null}
+            useDirectApi={useDirect}
+            getDirectToken={async () => {
+              let tokenToUse = directToken;
+              if (directRefreshToken && isTokenExpiringSoon(directTokenExpiresAt)) {
+                try {
+                  const refreshed = await attemptDirectTokenRefresh(directRefreshToken);
+                  if (refreshed) tokenToUse = refreshed;
+                } catch {
+                  // let caller handle 401
+                }
+              }
+              return tokenToUse || null;
+            }}
+            onAuthExpired={() => {
+              if (useDirect) {
+                clearSavedDirectAuth();
+                setDirectToken('');
+                setDirectRefreshToken('');
+                setDirectTokenExpiresAt(undefined);
+                setDirectUser(null);
+              } else {
+                void refreshAuthStatus();
+              }
+            }}
+            workspaces={cloudSync.workspaces}
+            activeWorkspaceId={cloudSync.activeWorkspaceId}
+            memoryRecords={cloudSync.memoryRecords}
+            watchHistory={cloudSync.watchHistory}
+            onApplyPullResult={cloudSync.onApplyPullResult}
+            onNotify={cloudSync.onNotify}
+          />
+        );
+      })()}
 
       {/* Secondary Card: Temporary Hosted Preview Link (collapsible) */}
       <section
