@@ -92,9 +92,14 @@ import {
   updateWatchProgress,
   upsertWatchHistory,
   WATCH_HISTORY_EXPORT_FORMAT,
+  deriveSeriesKey,
   type WatchHistoryItem,
   type WatchHistoryUpsertInput,
 } from './lib/watchHistory';
+import {
+  hydrateSeriesCatalogMaps,
+  persistSeriesCatalogEntry,
+} from './lib/seriesCatalogCache';
 import {
   clearAllCachedPosters,
   deleteCachedPoster,
@@ -158,7 +163,20 @@ export default function App() {
     const active =
       initialState.workspaces.find((w) => w.id === initialState.activeId) ||
       initialState.workspaces[0];
-    return active?.sites[0]?.id || null;
+    if (!active) return null;
+    try {
+      const raw = localStorage.getItem('sf_selected_site_id_v1');
+      if (raw) {
+        const map = JSON.parse(raw) as Record<string, string>;
+        const savedId = map?.[active.id];
+        if (savedId && active.sites.some((s) => s.id === savedId)) {
+          return savedId;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return active.sites[0]?.id || null;
   });
   const [isExporting, setIsExporting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -205,29 +223,66 @@ export default function App() {
     episodeLabel?: string;
     lineName?: string;
   } | null>(null);
+  const [globalPlayerReady, setGlobalPlayerReady] = useState(false);
+  useEffect(() => {
+    setGlobalPlayerReady(false);
+  }, [historyPlayerState?.rawUrl, historyPlayerState?.src]);
   const seriesControllerRef = useRef<WorkbenchSeriesController | null>(null);
   const seriesCatalogByUrlRef = useRef<Map<string, SeriesCatalog>>(new Map());
+  const seriesCatalogByKeyRef = useRef<Map<string, SeriesCatalog>>(new Map());
+  const catalogMapsHydratedRef = useRef(false);
+  const catalogFetchInFlightRef = useRef<Set<string>>(new Set());
+  const [, setCatalogCacheRev] = useState(0);
+  if (!catalogMapsHydratedRef.current) {
+    catalogMapsHydratedRef.current = true;
+    hydrateSeriesCatalogMaps(seriesCatalogByUrlRef.current, seriesCatalogByKeyRef.current);
+  }
   const [busyEpisodeUrls, setBusyEpisodeUrls] = useState<Set<string>>(() => new Set());
+  const busyEpisodeUrlsRef = useRef<Set<string>>(new Set());
   const handleRegisterSeriesController = useCallback(
     (ctrl: WorkbenchSeriesController | null) => {
       seriesControllerRef.current = ctrl;
     },
     []
   );
-  const indexSeriesCatalog = useCallback((catalog?: SeriesCatalog, extraDetailUrl?: string) => {
-    if (!catalog || !catalog.isSeries) return;
-    const map = seriesCatalogByUrlRef.current;
-    if (extraDetailUrl) {
-      map.set(normalizeComparableEpisodeUrl(extraDetailUrl), catalog);
-    }
-    for (const src of catalog.sources) {
-      for (const ep of src.episodes) {
-        if (ep.url) map.set(normalizeComparableEpisodeUrl(ep.url), catalog);
+  const indexSeriesCatalog = useCallback(
+    (catalog?: SeriesCatalog, extraDetailUrl?: string, explicitSeriesKey?: string, titleHint?: string) => {
+      if (!catalog || !catalog.isSeries) return;
+      const map = seriesCatalogByUrlRef.current;
+      const keyMap = seriesCatalogByKeyRef.current;
+      const extraUrls: string[] = [];
+      if (extraDetailUrl) {
+        map.set(normalizeComparableEpisodeUrl(extraDetailUrl), catalog);
+        extraUrls.push(extraDetailUrl);
       }
-    }
-  }, []);
+      for (const src of catalog.sources) {
+        for (const ep of src.episodes) {
+          if (ep.url) map.set(normalizeComparableEpisodeUrl(ep.url), catalog);
+        }
+      }
+      const resolvedKey =
+        explicitSeriesKey ||
+        deriveSeriesKey({
+          detailUrl: extraDetailUrl || catalog.activeEpisodeUrl || catalog.sources[0]?.episodes[0]?.url,
+          title: titleHint,
+          isSeries: true,
+        });
+      if (resolvedKey) {
+        keyMap.set(resolvedKey, catalog);
+        persistSeriesCatalogEntry(resolvedKey, catalog, extraUrls);
+      }
+      setCatalogCacheRev((v) => v + 1);
+    },
+    []
+  );
   const getSeriesCatalogForItem = useCallback((item: WatchHistoryItem): SeriesCatalog | undefined => {
     const map = seriesCatalogByUrlRef.current;
+    const keyMap = seriesCatalogByKeyRef.current;
+    const sKey = item.seriesKey || deriveSeriesKey(item);
+    if (sKey) {
+      const hitByKey = keyMap.get(sKey);
+      if (hitByKey?.isSeries) return hitByKey;
+    }
     const keyCandidates = [item.detailUrl, item.pageUrl].filter(Boolean) as string[];
     for (const raw of keyCandidates) {
       const hit = map.get(normalizeComparableEpisodeUrl(raw));
@@ -235,6 +290,42 @@ export default function App() {
     }
     return undefined;
   }, []);
+  const ensureSeriesCatalogForItem = useCallback(
+    (item?: WatchHistoryItem | null) => {
+      if (!item) return;
+      if (getSeriesCatalogForItem(item)?.isSeries) return;
+      const targetUrl = item.detailUrl || item.pageUrl;
+      if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) return;
+      const ctrl = seriesControllerRef.current;
+      if (!ctrl?.fetchCatalogForUrl) return;
+      const inFlightKey = item.seriesKey || normalizeComparableEpisodeUrl(targetUrl);
+      if (catalogFetchInFlightRef.current.has(inFlightKey)) return;
+      catalogFetchInFlightRef.current.add(inFlightKey);
+      void ctrl
+        .fetchCatalogForUrl(targetUrl, item.siteId)
+        .then((cat) => {
+          if (cat?.isSeries) {
+            const sKey = item.seriesKey || deriveSeriesKey({ ...item, isSeries: true });
+            indexSeriesCatalog(cat, targetUrl, sKey, item.title);
+            setHistoryPlayerState((prev) => {
+              if (!prev) return prev;
+              const matches =
+                prev.historyId === item.id ||
+                prev.item?.id === item.id ||
+                (prev.activeDetailUrl &&
+                  normalizeComparableEpisodeUrl(prev.activeDetailUrl) ===
+                    normalizeComparableEpisodeUrl(targetUrl));
+              if (!matches || prev.seriesCatalog?.isSeries) return prev;
+              return { ...prev, seriesCatalog: cat };
+            });
+          }
+        })
+        .finally(() => {
+          catalogFetchInFlightRef.current.delete(inFlightKey);
+        });
+    },
+    [getSeriesCatalogForItem, indexSeriesCatalog]
+  );
   const historyResumeTokenRef = useRef(0);
   const mainContentRef = useRef<HTMLElement | null>(null);
   const companionPanelRef = useRef<HTMLDivElement | null>(null);
@@ -707,7 +798,33 @@ export default function App() {
 
   useEffect(() => {
     if (!sites.some((s) => s.id === selectedSiteId)) {
-      setSelectedSiteId(sites[0]?.id || null);
+      let restoredId: string | null = null;
+      try {
+        const raw = localStorage.getItem('sf_selected_site_id_v1');
+        if (raw) {
+          const map = JSON.parse(raw) as Record<string, string>;
+          const candidate = map?.[activeWorkspace.id];
+          if (candidate && sites.some((s) => s.id === candidate)) {
+            restoredId = candidate;
+          }
+        }
+      } catch {
+        // ignore storage errors
+      }
+      setSelectedSiteId(restoredId || sites[0]?.id || null);
+      return;
+    }
+    if (selectedSiteId) {
+      try {
+        const raw = localStorage.getItem('sf_selected_site_id_v1');
+        const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+        if (map[activeWorkspace.id] !== selectedSiteId) {
+          map[activeWorkspace.id] = selectedSiteId;
+          localStorage.setItem('sf_selected_site_id_v1', JSON.stringify(map));
+        }
+      } catch {
+        // ignore storage errors
+      }
     }
   }, [activeWorkspace.id, sites, selectedSiteId]);
 
@@ -1237,13 +1354,19 @@ export default function App() {
     siteId?: string;
     episodeLabel?: string;
     lineName?: string;
+    seriesKey?: string;
   }) {
     if (!session.src || !/^(https?:\/\/|\/api\/|blob:)/i.test(session.src)) {
       showNotice('未能获取有效的播放直链，请重试');
       return;
     }
     if (session.seriesCatalog?.isSeries) {
-      indexSeriesCatalog(session.seriesCatalog, session.activeDetailUrl || session.pageUrl);
+      indexSeriesCatalog(
+        session.seriesCatalog,
+        session.activeDetailUrl || session.pageUrl,
+        session.seriesKey,
+        session.title
+      );
     }
     const resolvedId = session.historyId || session.historyItem?.id;
     const matchedItem =
@@ -1298,19 +1421,19 @@ export default function App() {
         baseTitle?: string;
         posterUrl?: string;
       }
-    ) => {
+    ): Promise<boolean> => {
+      if (busyEpisodeUrlsRef.current.size > 0) {
+        return false;
+      }
       const ctrl = seriesControllerRef.current;
       if (!ctrl) {
         showNotice('请稍后再试或前往提取工坊切换剧集');
-        return;
+        return false;
       }
-      setBusyEpisodeUrls((prev) => {
-        const next = new Set(prev);
-        next.add(episode.url);
-        return next;
-      });
+      busyEpisodeUrlsRef.current = new Set([episode.url]);
+      setBusyEpisodeUrls(new Set(busyEpisodeUrlsRef.current));
       const epBadge = formatEpisodeBadgeLabel(episode.label);
-      showNotice(`正在切换至 ${epBadge || episode.label}（${sourceLabel}）...`);
+      showNotice(`正在自动抓流解密 ${epBadge || episode.label}（${sourceLabel}），成功后自动播放...`);
       try {
         const res = await ctrl.playEpisode({
           episode,
@@ -1322,14 +1445,14 @@ export default function App() {
         });
         if (!res.ok) {
           showNotice(res.error || `切换至 ${epBadge || episode.label} 失败`, true);
+          return false;
         }
+        return true;
       } finally {
-        setBusyEpisodeUrls((prev) => {
-          if (!prev.has(episode.url)) return prev;
-          const next = new Set(prev);
-          next.delete(episode.url);
-          return next;
-        });
+        const next = new Set(busyEpisodeUrlsRef.current);
+        next.delete(episode.url);
+        busyEpisodeUrlsRef.current = next;
+        setBusyEpisodeUrls(next);
       }
     },
     []
@@ -1401,6 +1524,9 @@ export default function App() {
       episodeLabel: params.item.episodeLabel,
       lineName: params.item.lineName,
     });
+    if (!getSeriesCatalogForItem(params.item)?.isSeries) {
+      ensureSeriesCatalogForItem(params.item);
+    }
   }
 
   // Wait for WebView GL surface to resume after closing native BrowserActivity to prevent white screens
@@ -2214,6 +2340,7 @@ export default function App() {
                   );
                 }}
                 onPlaybackReady={({ durationSeconds, videoWidth, videoHeight }) => {
+                  setGlobalPlayerReady(true);
                   if (!activeHistoryId) return;
                   handleUpdateWatchProgress(
                     activeHistoryId,
@@ -2243,6 +2370,7 @@ export default function App() {
                   );
                 }}
                 onPlaybackError={() => {
+                  setGlobalPlayerReady(false);
                   if (!historyPlayerState.attemptedFallback && historyPlayerState.item) {
                     const targetItem = historyPlayerState.item;
                     const savedSeek = historyPlayerState.initialSeekSeconds;
@@ -2317,6 +2445,8 @@ export default function App() {
             onConsumePendingHistoryInspect={() => setPendingHistoryInspect(null)}
             onRegisterSeriesController={handleRegisterSeriesController}
             onOpenGlobalPlayer={handleOpenGlobalPlayer}
+            activeGlobalStreamUrl={historyPlayerState?.rawUrl || null}
+            activeGlobalStreamReady={globalPlayerReady}
             historyCount={watchHistory.length}
             onOpenHistoryDrawer={() => {
               setHistoryDrawerOpen(true);
@@ -2370,14 +2500,13 @@ export default function App() {
                 busyEpisodeUrls={busyEpisodeUrls}
                 onSelectEpisode={
                   activeCatalog
-                    ? (ep, sourceLabel) => {
-                        void handleSelectSeriesEpisode(ep, sourceLabel, {
+                    ? (ep, sourceLabel) =>
+                        handleSelectSeriesEpisode(ep, sourceLabel, {
                           siteId: historyPlayerState.siteId || liveItem?.siteId,
                           catalog: activeCatalog,
                           baseTitle: liveItem?.title || historyPlayerState.title,
                           posterUrl: liveItem?.posterUrl,
-                        });
-                      }
+                        })
                     : undefined
                 }
                 getDrawerTopPx={() => {
@@ -2419,6 +2548,7 @@ export default function App() {
                   resumeStatus={historyResumeStatus}
                   posterSyncVersionByHost={posterSyncVersionByHost}
                   getSeriesCatalogForItem={getSeriesCatalogForItem}
+                  onRequestSeriesCatalog={ensureSeriesCatalogForItem}
                   cachedEpisodeUrls={cachedEpUrls}
                   busyEpisodeUrls={busyEpisodeUrls}
                   onSelectSeriesEpisode={(ep, sourceLabel, it, cat) => {
@@ -2625,6 +2755,7 @@ export default function App() {
           resumeStatus={historyResumeStatus}
           posterSyncVersionByHost={posterSyncVersionByHost}
           getSeriesCatalogForItem={getSeriesCatalogForItem}
+          onRequestSeriesCatalog={ensureSeriesCatalogForItem}
           busyEpisodeUrls={busyEpisodeUrls}
           onSelectSeriesEpisode={(ep, sourceLabel, it, cat) => {
             void handleSelectSeriesEpisode(ep, sourceLabel, {

@@ -143,4 +143,40 @@ describe('hlsNativeBridge WebView relay escalation', () => {
     assert.equal(unwrapped[0], 0x47);
     assert.equal(unwrapped.byteLength, 420 - 32);
   });
+
+  it('probes ambiguous manifest URLs with a 64KB Range header and fails fast on binary video responses', async () => {
+    const capturedHeaders: Array<Record<string, string> | undefined> = [];
+    const LoaderClass = createCapacitorHlsLoaderClass(
+      { referer: 'https://example.com/' },
+      {
+        get: async (opts) => {
+          capturedHeaders.push(opts.headers);
+          return {
+            status: 206,
+            url: opts.url,
+            headers: { 'content-type': 'video/mp4', 'content-range': 'bytes 0-65535/75497480' },
+            data: 'ftypisom',
+          };
+        },
+      }
+    );
+    const loader = new LoaderClass({});
+    const errText = await new Promise<string>((resolve) => {
+      loader.load(
+        {
+          url: 'https://cdn.example.com/download/?fid=abc123',
+          responseType: 'text',
+        } as unknown as Parameters<typeof loader.load>[0],
+        {} as Parameters<typeof loader.load>[1],
+        {
+          onSuccess: () => resolve('UNEXPECTED_SUCCESS'),
+          onError: (err) => resolve(err.text),
+          onTimeout: () => resolve('TIMEOUT'),
+          onAbort: () => resolve('ABORT'),
+        }
+      );
+    });
+    assert.equal(capturedHeaders[0]?.['Range'], 'bytes=0-65535');
+    assert.equal(errText, 'NON_HLS_PROGRESSIVE_STREAM');
+  });
 });

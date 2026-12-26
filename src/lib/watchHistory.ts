@@ -150,6 +150,7 @@ export interface WatchHistoryItem {
   episodeLabel?: string;
   lineName?: string;
   isSeries?: boolean;
+  seriesKey?: string;
   useProxy?: boolean;
   requiresChallenge?: boolean;
   lastSource?: 'direct' | 'silent_sniff' | 'browser_verify';
@@ -185,6 +186,7 @@ export interface WatchHistoryUpsertInput {
   episodeLabel?: string;
   lineName?: string;
   isSeries?: boolean;
+  seriesKey?: string;
   useProxy?: boolean;
   requiresChallenge?: boolean;
   lastSource?: 'direct' | 'silent_sniff' | 'browser_verify';
@@ -240,6 +242,137 @@ function normalizeStableUrl(rawUrl?: string): string {
   }
 }
 
+const EPISODE_QUERY_KEYS = new Set([
+  'ep',
+  'episode',
+  'e',
+  'p',
+  'num',
+  'line',
+  'src',
+  'source',
+  'play',
+  'nid',
+  'sid',
+]);
+
+export function cleanSeriesTitle(rawTitle?: string): string {
+  const original = (rawTitle || '').replace(/\s+/g, ' ').trim();
+  if (!original) return '';
+  let t = original
+    .replace(/^(?:在线播放|高清在线观看|免费观看|在线观看)\s*/i, '')
+    .replace(/[\s\-–—_·|【\[（(]*(?:第\s*\d{1,4}\s*[集话話期回]|(?:ep?|episode)\s*0*\d{1,4}|s\d{1,2}\s*e\s*0*\d{1,4})[\s】\]）)]*/gi, ' ')
+    .replace(/\s*(?:[-–—|]\s*)?(?:免费在线观看|高清在线观看|在线播放|免费观看|在线观看)\s*$/i, '')
+    .replace(/(?:\s*[-–—|]\s*|\s+)(?:高清资源|超清资源|蓝光资源|HD|BD|4K)\s*(?=[-–—|]|$)/gi, '')
+    .replace(/\s*[-–—|]\s*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return t.length >= 2 ? t : original;
+}
+
+function normalizeSeriesUrlStem(rawUrl?: string): { key: string; matchedEpisodePattern: boolean } | null {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return null;
+  try {
+    const u = new URL(trimmed);
+    const origin = u.origin.toLowerCase();
+    const path = u.pathname.replace(/\/+$/, '') || '/';
+
+    // MacCMS patterns: /vodplay/127730-1-2.html, /voddetail/127730.html, /detail/127730.html, /play/127730-1-2.html
+    const macVod = path.match(/\/(?:vodplay|voddetail|vod|detail|play)\/(\d+)(?:-\d+(?:-\d+)?)?(?:\.html?)?$/i);
+    if (macVod) {
+      return {
+        key: `series:${origin}/vod/${macVod[1]}`,
+        matchedEpisodePattern: /\/(?:vodplay|play)\/\d+-\d+/i.test(path),
+      };
+    }
+
+    // Play/detail path with episode suffix: /play/abc/ep-2, /watch/abc/episode/3, /series/abc/s1e2
+    const epPath = path.match(
+      /^(\/(?:vodplay|voddetail|play|watch|detail|series|anime|bangumi|tv|show|drama)\/[^/]+)\/(?:ep|episode|e|p|s\d+e\d+)[-_/\d]*(?:\.html?)?$/i
+    );
+    if (epPath) {
+      return {
+        key: `series:${origin}${epPath[1].toLowerCase()}`,
+        matchedEpisodePattern: true,
+      };
+    }
+
+    // Slug with trailing episode segment: /my-drama-episode-2/ or /my-drama-ep-02.html
+    const slugEp = path.match(/^(.+?)[-_/](?:episode|ep)[-_]?\d{1,4}(?:\.html?)?$/i);
+    if (slugEp && slugEp[1].length > 2) {
+      return {
+        key: `series:${origin}${slugEp[1].toLowerCase()}`,
+        matchedEpisodePattern: true,
+      };
+    }
+
+    // Query-param episode selection: ?id=123&ep=2
+    let hadEpQuery = false;
+    const kept = new URLSearchParams();
+    u.searchParams.forEach((value, key) => {
+      const lower = key.toLowerCase();
+      if (EPISODE_QUERY_KEYS.has(lower)) {
+        hadEpQuery = true;
+      } else if (!VOLATILE_QUERY_KEYS.has(lower)) {
+        kept.append(key, value);
+      }
+    });
+    if (hadEpQuery) {
+      const sorted = Array.from(kept.entries()).sort(([a], [b]) => a.localeCompare(b));
+      const qs = sorted.length > 0 ? `?${new URLSearchParams(sorted).toString()}` : '';
+      return {
+        key: `series:${origin}${path.toLowerCase()}${qs}`,
+        matchedEpisodePattern: true,
+      };
+    }
+
+    return {
+      key: `${origin}${path}${u.search}`,
+      matchedEpisodePattern: false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function deriveSeriesKey(input: {
+  detailUrl?: string;
+  pageUrl?: string;
+  siteUrl?: string;
+  title?: string;
+  isSeries?: boolean;
+  episodeLabel?: string;
+  seriesKey?: string;
+}): string | undefined {
+  if (input.seriesKey && input.seriesKey.trim()) {
+    return input.seriesKey.trim();
+  }
+  const urlCandidates = [input.detailUrl, input.pageUrl].filter(Boolean) as string[];
+  for (const u of urlCandidates) {
+    const stem = normalizeSeriesUrlStem(u);
+    if (stem && (stem.matchedEpisodePattern || (input.isSeries && stem.key.startsWith('series:')))) {
+      return stem.key;
+    }
+  }
+  if (input.isSeries || Boolean(input.episodeLabel && input.episodeLabel.trim())) {
+    let host = '';
+    const hostCandidate = input.siteUrl || input.detailUrl || input.pageUrl || '';
+    if (hostCandidate) {
+      try {
+        host = new URL(hostCandidate).hostname.replace(/^www\./i, '').toLowerCase();
+      } catch {
+        host = '';
+      }
+    }
+    const baseTitle = cleanSeriesTitle(input.title).toLowerCase();
+    if (baseTitle && baseTitle !== '未命名影片') {
+      return `series:${host || 'unknown'}::${baseTitle}`;
+    }
+  }
+  return undefined;
+}
+
 export function buildWatchHistoryKey(input: {
   detailUrl?: string;
   pageUrl?: string;
@@ -247,18 +380,23 @@ export function buildWatchHistoryKey(input: {
   episodeLabel?: string;
   siteUrl?: string;
   title?: string;
+  isSeries?: boolean;
+  seriesKey?: string;
 }): string {
-  const ep = (input.episodeLabel || '').trim().toLowerCase();
+  const seriesKey = deriveSeriesKey(input);
+  if (seriesKey) {
+    return seriesKey;
+  }
   const baseUrl =
     normalizeStableUrl(input.detailUrl) ||
     normalizeStableUrl(input.pageUrl) ||
     normalizeStableUrl(input.streamUrl);
   if (baseUrl) {
-    return ep ? `${baseUrl}::ep:${ep}` : baseUrl;
+    return baseUrl;
   }
   const site = normalizeStableUrl(input.siteUrl) || 'unknown';
   const title = (input.title || 'untitled').trim().toLowerCase();
-  return ep ? `${site}::${title}::ep:${ep}` : `${site}::${title}`;
+  return `${site}::${title}`;
 }
 
 export function computeProgressMetrics(
@@ -480,10 +618,16 @@ export function updateWatchHistoryTags(
 
 function sanitizeHistoryItem(raw: WatchHistoryItem): WatchHistoryItem {
   const metrics = computeProgressMetrics(raw.currentTimeSeconds, raw.durationSeconds);
+  const derivedSeriesKey = deriveSeriesKey(raw);
+  const isSeriesItem = Boolean(raw.isSeries || derivedSeriesKey);
+  const rawTitle = (raw.title || '未命名影片').trim();
+  const displayTitle = isSeriesItem ? cleanSeriesTitle(rawTitle) || rawTitle : rawTitle;
   return {
     ...raw,
-    id: raw.id || buildWatchHistoryKey(raw),
-    title: (raw.title || '未命名影片').trim(),
+    id: derivedSeriesKey || raw.id || buildWatchHistoryKey(raw),
+    title: displayTitle,
+    isSeries: isSeriesItem || raw.isSeries,
+    ...(derivedSeriesKey ? { seriesKey: derivedSeriesKey } : {}),
     currentTimeSeconds: metrics.currentTimeSeconds,
     durationSeconds: metrics.durationSeconds,
     progressRatio: metrics.progressRatio,
@@ -494,15 +638,79 @@ function sanitizeHistoryItem(raw: WatchHistoryItem): WatchHistoryItem {
   };
 }
 
+export function dedupeSeriesHistoryItems(items: WatchHistoryItem[]): WatchHistoryItem[] {
+  const byKey = new Map<string, WatchHistoryItem>();
+  for (const raw of items) {
+    const clean = sanitizeHistoryItem(raw);
+    const key = clean.seriesKey || clean.id;
+    const prev = byKey.get(key);
+    if (!prev) {
+      byKey.set(key, { ...clean, id: key });
+      continue;
+    }
+    const prevTs = Date.parse(prev.lastWatchedAt) || 0;
+    const curTs = Date.parse(clean.lastWatchedAt) || 0;
+    const newer = curTs >= prevTs ? clean : prev;
+    const older = curTs >= prevTs ? prev : clean;
+    const earliestFirst =
+      (Date.parse(older.firstWatchedAt) || Infinity) < (Date.parse(newer.firstWatchedAt) || Infinity)
+        ? older.firstWatchedAt
+        : newer.firstWatchedAt;
+    byKey.set(key, {
+      ...older,
+      ...newer,
+      id: key,
+      seriesKey: newer.seriesKey || older.seriesKey,
+      isSeries: Boolean(newer.isSeries || older.isSeries),
+      title:
+        newer.isSeries || older.isSeries
+          ? cleanSeriesTitle(newer.title) || newer.title
+          : newer.title,
+      posterUrl: newer.posterUrl || older.posterUrl,
+      tags: mergeUniqueTags(prev.tags, clean.tags),
+      notes: mergeUniqueNotes(prev.notes, clean.notes),
+      watchCount: Math.max(prev.watchCount, clean.watchCount),
+      firstWatchedAt: earliestFirst || newer.firstWatchedAt,
+    });
+  }
+  return Array.from(byKey.values()).sort(
+    (a, b) => (Date.parse(b.lastWatchedAt) || 0) - (Date.parse(a.lastWatchedAt) || 0)
+  );
+}
+
 export function upsertWatchHistory(
   items: WatchHistoryItem[],
   input: WatchHistoryUpsertInput,
   maxItems = MAX_WATCH_HISTORY_ITEMS
 ): { items: WatchHistoryItem[]; record: WatchHistoryItem } {
   const nowIso = input.nowIso || new Date().toISOString();
-  const id = input.id || buildWatchHistoryKey(input);
-  const existingIndex = items.findIndex((item) => item.id === id);
+  const computedSeriesKey = deriveSeriesKey(input);
+  const isSeriesRecord = Boolean(input.isSeries || computedSeriesKey);
+  const id = computedSeriesKey || input.id || buildWatchHistoryKey(input);
+
+  const existingIndex = items.findIndex((item) => {
+    if (item.id === id) return true;
+    if (computedSeriesKey) {
+      if (item.seriesKey === computedSeriesKey) return true;
+      const itemKey = deriveSeriesKey(item);
+      if (itemKey && itemKey === computedSeriesKey) return true;
+    }
+    return false;
+  });
   const existing = existingIndex >= 0 ? items[existingIndex] : undefined;
+
+  const incomingEp = sanitizeOptionalString(input.episodeLabel);
+  const incomingDetailUrl = sanitizeOptionalString(input.detailUrl);
+  const switchedEpisode = Boolean(
+    existing &&
+      isSeriesRecord &&
+      ((incomingEp &&
+        existing.episodeLabel &&
+        incomingEp.toLowerCase() !== existing.episodeLabel.toLowerCase()) ||
+        (incomingDetailUrl &&
+          existing.detailUrl &&
+          normalizeStableUrl(incomingDetailUrl) !== normalizeStableUrl(existing.detailUrl)))
+  );
 
   const incomingCur =
     typeof input.currentTimeSeconds === 'number' && Number.isFinite(input.currentTimeSeconds)
@@ -513,25 +721,33 @@ export function upsertWatchHistory(
       ? input.durationSeconds
       : undefined;
 
-  const nextCur =
-    incomingCur !== undefined && (incomingCur > 0 || !existing || existing.currentTimeSeconds <= 0)
+  const nextCur = switchedEpisode
+    ? incomingCur ?? 0
+    : incomingCur !== undefined && (incomingCur > 0 || !existing || existing.currentTimeSeconds <= 0)
       ? incomingCur
       : existing?.currentTimeSeconds ?? 0;
-  const nextDur =
-    incomingDur !== undefined && incomingDur > 0
+  const nextDur = switchedEpisode
+    ? incomingDur && incomingDur > 0
+      ? incomingDur
+      : 0
+    : incomingDur !== undefined && incomingDur > 0
       ? incomingDur
       : existing?.durationSeconds ?? 0;
 
   const metrics = computeProgressMetrics(nextCur, nextDur);
-  const cleanTitle = sanitizeOptionalString(input.title) || existing?.title || '未命名影片';
+  const rawIncomingTitle = sanitizeOptionalString(input.title);
+  const cleanTitle =
+    (isSeriesRecord
+      ? cleanSeriesTitle(rawIncomingTitle) || cleanSeriesTitle(existing?.title)
+      : rawIncomingTitle || existing?.title) || '未命名影片';
 
   const record: WatchHistoryItem = {
-    id,
+    id: computedSeriesKey || existing?.id || id,
     title: cleanTitle,
     siteId: sanitizeOptionalString(input.siteId) ?? existing?.siteId,
     siteName: sanitizeOptionalString(input.siteName) ?? existing?.siteName,
     siteUrl: sanitizeOptionalString(input.siteUrl) ?? existing?.siteUrl,
-    detailUrl: sanitizeOptionalString(input.detailUrl) ?? existing?.detailUrl,
+    detailUrl: incomingDetailUrl ?? existing?.detailUrl,
     pageUrl: sanitizeOptionalString(input.pageUrl) ?? existing?.pageUrl,
     embedUrl: sanitizeOptionalString(input.embedUrl) ?? existing?.embedUrl,
     posterUrl: sanitizeOptionalString(input.posterUrl) ?? existing?.posterUrl,
@@ -543,9 +759,12 @@ export function upsertWatchHistory(
     userAgent: sanitizeOptionalString(input.userAgent) ?? existing?.userAgent,
     resolutionLabel: sanitizeOptionalString(input.resolutionLabel) ?? existing?.resolutionLabel,
     captureMethod: sanitizeOptionalString(input.captureMethod) ?? existing?.captureMethod,
-    episodeLabel: sanitizeOptionalString(input.episodeLabel) ?? existing?.episodeLabel,
+    episodeLabel: incomingEp ?? existing?.episodeLabel,
     lineName: sanitizeOptionalString(input.lineName) ?? existing?.lineName,
-    isSeries: input.isSeries ?? existing?.isSeries,
+    isSeries: isSeriesRecord || existing?.isSeries,
+    ...(computedSeriesKey || existing?.seriesKey
+      ? { seriesKey: computedSeriesKey || existing?.seriesKey }
+      : {}),
     useProxy: input.useProxy ?? existing?.useProxy,
     requiresChallenge: input.requiresChallenge ?? existing?.requiresChallenge,
     lastSource: input.lastSource ?? existing?.lastSource,
@@ -562,12 +781,18 @@ export function upsertWatchHistory(
     notes: mergeUniqueNotes(existing?.notes, input.notes),
   };
 
-  const withoutExisting =
-    existingIndex >= 0
-      ? [...items.slice(0, existingIndex), ...items.slice(existingIndex + 1)]
-      : items;
+  // Remove existing match AND any stray legacy episode rows belonging to the same seriesKey
+  const withoutMatches = items.filter((item, idx) => {
+    if (idx === existingIndex) return false;
+    if (computedSeriesKey) {
+      if (item.seriesKey === computedSeriesKey) return false;
+      const itemKey = deriveSeriesKey(item);
+      if (itemKey && itemKey === computedSeriesKey) return false;
+    }
+    return true;
+  });
 
-  const next = [record, ...withoutExisting].slice(0, Math.max(1, maxItems));
+  const next = [record, ...withoutMatches].slice(0, Math.max(1, maxItems));
   return { items: next, record };
 }
 
@@ -758,11 +983,11 @@ export function loadWatchHistory(): WatchHistoryItem[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((entry): entry is WatchHistoryItem => Boolean(entry && typeof entry === 'object' && entry.title))
-      .map(sanitizeHistoryItem)
-      .sort((a, b) => (Date.parse(b.lastWatchedAt) || 0) - (Date.parse(a.lastWatchedAt) || 0))
-      .slice(0, MAX_WATCH_HISTORY_ITEMS);
+    return dedupeSeriesHistoryItems(
+      parsed.filter((entry): entry is WatchHistoryItem =>
+        Boolean(entry && typeof entry === 'object' && entry.title)
+      )
+    ).slice(0, MAX_WATCH_HISTORY_ITEMS);
   } catch {
     return [];
   }
@@ -823,6 +1048,7 @@ export interface WatchHistoryExportItem {
   episodeLabel?: string;
   lineName?: string;
   isSeries?: boolean;
+  seriesKey?: string;
   useProxy?: boolean;
   requiresChallenge?: boolean;
   currentTimeSeconds: number;
@@ -874,6 +1100,7 @@ export function buildWatchHistoryExportPayload(
       ...(item.episodeLabel ? { episodeLabel: item.episodeLabel } : {}),
       ...(item.lineName ? { lineName: item.lineName } : {}),
       ...(item.isSeries !== undefined ? { isSeries: item.isSeries } : {}),
+      ...(item.seriesKey ? { seriesKey: item.seriesKey } : {}),
       ...(item.useProxy !== undefined ? { useProxy: item.useProxy } : {}),
       ...(item.requiresChallenge !== undefined ? { requiresChallenge: item.requiresChallenge } : {}),
       currentTimeSeconds: metrics.currentTimeSeconds,
@@ -951,6 +1178,7 @@ export function parseWatchHistoryImportText(rawText: string):
         episodeLabel: sanitizeOptionalString(raw.episodeLabel),
         lineName: sanitizeOptionalString(raw.lineName),
         isSeries: typeof raw.isSeries === 'boolean' ? raw.isSeries : undefined,
+        seriesKey: sanitizeOptionalString(raw.seriesKey),
         useProxy: typeof raw.useProxy === 'boolean' ? raw.useProxy : undefined,
         requiresChallenge:
           typeof raw.requiresChallenge === 'boolean' ? raw.requiresChallenge : undefined,
@@ -1009,9 +1237,7 @@ export function mergeWatchHistoryItems(
       watchCount: Math.max(prev.watchCount, inc.watchCount),
     });
   }
-  return Array.from(byId.values())
-    .sort((a, b) => (Date.parse(b.lastWatchedAt) || 0) - (Date.parse(a.lastWatchedAt) || 0))
-    .slice(0, MAX_WATCH_HISTORY_ITEMS);
+  return dedupeSeriesHistoryItems(Array.from(byId.values())).slice(0, MAX_WATCH_HISTORY_ITEMS);
 }
 
 /**

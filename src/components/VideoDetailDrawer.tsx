@@ -60,7 +60,10 @@ export interface VideoDetailDrawerProps {
   activeEpisodeUrl?: string;
   cachedEpisodeUrls?: Set<string>;
   busyEpisodeUrls?: Set<string>;
-  onSelectEpisode?: (episode: SeriesEpisodeItem, sourceLabel: string) => void;
+  onSelectEpisode?: (
+    episode: SeriesEpisodeItem,
+    sourceLabel: string
+  ) => void | Promise<boolean>;
 }
 
 function formatDateTimeShort(iso?: string): string {

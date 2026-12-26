@@ -142,6 +142,7 @@ import {
   type VideoSliceItem,
 } from '../lib/videoSlices';
 import { matchEpisodeLocation, mergeSeriesCatalogs } from '../lib/seriesTemplate';
+import { deriveSeriesKey } from '../lib/watchHistory';
 import {
   findMatchingSiteMemory,
   isSitePlayableVerified,
@@ -206,6 +207,10 @@ export interface WorkbenchSeriesController {
     siteId: string | undefined,
     catalog: import('../types/cloudstream').SeriesCatalog | undefined
   ) => Set<string>;
+  fetchCatalogForUrl?: (
+    detailUrl: string,
+    siteId?: string
+  ) => Promise<import('../types/cloudstream').SeriesCatalog | undefined>;
 }
 
 interface ExtractorWorkbenchProps {
@@ -260,7 +265,10 @@ interface ExtractorWorkbenchProps {
     siteId?: string;
     episodeLabel?: string;
     lineName?: string;
+    seriesKey?: string;
   }) => void;
+  activeGlobalStreamUrl?: string | null;
+  activeGlobalStreamReady?: boolean;
 }
 
 type InputMode = 'auto' | 'url' | 'html';
@@ -307,7 +315,10 @@ export function ExtractorWorkbench({
   onOpenHistoryDrawer,
   onRegisterSeriesController,
   onOpenGlobalPlayer,
+  activeGlobalStreamUrl = null,
+  activeGlobalStreamReady = false,
 }: ExtractorWorkbenchProps) {
+  const [inlinePreviewReadyUrl, setInlinePreviewReadyUrl] = useState<string | null>(null);
   const [newCatName, setNewCatName] = useState('');
   const [newCatPath, setNewCatPath] = useState('');
   const [proofreadNote, setProofreadNote] = useState<string | null>(null);
@@ -388,6 +399,12 @@ export function ExtractorWorkbench({
   const [customCookieHost, setCustomCookieHost] = useState<string | null>(null);
   const [customReferer, setCustomReferer] = useState('');
   const [customUserAgent, setCustomUserAgent] = useState('');
+  const customCookieRef = useRef('');
+  const customRefererRef = useRef('');
+  const customUserAgentRef = useRef('');
+  customCookieRef.current = customCookie;
+  customRefererRef.current = customReferer;
+  customUserAgentRef.current = customUserAgent;
   const [sessionNowTick, setSessionNowTick] = useState(() => Date.now());
   const [isReverifyingChallenge, setIsReverifyingChallenge] = useState(false);
 
@@ -2502,6 +2519,16 @@ export function ExtractorWorkbench({
           .filter(Boolean)
           .join(' · ') || undefined
       : undefined;
+    const computedSeriesKey = isSeries
+      ? deriveSeriesKey({
+          detailUrl: pv.testedDetailUrl,
+          pageUrl,
+          siteUrl: targetSite?.mainUrl,
+          title: pv.testedTitle || targetSite?.name,
+          isSeries,
+          episodeLabel: activeEpLabel,
+        })
+      : undefined;
     const historyId = onRecordWatchHistory?.({
       title: pv.testedTitle || targetSite?.name || '未命名影片',
       siteId: targetSite?.id,
@@ -2522,8 +2549,9 @@ export function ExtractorWorkbench({
       episodeLabel: activeEpLabel,
       lineName: effectiveLineName,
       isSeries,
+      seriesKey: computedSeriesKey,
       useProxy: isSiteProxyEnabled(targetSite),
-      requiresChallenge: Boolean(pv.challengeExpired || pv.usedBrowserSniff),
+      requiresChallenge: Boolean(pv.challengeExpired),
       lastSource:
         route.source === 'browser-sniff' || pv.usedBrowserSniff ? 'silent_sniff' : 'direct',
       currentTimeSeconds:
@@ -2557,9 +2585,11 @@ export function ExtractorWorkbench({
         siteId: targetSite?.id,
         episodeLabel: activeEpLabel,
         lineName: effectiveLineName,
+        seriesKey: computedSeriesKey,
       });
       return;
     }
+    setInlinePreviewReadyUrl(null);
     setPreviewRoute({
       src: streamSrc,
       rawUrl: route.streamUrl,
@@ -2598,6 +2628,64 @@ export function ExtractorWorkbench({
           }
         }
         return out;
+      },
+      fetchCatalogForUrl: async (detailUrl, siteId) => {
+        if (!detailUrl) return undefined;
+        const site =
+          (siteId ? sitesRef.current.find((s) => s.id === siteId) : undefined) ||
+          sitesRef.current.find((s) => detailUrl.startsWith(s.mainUrl)) ||
+          selectedSiteRef.current;
+        if (!site) return undefined;
+        const cacheKey = cacheKeyFor(site.id, detailUrl);
+        const cachedCat = videoPlaybackCacheRef.current[cacheKey]?.verification?.seriesCatalog;
+        if (cachedCat?.isSeries) return cachedCat;
+        try {
+          const res = await withUiTimeout(
+            verifySitePlaybackSmart(
+              site,
+              {
+                detailUrl,
+                enableBrowserSniff: false,
+                forceBrowserSniff: false,
+              },
+              {
+                customCookie: customCookieRef.current,
+                customReferer: customRefererRef.current,
+                customUserAgent: customUserAgentRef.current,
+                useProxy: isSiteProxyEnabled(site),
+              }
+            ),
+            18000,
+            '加载剧集目录超时'
+          );
+          if (res.verification?.seriesCatalog?.isSeries) {
+            const cat = res.verification.seriesCatalog;
+            activeSeriesCatalogRef.current = { siteId: site.id, catalog: cat };
+            const entry: CachedVideoPlayback = {
+              siteId: site.id,
+              detailUrl: res.verification.testedDetailUrl || detailUrl,
+              title: res.verification.testedTitle || site.name,
+              posterUrl: res.verification.testedMetadata?.posterUrl,
+              metadata: res.verification.testedMetadata,
+              verification: res.verification,
+              logs: res.logs || [],
+              mediaProxyToken: res.mediaProxyToken,
+              cachedAt: Date.now(),
+            };
+            videoPlaybackCacheRef.current = {
+              ...videoPlaybackCacheRef.current,
+              [cacheKey]: entry,
+            };
+            setVideoPlaybackCache((prev) => ({
+              ...prev,
+              [cacheKey]: entry,
+            }));
+            return cat;
+          }
+        } catch {
+          // ignore background catalog restore errors
+        }
+        return undefined;
       },
       playEpisode: async ({ episode, sourceLabel, siteId, catalog, baseTitle, posterUrl }) => {
         const site =
@@ -2649,41 +2737,139 @@ export function ExtractorWorkbench({
           return launchEntry(cached);
         }
 
-        return new Promise<{ ok: boolean; error?: string }>((resolve) => {
-          let settled = false;
-          const finish = (res: { ok: boolean; error?: string }) => {
-            if (!settled) {
-              settled = true;
-              resolve(res);
-            }
-          };
-          void handleVerifyPlaybackRef
-            .current({
-              detailUrl: episode.url,
-              query: baseTitle || undefined,
-              posterUrl: posterUrl || undefined,
-              focusOnClick: true,
-              siteOverride: site,
-              parentCatalogOverride: catalog,
-              ...(cached
-                ? { forceRefresh: true, enableBrowserSniffOverride: true }
-                : {}),
-              onResolved: (entry) => {
-                void launchEntry(entry).then(finish);
-              },
-            })
-            .then(() => {
-              if (!settled) {
-                finish({ ok: false, error: `未获取到 ${episode.label} 的播放流，请重试或前往工坊` });
-              }
-            })
-            .catch((err) => {
-              finish({
-                ok: false,
-                error: err instanceof Error ? err.message : '切换剧集失败',
-              });
+        // Step 1: Run full automatic HTTP decryption + silent background sniff without popping visible browser yet
+        let resolvedFromVerify: CachedVideoPlayback | null = null;
+        try {
+          await handleVerifyPlaybackRef.current({
+            detailUrl: episode.url,
+            query: baseTitle || undefined,
+            posterUrl: posterUrl || undefined,
+            focusOnClick: true,
+            siteOverride: site,
+            parentCatalogOverride: catalog,
+            skipAutoBrowserPrompt: true,
+            enableBrowserSniffOverride: true,
+            ...(cached ? { forceRefresh: true } : {}),
+            onResolved: (entry) => {
+              resolvedFromVerify = entry;
+            },
+          });
+        } catch {
+          // fall through to explicit silent sniff / browser capture
+        }
+        if (resolvedFromVerify && pickBestPlayableRoute((resolvedFromVerify as CachedVideoPlayback).verification)) {
+          return launchEntry(resolvedFromVerify as CachedVideoPlayback);
+        }
+
+        // Step 2: Explicit silent background WebView sniff retry with generous timeout (handles click-to-play / lazy iframe players)
+        let challengeHit = Boolean(
+          (resolvedFromVerify as CachedVideoPlayback | null)?.verification?.challengeExpired
+        );
+        if (isNativePlaybackSniffAvailable()) {
+          try {
+            const hostSession = getEphemeralHostSession(site.mainUrl);
+            const sniffCookie =
+              [customCookieRef.current.trim(), hostSession?.cookies].filter(Boolean).join('; ') ||
+              undefined;
+            const sniffUaMode: 'mobile' | 'desktop' =
+              (customUserAgentRef.current || hostSession?.userAgent || '').includes('Windows NT')
+                ? 'desktop'
+                : 'mobile';
+            const sniffStartedAt = Date.now();
+            const sniffRes = await sniffNativePlayback(episode.url, {
+              ua: sniffUaMode,
+              cookie: sniffCookie,
+              referer: resolveSiteHomeUrl(site),
+              timeoutMs: Math.max(SILENT_SNIFF_TEMPLATE_DEFAULTS.timeoutMs, 16000),
+              useProxy: isSiteProxyEnabled(site),
             });
-        });
+            if (sniffRes.challengeDetected) challengeHit = true;
+            const rawRoutes = buildSilentSniffRoutes(sniffRes, episode.url, {
+              fallbackUserAgent: customUserAgentRef.current.trim() || undefined,
+              sniffElapsedMs: Math.max(1, Date.now() - sniffStartedAt),
+              labelPrefix: '后台抓流',
+            });
+            if (rawRoutes.length > 0) {
+              const probedRoutes = await Promise.all(
+                rawRoutes.map(async (route) => {
+                  const probed = await probeStreamLatencySmart(
+                    route,
+                    isSiteProxyEnabled(site)
+                  );
+                  return mergeSilentSniffProbeRoute(route, probed);
+                })
+              );
+              const nextPv = summarizeSilentSniffVerification({
+                detailUrl: episode.url,
+                title: baseTitle || site.name,
+                routes: probedRoutes,
+                sniffElapsedMs: Math.max(1, Date.now() - sniffStartedAt),
+                capturedCookies: sniffRes.cookies,
+                challengeDetected: sniffRes.challengeDetected,
+                isDisguised: isDisguisedStreamRoute,
+                formatLatency: formatLatencyLabel,
+              });
+              const mergedPv: PlaybackVerificationSummary = {
+                ...nextPv,
+                seriesCatalog:
+                  mergeSeriesCatalogs(catalog, nextPv.seriesCatalog, episode.url) || catalog,
+              };
+              const entry: CachedVideoPlayback = {
+                siteId: site.id,
+                detailUrl: episode.url,
+                title: baseTitle || site.name,
+                posterUrl: posterUrl || cached?.posterUrl,
+                metadata: cached?.metadata,
+                verification: mergedPv,
+                logs: [...(cached?.logs || []), ...sniffRes.logs],
+                mediaProxyToken: cached?.mediaProxyToken,
+                cachedAt: Date.now(),
+              };
+              videoPlaybackCacheRef.current = {
+                ...videoPlaybackCacheRef.current,
+                [cacheKey]: entry,
+              };
+              setVideoPlaybackCache((prev) => ({ ...prev, [cacheKey]: entry }));
+              if (pickBestPlayableRoute(mergedPv)) {
+                return launchEntry(entry);
+              }
+            }
+          } catch {
+            // fall through to visible browser fallback if available
+          }
+        }
+
+        // Step 3: Last-resort visible built-in browser with autoCloseOnStream that IMMEDIATELY plays upon exit
+        if (isNativeBrowserAvailable()) {
+          let capturedEntry: CachedVideoPlayback | null = null;
+          try {
+            await handleOpenInAppBrowser(episode.url, {
+              verifyOnly: true,
+              autoCloseOnStream: true,
+              onStreamCaptured: (entry) => {
+                capturedEntry = entry;
+              },
+            });
+          } catch {
+            // ignore
+          }
+          if (capturedEntry && pickBestPlayableRoute((capturedEntry as CachedVideoPlayback).verification)) {
+            return launchEntry(capturedEntry as CachedVideoPlayback);
+          }
+          return {
+            ok: false,
+            error: challengeHit
+              ? `需要完成人机验证后重试 ${episode.label}`
+              : `未能从播放页捕获 ${episode.label} 的视频流`,
+          };
+        }
+
+        return {
+          ok: false,
+          error: challengeHit
+            ? `检测到人机验证，请在工坊完成验证后播放 ${episode.label}`
+            : `未获取到 ${episode.label} 的播放流，请重试或前往工坊`,
+        };
       },
     };
     onRegisterSeriesController(ctrl);
@@ -3332,7 +3518,11 @@ export function ExtractorWorkbench({
 
   async function handleOpenInAppBrowser(
     rawCandidate?: string,
-    opts?: { verifyOnly?: boolean; autoCloseOnStream?: boolean }
+    opts?: {
+      verifyOnly?: boolean;
+      autoCloseOnStream?: boolean;
+      onStreamCaptured?: (entry: CachedVideoPlayback) => void;
+    }
   ) {
     setFormError(null);
     const firstUrlLine = (urlBatchText || '')
@@ -3355,6 +3545,12 @@ export function ExtractorWorkbench({
 
     // In standalone Android APK, open the real native Chromium WebView browser directly
     if (isNativeBrowserAvailable()) {
+      const savedScrollY = typeof window !== 'undefined' ? window.scrollY : 0;
+      try {
+        sessionStorage.setItem('sf_workbench_restore_scroll_v1', String(Math.round(savedScrollY)));
+      } catch {
+        // ignore storage errors
+      }
       try {
         const res = await openNativeBrowser({
           url: target,
@@ -3365,6 +3561,13 @@ export function ExtractorWorkbench({
             ? isSiteProxyEnabled(existingForTarget)
             : isSiteProxyEnabled(selectedSite),
         });
+        if (savedScrollY > 120 && typeof window !== 'undefined') {
+          window.requestAnimationFrame(() => {
+            if (window.scrollY < 40) {
+              window.scrollTo({ top: savedScrollY, behavior: 'auto' });
+            }
+          });
+        }
         if (res) {
           const capture: InAppBrowserCapture = {
             url: res.url || target,
@@ -3389,34 +3592,37 @@ export function ExtractorWorkbench({
               );
               if (withStreams.playbackVerification) {
                 const capturedUrl = withStreams.playbackVerification.testedDetailUrl || target;
-                setVideoPlaybackCache((prev) => {
-                  const key = cacheKeyFor(matchedSite.id, capturedUrl);
-                  const existing = prev[key];
-                  return {
-                    ...prev,
-                    [key]: {
-                      siteId: matchedSite.id,
-                      detailUrl: capturedUrl,
-                      title:
-                        (!isGenericOrLanguageTitle(existing?.title) ? existing?.title : undefined) ||
-                        (!isGenericOrLanguageTitle(capture.title) ? capture.title : undefined) ||
-                        existing?.metadata?.code ||
-                        existing?.title ||
-                        capture.title ||
-                        '未命名影片',
-                      posterUrl: existing?.posterUrl,
-                      metadata: existing?.metadata,
-                      verification: withStreams.playbackVerification!,
-                      logs: [
-                        ...(existing?.logs || []),
-                        ...syncNotes,
-                        `已从内置浏览器自动捕获并回填 ${withStreams.playbackVerification!.playableCount} 条播放流`,
-                      ],
-                      mediaProxyToken: existing?.mediaProxyToken,
-                      cachedAt: Date.now(),
-                    },
-                  };
-                });
+                const key = cacheKeyFor(matchedSite.id, capturedUrl);
+                const existing = videoPlaybackCacheRef.current[key];
+                const capturedEntry: CachedVideoPlayback = {
+                  siteId: matchedSite.id,
+                  detailUrl: capturedUrl,
+                  title:
+                    (!isGenericOrLanguageTitle(existing?.title) ? existing?.title : undefined) ||
+                    (!isGenericOrLanguageTitle(capture.title) ? capture.title : undefined) ||
+                    existing?.metadata?.code ||
+                    existing?.title ||
+                    capture.title ||
+                    '未命名影片',
+                  posterUrl: existing?.posterUrl,
+                  metadata: existing?.metadata,
+                  verification: withStreams.playbackVerification,
+                  logs: [
+                    ...(existing?.logs || []),
+                    ...syncNotes,
+                    `已从内置浏览器自动捕获并回填 ${withStreams.playbackVerification.playableCount} 条播放流`,
+                  ],
+                  mediaProxyToken: existing?.mediaProxyToken,
+                  cachedAt: Date.now(),
+                };
+                videoPlaybackCacheRef.current = {
+                  ...videoPlaybackCacheRef.current,
+                  [key]: capturedEntry,
+                };
+                setVideoPlaybackCache((prev) => ({
+                  ...prev,
+                  [key]: capturedEntry,
+                }));
                 if (isSitePlayableVerified(withStreams)) {
                   onMemorizeSite?.(withStreams);
                 }
@@ -3426,7 +3632,11 @@ export function ExtractorWorkbench({
                   `已从内置浏览器捕获 ${withStreams.playbackVerification!.totalRoutesTested} 条候选流，正在并发校验真实可播性、直播广告窗与响应延迟...`,
                 ]);
                 setSelectedRouteTabIdx(0);
-                void handleProbeRoutes(withStreams.playbackVerification);
+                if (opts?.onStreamCaptured) {
+                  opts.onStreamCaptured(capturedEntry);
+                } else {
+                  void handleProbeRoutes(withStreams.playbackVerification);
+                }
               }
             }
           } else if (syncNotes.length > 0) {
@@ -7044,7 +7254,15 @@ export function ExtractorWorkbench({
                               visibleRoutesWithIdx.length - 1
                             );
                             const { route, originalIdx } = visibleRoutesWithIdx[safeTabIdx];
-                            const isActivePlaying = previewRoute?.rawUrl === route.streamUrl;
+                            const isActiveGlobalPlaying =
+                              Boolean(activeGlobalStreamUrl) &&
+                              activeGlobalStreamUrl === route.streamUrl &&
+                              Boolean(activeGlobalStreamReady);
+                            const isActiveInlinePlaying =
+                              Boolean(previewRoute?.rawUrl) &&
+                              previewRoute?.rawUrl === route.streamUrl &&
+                              inlinePreviewReadyUrl === route.streamUrl;
+                            const isActivePlaying = isActiveGlobalPlaying || isActiveInlinePlaying;
                             const isDisguised = isDisguisedStreamRoute(route);
                             const isRouteProbing = Boolean(probingRouteUrls[route.streamUrl]);
                             const isAnyProbing = visibleRoutesWithIdx.some(
@@ -7266,17 +7484,29 @@ export function ExtractorWorkbench({
                                     {(route.playable || route.source === 'browser-sniff') && (
                                       <button
                                         type="button"
-                                        onClick={() =>
-                                          void handleOpenPreview(pv, route, originalIdx)
-                                        }
-                                        className={`inline-flex items-center gap-0.5 sm:gap-1 rounded px-1.5 sm:px-2.5 py-1 text-[10px] sm:text-[11px] font-medium text-white transition-colors whitespace-nowrap ${
+                                        disabled={isActivePlaying}
+                                        aria-disabled={isActivePlaying}
+                                        title={
                                           isActivePlaying
-                                            ? 'bg-blue-700'
-                                            : 'bg-blue-600 hover:bg-blue-700'
+                                            ? '当前线路正在播放中，切换其他线路或关闭播放器后可重新试播'
+                                            : '预览试播当前线路'
+                                        }
+                                        onClick={() => {
+                                          if (isActivePlaying) return;
+                                          void handleOpenPreview(pv, route, originalIdx);
+                                        }}
+                                        className={`inline-flex items-center gap-0.5 sm:gap-1 rounded px-1.5 sm:px-2.5 py-1 text-[10px] sm:text-[11px] font-medium transition-colors whitespace-nowrap ${
+                                          isActivePlaying
+                                            ? 'border border-emerald-200 bg-emerald-50 text-emerald-700 cursor-not-allowed'
+                                            : 'bg-blue-600 text-white hover:bg-blue-700'
                                         }`}
                                       >
-                                        <Play className="h-2.5 w-2.5 sm:h-3 sm:w-3 shrink-0" />
-                                        <span>{isActivePlaying ? '正在试播' : '预览试播'}</span>
+                                        {isActivePlaying ? (
+                                          <Check className="h-2.5 w-2.5 sm:h-3 sm:w-3 shrink-0" />
+                                        ) : (
+                                          <Play className="h-2.5 w-2.5 sm:h-3 sm:w-3 shrink-0" />
+                                        )}
+                                        <span>{isActivePlaying ? '正在播放' : '预览试播'}</span>
                                       </button>
                                     )}
                                     <button
@@ -7635,11 +7865,17 @@ export function ExtractorWorkbench({
                         globalProxyEnabled={globalProxyEnabled}
                         initialSeekSeconds={previewRoute.initialSeekSeconds}
                         onPlaybackReady={({ durationSeconds, videoWidth, videoHeight }) => {
+                          setInlinePreviewReadyUrl(previewRoute.rawUrl);
                           if (!previewRoute.historyId || !onUpdateWatchProgress) return;
                           onUpdateWatchProgress(previewRoute.historyId, 0, durationSeconds, {
                             resolutionLabel:
                               videoWidth && videoHeight ? `${videoWidth}×${videoHeight}` : undefined,
                           });
+                        }}
+                        onPlaybackError={() => {
+                          setInlinePreviewReadyUrl((prev) =>
+                            prev === previewRoute.rawUrl ? null : prev
+                          );
                         }}
                         onPlaybackProgress={({
                           currentTimeSeconds,
@@ -7671,7 +7907,10 @@ export function ExtractorWorkbench({
                             autoCloseOnStream: false,
                           });
                         }}
-                        onClose={() => setPreviewRoute(null)}
+                        onClose={() => {
+                          setInlinePreviewReadyUrl(null);
+                          setPreviewRoute(null);
+                        }}
                       />
                     )}
                   </div>

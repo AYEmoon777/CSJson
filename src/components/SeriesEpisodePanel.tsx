@@ -95,6 +95,11 @@ export function SeriesEpisodePanel({
       ? currentSource.episodes[activeEpIdxInSource + 1]
       : undefined;
 
+  const anyBusy = busyUrls.size > 0;
+  const busyEpisode = anyBusy
+    ? currentSource.episodes.find((e) => busyUrls.has(e.url))
+    : undefined;
+
   const templateLabel =
     catalog.template === 'maccms'
       ? 'CMS 剧集'
@@ -130,9 +135,13 @@ export function SeriesEpisodePanel({
           {prevEpisode && (
             <button
               type="button"
-              onClick={() => onSelectEpisode(prevEpisode, currentSource.label)}
+              disabled={anyBusy}
+              onClick={() => {
+                if (anyBusy) return;
+                onSelectEpisode(prevEpisode, currentSource.label);
+              }}
               title={`上一集：${prevEpisode.rawLabel || prevEpisode.label}`}
-              className="inline-flex items-center gap-0.5 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 transition-colors"
+              className="inline-flex items-center gap-0.5 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
             >
               <ChevronLeft className="w-3 h-3" aria-hidden="true" />
               <span>上一集</span>
@@ -141,9 +150,13 @@ export function SeriesEpisodePanel({
           {nextEpisode && (
             <button
               type="button"
-              onClick={() => onSelectEpisode(nextEpisode, currentSource.label)}
+              disabled={anyBusy}
+              onClick={() => {
+                if (anyBusy) return;
+                onSelectEpisode(nextEpisode, currentSource.label);
+              }}
               title={`下一集：${nextEpisode.rawLabel || nextEpisode.label}`}
-              className="inline-flex items-center gap-0.5 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 transition-colors"
+              className="inline-flex items-center gap-0.5 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
             >
               <span>下一集</span>
               <ChevronRight className="w-3 h-3" aria-hidden="true" />
@@ -279,6 +292,15 @@ export function SeriesEpisodePanel({
           </div>
         )}
 
+        {anyBusy && (
+          <div className="flex items-center gap-1.5 rounded-md border border-blue-200 bg-blue-50/90 px-2.5 py-1.5 text-[11px] font-medium text-blue-700">
+            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-blue-600" aria-hidden="true" />
+            <span className="truncate">
+              正在自动抓流解密{busyEpisode ? ` ${formatEpisodeBadgeLabel(busyEpisode.label)}` : '剧集'}，成功后将自动开始播放…
+            </span>
+          </div>
+        )}
+
         <div className="grid grid-cols-5 sm:grid-cols-8 md:grid-cols-10 gap-1.5">
           {visibleEpisodes.map((ep) => {
             const isActive =
@@ -286,29 +308,41 @@ export function SeriesEpisodePanel({
               Boolean(!activeEpisodeUrl && catalog.activeEpisodeUrl === ep.url);
             const isBusy = busyUrls.has(ep.url);
             const isCached = cachedUrls.has(ep.url);
+            const isLocked = isBusy || anyBusy;
             return (
               <button
                 key={ep.url}
                 type="button"
-                disabled={isBusy}
-                title={ep.rawLabel || ep.label}
-                onClick={() => onSelectEpisode(ep, currentSource.label)}
+                disabled={isLocked}
+                aria-busy={isBusy}
+                title={
+                  isBusy
+                    ? '正在抓流解密中，请稍候…'
+                    : ep.rawLabel || ep.label
+                }
+                onClick={() => {
+                  if (isLocked) return;
+                  onSelectEpisode(ep, currentSource.label);
+                }}
                 className={`relative flex items-center justify-center gap-0.5 h-8 px-1 rounded-md border text-[11px] font-mono font-medium transition-all truncate ${
-                  isActive
-                    ? 'border-blue-600 bg-blue-600 text-white shadow-xs ring-1 ring-blue-200'
-                    : isBusy
-                      ? 'border-blue-300 bg-blue-50 text-blue-700 animate-pulse'
+                  isBusy
+                    ? 'border-blue-500 bg-blue-50 text-blue-700 ring-2 ring-blue-200 cursor-wait'
+                    : isActive
+                      ? 'border-blue-600 bg-blue-600 text-white shadow-xs ring-1 ring-blue-200'
                       : isCached
-                        ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:border-emerald-400 hover:bg-emerald-100/80'
+                        ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:border-emerald-400 hover:bg-emerald-100/80 disabled:opacity-60'
                         : ep.isPreview
-                          ? 'border-dashed border-amber-300 bg-amber-50/60 text-amber-800 hover:border-amber-400'
+                          ? 'border-dashed border-amber-300 bg-amber-50/60 text-amber-800 hover:border-amber-400 disabled:opacity-60'
                           : ep.isSpecial
-                            ? 'border-violet-200 bg-violet-50/70 text-violet-800 hover:border-violet-300'
-                            : 'border-slate-200 bg-white text-slate-800 hover:border-indigo-400 hover:bg-indigo-50/50 hover:text-indigo-700'
-                }`}
+                            ? 'border-violet-200 bg-violet-50/70 text-violet-800 hover:border-violet-300 disabled:opacity-60'
+                            : 'border-slate-200 bg-white text-slate-800 hover:border-indigo-400 hover:bg-indigo-50/50 hover:text-indigo-700 disabled:opacity-60'
+                } ${anyBusy && !isBusy ? 'cursor-not-allowed' : ''}`}
               >
                 {isBusy ? (
-                  <Loader2 className="w-3 h-3 animate-spin shrink-0" aria-hidden="true" />
+                  <span className="inline-flex items-center gap-0.5">
+                    <Loader2 className="w-3 h-3 animate-spin shrink-0 text-blue-600" aria-hidden="true" />
+                    <span className="text-[10px] font-sans">解密</span>
+                  </span>
                 ) : (
                   <span className="truncate">{ep.label}</span>
                 )}

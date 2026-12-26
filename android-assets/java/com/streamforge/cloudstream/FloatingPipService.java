@@ -56,6 +56,7 @@ import androidx.media3.common.MediaItem;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.common.Timeline;
 import androidx.media3.common.VideoSize;
 import androidx.media3.common.audio.AudioProcessor;
 import androidx.media3.common.util.UnstableApi;
@@ -1364,6 +1365,20 @@ public class FloatingPipService extends Service {
             long pos = exoPlayer.getCurrentPosition();
             if (pos >= 0L) sLastPositionMs = pos;
             long dur = exoPlayer.getDuration();
+            if (dur <= 0L || dur == C.TIME_UNSET) {
+                Timeline tl = exoPlayer.getCurrentTimeline();
+                if (!tl.isEmpty()) {
+                    int idx = exoPlayer.getCurrentMediaItemIndex();
+                    if (idx >= 0 && idx < tl.getWindowCount()) {
+                        Timeline.Window win = new Timeline.Window();
+                        tl.getWindow(idx, win);
+                        long winDur = win.getDurationMs();
+                        if (winDur > 0L && winDur != C.TIME_UNSET) {
+                            dur = winDur;
+                        }
+                    }
+                }
+            }
             if (dur > 0L && dur != C.TIME_UNSET) sDurationMs = dur;
             sPlaying = exoPlayer.isPlaying();
         } catch (Exception ignored) {
@@ -3334,10 +3349,16 @@ public class FloatingPipService extends Service {
         try {
             ensureProxyStarted();
             String lowUrl = currentUrl.toLowerCase(Locale.US);
-            boolean isHls = "hls".equals(currentStreamType)
-                    || lowUrl.contains(".m3u8")
+            boolean urlLooksHls = lowUrl.contains(".m3u8")
                     || lowUrl.contains("/hls/")
-                    || lowUrl.contains("/api/stream");
+                    || lowUrl.contains("/api/stream")
+                    || lowUrl.contains("/v/eyj")
+                    || lowUrl.matches(".*(?:playlist|master|index|chunklist)[^/?#]*\\.txt(?:[/?#].*|$)");
+            boolean urlLooksDirectDownload = lowUrl.contains("/download/")
+                    || lowUrl.contains("/download?")
+                    || lowUrl.contains("?fid=")
+                    || lowUrl.contains("&fid=");
+            boolean isHls = urlLooksHls || ("hls".equals(currentStreamType) && !urlLooksDirectDownload);
             String initFile = isHls ? "playlist.m3u8" : "video.mp4";
             String playUrl = (proxyActive && proxyPort > 0)
                     ? registerProxyUrl(currentUrl, initFile)
@@ -3410,12 +3431,19 @@ public class FloatingPipService extends Service {
                 }
 
                 @Override
+                public void onTimelineChanged(Timeline timeline, int reason) {
+                    syncPlayerTelemetry();
+                    updateProgressBar();
+                }
+
+                @Override
                 public void onPlaybackStateChanged(int playbackState) {
                     if (playbackState == Player.STATE_READY) {
                         sReady = true;
                         hasPlayedSuccessfully = true;
                         if (loadingSpinner != null) loadingSpinner.setVisibility(View.GONE);
                         syncPlayerTelemetry();
+                        updateProgressBar();
                         updatePlayPauseButton();
                         if (sSubtitleEnabled) {
                             syncShadowLookAheadState(false);

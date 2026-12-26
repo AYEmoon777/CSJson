@@ -272,6 +272,7 @@ export const PlaybackPreviewPlayer = forwardRef<
   const [nativeSeeking, setNativeSeeking] = useState(false);
   const [webPosSec, setWebPosSec] = useState(0);
   const [webDurSec, setWebDurSec] = useState(0);
+  const [webIsLive, setWebIsLive] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(false);
   const [seekFeedback, setSeekFeedback] = useState<{
     side: 'left' | 'right';
@@ -1521,6 +1522,8 @@ export const PlaybackPreviewPlayer = forwardRef<
     setNativePosMs(resumeFromMs);
     if (!isSameStreamRetry) {
       setNativeDurMs(0);
+      lastReportedDurSecRef.current = 0;
+      lastReportedPosSecRef.current = 0;
     }
     setUsingWebViewRelay(false);
     nativeDockedStartedRef.current = false;
@@ -1550,9 +1553,17 @@ export const PlaybackPreviewPlayer = forwardRef<
       const rect = computeDockRect();
       const preferredW = loadPreferredPipWidth();
       const widthDp = Math.max(180, Math.min(340, Math.round(preferredW ?? 250)));
+      const effectivePipStreamType =
+        streamType === 'hls' &&
+        /\/download(?:\/|\?)|\/file\/|[?&]fid=/i.test(displayStreamUrl) &&
+        !/(?:\.m3u8|\/hls\d*\/|\/v\/eyj|(?:playlist|master|index|chunklist)[^/?#]*\.txt)(?:[/?#]|$)/i.test(
+          displayStreamUrl
+        )
+          ? 'mp4'
+          : streamType;
       const res = await startNativeFloatingPip({
         url: displayStreamUrl,
-        streamType,
+        streamType: effectivePipStreamType,
         title: title || '在线播放',
         referer: requestHeaders?.referer,
         origin: requestHeaders?.origin,
@@ -1801,10 +1812,24 @@ export const PlaybackPreviewPlayer = forwardRef<
 
     setStatus('loading');
     setErrorMsg(null);
+    setWebPosSec(0);
+    setWebDurSec(0);
+    setWebIsLive(false);
+    lastReportedDurSecRef.current = 0;
+    lastReportedPosSecRef.current = 0;
     setUsingWebViewRelay(false);
     let hls: Hls | null = null;
 
-    if (streamType === 'hls' && Hls.isSupported()) {
+    const urlLooksHls =
+      /(?:\.m3u8|\/hls\d*\/|\/v\/eyj|(?:playlist|master|index|chunklist)[^/?#]*\.txt)(?:[/?#]|$)/i.test(
+        src
+      );
+    const urlLooksDirectBinary =
+      /\/download(?:\/|\?)|\/file\/|[?&]fid=/i.test(src) && !urlLooksHls;
+    const effectiveWebStreamType =
+      streamType === 'hls' && urlLooksDirectBinary ? 'mp4' : streamType;
+
+    if (effectiveWebStreamType === 'hls' && Hls.isSupported()) {
       const CustomLoader = useCapacitorLoader
         ? createCapacitorHlsLoaderClass(requestHeaders, undefined, {
             onRelayActivated: () => setUsingWebViewRelay(true),
@@ -1870,6 +1895,20 @@ export const PlaybackPreviewPlayer = forwardRef<
       hls.on(Hls.Events.FRAG_DECRYPTED, (_event, data) => {
         captureHlsSegment(data.frag, data.payload, true);
       });
+      hls.on(Hls.Events.LEVEL_LOADED, (_event, data) => {
+        const details = data?.details;
+        if (!details) return;
+        if (details.live) {
+          setWebIsLive(true);
+          return;
+        }
+        const total = details.totalduration;
+        if (typeof total === 'number' && Number.isFinite(total) && total > 0) {
+          setWebIsLive(false);
+          setWebDurSec((prev) => (Math.abs(prev - total) >= 0.5 ? total : prev));
+          lastReportedDurSecRef.current = total;
+        }
+      });
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         setStatus('ready');
         void video.play().catch(() => {});
@@ -1888,6 +1927,22 @@ export const PlaybackPreviewPlayer = forwardRef<
             respInfo?.text && respInfo.text.trim()
               ? respInfo.text.trim()
               : data.details || '';
+          if (
+            reasonText === 'NON_HLS_PROGRESSIVE_STREAM' ||
+            (!urlLooksHls && /manifestParsingError|manifestLoadError/i.test(data.details || ''))
+          ) {
+            try {
+              hls?.destroy();
+            } catch {
+              // ignore destroy error
+            }
+            hls = null;
+            video.src = src;
+            setStatus('loading');
+            setErrorMsg(null);
+            void video.play().catch(() => {});
+            return;
+          }
           if (httpCode || reasonText) {
             setErrorMsg(
               `播放器加载流失败 (${[httpCode, reasonText].filter(Boolean).join(' · ')})`
@@ -1901,7 +1956,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         }
       });
     } else if (
-      streamType === 'hls' &&
+      effectiveWebStreamType === 'hls' &&
       video.canPlayType('application/vnd.apple.mpegurl')
     ) {
       video.src = src;
@@ -2021,21 +2076,36 @@ export const PlaybackPreviewPlayer = forwardRef<
       if (wv) setIsSystemPip(wv.webkitPresentationMode === 'picture-in-picture');
     };
 
-    const reportProgress = (force = false) => {
-      const cur = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    const syncDuration = () => {
+      if (video.duration === Infinity) {
+        setWebIsLive(true);
+        setWebDurSec(0);
+        return;
+      }
       const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
       if (dur > 0) {
+        setWebIsLive(false);
+        setWebDurSec((prev) => (Math.abs(prev - dur) >= 0.5 ? dur : prev));
+        lastReportedDurSecRef.current = dur;
+      }
+    };
+    const reportProgress = (force = false) => {
+      const cur = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+      if (video.duration === Infinity) {
+        setWebIsLive(true);
+      }
+      const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+      if (dur > 0) {
+        setWebIsLive(false);
         updateMiniProgressBarDom(cur / dur);
+        setWebDurSec((prev) => (Math.abs(prev - dur) >= 0.5 ? dur : prev));
+        lastReportedDurSecRef.current = dur;
       }
       // Avoid triggering React re-renders of the entire player tree while controls are hidden or dragging
       if (!webSeekingRef.current && controlsVisibleRef.current && !isDraggingRef.current) {
         setWebPosSec(cur);
       }
-      if (dur > 0 && Math.abs(dur - lastReportedDurSecRef.current) >= 0.5) {
-        setWebDurSec(dur);
-      }
       if (cur > 0) lastReportedPosSecRef.current = cur;
-      if (dur > 0) lastReportedDurSecRef.current = dur;
       if (video.videoWidth > 0 && video.videoHeight > 0) {
         lastReportedDimsRef.current = { w: video.videoWidth, h: video.videoHeight };
       }
@@ -2057,10 +2127,13 @@ export const PlaybackPreviewPlayer = forwardRef<
     };
 
     syncDims();
+    syncDuration();
     syncMute();
     syncPlay();
 
     video.addEventListener('loadedmetadata', syncDims);
+    video.addEventListener('loadedmetadata', syncDuration);
+    video.addEventListener('durationchange', syncDuration);
     video.addEventListener('resize', syncDims);
     video.addEventListener('volumechange', syncMute);
     video.addEventListener('play', syncPlay);
@@ -2078,6 +2151,8 @@ export const PlaybackPreviewPlayer = forwardRef<
     return () => {
       reportProgress(true);
       video.removeEventListener('loadedmetadata', syncDims);
+      video.removeEventListener('loadedmetadata', syncDuration);
+      video.removeEventListener('durationchange', syncDuration);
       video.removeEventListener('resize', syncDims);
       video.removeEventListener('volumechange', syncMute);
       video.removeEventListener('play', syncPlay);
@@ -2103,7 +2178,12 @@ export const PlaybackPreviewPlayer = forwardRef<
         video && Number.isFinite(video.duration) && video.duration > 0
           ? video.duration
           : lastReportedDurSecRef.current;
-      if (dur > 0) lastReportedDurSecRef.current = dur;
+      if (dur > 0) {
+        lastReportedDurSecRef.current = dur;
+        if (!useSingleNativeEngine) {
+          setWebDurSec((prev) => (Math.abs(prev - dur) >= 0.5 ? dur : prev));
+        }
+      }
       onPlaybackReadyRef.current?.({
         durationSeconds: dur,
         videoWidth: video?.videoWidth || lastReportedDimsRef.current.w || undefined,
@@ -4924,8 +5004,10 @@ export const PlaybackPreviewPlayer = forwardRef<
                   ) : (() => {
                     const curSec = useSingleNativeEngine ? nativePosMs / 1000 : webPosSec;
                     const durSec = useSingleNativeEngine ? nativeDurMs / 1000 : webDurSec;
+                    const isLiveStream = !useSingleNativeEngine && webIsLive && durSec <= 0;
                     const safeMax = Math.max(1, durSec);
                     const safeCur = Math.min(safeMax, Math.max(0, curSec));
+                    const canScrub = durSec > 0;
                     return (
                       <div className="flex items-center gap-2" data-no-yt-drag="true">
                         <span
@@ -4939,10 +5021,12 @@ export const PlaybackPreviewPlayer = forwardRef<
                           type="range"
                           min={0}
                           max={Math.round(safeMax * 1000)}
-                          value={Math.round(safeCur * 1000)}
+                          value={canScrub ? Math.round(safeCur * 1000) : 0}
+                          disabled={!canScrub}
                           aria-label="播放进度"
                           onPointerDown={(e) => {
                             e.stopPropagation();
+                            if (!canScrub) return;
                             if (controlsHideTimerRef.current !== null) {
                               window.clearTimeout(controlsHideTimerRef.current);
                               controlsHideTimerRef.current = null;
@@ -4956,6 +5040,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                           }}
                           onTouchStart={(e) => {
                             e.stopPropagation();
+                            if (!canScrub) return;
                             if (controlsHideTimerRef.current !== null) {
                               window.clearTimeout(controlsHideTimerRef.current);
                               controlsHideTimerRef.current = null;
@@ -4969,6 +5054,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                           }}
                           onChange={(e) => {
                             e.stopPropagation();
+                            if (!canScrub) return;
                             const nextMs = Number(e.target.value);
                             if (useSingleNativeEngine) {
                               setNativePosMs(nextMs);
@@ -4987,6 +5073,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                           }}
                           onPointerUp={(e) => {
                             e.stopPropagation();
+                            if (!canScrub) return;
                             const nextMs = Number((e.target as HTMLInputElement).value);
                             if (useSingleNativeEngine) {
                               nativeSeekingRef.current = false;
@@ -5007,6 +5094,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                           }}
                           onTouchEnd={(e) => {
                             e.stopPropagation();
+                            if (!canScrub) return;
                             const nextMs = Number((e.target as HTMLInputElement).value);
                             if (useSingleNativeEngine) {
                               nativeSeekingRef.current = false;
@@ -5030,10 +5118,12 @@ export const PlaybackPreviewPlayer = forwardRef<
                             webSeekingRef.current = false;
                             setNativeSeeking(false);
                           }}
-                          className="flex-1 h-1 accent-white cursor-pointer touch-none"
+                          className={`flex-1 h-1 accent-white touch-none ${
+                            canScrub ? 'cursor-pointer' : 'cursor-default opacity-50'
+                          }`}
                         />
                         <span className="text-[10.5px] font-mono tabular-nums text-white/80 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)] shrink-0">
-                          {durSec > 0 ? formatDurationMs(durSec * 1000) : '--:--'}
+                          {durSec > 0 ? formatDurationMs(durSec * 1000) : isLiveStream ? '直播' : '--:--'}
                         </span>
 
                         {/* Fullscreen icon shown INSIDE bottom-right corner ONLY when top-docked (enters sensor-landscape fullscreen) */}

@@ -92,6 +92,8 @@ interface WatchHistoryViewProps {
   getDetailAnchorTopPx?: () => number | undefined;
   /** Optional lookup to attach interactive series line/episode switcher inside VideoDetailDrawer */
   getSeriesCatalogForItem?: (item: WatchHistoryItem) => SeriesCatalog | undefined;
+  /** Optional lazy loader triggered when expanding a history item missing its series catalog */
+  onRequestSeriesCatalog?: (item: WatchHistoryItem) => void;
   cachedEpisodeUrls?: Set<string>;
   busyEpisodeUrls?: Set<string>;
   onSelectSeriesEpisode?: (
@@ -585,6 +587,7 @@ export function WatchHistoryView({
   openRevision = 0,
   getDetailAnchorTopPx,
   getSeriesCatalogForItem,
+  onRequestSeriesCatalog,
   cachedEpisodeUrls,
   busyEpisodeUrls,
   onSelectSeriesEpisode,
@@ -709,6 +712,13 @@ export function WatchHistoryView({
       setExpandedId(null);
     }
   }, [items, expandedId]);
+
+  useEffect(() => {
+    if (!expandedItem || !onRequestSeriesCatalog) return;
+    if (!getSeriesCatalogForItem?.(expandedItem)?.isSeries) {
+      onRequestSeriesCatalog(expandedItem);
+    }
+  }, [expandedItem, getSeriesCatalogForItem, onRequestSeriesCatalog]);
 
   useEffect(() => {
     return () => {

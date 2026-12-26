@@ -1159,7 +1159,13 @@ export async function verifyStreamPlayability(
   },
   sessionRequest: (url: string, opts?: VerifierFetchRequest) => Promise<VerifierFetchResponse>
 ): Promise<VerifiedStreamRoute> {
-  const effectiveType = candidate.streamType || inferStreamType(candidate.streamUrl);
+  const urlLooksDirectDownload =
+    /\/download(?:\/|\?)|[?&]fid=/i.test(candidate.streamUrl) &&
+    !isHlsUrl(candidate.streamUrl);
+  const effectiveType =
+    urlLooksDirectDownload && (!candidate.streamType || candidate.streamType === 'hls')
+      ? 'mp4'
+      : candidate.streamType || inferStreamType(candidate.streamUrl);
   const timeoutRoute: VerifiedStreamRoute = {
     serverLabel: candidate.serverLabel,
     embedUrl: candidate.embedUrl,

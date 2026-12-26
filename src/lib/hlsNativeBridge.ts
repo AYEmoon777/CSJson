@@ -375,6 +375,15 @@ export function createCapacitorHlsLoaderClass(
             };
           };
 
+          const looksExplicitlyHls =
+            /(?:\.m3u8|\/hls\d*\/|\/v\/eyj|(?:playlist|master|index|chunklist)[^/?#]*\.txt)(?:[/?#]|$)/i.test(
+              context.url
+            );
+          const manifestProbeHeaders =
+            !wantBinary && !looksExplicitlyHls && !initialHeaders['Range']
+              ? { ...initialHeaders, Range: 'bytes=0-65535' }
+              : initialHeaders;
+
           let res: NativeHttpResponse | null = null;
 
           // Fast path: host already learned to need Chromium WebView relay
@@ -386,13 +395,36 @@ export function createCapacitorHlsLoaderClass(
           if (!res) {
             res = await nativeHttp.get({
               url: context.url,
-              headers: initialHeaders,
+              headers: manifestProbeHeaders,
               connectTimeout: timeoutMs,
               readTimeout: timeoutMs,
               responseType: wantBinary ? 'arraybuffer' : 'text',
             });
 
             if (this.aborted || this.destroyed) return;
+
+            if (!wantBinary && !looksExplicitlyHls && res.status >= 200 && res.status < 400) {
+              const probeCt = String(
+                res.headers?.['content-type'] || res.headers?.['Content-Type'] || ''
+              ).toLowerCase();
+              const probeHead =
+                typeof res.data === 'string' ? res.data.replace(/^\uFEFF/, '').trimStart() : '';
+              const looksLikeM3u8 =
+                probeCt.includes('mpegurl') || probeHead.startsWith('#EXTM3U');
+              const looksLikeBinaryVideo =
+                probeCt.startsWith('video/') ||
+                probeCt.includes('octet-stream') ||
+                (res.status === 206 && !looksLikeM3u8);
+              if (looksLikeBinaryVideo && !looksLikeM3u8) {
+                callbacks.onError(
+                  { code: 415, text: 'NON_HLS_PROGRESSIVE_STREAM' },
+                  context,
+                  null,
+                  this.stats
+                );
+                return;
+              }
+            }
 
             // Retry without Referer/Origin on cross-host CDN 400/403 (matches video interceptor behavior)
             if (

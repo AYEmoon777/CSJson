@@ -1361,9 +1361,10 @@ public class NativeBrowserPlugin extends Plugin {
                 + "var pat=/(?:\\.m3u8|\\.mp4|\\.mpd|\\/hls\\d*\\/|\\/v\\/eyJ|(?:playlist|master|index|chunklist)[^\\/?#]*\\.txt)(?:[\\/?#]|$)/i;"
                 + "var skip=/(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|:\\/\\/(?:sample|preview|trailer|ads?)\\.|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop)\\.|\\/hls\\/\\d{6,}\\/master\\/|preview|trailer|thumb|sample|banner|preroll|pre-roll|vast|vpaid|adserver|popunder|doubleclick|googlesyndication|analytics)/i;"
                 + "var embedSkip=/(?:google|doubleclick|facebook|twitter|disqus|ads|analytics|recaptcha|challenges\\.cloudflare|t\\.me\\/|telegram\\.|discord\\.)/i;"
-                + "var playSel='#start,[id=\"start\"],[id*=\"start-btn\"],[class*=\"start-btn\"],[style*=\"play.png\"],[style*=\"play.svg\"],[style*=\"play.webp\"],[style*=\"play.gif\"],[data-plyr=\"play\"],.plyr__control--overlaid,.plyr__poster,.dplayer-play-icon,.dplayer-mobile-play,.art-icon-state,.art-layer-play,.clappr-play-button,.fp-play,.dooplay_player_option,ul#playeroptionsul li,[id^=\"option-\"],[data-post][data-nume],ul.tabs li a,.tab-btn,.vjs-big-play-button,.jw-display-icon-container,.play-btn,.play-overlay,.player-cover,.video-cover,[class*=\"play-icon\"],[class*=\"play-btn\"],button[class*=\"play\"],a[class*=\"play\"],[role=\"button\"][aria-label*=\"play\" i],[role=\"button\"][aria-label*=\"播放\"],[onclick*=\"play(\" i],.switch-source,.server-item,.mirror-btn,.btn-server,[data-player],[data-embed],[data-server],[data-mirror],button[aria-label*=\"Play\"],button[aria-label*=\"play\"],button[aria-label*=\"播放\"]';"
+                + "var primaryPlaySel='#start,[id=\"start\"],[id*=\"start-btn\"],[class*=\"start-btn\"],[style*=\"play.png\"],[style*=\"play.svg\"],[style*=\"play.webp\"],[style*=\"play.gif\"],[data-plyr=\"play\"],.plyr__control--overlaid,.plyr__poster,.dplayer-play-icon,.dplayer-mobile-play,.art-icon-state,.art-layer-play,.clappr-play-button,.fp-play,.vjs-big-play-button,.jw-display-icon-container,.play-btn,.play-button,.btn-play,.video-play,.play-overlay,.player-cover,.video-cover,[class*=\"play-icon\"],[class*=\"play-btn\"],[class*=\"btn-play\"],[class*=\"video-play\"],button[class*=\"play\"],a[class*=\"play\"],[data-action=\"play\"],#play,[role=\"button\"][aria-label*=\"play\" i],[role=\"button\"][aria-label*=\"播放\"],[title*=\"播放\"],button[aria-label*=\"Play\"],button[aria-label*=\"play\"],button[aria-label*=\"播放\"]';"
+                + "var fallbackSourceSel='.dooplay_player_option,ul#playeroptionsul li,[id^=\"option-\"],[data-post][data-nume],ul.tabs li a,.tab-btn,[onclick*=\"play(\" i],.switch-source,.server-item,.mirror-btn,.btn-server,[data-player],[data-embed],[data-server],[data-mirror]';"
                 + "var boxSel='#start,#a1,[style*=\"play.png\"],[style*=\"play.svg\"],.art-video-player,.plyr,.video-js,.dplayer,.artplayer-app,.jwplayer,[class*=\"player-wrap\"],[class*=\"video-box\"],[class*=\"video-player\"],[class*=\"player-container\"],[id*=\"player\"],video';"
-                + "function fireClick(el,win){try{var w=win||window;var r=el.getBoundingClientRect();var cx=r.left+Math.max(1,r.width)/2;var cy=r.top+Math.max(1,r.height)/2;['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(ev){try{if(ev.indexOf('pointer')===0&&typeof w.PointerEvent==='function'){el.dispatchEvent(new w.PointerEvent(ev,{bubbles:true,cancelable:true,clientX:cx,clientY:cy,view:w}));}else{el.dispatchEvent(new w.MouseEvent(ev,{bubbles:true,cancelable:true,clientX:cx,clientY:cy,view:w}));}}catch(e){}});try{if(typeof el.click==='function')el.click();}catch(e){}}catch(e){}}"
+                + "function fireClick(el,win){try{var w=win||window;try{if(el.scrollIntoView)el.scrollIntoView({block:'center',inline:'center'});}catch(e){}var r=el.getBoundingClientRect();var cx=r.left+Math.max(1,r.width)/2;var cy=r.top+Math.max(1,r.height)/2;['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(ev){try{if(ev.indexOf('pointer')===0&&typeof w.PointerEvent==='function'){el.dispatchEvent(new w.PointerEvent(ev,{bubbles:true,cancelable:true,clientX:cx,clientY:cy,view:w}));}else{el.dispatchEvent(new w.MouseEvent(ev,{bubbles:true,cancelable:true,clientX:cx,clientY:cy,view:w}));}}catch(e){}});try{if(typeof el.click==='function')el.click();}catch(e){}}catch(e){}}"
                 + "function addEmbed(u){"
                 + "  if(!u||typeof u!=='string')return;"
                 + "  var m=u.match(/<iframe[^>]+src=[\"']([^\"']+)[\"']/i);"
@@ -1377,7 +1378,9 @@ public class NativeBrowserPlugin extends Plugin {
                 + "  if(!u||typeof u!=='string')return;"
                 + "  u=u.trim();if(!/^https?:\\/\\//i.test(u))return;"
                 + "  if(kind!=='extm3u'&&skip.test(u))return;"
-                + "  var st=t||(kind==='extm3u'?'hls':(u.indexOf('.mpd')>=0?'dash':(u.indexOf('.mp4')>=0&&u.indexOf('.m3u8')<0?'mp4':'hls')));"
+                + "  var hlsUrl=/(?:\\.m3u8|\\/hls\\d*\\/|\\/v\\/eyJ|(?:playlist|master|index|chunklist)[^\\/?#]*\\.txt)(?:[\\/?#]|$)/i.test(u);"
+                + "  var dashUrl=/\\.mpd(?:[\\/?#]|$)/i.test(u);"
+                + "  var st=t||(kind==='extm3u'||hlsUrl?'hls':(dashUrl?'dash':'mp4'));"
                 + "  var refBase=baseHref||location.href;"
                 + "  var refOrigin=location.origin;try{refOrigin=new URL(refBase).origin;}catch(e){}"
                 + "  var rec={streamUrl:u,streamType:st,referer:refOrigin+'/',origin:refOrigin,serverLabel:lbl||'WebView DOM/API 捕流'};"
@@ -1399,7 +1402,9 @@ public class NativeBrowserPlugin extends Plugin {
                 + "      var k=ks[i],v=o[k];"
                 + "      if(typeof v==='string'&&/^(?:embed_url|embed|iframe|iframe_url|player_url)$/i.test(k)){addEmbed(v);}"
                 + "      if(typeof v==='string'&&(/^https?:\\/\\//i.test(v))&&(pat.test(v)||/^(?:streaming_url|stream_url|hls|hls_url|m3u8|m3u8_url|video_url|play_url|file|src|url)$/i.test(k))){"
-                + "        addStream(v,/m3u8|hls/i.test(k)?'hls':(/mp4/i.test(k)?'mp4':''),'WebView API JSON 抓流','',baseHref);"
+                + "        var isHlsHint=/m3u8|hls/i.test(k)||/(?:\\.m3u8|\\/hls\\d*\\/)/i.test(v);"
+                + "        var isMp4Hint=/mp4|download|file_url/i.test(k)||/(?:\\.mp4|\\/(?:download|file)\\/)/i.test(v);"
+                + "        addStream(v,isHlsHint?'hls':(isMp4Hint?'mp4':''),'WebView API JSON 抓流','',baseHref);"
                 + "      }else{scanObj(v,d+1,baseHref);}"
                 + "    }"
                 + "  }"
@@ -1517,27 +1522,36 @@ public class NativeBrowserPlugin extends Plugin {
                 + "  }}catch(e){}"
                 + "  if(cfDetected)return;"
                 + "  var clickedThisTick=0;"
-                + "  try{var playEls=doc.querySelectorAll(playSel);"
+                + "  try{var playEls=doc.querySelectorAll(primaryPlaySel);"
                 + "  for(var i=0;i<playEls.length&&i<20&&clickedThisTick<3;i++){"
                 + "    var pe=playEls[i];"
                 + "    var pCs=win.getComputedStyle(pe);if(pCs.display==='none'||pCs.visibility==='hidden')continue;"
-                + "    var pNume=(pe.getAttribute&&pe.getAttribute('data-nume'))||'';"
-                + "    var pTxt=((pe.textContent||'')+' '+(pe.getAttribute&&pe.getAttribute('aria-label')||'')).toLowerCase();"
-                + "    if(/trailer|preview|download|login|register|signup|share|comment|like|report/i.test(pNume+' '+pTxt))continue;"
+                + "    var pTxt=((pe.textContent||'')+' '+(pe.getAttribute&&pe.getAttribute('aria-label')||'')+' '+(pe.getAttribute&&pe.getAttribute('title')||'')).toLowerCase();"
+                + "    if(/trailer|preview|download|login|register|signup|share|comment|like|report|pause|暂停/i.test(pTxt))continue;"
                 + "    if(!pe.__sfClicked||(allowRetryClick&&clickedThisTick===0)){"
                 + "      pe.__sfClicked=true;clickedThisTick++;"
                 + "      fireClick(pe,win);"
-                + "      try{var pr=pe.getBoundingClientRect();if(pr.width>16&&pr.height>16&&pr.top<win.innerHeight&&pr.bottom>0){window.__sfTapTarget={x:offX+pr.left+pr.width/2,y:offY+pr.top+pr.height/2};}}catch(e){}"
+                + "      try{var pr=pe.getBoundingClientRect();if(pr.width>14&&pr.height>14){var px=Math.max(16,Math.min(window.innerWidth-16,offX+pr.left+pr.width/2));var py=Math.max(16,Math.min(window.innerHeight-16,offY+pr.top+pr.height/2));window.__sfTapTarget={x:px,y:py};}}catch(e){}"
                 + "    }"
                 + "  }}catch(e){}"
-                + "  if(clickedThisTick===0){"
-                + "    try{var bgDivs=doc.querySelectorAll('div,a,button,span');for(var bi=0;bi<bgDivs.length&&bi<160;bi++){var bd=bgDivs[bi];if(bd.__sfBgClicked&&!allowRetryClick)continue;var bcs=win.getComputedStyle(bd);if(bcs.display==='none'||bcs.visibility==='hidden')continue;if(!/play\\.(?:png|svg|webp|gif)/i.test(bcs.backgroundImage||''))continue;var br2=bd.getBoundingClientRect();if(br2.width<40||br2.height<40)continue;bd.__sfBgClicked=true;clickedThisTick++;fireClick(bd,win);window.__sfTapTarget={x:offX+br2.left+br2.width/2,y:offY+br2.top+br2.height/2};break;}}catch(e){}"
+                + "  if(clickedThisTick===0&&window.__sfClickStage>=3){"
+                + "    try{var srcEls=doc.querySelectorAll(fallbackSourceSel);"
+                + "    for(var si=0;si<srcEls.length&&si<12&&clickedThisTick<2;si++){"
+                + "      var se=srcEls[si];var sCs=win.getComputedStyle(se);if(sCs.display==='none'||sCs.visibility==='hidden')continue;"
+                + "      var sNume=(se.getAttribute&&se.getAttribute('data-nume'))||'';"
+                + "      var sTxt=((se.textContent||'')+' '+(se.getAttribute&&se.getAttribute('aria-label')||'')).toLowerCase();"
+                + "      if(/trailer|preview|download|login|register|signup|share|comment|like|report/i.test(sNume+' '+sTxt))continue;"
+                + "      if(!se.__sfClicked){se.__sfClicked=true;clickedThisTick++;fireClick(se,win);}"
+                + "    }}catch(e){}"
                 + "  }"
-                + "  try{var vids=doc.querySelectorAll('video');for(var vi=0;vi<vids.length&&vi<4;vi++){var vd=vids[vi];vd.muted=true;vd.volume=0;if(vd.paused&&typeof vd.play==='function'){var pr2=vd.play();if(pr2&&typeof pr2.catch==='function')pr2.catch(function(){});}if((!vd.__sfClicked||allowRetryClick)&&clickedThisTick<3){vd.__sfClicked=true;clickedThisTick++;try{var vr=vd.getBoundingClientRect();if(vr.width>80&&vr.height>60){window.__sfTapTarget={x:offX+vr.left+vr.width/2,y:offY+vr.top+vr.height/2};}fireClick(vd,win);}catch(e){}}}}catch(e){}"
+                + "  if(clickedThisTick===0){"
+                + "    try{var bgDivs=doc.querySelectorAll('div,a,button,span');for(var bi=0;bi<bgDivs.length&&bi<160;bi++){var bd=bgDivs[bi];if(bd.__sfBgClicked&&!allowRetryClick)continue;var bcs=win.getComputedStyle(bd);if(bcs.display==='none'||bcs.visibility==='hidden')continue;if(!/play\\.(?:png|svg|webp|gif)/i.test(bcs.backgroundImage||''))continue;try{if(bd.scrollIntoView)bd.scrollIntoView({block:'center',inline:'center'});}catch(e){}var br2=bd.getBoundingClientRect();if(br2.width<36||br2.height<36)continue;bd.__sfBgClicked=true;clickedThisTick++;fireClick(bd,win);window.__sfTapTarget={x:Math.max(16,Math.min(window.innerWidth-16,offX+br2.left+br2.width/2)),y:Math.max(16,Math.min(window.innerHeight-16,offY+br2.top+br2.height/2))};break;}}catch(e){}"
+                + "  }"
+                + "  try{var vids=doc.querySelectorAll('video');for(var vi=0;vi<vids.length&&vi<4;vi++){var vd=vids[vi];vd.muted=true;vd.volume=0;if(vd.paused&&typeof vd.play==='function'){var pr2=vd.play();if(pr2&&typeof pr2.catch==='function')pr2.catch(function(){});}if((!vd.__sfClicked||allowRetryClick)&&clickedThisTick<3){vd.__sfClicked=true;clickedThisTick++;try{if(vd.scrollIntoView)vd.scrollIntoView({block:'center',inline:'center'});var vr=vd.getBoundingClientRect();if(vr.width>80&&vr.height>60){window.__sfTapTarget={x:Math.max(16,Math.min(window.innerWidth-16,offX+vr.left+vr.width/2)),y:Math.max(16,Math.min(window.innerHeight-16,offY+vr.top+vr.height/2))};}fireClick(vd,win);}catch(e){}}}}catch(e){}"
                 + "  if(!window.__sfTapTarget){"
                 + "    var bestBox=doc.querySelector(boxSel);"
                 + "    if(bestBox){"
-                + "      try{var br=bestBox.getBoundingClientRect();if(br.width>120&&br.height>80){"
+                + "      try{if(bestBox.scrollIntoView)bestBox.scrollIntoView({block:'center',inline:'center'});var br=bestBox.getBoundingClientRect();if(br.width>120&&br.height>80){"
                 + "        var tx=Math.max(20,Math.min(window.innerWidth-20,offX+br.left+br.width/2));"
                 + "        var ty=Math.max(20,Math.min(window.innerHeight-20,offY+br.top+br.height/2));"
                 + "        window.__sfTapTarget={x:tx,y:ty};"
@@ -1548,9 +1562,9 @@ public class NativeBrowserPlugin extends Plugin {
                 + "}"
                 + "if(!window.__sfClickStage)window.__sfClickStage=0;"
                 + "window.__sfClickStage++;"
-                + "var allowRetry=window.__sfClickStage===3||window.__sfClickStage===6||window.__sfClickStage===10;"
+                + "var allowRetry=window.__sfClickStage===2||window.__sfClickStage===4||window.__sfClickStage===7||window.__sfClickStage===10;"
                 + "probeDoc(document,window,location.href,0,0,allowRetry);"
-                + "try{var allIfrs=document.querySelectorAll('iframe');for(var fi=0;fi<allIfrs.length&&fi<8;fi++){var fr=allIfrs[fi];var fsrc=(fr.getAttribute('src')||'');if(embedSkip.test(fsrc))continue;var frRect=fr.getBoundingClientRect();var handled=false;try{if(fr.contentDocument&&fr.contentWindow){var fUrl=fr.contentWindow.location.href||fsrc||location.href;if(fUrl!=='about:blank'){probeDoc(fr.contentDocument,fr.contentWindow,fUrl,frRect.left,frRect.top,allowRetry);handled=true;}}}catch(e){}if(!handled&&!window.__sfTapTarget&&frRect.width>160&&frRect.height>100&&frRect.top<window.innerHeight&&frRect.bottom>0){window.__sfTapTarget={x:frRect.left+frRect.width/2,y:frRect.top+frRect.height/2};}}}catch(e){}"
+                + "try{var allIfrs=document.querySelectorAll('iframe');for(var fi=0;fi<allIfrs.length&&fi<8;fi++){var fr=allIfrs[fi];var fsrc=(fr.getAttribute('src')||'');if(embedSkip.test(fsrc))continue;try{if(fr.scrollIntoView)fr.scrollIntoView({block:'center',inline:'center'});}catch(e){}var frRect=fr.getBoundingClientRect();var handled=false;try{if(fr.contentDocument&&fr.contentWindow){var fUrl=fr.contentWindow.location.href||fsrc||location.href;if(fUrl!=='about:blank'){probeDoc(fr.contentDocument,fr.contentWindow,fUrl,frRect.left,frRect.top,allowRetry);handled=true;}}}catch(e){}if(!handled&&!window.__sfTapTarget&&frRect.width>160&&frRect.height>100){window.__sfTapTarget={x:Math.max(20,Math.min(window.innerWidth-20,frRect.left+frRect.width/2)),y:Math.max(20,Math.min(window.innerHeight-20,frRect.top+frRect.height/2))};}}}catch(e){}"
                 + "}catch(e){}"
                 + "})()";
 
@@ -1594,8 +1608,10 @@ public class NativeBrowserPlugin extends Plugin {
                 CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
                 seedMissingCookies(targetUrl, cookieHeader);
 
-                wv.setAlpha(0f);
-                wv.setVisibility(View.INVISIBLE);
+                // Keep hidden WebView VISIBLE at 0.01 alpha behind the main app view so Chromium's compositor,
+                // IntersectionObserver, requestAnimationFrame, and synthetic MotionEvent taps stay fully active.
+                wv.setAlpha(0.01f);
+                wv.setVisibility(View.VISIBLE);
                 wv.setClickable(true);
                 wv.setFocusable(false);
                 wv.setFocusableInTouchMode(false);
@@ -1607,7 +1623,7 @@ public class NativeBrowserPlugin extends Plugin {
                 int hPx = Math.max(640, Math.round(640f * density));
                 ViewGroup root = activity.findViewById(android.R.id.content);
                 if (root != null) {
-                    root.addView(wv, new FrameLayout.LayoutParams(wPx, hPx));
+                    root.addView(wv, 0, new FrameLayout.LayoutParams(wPx, hPx));
                 }
 
                 wv.setWebChromeClient(new WebChromeClient() {
@@ -1639,10 +1655,22 @@ public class NativeBrowserPlugin extends Plugin {
                     }
 
                     @Override
-                    public void onPageFinished(WebView view, String loadedUrl) {
+                    public void onPageFinished(final WebView view, String loadedUrl) {
                         super.onPageFinished(view, loadedUrl);
                         if (!settled.get()) {
                             view.evaluateJavascript(sniffBootstrapJs, null);
+                            mainHandler.postDelayed(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (!settled.get()) view.evaluateJavascript(sniffBootstrapJs, null);
+                                }
+                            }, 350L);
+                            mainHandler.postDelayed(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (!settled.get()) view.evaluateJavascript(sniffBootstrapJs, null);
+                                }
+                            }, 950L);
                         }
                     }
 
@@ -1650,8 +1678,22 @@ public class NativeBrowserPlugin extends Plugin {
                     public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                         if (request != null && request.getUrl() != null) {
                             final String reqUrl = request.getUrl().toString();
+                            boolean isVideoFetchDest = false;
+                            Map<String, String> interceptHdrs = request.getRequestHeaders();
+                            if (interceptHdrs != null) {
+                                for (Map.Entry<String, String> he : interceptHdrs.entrySet()) {
+                                    if (he.getKey() == null || he.getValue() == null) continue;
+                                    String hk = he.getKey().toLowerCase(Locale.ROOT);
+                                    String hv = he.getValue().toLowerCase(Locale.ROOT);
+                                    if (("sec-fetch-dest".equals(hk) && "video".equals(hv))
+                                            || ("accept".equals(hk) && hv.contains("video/"))) {
+                                        isVideoFetchDest = true;
+                                        break;
+                                    }
+                                }
+                            }
                             if (isAllowedHttpUrl(reqUrl)
-                                    && STREAM_URL_PATTERN.matcher(reqUrl).find()
+                                    && (STREAM_URL_PATTERN.matcher(reqUrl).find() || isVideoFetchDest)
                                     && !SKIP_STREAM_PATTERN.matcher(reqUrl).find()
                                     && capturedStreams.size() < MAX_CAPTURED_STREAMS) {
                                 String reqReferer = targetUrl;
@@ -1709,8 +1751,8 @@ public class NativeBrowserPlugin extends Plugin {
                                     item.put("serverLabel", "Android WebView 后台抓流");
                                     capturedStreams.put(reqUrl, item);
                                     boolean isTxt = Pattern.compile("\\.txt(?:[?#]|$)").matcher(reqUrl.toLowerCase(Locale.ROOT)).find();
-                                    boolean isStreamingManifest = "hls".equals(sType) || "dash".equals(sType);
-                                    if (!isTxt && isStreamingManifest && firstCleanStreamAt[0] == 0L) {
+                                    boolean isPlayableDirect = "hls".equals(sType) || "dash".equals(sType) || "mp4".equals(sType);
+                                    if (!isTxt && isPlayableDirect && firstCleanStreamAt[0] == 0L) {
                                         firstCleanStreamAt[0] = System.currentTimeMillis();
                                     }
                                 } catch (Exception ignored) {
@@ -1873,8 +1915,8 @@ public class NativeBrowserPlugin extends Plugin {
                                                         String sType = it.optString("streamType", normalizeCapturedStreamType(u));
                                                         capturedStreams.put(u, it);
                                                         boolean isTxt = Pattern.compile("\\.txt(?:[?#]|$)").matcher(u.toLowerCase(Locale.ROOT)).find();
-                                                        boolean isStreamingManifest = "hls".equals(sType) || "dash".equals(sType);
-                                                        if (!isTxt && isStreamingManifest && firstCleanStreamAt[0] == 0L) {
+                                                        boolean isPlayableDirect = "hls".equals(sType) || "dash".equals(sType) || "mp4".equals(sType);
+                                                        if (!isTxt && isPlayableDirect && firstCleanStreamAt[0] == 0L) {
                                                             firstCleanStreamAt[0] = System.currentTimeMillis();
                                                         }
                                                     }
@@ -1897,18 +1939,18 @@ public class NativeBrowserPlugin extends Plugin {
                                                 long tapNow = System.currentTimeMillis();
                                                 if (capturedStreams.isEmpty()
                                                         && !pageCf
-                                                        && realTapCountRef[0] < 4
-                                                        && (tapNow - startedAt) >= 1100L
-                                                        && (lastRealTapAtRef[0] == 0L || (tapNow - lastRealTapAtRef[0]) >= 1900L)) {
+                                                        && realTapCountRef[0] < 5
+                                                        && (tapNow - startedAt) >= 750L
+                                                        && (lastRealTapAtRef[0] == 0L || (tapNow - lastRealTapAtRef[0]) >= 1500L)) {
                                                     JSONObject tapObj = obj.optJSONObject("tap");
                                                     float tapX = -1f;
                                                     float tapY = -1f;
                                                     if (tapObj != null) {
                                                         tapX = (float) tapObj.optDouble("x", -1.0) * density;
                                                         tapY = (float) tapObj.optDouble("y", -1.0) * density;
-                                                    } else if (realTapCountRef[0] == 1 || realTapCountRef[0] == 3) {
+                                                    } else if (realTapCountRef[0] >= 1) {
                                                         tapX = wPx * 0.5f;
-                                                        tapY = hPx * 0.34f;
+                                                        tapY = hPx * (realTapCountRef[0] % 2 == 1 ? 0.36f : 0.48f);
                                                     }
                                                     if (tapX > 10f && tapY > 10f && tapX < (wPx - 10f) && tapY < (hPx - 10f)) {
                                                         try {
@@ -1935,7 +1977,7 @@ public class NativeBrowserPlugin extends Plugin {
                                         }
 
                                         long now = System.currentTimeMillis();
-                                        if (firstCleanStreamAt[0] > 0L && (now - firstCleanStreamAt[0]) >= 900L) {
+                                        if (firstCleanStreamAt[0] > 0L && (now - firstCleanStreamAt[0]) >= 1200L) {
                                             finishSniff.run();
                                             return;
                                         }

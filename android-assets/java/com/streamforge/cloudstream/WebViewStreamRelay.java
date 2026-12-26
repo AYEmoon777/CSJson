@@ -108,6 +108,8 @@ public class WebViewStreamRelay {
             + "    var finalUrl=resp.url||url;"
             + "    var cr=resp.headers.get('content-range')||'';"
             + "    var ar=resp.headers.get('accept-ranges')||'';"
+            + "    var cl=parseInt(resp.headers.get('content-length')||'0',10)||0;"
+            + "    if(cl>33554432){throw new Error('payload_too_large_for_relay_'+cl);}"
             + "    var buf=await resp.arrayBuffer();"
             + "    var posted=false;"
             + "    if(relayPostUrl){"

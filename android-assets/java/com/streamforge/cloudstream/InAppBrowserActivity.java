@@ -1124,8 +1124,15 @@ public class InAppBrowserActivity extends Activity {
     private String detectStreamType(String url) {
         String low = url.toLowerCase(Locale.ROOT);
         if (low.contains(".mpd")) return "dash";
-        if (low.contains(".mp4") && !low.contains(".m3u8") && !low.contains("/hls")) return "mp4";
-        return "hls";
+        if (low.contains(".m3u8")
+                || low.contains("/hls/")
+                || low.contains("/hls1/")
+                || low.contains("/hls2/")
+                || low.contains("/v/eyj")
+                || low.matches(".*(?:playlist|master|index|chunklist)[^/?#]*\\.txt(?:[/?#].*|$)")) {
+            return "hls";
+        }
+        return "mp4";
     }
 
     private void recordStreamIfMatch(WebResourceRequest request) {
@@ -1133,21 +1140,40 @@ public class InAppBrowserActivity extends Activity {
         String url = request.getUrl().toString();
         if (!(url.startsWith("http://") || url.startsWith("https://"))) return;
         if (SKIP_STREAM_PATTERN.matcher(url).find()) return;
-        if (!STREAM_URL_PATTERN.matcher(url).find()) return;
 
         Map<String, String> headers = request.getRequestHeaders();
         String referer = "";
         String origin = "";
+        boolean isVideoFetchDest = false;
+        boolean hasByteRange = false;
         if (headers != null) {
             for (Map.Entry<String, String> entry : headers.entrySet()) {
                 String k = entry.getKey();
                 if (k == null) continue;
+                String v = entry.getValue();
                 if ("referer".equalsIgnoreCase(k)) {
-                    referer = sanitizeHeaderValue(entry.getValue());
+                    referer = sanitizeHeaderValue(v);
                 } else if ("origin".equalsIgnoreCase(k)) {
-                    origin = sanitizeHeaderValue(entry.getValue());
+                    origin = sanitizeHeaderValue(v);
+                } else if ("sec-fetch-dest".equalsIgnoreCase(k) && v != null && "video".equalsIgnoreCase(v.trim())) {
+                    isVideoFetchDest = true;
+                } else if ("range".equalsIgnoreCase(k) && v != null && v.toLowerCase(Locale.ROOT).startsWith("bytes=")) {
+                    hasByteRange = true;
                 }
             }
+        }
+        String lowUrl = url.toLowerCase(Locale.ROOT);
+        boolean looksLikeGenericVideoEndpoint = hasByteRange && (
+                lowUrl.contains("/download")
+                        || lowUrl.contains("/stream")
+                        || lowUrl.contains("/video")
+                        || lowUrl.contains("/media")
+                        || lowUrl.contains("fid=")
+                        || lowUrl.contains("file_id=")
+                        || lowUrl.contains("mime=video")
+        );
+        if (!STREAM_URL_PATTERN.matcher(url).find() && !isVideoFetchDest && !looksLikeGenericVideoEndpoint) {
+            return;
         }
         try {
             String pageUrl = (webView != null && webView.getUrl() != null) ? webView.getUrl() : initialUrl;
@@ -1235,7 +1261,9 @@ public class InAppBrowserActivity extends Activity {
         synchronized (capturedStreams) {
             for (JSONObject item : capturedStreams.values()) {
                 String t = item.optString("streamType", "");
-                if ("hls".equalsIgnoreCase(t) || "dash".equalsIgnoreCase(t)) {
+                if ("hls".equalsIgnoreCase(t)
+                        || "dash".equalsIgnoreCase(t)
+                        || "mp4".equalsIgnoreCase(t)) {
                     return true;
                 }
             }

@@ -15,7 +15,10 @@ interface VideoTitleInfoCardProps {
   activeEpisodeUrl?: string;
   cachedEpisodeUrls?: Set<string>;
   busyEpisodeUrls?: Set<string>;
-  onSelectEpisode?: (episode: SeriesEpisodeItem, sourceLabel: string) => void;
+  onSelectEpisode?: (
+    episode: SeriesEpisodeItem,
+    sourceLabel: string
+  ) => void | Promise<boolean>;
   getDrawerTopPx?: () => number;
   onUpdateTags?: (id: string, tags: string[]) => void;
   onOpenInWorkbench?: (item: WatchHistoryItem) => void;
@@ -207,7 +210,17 @@ export function VideoTitleInfoCard({
         activeEpisodeUrl={activeEpisodeUrl}
         cachedEpisodeUrls={cachedEpisodeUrls}
         busyEpisodeUrls={busyEpisodeUrls}
-        onSelectEpisode={onSelectEpisode}
+        onSelectEpisode={
+          onSelectEpisode
+            ? async (ep, sourceLabel) => {
+                const res = await onSelectEpisode(ep, sourceLabel);
+                if (res === true) {
+                  setDrawerOpen(false);
+                }
+                return res === true;
+              }
+            : undefined
+        }
         getAnchorTopPx={resolveAnchorTop}
         onUpdateTags={onUpdateTags}
         onOpenInWorkbench={onOpenInWorkbench}

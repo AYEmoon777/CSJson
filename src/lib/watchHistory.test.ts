@@ -2,9 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildWatchHistoryKey,
+  cleanSeriesTitle,
   collectHistorySites,
   collectHistoryTags,
   computeProgressMetrics,
+  dedupeSeriesHistoryItems,
+  deriveSeriesKey,
   filterWatchHistory,
   formatHistoryTime,
   formatRelativeWatchTime,
@@ -19,7 +22,7 @@ import {
   type WatchHistoryItem,
 } from './watchHistory.ts';
 
-test('buildWatchHistoryKey strips volatile tokens while separating series episodes', () => {
+test('buildWatchHistoryKey strips volatile tokens and collapses episodes of the same series into one entry', () => {
   const k1 = buildWatchHistoryKey({
     detailUrl: 'https://Example.com/vod/123/?token=aaa&expires=111#player',
   });
@@ -31,12 +34,86 @@ test('buildWatchHistoryKey strips volatile tokens while separating series episod
   const ep1 = buildWatchHistoryKey({
     detailUrl: 'https://example.com/drama/88',
     episodeLabel: '第01集',
+    isSeries: true,
   });
   const ep2 = buildWatchHistoryKey({
     detailUrl: 'https://example.com/drama/88',
     episodeLabel: '第02集',
+    isSeries: true,
   });
-  assert.notEqual(ep1, ep2);
+  assert.equal(ep1, ep2);
+
+  const cmsDetail = deriveSeriesKey({
+    detailUrl: 'https://www.kankanya.pro/detail/127730.html',
+    isSeries: true,
+  });
+  const cmsPlay1 = deriveSeriesKey({
+    detailUrl: 'https://www.kankanya.pro/play/127730-1-1.html',
+    isSeries: true,
+  });
+  const cmsPlay12 = deriveSeriesKey({
+    detailUrl: 'https://www.kankanya.pro/vodplay/127730-2-12.html',
+    isSeries: true,
+  });
+  assert.equal(cmsDetail, cmsPlay1);
+  assert.equal(cmsDetail, cmsPlay12);
+  assert.equal(cleanSeriesTitle('学生会也有洞! 第12集 在线播放'), '学生会也有洞!');
+  assert.equal(cleanSeriesTitle('示例番剧 EP03 HD'), '示例番剧');
+});
+
+test('upsertWatchHistory keeps a single record per series, resets progress on episode switch, and dedupes legacy rows', () => {
+  const first = upsertWatchHistory([], {
+    title: '学生会也有洞! 第01集 在线播放',
+    siteName: 'Kankanya',
+    detailUrl: 'https://www.kankanya.pro/detail/127730.html',
+    pageUrl: 'https://www.kankanya.pro/play/127730-1-1.html',
+    isSeries: true,
+    episodeLabel: '第01集',
+    currentTimeSeconds: 420,
+    durationSeconds: 1440,
+    nowIso: '2026-12-26T01:00:00.000Z',
+  });
+  assert.equal(first.items.length, 1);
+  assert.equal(first.record.title, '学生会也有洞!');
+  assert.equal(first.record.currentTimeSeconds, 420);
+
+  const switched = upsertWatchHistory(first.items, {
+    title: '学生会也有洞! 第02集',
+    siteName: 'Kankanya',
+    detailUrl: 'https://www.kankanya.pro/detail/127730.html',
+    pageUrl: 'https://www.kankanya.pro/play/127730-1-2.html',
+    isSeries: true,
+    episodeLabel: '第02集',
+    nowIso: '2026-12-26T02:00:00.000Z',
+  });
+  assert.equal(switched.items.length, 1);
+  assert.equal(switched.record.title, '学生会也有洞!');
+  assert.equal(switched.record.episodeLabel, '第02集');
+  assert.equal(switched.record.currentTimeSeconds, 0);
+  assert.equal(switched.record.durationSeconds, 0);
+
+  const legacyRows: WatchHistoryItem[] = [
+    {
+      ...first.record,
+      id: 'legacy-ep1',
+      seriesKey: undefined,
+      episodeLabel: '第01集',
+      lastWatchedAt: '2026-12-26T01:00:00.000Z',
+      tags: ['收藏'],
+    },
+    {
+      ...switched.record,
+      id: 'legacy-ep2',
+      seriesKey: undefined,
+      episodeLabel: '第02集',
+      lastWatchedAt: '2026-12-26T03:00:00.000Z',
+      tags: ['追番'],
+    },
+  ];
+  const deduped = dedupeSeriesHistoryItems(legacyRows);
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].episodeLabel, '第02集');
+  assert.deepEqual(deduped[0].tags?.sort(), ['收藏', '追番']);
 });
 
 test('upsertWatchHistory merges metadata, increments watchCount on new session, and keeps newest first', () => {
