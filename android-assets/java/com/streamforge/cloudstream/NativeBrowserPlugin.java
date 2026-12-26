@@ -2384,7 +2384,7 @@ public class NativeBrowserPlugin extends Plugin {
                                                         JSONObject existing = capturedStreams.get(u);
                                                         if (existing == null) {
                                                             capturedStreams.put(u, it);
-                                                            scheduleProbe.accept(it);
+                                                            scheduleProbe.schedule(it);
                                                         } else if (it.optBoolean("adSuspect", false) && !isStreamVerifiedReal(existing)) {
                                                             existing.put("adSuspect", true);
                                                             existing.put("probeStatus", "tiny_ad_clip");
