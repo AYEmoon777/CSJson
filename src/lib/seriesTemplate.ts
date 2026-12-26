@@ -88,6 +88,35 @@ export function normalizeEpisodeLabel(raw: string, fallbackIndex: number): strin
   return t.length > 14 ? `${t.slice(0, 12)}…` : t;
 }
 
+/**
+ * Formats an episode label consistently for compact UI badges (title bar, drawer header, history cards).
+ * Pure numeric labels like "1" / "01" become "EP01" so users never confuse them with badges or dates.
+ */
+export function formatEpisodeBadgeLabel(label?: string): string {
+  const t = cleanText(label || '');
+  if (!t) return '';
+  const sxe = t.match(/^s(\d{1,2})\s*e0*(\d{1,4})$/i);
+  if (sxe) {
+    return `S${Number.parseInt(sxe[1], 10)}E${String(Number.parseInt(sxe[2], 10)).padStart(2, '0')}`;
+  }
+  const zh = t.match(/^第\s*0*(\d{1,4})\s*[集话話期回]$/);
+  if (zh) {
+    const n = Number.parseInt(zh[1], 10);
+    return `EP${n < 10 ? `0${n}` : n}`;
+  }
+  const ep = t.match(/^ep?\.?\s*0*(\d{1,4})$/i);
+  if (ep) {
+    const n = Number.parseInt(ep[1], 10);
+    return `EP${n < 10 ? `0${n}` : n}`;
+  }
+  const pure = t.match(/^0*(\d{1,4})$/);
+  if (pure) {
+    const n = Number.parseInt(pure[1], 10);
+    return `EP${n < 10 ? `0${n}` : n}`;
+  }
+  return t;
+}
+
 function cleanSourceLabel(raw: string, fallbackIdx: number): string {
   const t = cleanText(raw)
     .replace(/[\s(（]*\d+\s*[)）]*\s*$/, '')
@@ -209,6 +238,10 @@ function buildCatalog(
     activeSourceId,
     activeEpisodeUrl,
   };
+}
+
+export function normalizeComparableEpisodeUrl(raw: string): string {
+  return normalizeComparableUrl(raw);
 }
 
 function normalizeComparableUrl(raw: string): string {
@@ -372,18 +405,43 @@ function isLikelyEpisodeUrlPattern(url: string): boolean {
   );
 }
 
+const PAGINATION_URL_RE = /(?:[?&](?:page|paged|pg)=\d+|\/page\/\d+(?:\/|$))/i;
+const PAGINATION_TEXT_RE = /^(?:上一页|下一页|首页|末页|尾页|prev|previous|next|first|last|\.{2,}|…)$/i;
+
+function hasStrictlySequentialEpisodeNumbers(eps: SeriesEpisodeItem[]): boolean {
+  if (eps.length < 2) return false;
+  if (eps.some((e) => PAGINATION_URL_RE.test(e.url))) return false;
+  if (eps.some((e) => PAGINATION_TEXT_RE.test(cleanText(e.rawLabel || e.label)))) return false;
+  const nums: number[] = [];
+  for (const ep of eps) {
+    if (typeof ep.episodeNumber !== 'number' || !Number.isInteger(ep.episodeNumber)) return false;
+    nums.push(ep.episodeNumber);
+  }
+  let consecutiveSteps = 0;
+  for (let i = 1; i < nums.length; i++) {
+    if (Math.abs(nums[i] - nums[i - 1]) === 1) consecutiveSteps++;
+  }
+  return consecutiveSteps >= Math.max(1, Math.floor((nums.length - 1) * 0.8));
+}
+
 function extractGenericEpisodeGroups(
   $: cheerio.CheerioAPI,
   detailUrl: string,
   origin: string
 ): Array<{ label: string; episodes: SeriesEpisodeItem[] }> {
   const candidates: Array<{ label: string; episodes: SeriesEpisodeItem[]; score: number }> = [];
-  const containers = $('ul, ol, [class*="episode"], [class*="playlist"], [class*="play-list"], [class*="ep-list"], [class*="anthology"]').toArray();
+  const containers = $(
+    'ul, ol, [class*="episode"], [class*="episodes"], [class*="playlist"], [class*="play-list"], [class*="ep-list"], [class*="ep-grid"], [class*="play-btn"], [class*="anthology"], [id*="episode"], [id*="playlist"]'
+  ).toArray();
 
-  for (let ci = 0; ci < containers.length && ci < 120; ci++) {
+  for (let ci = 0; ci < containers.length && ci < 160; ci++) {
     const el = containers[ci];
-    // Skip deeply nested header/nav/footer menus
-    if ($(el).closest('nav, header, footer, .header, .footer, .navbar, .breadcrumb').length > 0) {
+    // Skip nav/header/footer/pagination/comment/rating containers to prevent false positives on numeric links
+    if (
+      $(el).closest(
+        'nav, header, footer, .header, .footer, .navbar, .breadcrumb, .pagination, .pager, .page, .pages, .page-nav, .comment, .comments, .rating, .stars'
+      ).length > 0
+    ) {
       continue;
     }
     const directAnchors = $(el).find('a[href]').toArray();
@@ -395,6 +453,7 @@ function extractGenericEpisodeGroups(
     const eps = collectAnchorsFromContainer($, el, detailUrl, origin, true);
     if (eps.length < 2) continue;
 
+    const isSequentialRun = hasStrictlySequentialEpisodeNumbers(eps);
     const epHintHits = eps.filter(
       (e) =>
         EPISODE_HINT_RE.test(e.rawLabel || e.label) ||
@@ -404,7 +463,16 @@ function extractGenericEpisodeGroups(
     const playPathHits = eps.filter((e) => isLikelyEpisodeUrlPattern(e.url)).length;
     const ratio = epHintHits / eps.length;
 
-    if (ratio < 0.6 && playPathHits < 2) continue;
+    if (!isSequentialRun && ratio < 0.6 && playPathHits < 2) continue;
+    // If pure numeric links look like pagination URLs without play path hints, reject
+    if (
+      playPathHits === 0 &&
+      eps.every((e) => /^\d{1,4}$/.test(cleanText(e.rawLabel || e.label))) &&
+      !isSequentialRun
+    ) {
+      continue;
+    }
+    if (eps.some((e) => PAGINATION_URL_RE.test(e.url)) && playPathHits === 0) continue;
 
     // Check if URLs share a MacCMS-style line index pattern: /vodplay/{id}-{line}-{ep}.html
     const lineBuckets = new Map<string, SeriesEpisodeItem[]>();

@@ -16,6 +16,9 @@ import {
   X,
 } from 'lucide-react';
 import { hasDrawerCrossedRegionCenter } from '../lib/pipGeometry';
+import { formatEpisodeBadgeLabel, matchEpisodeLocation } from '../lib/seriesTemplate';
+import type { SeriesCatalog, SeriesEpisodeItem } from '../types/cloudstream';
+import { SeriesEpisodePanel } from './SeriesEpisodePanel';
 import {
   collectHistoryTags,
   DEFAULT_HISTORY_PRESET_TAGS,
@@ -52,6 +55,12 @@ export interface VideoDetailDrawerProps {
   onDeleteItem?: (id: string) => void;
   /** Optional custom poster preview element rendered next to the full title (used for list cards). */
   posterPreview?: React.ReactNode;
+  /** Optional series catalog (source lines + episodes) rendered inline inside the drawer for direct switching. */
+  seriesCatalog?: SeriesCatalog;
+  activeEpisodeUrl?: string;
+  cachedEpisodeUrls?: Set<string>;
+  busyEpisodeUrls?: Set<string>;
+  onSelectEpisode?: (episode: SeriesEpisodeItem, sourceLabel: string) => void;
 }
 
 function formatDateTimeShort(iso?: string): string {
@@ -132,6 +141,11 @@ export function VideoDetailDrawer({
   onMinimize,
   onDeleteItem,
   posterPreview,
+  seriesCatalog,
+  activeEpisodeUrl,
+  cachedEpisodeUrls,
+  busyEpisodeUrls,
+  onSelectEpisode,
 }: VideoDetailDrawerProps) {
   const [mounted, setMounted] = useState(open);
   const [anchorTopPx, setAnchorTopPx] = useState<number>(() => {
@@ -677,10 +691,21 @@ export function VideoDetailDrawer({
     return parts.join(' · ');
   })();
 
+  const activeEpisodeBadge = useMemo(() => {
+    const matchedLoc = seriesCatalog
+      ? matchEpisodeLocation(seriesCatalog, activeEpisodeUrl || seriesCatalog.activeEpisodeUrl)
+      : null;
+    const matchedEpLabel = matchedLoc
+      ? seriesCatalog!.sources[matchedLoc.sourceIdx]?.episodes[matchedLoc.episodeIdx]?.label
+      : undefined;
+    return formatEpisodeBadgeLabel(matchedEpLabel || activeItem?.episodeLabel);
+  }, [seriesCatalog, activeEpisodeUrl, activeItem?.episodeLabel]);
+
   const lineSummary = (() => {
     if (!activeItem) return '';
     const parts: string[] = [];
-    if (activeItem.episodeLabel) parts.push(activeItem.episodeLabel);
+    const epBadge = formatEpisodeBadgeLabel(activeItem.episodeLabel) || activeEpisodeBadge;
+    if (epBadge) parts.push(epBadge);
     if (activeItem.lineName) parts.push(activeItem.lineName);
     if (activeItem.serverLabel && activeItem.serverLabel !== activeItem.lineName) {
       parts.push(activeItem.serverLabel);
@@ -797,6 +822,11 @@ export function VideoDetailDrawer({
                   >
                     {activeItem.completed ? '已看完' : hasDur ? `进度 ${progressPct}%` : '待观看'}
                   </span>
+                  {activeEpisodeBadge && (
+                    <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[10px] font-semibold font-mono leading-none">
+                      {activeEpisodeBadge}
+                    </span>
+                  )}
                   {activeItem.resolutionLabel && (
                     <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-mono leading-none">
                       {activeItem.resolutionLabel}
@@ -875,6 +905,19 @@ export function VideoDetailDrawer({
                 )}
                 <span>{hasDur ? formatHistoryTime(activeItem.durationSeconds) : '--:--'}</span>
               </div>
+            </div>
+          )}
+
+          {/* Embedded series line & episode switcher (when playing/inspecting a series) */}
+          {seriesCatalog?.isSeries && onSelectEpisode && (
+            <div className="space-y-1">
+              <SeriesEpisodePanel
+                catalog={seriesCatalog}
+                activeEpisodeUrl={activeEpisodeUrl || activeItem?.detailUrl}
+                cachedUrls={cachedEpisodeUrls || new Set<string>()}
+                busyUrls={busyEpisodeUrls || new Set<string>()}
+                onSelectEpisode={onSelectEpisode}
+              />
             </div>
           )}
 

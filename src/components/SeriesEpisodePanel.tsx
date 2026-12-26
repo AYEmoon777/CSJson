@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import type { SeriesCatalog, SeriesEpisodeItem } from '../types/cloudstream';
-import { matchEpisodeLocation } from '../lib/seriesTemplate';
+import { formatEpisodeBadgeLabel, matchEpisodeLocation } from '../lib/seriesTemplate';
 
 interface SeriesEpisodePanelProps {
   catalog: SeriesCatalog;
@@ -121,7 +121,7 @@ export function SeriesEpisodePanel({
           </span>
           {activeEpisode && (
             <span className="rounded border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 whitespace-nowrap">
-              当前 {activeEpisode.label}
+              当前 {formatEpisodeBadgeLabel(activeEpisode.label)}
             </span>
           )}
         </div>
@@ -173,6 +173,7 @@ export function SeriesEpisodePanel({
         <div
           role="tablist"
           aria-label="剧集片源线路切换"
+          data-no-drawer-drag="true"
           className="flex items-center gap-1.5 overflow-x-auto pb-0.5 min-w-0"
         >
           {catalog.sources.map((src, idx) => {
@@ -252,7 +253,10 @@ export function SeriesEpisodePanel({
         </div>
 
         {showRangeTabs && (
-          <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+          <div
+            data-no-drawer-drag="true"
+            className="flex items-center gap-1 overflow-x-auto pb-0.5"
+          >
             {Array.from({ length: totalPages }).map((_, pIdx) => {
               const start = pIdx * PAGE_SIZE + 1;
               const end = Math.min(orderedEpisodes.length, (pIdx + 1) * PAGE_SIZE);

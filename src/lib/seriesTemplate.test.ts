@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   extractSeriesCatalogFromHtml,
   extractSeriesCatalogFromProxyDetails,
+  formatEpisodeBadgeLabel,
   matchEpisodeLocation,
   mergeSeriesCatalogs,
   normalizeEpisodeLabel,
@@ -123,4 +124,53 @@ test('extractSeriesCatalogFromProxyDetails handles multi-source JSON API respons
   assert.equal(catalog.template, 'json-api');
   assert.equal(catalog.sourceCount, 2);
   assert.equal(catalog.totalEpisodes, 2);
+});
+
+test('formatEpisodeBadgeLabel formats numeric and Chinese/English labels unambiguously as EPxx', () => {
+  assert.equal(formatEpisodeBadgeLabel('1'), 'EP01');
+  assert.equal(formatEpisodeBadgeLabel('02'), 'EP02');
+  assert.equal(formatEpisodeBadgeLabel('12'), 'EP12');
+  assert.equal(formatEpisodeBadgeLabel('第3集'), 'EP03');
+  assert.equal(formatEpisodeBadgeLabel('EP5'), 'EP05');
+  assert.equal(formatEpisodeBadgeLabel('ep.10'), 'EP10');
+  assert.equal(formatEpisodeBadgeLabel('S1E2'), 'S1E02');
+  assert.equal(formatEpisodeBadgeLabel('OVA'), 'OVA');
+  assert.equal(formatEpisodeBadgeLabel('预告'), '预告');
+  assert.equal(formatEpisodeBadgeLabel(''), '');
+});
+
+test('extractSeriesCatalogFromHtml detects sequential 1,2,3 episode buttons while rejecting pagination and ratings', () => {
+  const episodeHtml = `
+    <div class="play-btn-list">
+      <a href="/show/abc/ep-1">1</a>
+      <a href="/show/abc/ep-2">2</a>
+      <a href="/show/abc/ep-3">3</a>
+      <a href="/show/abc/ep-4">4</a>
+    </div>
+  `;
+  const catalog = extractSeriesCatalogFromHtml(episodeHtml, 'https://drama.example/show/abc/ep-2');
+  assert.ok(catalog);
+  assert.equal(catalog.isSeries, true);
+  assert.equal(catalog.totalEpisodes, 4);
+  assert.equal(catalog.activeEpisodeUrl, 'https://drama.example/show/abc/ep-2');
+
+  const paginationHtml = `
+    <ul class="nav-pages">
+      <li><a href="/movies?page=1">1</a></li>
+      <li><a href="/movies?page=2">2</a></li>
+      <li><a href="/movies?page=3">3</a></li>
+    </ul>
+  `;
+  assert.equal(extractSeriesCatalogFromHtml(paginationHtml, 'https://drama.example/movies?page=1'), undefined);
+
+  const ratingHtml = `
+    <div class="rating">
+      <ul class="ep-list">
+        <li><a href="/rate/1">1</a></li>
+        <li><a href="/rate/2">2</a></li>
+        <li><a href="/rate/3">3</a></li>
+      </ul>
+    </div>
+  `;
+  assert.equal(extractSeriesCatalogFromHtml(ratingHtml, 'https://drama.example/show/1'), undefined);
 });

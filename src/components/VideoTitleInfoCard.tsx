@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import type { WatchHistoryItem } from '../lib/watchHistory';
+import { formatEpisodeBadgeLabel, matchEpisodeLocation } from '../lib/seriesTemplate';
+import type { SeriesCatalog, SeriesEpisodeItem } from '../types/cloudstream';
 import { VideoDetailDrawer } from './VideoDetailDrawer';
 
 interface VideoTitleInfoCardProps {
@@ -9,6 +11,11 @@ interface VideoTitleInfoCardProps {
   allItems: WatchHistoryItem[];
   globalProxyEnabled?: boolean;
   isActiveDocked?: boolean;
+  seriesCatalog?: SeriesCatalog;
+  activeEpisodeUrl?: string;
+  cachedEpisodeUrls?: Set<string>;
+  busyEpisodeUrls?: Set<string>;
+  onSelectEpisode?: (episode: SeriesEpisodeItem, sourceLabel: string) => void;
   getDrawerTopPx?: () => number;
   onUpdateTags?: (id: string, tags: string[]) => void;
   onOpenInWorkbench?: (item: WatchHistoryItem) => void;
@@ -34,6 +41,11 @@ export function VideoTitleInfoCard({
   allItems,
   globalProxyEnabled = false,
   isActiveDocked = true,
+  seriesCatalog,
+  activeEpisodeUrl,
+  cachedEpisodeUrls,
+  busyEpisodeUrls,
+  onSelectEpisode,
   getDrawerTopPx,
   onUpdateTags,
   onOpenInWorkbench,
@@ -57,6 +69,13 @@ export function VideoTitleInfoCard({
   const lastToggleAtRef = useRef(0);
 
   const displayTitle = item?.title || title;
+  const matchedLoc = seriesCatalog
+    ? matchEpisodeLocation(seriesCatalog, activeEpisodeUrl || seriesCatalog.activeEpisodeUrl)
+    : null;
+  const matchedEpLabel = matchedLoc
+    ? seriesCatalog!.sources[matchedLoc.sourceIdx]?.episodes[matchedLoc.episodeIdx]?.label
+    : undefined;
+  const episodeBadge = formatEpisodeBadgeLabel(matchedEpLabel || item?.episodeLabel);
 
   const resolveAnchorTop = useCallback(() => {
     const providedTop = getDrawerTopPx?.();
@@ -160,6 +179,11 @@ export function VideoTitleInfoCard({
       >
         <div className="max-w-7xl mx-auto flex items-start justify-between gap-2.5">
           <h2 className="min-w-0 flex-1 text-[14.5px] sm:text-[15.5px] font-bold text-slate-900 leading-[1.35] line-clamp-2 break-words">
+            {episodeBadge && (
+              <span className="inline-flex items-center align-middle mr-1.5 rounded bg-indigo-600 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white leading-none">
+                {episodeBadge}
+              </span>
+            )}
             {displayTitle}
           </h2>
           <span
@@ -179,6 +203,11 @@ export function VideoTitleInfoCard({
         item={item}
         allItems={allItems}
         globalProxyEnabled={globalProxyEnabled}
+        seriesCatalog={seriesCatalog}
+        activeEpisodeUrl={activeEpisodeUrl}
+        cachedEpisodeUrls={cachedEpisodeUrls}
+        busyEpisodeUrls={busyEpisodeUrls}
+        onSelectEpisode={onSelectEpisode}
         getAnchorTopPx={resolveAnchorTop}
         onUpdateTags={onUpdateTags}
         onOpenInWorkbench={onOpenInWorkbench}

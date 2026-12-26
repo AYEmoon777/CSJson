@@ -193,6 +193,21 @@ function withUiTimeout<T>(promise: Promise<T>, timeoutMs: number, message: strin
   });
 }
 
+export interface WorkbenchSeriesController {
+  playEpisode: (params: {
+    episode: import('../types/cloudstream').SeriesEpisodeItem;
+    sourceLabel: string;
+    siteId?: string;
+    catalog?: import('../types/cloudstream').SeriesCatalog;
+    baseTitle?: string;
+    posterUrl?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  getCachedEpisodeUrls: (
+    siteId: string | undefined,
+    catalog: import('../types/cloudstream').SeriesCatalog | undefined
+  ) => Set<string>;
+}
+
 interface ExtractorWorkbenchProps {
   sites: ExtractedSiteProfile[];
   selectedSiteId: string | null;
@@ -227,6 +242,7 @@ interface ExtractorWorkbenchProps {
   onConsumePendingHistoryInspect?: () => void;
   historyCount?: number;
   onOpenHistoryDrawer?: () => void;
+  onRegisterSeriesController?: (ctrl: WorkbenchSeriesController | null) => void;
   onOpenGlobalPlayer?: (session: {
     src: string;
     rawUrl: string;
@@ -239,6 +255,11 @@ interface ExtractorWorkbenchProps {
     initialSeekSeconds?: number;
     historyId?: string;
     historyItem?: import('../lib/watchHistory').WatchHistoryItem;
+    seriesCatalog?: import('../types/cloudstream').SeriesCatalog;
+    activeDetailUrl?: string;
+    siteId?: string;
+    episodeLabel?: string;
+    lineName?: string;
   }) => void;
 }
 
@@ -284,6 +305,7 @@ export function ExtractorWorkbench({
   onConsumePendingHistoryInspect,
   historyCount = 0,
   onOpenHistoryDrawer,
+  onRegisterSeriesController,
   onOpenGlobalPlayer,
 }: ExtractorWorkbenchProps) {
   const [newCatName, setNewCatName] = useState('');
@@ -1597,9 +1619,12 @@ export function ExtractorWorkbench({
     forceRefresh?: boolean;
     focusOnClick?: boolean;
     enableBrowserSniffOverride?: boolean;
+    siteOverride?: ExtractedSiteProfile;
+    parentCatalogOverride?: import('../types/cloudstream').SeriesCatalog;
+    onResolved?: (entry: CachedVideoPlayback) => void;
   }) {
-    if (!selectedSite) return;
-    const siteSnapshot = selectedSite;
+    const siteSnapshot = opts?.siteOverride || selectedSite;
+    if (!siteSnapshot) return;
     const siteId = siteSnapshot.id;
     const effectiveDetailUrl = (opts?.detailUrl ?? verifyDetailUrl).trim() || undefined;
     const effectiveQuery = effectiveDetailUrl
@@ -1630,7 +1655,9 @@ export function ExtractorWorkbench({
       !opts?.forceBrowserSniff &&
       videoPlaybackCacheRef.current[taskKey]
     ) {
-      handleSelectCachedVideo(videoPlaybackCacheRef.current[taskKey]);
+      const cachedHit = videoPlaybackCacheRef.current[taskKey];
+      handleSelectCachedVideo(cachedHit);
+      opts?.onResolved?.(cachedHit);
       return;
     }
 
@@ -1800,9 +1827,10 @@ export function ExtractorWorkbench({
         }
 
         const candidateParentCatalog =
-          activeSeriesCatalogRef.current?.siteId === siteId
+          opts?.parentCatalogOverride ||
+          (activeSeriesCatalogRef.current?.siteId === siteId
             ? activeSeriesCatalogRef.current.catalog
-            : undefined;
+            : undefined);
         const belongsToParent = Boolean(
           candidateParentCatalog &&
             (matchEpisodeLocation(candidateParentCatalog, resolvedDetailUrl) ||
@@ -1814,6 +1842,9 @@ export function ExtractorWorkbench({
           result.verification.seriesCatalog,
           resolvedDetailUrl
         );
+        let latestResolvedEntry: CachedVideoPlayback | undefined = resolvedDetailUrl
+          ? videoPlaybackCacheRef.current[cacheKeyFor(siteId, resolvedDetailUrl)]
+          : undefined;
         if (mergedSeriesCatalog) {
           activeSeriesCatalogRef.current = { siteId, catalog: mergedSeriesCatalog };
           result.verification = {
@@ -1821,19 +1852,41 @@ export function ExtractorWorkbench({
             seriesCatalog: mergedSeriesCatalog,
           };
           if (resolvedDetailUrl) {
+            const key = cacheKeyFor(siteId, resolvedDetailUrl);
+            const existing = videoPlaybackCacheRef.current[key];
+            if (existing) {
+              latestResolvedEntry = {
+                ...existing,
+                verification: result.verification,
+              };
+            }
             setVideoPlaybackCache((prev) => {
-              const key = cacheKeyFor(siteId, resolvedDetailUrl);
-              const existing = prev[key];
-              if (!existing) return prev;
+              const cur = prev[key];
+              if (!cur) return prev;
               return {
                 ...prev,
                 [key]: {
-                  ...existing,
+                  ...cur,
                   verification: result.verification,
                 },
               };
             });
           }
+        }
+        if (opts?.onResolved) {
+          opts.onResolved(
+            latestResolvedEntry || {
+              siteId,
+              detailUrl: resolvedDetailUrl || effectiveDetailUrl || '',
+              title: resolvedDisplayTitle,
+              posterUrl: matchedPoster || meta?.posterUrl,
+              metadata: meta,
+              verification: result.verification,
+              logs: result.logs || [],
+              mediaProxyToken: result.mediaProxyToken,
+              cachedAt: Date.now(),
+            }
+          );
         }
 
         const latestSiteForMemorize =
@@ -2352,25 +2405,34 @@ export function ExtractorWorkbench({
     pv: PlaybackVerificationSummary,
     route: VerifiedStreamRoute,
     originalRouteIdx: number,
-    initialSeekSeconds?: number
+    initialSeekSeconds?: number,
+    overrides?: {
+      site?: ExtractedSiteProfile;
+      mediaProxyToken?: string;
+      seriesCatalog?: import('../types/cloudstream').SeriesCatalog;
+      episodeLabel?: string;
+      lineName?: string;
+      posterUrl?: string;
+    }
   ) {
-    let activeToken = mediaProxyToken;
+    const targetSite = overrides?.site || selectedSite;
+    let activeToken = overrides?.mediaProxyToken || mediaProxyToken;
     if (!activeToken) {
       activeToken = await ensureMediaProxySession(
         pv.routes.map((r) => r.capturedHeaders || {}),
-        isSiteProxyEnabled(selectedSite)
+        isSiteProxyEnabled(targetSite)
       );
       if (activeToken) {
         setMediaProxyToken(activeToken);
-        if (selectedSite && pv.testedDetailUrl) {
-          const key = cacheKeyFor(selectedSite.id, pv.testedDetailUrl);
+        if (targetSite && pv.testedDetailUrl) {
+          const key = cacheKeyFor(targetSite.id, pv.testedDetailUrl);
           setVideoPlaybackCache((prev) =>
             prev[key] ? { ...prev, [key]: { ...prev[key], mediaProxyToken: activeToken } } : prev
           );
         }
       }
     }
-    const pageUrl = pv.testedDetailUrl || route.embedUrl || selectedSite?.mainUrl || undefined;
+    const pageUrl = pv.testedDetailUrl || route.embedUrl || targetSite?.mainUrl || undefined;
     const normalizedHeaders: CapturedStreamHeaders | undefined = pageUrl
       ? {
           ...(route.capturedHeaders || {}),
@@ -2385,27 +2447,35 @@ export function ExtractorWorkbench({
           ),
         }
       : route.capturedHeaders;
-    const detailKey = pv.testedDetailUrl ? cacheKeyFor(selectedSite?.id || '', pv.testedDetailUrl) : '';
+    const detailKey = pv.testedDetailUrl ? cacheKeyFor(targetSite?.id || '', pv.testedDetailUrl) : '';
     const cachedVideo = detailKey ? videoPlaybackCacheRef.current[detailKey] : undefined;
     const posterUrl =
+      overrides?.posterUrl ||
       cachedVideo?.posterUrl ||
       (pv.testedDetailUrl ? resolvedPosters[pv.testedDetailUrl] : undefined) ||
       undefined;
     const seriesCtx =
+      overrides?.seriesCatalog ||
       pv.seriesCatalog ||
-      (selectedSite && activeSeriesCatalogRef.current?.siteId === selectedSite.id
+      (targetSite && activeSeriesCatalogRef.current?.siteId === targetSite.id
         ? activeSeriesCatalogRef.current.catalog
         : null);
     const isSeries = Boolean(seriesCtx && seriesCtx.isSeries && seriesCtx.totalEpisodes > 1);
-    const activeSourceGroup =
-      pv.testedDetailUrl && seriesCtx
+    const matchedSeriesLoc =
+      pv.testedDetailUrl && seriesCtx ? matchEpisodeLocation(seriesCtx, pv.testedDetailUrl) : null;
+    const activeSourceGroup = matchedSeriesLoc
+      ? seriesCtx!.sources[matchedSeriesLoc.sourceIdx]
+      : pv.testedDetailUrl && seriesCtx
         ? seriesCtx.sources.find((srcGroup) =>
             srcGroup.episodes.some((ep) => ep.url === pv.testedDetailUrl)
           )
         : undefined;
-    const activeEpLabel = activeSourceGroup?.episodes.find(
-      (ep) => ep.url === pv.testedDetailUrl
-    )?.label;
+    const activeEpLabel =
+      overrides?.episodeLabel ||
+      (matchedSeriesLoc
+        ? seriesCtx!.sources[matchedSeriesLoc.sourceIdx]?.episodes[matchedSeriesLoc.episodeIdx]?.label
+        : activeSourceGroup?.episodes.find((ep) => ep.url === pv.testedDetailUrl)?.label);
+    const effectiveLineName = overrides?.lineName || activeSourceGroup?.label;
     const primaryMethod =
       route.source === 'browser-sniff'
         ? 'browser-network-sniff'
@@ -2421,10 +2491,10 @@ export function ExtractorWorkbench({
           .join(' · ') || undefined
       : undefined;
     const historyId = onRecordWatchHistory?.({
-      title: pv.testedTitle || selectedSite?.name || '未命名影片',
-      siteId: selectedSite?.id,
-      siteName: selectedSite?.name,
-      siteUrl: selectedSite?.mainUrl,
+      title: pv.testedTitle || targetSite?.name || '未命名影片',
+      siteId: targetSite?.id,
+      siteName: targetSite?.name,
+      siteUrl: targetSite?.mainUrl,
       detailUrl: pv.testedDetailUrl,
       pageUrl,
       embedUrl: route.embedUrl,
@@ -2438,9 +2508,9 @@ export function ExtractorWorkbench({
       resolutionLabel: specLabel,
       captureMethod: primaryMethod,
       episodeLabel: activeEpLabel,
-      lineName: activeSourceGroup?.label,
+      lineName: effectiveLineName,
       isSeries,
-      useProxy: isSiteProxyEnabled(selectedSite),
+      useProxy: isSiteProxyEnabled(targetSite),
       requiresChallenge: Boolean(pv.challengeExpired || pv.usedBrowserSniff),
       lastSource:
         route.source === 'browser-sniff' || pv.usedBrowserSniff ? 'silent_sniff' : 'direct',
@@ -2455,8 +2525,8 @@ export function ExtractorWorkbench({
       incrementWatchCount: true,
     });
     const streamSrc = buildMediaProxyUrl(route.streamUrl, activeToken, originalRouteIdx);
-    const playerTitle = `${pv.testedTitle || selectedSite?.name || '影片'} · ${route.serverLabel}`;
-    const useProxyFlag = isSiteProxyEnabled(selectedSite);
+    const playerTitle = `${pv.testedTitle || targetSite?.name || '影片'} · ${route.serverLabel}`;
+    const useProxyFlag = isSiteProxyEnabled(targetSite);
     if (onOpenGlobalPlayer) {
       setPreviewRoute(null);
       onOpenGlobalPlayer({
@@ -2470,6 +2540,11 @@ export function ExtractorWorkbench({
         useProxy: useProxyFlag,
         initialSeekSeconds,
         historyId,
+        seriesCatalog: isSeries && seriesCtx ? seriesCtx : undefined,
+        activeDetailUrl: pv.testedDetailUrl,
+        siteId: targetSite?.id,
+        episodeLabel: activeEpLabel,
+        lineName: effectiveLineName,
       });
       return;
     }
@@ -2485,6 +2560,120 @@ export function ExtractorWorkbench({
       historyId,
     });
   }
+
+  const handleOpenPreviewRef = useRef(handleOpenPreview);
+  handleOpenPreviewRef.current = handleOpenPreview;
+  const handleVerifyPlaybackRef = useRef(handleVerifyPlayback);
+  handleVerifyPlaybackRef.current = handleVerifyPlayback;
+  const selectedSiteRef = useRef(selectedSite);
+  selectedSiteRef.current = selectedSite;
+
+  useEffect(() => {
+    if (!onRegisterSeriesController) return;
+    const ctrl: WorkbenchSeriesController = {
+      getCachedEpisodeUrls: (siteId, catalog) => {
+        const out = new Set<string>();
+        const effectiveSiteId = siteId || selectedSiteRef.current?.id;
+        if (!effectiveSiteId || !catalog) return out;
+        for (const src of catalog.sources) {
+          for (const ep of src.episodes) {
+            const cEntry = videoPlaybackCacheRef.current[cacheKeyFor(effectiveSiteId, ep.url)];
+            if (
+              cEntry?.verification?.routes?.some((r) => r.playable && !r.isAdSuspect && !r.isShortClip)
+            ) {
+              out.add(ep.url);
+            }
+          }
+        }
+        return out;
+      },
+      playEpisode: async ({ episode, sourceLabel, siteId, catalog, baseTitle, posterUrl }) => {
+        const site =
+          (siteId ? sitesRef.current.find((s) => s.id === siteId) : undefined) ||
+          selectedSiteRef.current ||
+          sitesRef.current.find((s) => episode.url.startsWith(s.mainUrl));
+        if (!site) {
+          return { ok: false, error: '未找到对应站点配置，请在提取工坊打开' };
+        }
+
+        const pickBestPlayableRoute = (pv: PlaybackVerificationSummary) => {
+          const playableRoutes = pv.routes
+            .map((route, originalIdx) => ({ route, originalIdx }))
+            .filter(({ route }) => route.playable && !route.isAdSuspect && !route.isShortClip);
+          if (playableRoutes.length > 0) return playableRoutes[0];
+          const fallbackRoutes = pv.routes
+            .map((route, originalIdx) => ({ route, originalIdx }))
+            .filter(({ route }) => route.playable && !route.isAdSuspect);
+          return fallbackRoutes[0] || null;
+        };
+
+        const launchEntry = async (entry: CachedVideoPlayback) => {
+          const picked = pickBestPlayableRoute(entry.verification);
+          if (!picked) {
+            return { ok: false, error: `第 ${episode.label} 集暂未捕获到可播直链，请在工坊查看` };
+          }
+          const mergedCatalog =
+            mergeSeriesCatalogs(catalog, entry.verification.seriesCatalog, episode.url) || catalog;
+          await handleOpenPreviewRef.current(
+            entry.verification,
+            picked.route,
+            picked.originalIdx,
+            0,
+            {
+              site,
+              mediaProxyToken: entry.mediaProxyToken,
+              seriesCatalog: mergedCatalog,
+              episodeLabel: episode.label,
+              lineName: sourceLabel,
+              posterUrl: posterUrl || entry.posterUrl,
+            }
+          );
+          return { ok: true };
+        };
+
+        const cacheKey = cacheKeyFor(site.id, episode.url);
+        const cached = videoPlaybackCacheRef.current[cacheKey];
+        if (cached && pickBestPlayableRoute(cached.verification)) {
+          return launchEntry(cached);
+        }
+
+        return new Promise<{ ok: boolean; error?: string }>((resolve) => {
+          let settled = false;
+          const finish = (res: { ok: boolean; error?: string }) => {
+            if (!settled) {
+              settled = true;
+              resolve(res);
+            }
+          };
+          void handleVerifyPlaybackRef
+            .current({
+              detailUrl: episode.url,
+              query: baseTitle || undefined,
+              posterUrl: posterUrl || undefined,
+              focusOnClick: true,
+              siteOverride: site,
+              parentCatalogOverride: catalog,
+              onResolved: (entry) => {
+                void launchEntry(entry).then(finish);
+              },
+            })
+            .then(() => {
+              if (!settled) {
+                finish({ ok: false, error: `未获取到 ${episode.label} 的播放流，请重试或前往工坊` });
+              }
+            })
+            .catch((err) => {
+              finish({
+                ok: false,
+                error: err instanceof Error ? err.message : '切换剧集失败',
+              });
+            });
+        });
+      },
+    };
+    onRegisterSeriesController(ctrl);
+    return () => onRegisterSeriesController(null);
+  }, [onRegisterSeriesController]);
 
   async function handleCopyRouteInfo(route: VerifiedStreamRoute, rIdx: number) {
     const ok = await copyTextSafe(route.streamUrl);

@@ -52,6 +52,8 @@ import {
   proxyAwareFetch,
   subscribeHostSessionChange,
 } from '../lib/nativeBrowser';
+import { formatEpisodeBadgeLabel } from '../lib/seriesTemplate';
+import type { SeriesCatalog, SeriesEpisodeItem } from '../types/cloudstream';
 import { SmartPosterImage } from './SmartPosterImage';
 import { VideoDetailDrawer } from './VideoDetailDrawer';
 
@@ -88,6 +90,16 @@ interface WatchHistoryViewProps {
   openRevision?: number;
   /** Optional anchor top px when opening a detail drawer while docked player is active */
   getDetailAnchorTopPx?: () => number | undefined;
+  /** Optional lookup to attach interactive series line/episode switcher inside VideoDetailDrawer */
+  getSeriesCatalogForItem?: (item: WatchHistoryItem) => SeriesCatalog | undefined;
+  cachedEpisodeUrls?: Set<string>;
+  busyEpisodeUrls?: Set<string>;
+  onSelectSeriesEpisode?: (
+    episode: SeriesEpisodeItem,
+    sourceLabel: string,
+    item: WatchHistoryItem,
+    catalog: SeriesCatalog
+  ) => void;
 }
 
 const FILTER_OPTIONS: { id: WatchHistoryFilter; label: string }[] = [
@@ -572,6 +584,10 @@ export function WatchHistoryView({
   excludeItemId = null,
   openRevision = 0,
   getDetailAnchorTopPx,
+  getSeriesCatalogForItem,
+  cachedEpisodeUrls,
+  busyEpisodeUrls,
+  onSelectSeriesEpisode,
 }: WatchHistoryViewProps) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<WatchHistoryFilter>('all');
@@ -1249,8 +1265,8 @@ export function WatchHistoryView({
                       </span>
                     )}
                     {item.episodeLabel && (
-                      <span className="px-1.5 py-0.5 rounded bg-slate-900/80 backdrop-blur-xs text-[10px] font-medium text-white leading-none">
-                        {item.episodeLabel}
+                      <span className="px-1.5 py-0.5 rounded bg-indigo-600/90 backdrop-blur-xs font-mono text-[10px] font-semibold text-white leading-none shadow-xs">
+                        {formatEpisodeBadgeLabel(item.episodeLabel)}
                       </span>
                     )}
                     {globalProxyEnabled && item.useProxy !== false && (
@@ -1376,6 +1392,11 @@ export function WatchHistoryView({
                       {item.title}
                     </h2>
                     <div className="mt-1 flex items-center gap-1.5 text-[11px] text-slate-500 min-w-0">
+                      {item.episodeLabel && (
+                        <span className="inline-flex items-center rounded bg-indigo-50 px-1 py-px font-mono text-[10px] font-semibold text-indigo-700 leading-none shrink-0">
+                          {formatEpisodeBadgeLabel(item.episodeLabel)}
+                        </span>
+                      )}
                       <span className="truncate">{hostLabel}</span>
                       <span className="text-slate-300 shrink-0">·</span>
                       <span className="tabular-nums whitespace-nowrap shrink-0">
@@ -1414,19 +1435,36 @@ export function WatchHistoryView({
       )}
 
       {/* Unified portal-rendered VideoDetailDrawer (identical layout & gestures to top-docked player) */}
-      <VideoDetailDrawer
-        open={Boolean(expandedId && expandedItem)}
-        onClose={() => setExpandedId(null)}
-        title={expandedItem?.title || ''}
-        item={expandedItem}
-        allItems={items}
-        globalProxyEnabled={globalProxyEnabled}
-        getAnchorTopPx={getDetailAnchorTopPx}
-        onUpdateTags={onUpdateTags}
-        onResumePlay={onResumePlay}
-        onOpenInWorkbench={onOpenInWorkbench}
-        onOpenInBrowser={onOpenInBrowser}
-        onDeleteItem={onDeleteItem}
+      {(() => {
+        const expandedCatalog = expandedItem
+          ? getSeriesCatalogForItem?.(expandedItem)
+          : undefined;
+        return (
+          <VideoDetailDrawer
+            open={Boolean(expandedId && expandedItem)}
+            onClose={() => setExpandedId(null)}
+            title={expandedItem?.title || ''}
+            item={expandedItem}
+            allItems={items}
+            globalProxyEnabled={globalProxyEnabled}
+            getAnchorTopPx={getDetailAnchorTopPx}
+            onUpdateTags={onUpdateTags}
+            onResumePlay={onResumePlay}
+            onOpenInWorkbench={onOpenInWorkbench}
+            onOpenInBrowser={onOpenInBrowser}
+            onDeleteItem={onDeleteItem}
+            seriesCatalog={expandedCatalog}
+            activeEpisodeUrl={expandedItem?.detailUrl}
+            cachedEpisodeUrls={cachedEpisodeUrls}
+            busyEpisodeUrls={busyEpisodeUrls}
+            onSelectEpisode={
+              expandedItem && expandedCatalog && onSelectSeriesEpisode
+                ? (ep, sourceLabel) => {
+                    setExpandedId(null);
+                    onSelectSeriesEpisode(ep, sourceLabel, expandedItem, expandedCatalog);
+                  }
+                : undefined
+            }
         posterPreview={
           expandedItem ? (
             <button
@@ -1466,7 +1504,9 @@ export function WatchHistoryView({
             </button>
           ) : undefined
         }
-      />
+          />
+        );
+      })()}
     </section>
   );
 }
