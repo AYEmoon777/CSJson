@@ -2765,7 +2765,7 @@ export function ExtractorWorkbench({
         let challengeHit = Boolean(
           (resolvedFromVerify as CachedVideoPlayback | null)?.verification?.challengeExpired
         );
-        if (isNativePlaybackSniffAvailable()) {
+        if (!challengeHit && isNativePlaybackSniffAvailable()) {
           try {
             const hostSession = getEphemeralHostSession(site.mainUrl);
             const sniffCookie =

@@ -18,6 +18,7 @@ import android.os.Looper;
 import android.os.Message;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
@@ -121,6 +122,14 @@ public class InAppBrowserActivity extends Activity {
     private Runnable autoCloseStreamRunnable;
     private String initialUrl = "https://example.com";
     private final Map<String, JSONObject> capturedStreams = new LinkedHashMap<>();
+    private long challengeClearedAtMs = 0L;
+    private float touchDownX = 0f;
+    private float touchDownY = 0f;
+    private long touchDownAtMs = 0L;
+    private volatile JSONObject pendingTapHint = null;
+    private volatile long pendingTapAtMs = 0L;
+    private volatile String pendingTapPageUrl = "";
+    private volatile boolean gestureSavedForCurrentCapture = false;
 
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
@@ -497,7 +506,12 @@ public class InAppBrowserActivity extends Activity {
                 super.onPageStarted(view, url, favicon);
                 allowNextManualNav = false;
                 challengeCleared = false;
+                challengeClearedAtMs = 0L;
                 sawChallengeOnCurrentPage = false;
+                pendingTapHint = null;
+                pendingTapAtMs = 0L;
+                pendingTapPageUrl = "";
+                gestureSavedForCurrentCapture = false;
                 cancelChallengeShieldTimers();
                 updatePopupBlockButton();
             }
@@ -592,6 +606,37 @@ public class InAppBrowserActivity extends Activity {
                 resultMsg.sendToTarget();
                 challengeHandler.postDelayed(cleanup, 1500L);
                 return true;
+            }
+        });
+
+        webView.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                if (event == null) return false;
+                int action = event.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    touchDownX = event.getX();
+                    touchDownY = event.getY();
+                    touchDownAtMs = System.currentTimeMillis();
+                } else if (action == MotionEvent.ACTION_UP) {
+                    long now = System.currentTimeMillis();
+                    float dx = Math.abs(event.getX() - touchDownX);
+                    float dy = Math.abs(event.getY() - touchDownY);
+                    int w = v.getWidth();
+                    int h = v.getHeight();
+                    if (challengeCleared
+                            && (now - challengeClearedAtMs) > 400L
+                            && !hasFullMediaStreamCaptured()
+                            && w > 60 && h > 60
+                            && (now - touchDownAtMs) <= 500L
+                            && dx <= dp(20) && dy <= dp(20)) {
+                        double nx = Math.max(0.02, Math.min(0.98, event.getX() / (double) w));
+                        double ny = Math.max(0.02, Math.min(0.98, event.getY() / (double) h));
+                        String curUrl = (webView != null && webView.getUrl() != null) ? webView.getUrl() : initialUrl;
+                        captureTapHintAsync(curUrl, nx, ny, now);
+                    }
+                }
+                return false;
             }
         });
 
@@ -875,6 +920,7 @@ public class InAppBrowserActivity extends Activity {
                                 }
                                 if (cleared) {
                                     challengeCleared = true;
+                                    challengeClearedAtMs = System.currentTimeMillis();
                                     challengeShieldPollRunnable = null;
                                     updatePopupBlockButton();
                                     if (blockPopups) {
@@ -1281,11 +1327,20 @@ public class InAppBrowserActivity extends Activity {
         if (!hasFullMediaStreamCaptured()) {
             return false;
         }
+        if (!gestureSavedForCurrentCapture && hasFullMediaStreamCaptured()) {
+            maybePersistLearnedTapHint();
+        }
         autoCloseStreamScheduled = true;
         if (verifyDoneBtn != null) {
             verifyDoneBtn.setText("已捕流 · 即将返回播放...");
         }
-        Toast.makeText(InAppBrowserActivity.this, "已捕获正片流，即将自动返回播放", Toast.LENGTH_SHORT).show();
+        Toast.makeText(
+                InAppBrowserActivity.this,
+                gestureSavedForCurrentCapture
+                        ? "已捕获正片流并记住本站播放位置，即将返回播放"
+                        : "已捕获正片流，即将自动返回播放",
+                Toast.LENGTH_SHORT
+        ).show();
         autoCloseStreamRunnable = new Runnable() {
             @Override
             public void run() {
@@ -1296,10 +1351,99 @@ public class InAppBrowserActivity extends Activity {
         return true;
     }
 
+    private void captureTapHintAsync(final String pageUrl, final double nx, final double ny, final long tapAtMs) {
+        if (webView == null) return;
+        try {
+            JSONObject fallback = new JSONObject();
+            fallback.put("kind", "viewport");
+            fallback.put("nx", nx);
+            fallback.put("ny", ny);
+            pendingTapHint = fallback;
+            pendingTapAtMs = tapAtMs;
+            pendingTapPageUrl = pageUrl;
+        } catch (Exception ignored) {
+            return;
+        }
+        final String js = "(function(){"
+                + "try{"
+                + "var vw=Math.max(1,window.innerWidth||document.documentElement.clientWidth||360);"
+                + "var vh=Math.max(1,window.innerHeight||document.documentElement.clientHeight||640);"
+                + "var cx=" + nx + "*vw,cy=" + ny + "*vh;"
+                + "var el=document.elementFromPoint(cx,cy);if(!el)return null;"
+                + "var isBadId=function(id){return !id||id.length>40||/\\d{5,}|^[0-9]|[^a-zA-Z0-9_-]/.test(id);};"
+                + "var cur=el;"
+                + "for(var d=0;d<6&&cur;d++){"
+                + "  if(cur.tagName==='IFRAME'){"
+                + "    var ir=cur.getBoundingClientRect();"
+                + "    if(ir.width>=120&&ir.height>=80){"
+                + "      var vis=[];var all=document.querySelectorAll('iframe');"
+                + "      for(var i=0;i<all.length;i++){var ar=all[i].getBoundingClientRect();if(ar.width>=120&&ar.height>=80)vis.push(all[i]);}"
+                + "      var idx=vis.indexOf(cur);var host='';"
+                + "      try{var s=cur.getAttribute('src')||cur.getAttribute('data-src')||'';if(s)host=new URL(s,location.href).host.toLowerCase();}catch(e){}"
+                + "      var rx=Math.max(0.05,Math.min(0.95,(cx-ir.left)/ir.width));"
+                + "      var ry=Math.max(0.05,Math.min(0.95,(cy-ir.top)/ir.height));"
+                + "      return JSON.stringify({kind:'iframe',iframeIdx:idx,srcHost:host,relX:rx,relY:ry,nx:" + nx + ",ny:" + ny + "});"
+                + "    }"
+                + "  }"
+                + "  cur=cur.parentElement;"
+                + "}"
+                + "var tag=(el.tagName||'').toLowerCase();"
+                + "if(tag==='html'||tag==='body')return null;"
+                + "var r=el.getBoundingClientRect();"
+                + "if(r.width<16||r.height<16)return null;"
+                + "var sel='';"
+                + "if(!isBadId(el.id)){sel='#'+el.id;}"
+                + "else if(el.getAttribute&&el.getAttribute('data-plyr')){sel='[data-plyr=\"'+el.getAttribute('data-plyr')+'\"]';}"
+                + "else if(typeof el.className==='string'&&el.className.trim()){"
+                + "  var parts=el.className.trim().split(/\\s+/).filter(function(c){return c&&c.length<32&&!/^[0-9]/.test(c)&&!/[^a-zA-Z0-9_-]/.test(c)&&!/\\d{5,}/.test(c);}).slice(0,2);"
+                + "  if(parts.length>0)sel=tag+'.'+parts.join('.');}"
+                + "if(sel){try{if(document.querySelector(sel)!==el)sel='';}catch(e){sel='';}}"
+                + "if(!sel)return null;"
+                + "var erx=Math.max(0.05,Math.min(0.95,(cx-r.left)/r.width));"
+                + "var ery=Math.max(0.05,Math.min(0.95,(cy-r.top)/r.height));"
+                + "return JSON.stringify({kind:'selector',selector:sel,relX:erx,relY:ery,nx:" + nx + ",ny:" + ny + "});"
+                + "}catch(e){return null;}"
+                + "})()";
+        webView.evaluateJavascript(js, new ValueCallback<String>() {
+            @Override
+            public void onReceiveValue(String value) {
+                try {
+                    if (pendingTapAtMs != tapAtMs || value == null || "null".equals(value)) return;
+                    Object parsed = new JSONTokener(value).nextValue();
+                    String jsonStr = parsed instanceof String ? (String) parsed : value;
+                    if (jsonStr == null || jsonStr.isEmpty() || "null".equals(jsonStr)) return;
+                    JSONObject obj = new JSONObject(jsonStr);
+                    pendingTapHint = obj;
+                    if (hasFullMediaStreamCaptured() && !gestureSavedForCurrentCapture) {
+                        maybePersistLearnedTapHint();
+                    }
+                } catch (Exception ignored) {
+                    // keep viewport fallback
+                }
+            }
+        });
+    }
+
+    private void maybePersistLearnedTapHint() {
+        JSONObject hint = pendingTapHint;
+        long tapAt = pendingTapAtMs;
+        String tapUrl = pendingTapPageUrl;
+        if (hint == null || gestureSavedForCurrentCapture || tapAt <= 0L) return;
+        long now = System.currentTimeMillis();
+        if ((now - tapAt) > 20000L) return;
+        String currentUrl = (webView != null && webView.getUrl() != null) ? webView.getUrl() : initialUrl;
+        if (!isSameRootDomain(tapUrl, currentUrl)) return;
+        NativeBrowserPlugin.savePlayerGestureHint(InAppBrowserActivity.this, tapUrl, hint);
+        gestureSavedForCurrentCapture = true;
+    }
+
     private void finishWithVerifiedSession() {
         if (autoCloseFinished || isFinishing()) return;
         autoCloseFinished = true;
         cancelAllPendingRunnables();
+        if (!gestureSavedForCurrentCapture && hasFullMediaStreamCaptured()) {
+            maybePersistLearnedTapHint();
+        }
         String currentUrl = (webView != null && webView.getUrl() != null) ? webView.getUrl() : initialUrl;
         String currentTitle = (webView != null && webView.getTitle() != null) ? webView.getTitle() : "";
         String currentUa = (webView != null) ? sanitizeHeaderValue(webView.getSettings().getUserAgentString()) : "";

@@ -21,6 +21,7 @@ import android.os.Process;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Base64;
+import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -114,6 +115,8 @@ public class NativeBrowserPlugin extends Plugin {
     private static final long STARTUP_CLEANUP_DELAY_MS = 2500L;
     private static final String UPDATE_APK_FILE_NAME = "cloudstream-forge-update.apk";
     private static final String UPDATE_TMP_FILE_NAME = "cloudstream-forge-update.tmp";
+    private static final String GESTURE_PREFS_NAME = "sf_player_gestures_v1";
+    private static final int MAX_SAVED_GESTURE_HOSTS = 80;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private WebView silentWebView;
@@ -1309,6 +1312,122 @@ public class NativeBrowserPlugin extends Plugin {
         }
     }
 
+    static void savePlayerGestureHint(Context ctx, String pageUrl, JSONObject hint) {
+        if (ctx == null || hint == null) return;
+        String domain = extractRegistrableDomainForSniff(pageUrl);
+        if (domain.isEmpty()) return;
+        try {
+            double nx = hint.optDouble("nx", -1.0);
+            double ny = hint.optDouble("ny", -1.0);
+            if (!(nx >= 0.01 && nx <= 0.99 && ny >= 0.01 && ny <= 0.99)) return;
+            JSONObject safe = new JSONObject();
+            String kind = hint.optString("kind", "viewport");
+            safe.put("kind", kind);
+            safe.put("nx", Math.round(nx * 10000.0) / 10000.0);
+            safe.put("ny", Math.round(ny * 10000.0) / 10000.0);
+            double relX = hint.optDouble("relX", -1.0);
+            double relY = hint.optDouble("relY", -1.0);
+            if (relX >= 0.0 && relX <= 1.0 && relY >= 0.0 && relY <= 1.0) {
+                safe.put("relX", Math.round(relX * 10000.0) / 10000.0);
+                safe.put("relY", Math.round(relY * 10000.0) / 10000.0);
+            }
+            if ("iframe".equals(kind)) {
+                int idx = hint.optInt("iframeIdx", -1);
+                if (idx >= 0 && idx < 20) safe.put("iframeIdx", idx);
+                String srcHost = hint.optString("srcHost", "").trim().toLowerCase(Locale.ROOT);
+                if (!srcHost.isEmpty() && srcHost.length() <= 120) safe.put("srcHost", srcHost);
+            } else if ("selector".equals(kind)) {
+                String sel = hint.optString("selector", "").trim();
+                if (!sel.isEmpty() && sel.length() <= 180) safe.put("selector", sel);
+            }
+            safe.put("updatedAt", System.currentTimeMillis());
+
+            SharedPreferences prefs = ctx.getApplicationContext()
+                    .getSharedPreferences(GESTURE_PREFS_NAME, Context.MODE_PRIVATE);
+            SharedPreferences.Editor editor = prefs.edit();
+            Map<String, ?> all = prefs.getAll();
+            if (all != null && all.size() >= MAX_SAVED_GESTURE_HOSTS && !prefs.contains(domain)) {
+                String oldestKey = null;
+                long oldestTs = Long.MAX_VALUE;
+                for (Map.Entry<String, ?> entry : all.entrySet()) {
+                    try {
+                        Object v = entry.getValue();
+                        if (v instanceof String) {
+                            JSONObject o = new JSONObject((String) v);
+                            long ts = o.optLong("updatedAt", 0L);
+                            if (ts < oldestTs) {
+                                oldestTs = ts;
+                                oldestKey = entry.getKey();
+                            }
+                        }
+                    } catch (Exception ignored) {
+                        oldestKey = entry.getKey();
+                        break;
+                    }
+                }
+                if (oldestKey != null) editor.remove(oldestKey);
+            }
+            editor.putString(domain, safe.toString()).apply();
+        } catch (Exception ignored) {
+            // ignore gesture save errors
+        }
+    }
+
+    static JSONObject loadPlayerGestureHint(Context ctx, String pageUrl) {
+        if (ctx == null) return null;
+        String domain = extractRegistrableDomainForSniff(pageUrl);
+        if (domain.isEmpty()) return null;
+        try {
+            SharedPreferences prefs = ctx.getApplicationContext()
+                    .getSharedPreferences(GESTURE_PREFS_NAME, Context.MODE_PRIVATE);
+            String raw = prefs.getString(domain, null);
+            if (raw == null || raw.isEmpty()) return null;
+            return new JSONObject(raw);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private void dispatchRealTap(
+            final WebView wv,
+            final float tapX,
+            final float tapY,
+            final AtomicBoolean settled,
+            final boolean[] tapInFlightRef
+    ) {
+        if (wv == null || settled.get() || tapInFlightRef[0]) return;
+        tapInFlightRef[0] = true;
+        final long downTime = SystemClock.uptimeMillis();
+        try {
+            MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, tapX, tapY, 0);
+            down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            wv.dispatchTouchEvent(down);
+            down.recycle();
+        } catch (Exception ignored) {
+            tapInFlightRef[0] = false;
+            return;
+        }
+        mainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (!settled.get()) {
+                        long upTime = SystemClock.uptimeMillis();
+                        if (upTime <= downTime) upTime = downTime + 1L;
+                        MotionEvent up = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, tapX, tapY, 0);
+                        up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                        wv.dispatchTouchEvent(up);
+                        up.recycle();
+                    }
+                } catch (Exception ignored) {
+                    // ignore synthetic touch up errors
+                } finally {
+                    tapInFlightRef[0] = false;
+                }
+            }
+        }, 65L);
+    }
+
     /**
      * Loads a detail/player page inside a hidden Chromium WebView, intercepts network stream
      * requests (.m3u8/.mp4/.mpd/hls), neutralizes popunders/transparent ad overlays, mutes
@@ -1344,9 +1463,13 @@ public class NativeBrowserPlugin extends Plugin {
             return;
         }
 
+        final JSONObject savedGestureHint = loadPlayerGestureHint(getContext(), targetUrl);
+        final String savedGestureJs = savedGestureHint != null ? savedGestureHint.toString() : "null";
+
         final String sniffBootstrapJs =
                 "(function(){"
                 + "try{"
+                + "if(typeof window.__sfSavedGesture==='undefined')window.__sfSavedGesture=" + savedGestureJs + ";"
                 + "if(!window.__sfCapturedStreams)window.__sfCapturedStreams=[];"
                 + "if(!window.__sfCapturedApis)window.__sfCapturedApis=[];"
                 + "if(!window.__sfCapturedEmbeds)window.__sfCapturedEmbeds=[];"
@@ -1360,11 +1483,29 @@ public class NativeBrowserPlugin extends Plugin {
                 + "var cfDetected=Boolean(window._cf_chl_opt||document.querySelector('script[src*=\"/cdn-cgi/challenge-platform/\"],iframe[src*=\"challenges.cloudflare.com\"],#challenge-error-text,#challenge-running,.cf-turnstile,input[name=\"cf-turnstile-response\"]'));"
                 + "var pat=/(?:\\.m3u8|\\.mp4|\\.mpd|\\/hls\\d*\\/|\\/v\\/eyJ|(?:playlist|master|index|chunklist)[^\\/?#]*\\.txt)(?:[\\/?#]|$)/i;"
                 + "var skip=/(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|:\\/\\/(?:sample|preview|trailer|ads?)\\.|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop)\\.|\\/hls\\/\\d{6,}\\/master\\/|preview|trailer|thumb|sample|banner|preroll|pre-roll|vast|vpaid|adserver|popunder|doubleclick|googlesyndication|analytics)/i;"
-                + "var embedSkip=/(?:google|doubleclick|facebook|twitter|disqus|ads|analytics|recaptcha|challenges\\.cloudflare|t\\.me\\/|telegram\\.|discord\\.)/i;"
-                + "var primaryPlaySel='#start,[id=\"start\"],[id*=\"start-btn\"],[class*=\"start-btn\"],[style*=\"play.png\"],[style*=\"play.svg\"],[style*=\"play.webp\"],[style*=\"play.gif\"],[data-plyr=\"play\"],.plyr__control--overlaid,.plyr__poster,.dplayer-play-icon,.dplayer-mobile-play,.art-icon-state,.art-layer-play,.clappr-play-button,.fp-play,.vjs-big-play-button,.jw-display-icon-container,.play-btn,.play-button,.btn-play,.video-play,.play-overlay,.player-cover,.video-cover,[class*=\"play-icon\"],[class*=\"play-btn\"],[class*=\"btn-play\"],[class*=\"video-play\"],button[class*=\"play\"],a[class*=\"play\"],[data-action=\"play\"],#play,[role=\"button\"][aria-label*=\"play\" i],[role=\"button\"][aria-label*=\"播放\"],[title*=\"播放\"],button[aria-label*=\"Play\"],button[aria-label*=\"play\"],button[aria-label*=\"播放\"]';"
+                + "var embedSkip=/(?:google|doubleclick|facebook|twitter|disqus|ads|analytics|recaptcha|challenges\\.cloudflare|t\\.me\\/|telegram\\.|discord\\.|exoclick|tsyndicate|juicyads|trafficjunky|popads|adsterra|hilltopads|magsrv|realsrv)/i;"
+                + "var primaryPlaySel='#start,[id=\"start\"],[id*=\"start-btn\"],[class*=\"start-btn\"],[style*=\"play.png\"],[style*=\"play.svg\"],[style*=\"play.webp\"],[style*=\"play.gif\"],[data-plyr=\"play\"],.plyr__control--overlaid,.plyr__poster,.dplayer-play-icon,.dplayer-mobile-play,.art-icon-state,.art-layer-play,.clappr-play-button,.fp-play,.vjs-big-play-button,.jw-display-icon-container,.ec-play,.fed-play,.play-btn,.play-button,.btn-play,.video-play,.play-overlay,.player-cover,.video-cover,[class*=\"play-icon\"],[class*=\"play-btn\"],[class*=\"btn-play\"],[class*=\"video-play\"],[class*=\"big-play\"],[class*=\"playButton\"],[class*=\"play-layer\"],button[class*=\"play\"],a[class*=\"play\"],[data-action=\"play\"],#play,[role=\"button\"][aria-label*=\"play\" i],[role=\"button\"][aria-label*=\"播放\"],[title*=\"播放\"],button[aria-label*=\"Play\"],button[aria-label*=\"play\"],button[aria-label*=\"播放\"]';"
                 + "var fallbackSourceSel='.dooplay_player_option,ul#playeroptionsul li,[id^=\"option-\"],[data-post][data-nume],ul.tabs li a,.tab-btn,[onclick*=\"play(\" i],.switch-source,.server-item,.mirror-btn,.btn-server,[data-player],[data-embed],[data-server],[data-mirror]';"
-                + "var boxSel='#start,#a1,[style*=\"play.png\"],[style*=\"play.svg\"],.art-video-player,.plyr,.video-js,.dplayer,.artplayer-app,.jwplayer,[class*=\"player-wrap\"],[class*=\"video-box\"],[class*=\"video-player\"],[class*=\"player-container\"],[id*=\"player\"],video';"
+                + "var boxSel='#start,#a1,[style*=\"play.png\"],[style*=\"play.svg\"],.MacPlayer,.myui-player,.stui-player,.art-video-player,.plyr,.video-js,.dplayer,.artplayer-app,.jwplayer,[class*=\"player-wrap\"],[class*=\"video-box\"],[class*=\"video-player\"],[class*=\"player-container\"],[id*=\"player\"],video';"
                 + "function fireClick(el,win){try{var w=win||window;try{if(el.scrollIntoView)el.scrollIntoView({block:'center',inline:'center'});}catch(e){}var r=el.getBoundingClientRect();var cx=r.left+Math.max(1,r.width)/2;var cy=r.top+Math.max(1,r.height)/2;['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(ev){try{if(ev.indexOf('pointer')===0&&typeof w.PointerEvent==='function'){el.dispatchEvent(new w.PointerEvent(ev,{bubbles:true,cancelable:true,clientX:cx,clientY:cy,view:w}));}else{el.dispatchEvent(new w.MouseEvent(ev,{bubbles:true,cancelable:true,clientX:cx,clientY:cy,view:w}));}}catch(e){}});try{if(typeof el.click==='function')el.click();}catch(e){}}catch(e){}}"
+                + "function toNormTap(x,y,kind,label){"
+                + "  var vw=Math.max(1,window.innerWidth||document.documentElement.clientWidth||360);"
+                + "  var vh=Math.max(1,window.innerHeight||document.documentElement.clientHeight||640);"
+                + "  var nx=Math.max(0.02,Math.min(0.98,x/vw));"
+                + "  var ny=Math.max(0.02,Math.min(0.98,y/vh));"
+                + "  return{nx:nx,ny:ny,kind:kind||'auto',label:label||''};"
+                + "}"
+                + "function scanUrlParamsForStream(rawUrl,lbl,baseHref){"
+                + "  if(!rawUrl||typeof rawUrl!=='string')return;"
+                + "  try{"
+                + "    var u=new URL(rawUrl,baseHref||location.href);"
+                + "    ['url','v','src','m3u8','mp4','play','file','stream'].forEach(function(k){"
+                + "      var val=u.searchParams.get(k);if(!val)return;"
+                + "      var cur=val;"
+                + "      for(var p=0;p<2;p++){if(/^https?:\\/\\//i.test(cur)&&pat.test(cur)){addStream(cur,'',lbl||'WebView 参数直链','',baseHref);break;}try{var dec=decodeURIComponent(cur);if(dec===cur)break;cur=dec;}catch(e){break;}}"
+                + "    });"
+                + "  }catch(e){}"
+                + "}"
                 + "function addEmbed(u){"
                 + "  if(!u||typeof u!=='string')return;"
                 + "  var m=u.match(/<iframe[^>]+src=[\"']([^\"']+)[\"']/i);"
@@ -1372,6 +1513,7 @@ public class NativeBrowserPlugin extends Plugin {
                 + "  u=u.trim();if(!u||u.indexOf('about:')===0||u.indexOf('javascript:')===0)return;"
                 + "  try{u=new URL(u,location.href).href;}catch(e){return;}"
                 + "  if(!/^https?:\\/\\//i.test(u)||embedSkip.test(u)||u===location.href)return;"
+                + "  scanUrlParamsForStream(u,'WebView Iframe 参数直链',location.href);"
                 + "  if(window.__sfCapturedEmbeds.indexOf(u)<0&&window.__sfCapturedEmbeds.length<12)window.__sfCapturedEmbeds.push(u);"
                 + "}"
                 + "function addStream(u,t,lbl,kind,baseHref){"
@@ -1531,7 +1673,7 @@ public class NativeBrowserPlugin extends Plugin {
                 + "    if(!pe.__sfClicked||(allowRetryClick&&clickedThisTick===0)){"
                 + "      pe.__sfClicked=true;clickedThisTick++;"
                 + "      fireClick(pe,win);"
-                + "      try{var pr=pe.getBoundingClientRect();if(pr.width>14&&pr.height>14){var px=Math.max(16,Math.min(window.innerWidth-16,offX+pr.left+pr.width/2));var py=Math.max(16,Math.min(window.innerHeight-16,offY+pr.top+pr.height/2));window.__sfTapTarget={x:px,y:py};}}catch(e){}"
+                + "      try{var pr=pe.getBoundingClientRect();if(pr.width>14&&pr.height>14){window.__sfTapTarget=toNormTap(offX+pr.left+pr.width/2,offY+pr.top+pr.height/2,'dom_play','');}}catch(e){}"
                 + "    }"
                 + "  }}catch(e){}"
                 + "  if(clickedThisTick===0&&window.__sfClickStage>=3){"
@@ -1545,26 +1687,48 @@ public class NativeBrowserPlugin extends Plugin {
                 + "    }}catch(e){}"
                 + "  }"
                 + "  if(clickedThisTick===0){"
-                + "    try{var bgDivs=doc.querySelectorAll('div,a,button,span');for(var bi=0;bi<bgDivs.length&&bi<160;bi++){var bd=bgDivs[bi];if(bd.__sfBgClicked&&!allowRetryClick)continue;var bcs=win.getComputedStyle(bd);if(bcs.display==='none'||bcs.visibility==='hidden')continue;if(!/play\\.(?:png|svg|webp|gif)/i.test(bcs.backgroundImage||''))continue;try{if(bd.scrollIntoView)bd.scrollIntoView({block:'center',inline:'center'});}catch(e){}var br2=bd.getBoundingClientRect();if(br2.width<36||br2.height<36)continue;bd.__sfBgClicked=true;clickedThisTick++;fireClick(bd,win);window.__sfTapTarget={x:Math.max(16,Math.min(window.innerWidth-16,offX+br2.left+br2.width/2)),y:Math.max(16,Math.min(window.innerHeight-16,offY+br2.top+br2.height/2))};break;}}catch(e){}"
+                + "    try{var bgDivs=doc.querySelectorAll('div,a,button,span');for(var bi=0;bi<bgDivs.length&&bi<160;bi++){var bd=bgDivs[bi];if(bd.__sfBgClicked&&!allowRetryClick)continue;var bcs=win.getComputedStyle(bd);if(bcs.display==='none'||bcs.visibility==='hidden')continue;if(!/play\\.(?:png|svg|webp|gif)/i.test(bcs.backgroundImage||''))continue;try{if(bd.scrollIntoView)bd.scrollIntoView({block:'center',inline:'center'});}catch(e){}var br2=bd.getBoundingClientRect();if(br2.width<36||br2.height<36)continue;bd.__sfBgClicked=true;clickedThisTick++;fireClick(bd,win);window.__sfTapTarget=toNormTap(offX+br2.left+br2.width/2,offY+br2.top+br2.height/2,'bg_play','');break;}}catch(e){}"
                 + "  }"
-                + "  try{var vids=doc.querySelectorAll('video');for(var vi=0;vi<vids.length&&vi<4;vi++){var vd=vids[vi];vd.muted=true;vd.volume=0;if(vd.paused&&typeof vd.play==='function'){var pr2=vd.play();if(pr2&&typeof pr2.catch==='function')pr2.catch(function(){});}if((!vd.__sfClicked||allowRetryClick)&&clickedThisTick<3){vd.__sfClicked=true;clickedThisTick++;try{if(vd.scrollIntoView)vd.scrollIntoView({block:'center',inline:'center'});var vr=vd.getBoundingClientRect();if(vr.width>80&&vr.height>60){window.__sfTapTarget={x:Math.max(16,Math.min(window.innerWidth-16,offX+vr.left+vr.width/2)),y:Math.max(16,Math.min(window.innerHeight-16,offY+vr.top+vr.height/2))};}fireClick(vd,win);}catch(e){}}}}catch(e){}"
+                + "  try{var vids=doc.querySelectorAll('video');for(var vi=0;vi<vids.length&&vi<4;vi++){var vd=vids[vi];vd.muted=true;vd.volume=0;if(vd.paused&&typeof vd.play==='function'){var pr2=vd.play();if(pr2&&typeof pr2.catch==='function')pr2.catch(function(){});}if((!vd.__sfClicked||allowRetryClick)&&clickedThisTick<3){vd.__sfClicked=true;clickedThisTick++;try{if(vd.scrollIntoView)vd.scrollIntoView({block:'center',inline:'center'});var vr=vd.getBoundingClientRect();if(vr.width>80&&vr.height>60){window.__sfTapTarget=toNormTap(offX+vr.left+vr.width/2,offY+vr.top+vr.height/2,'video','');}fireClick(vd,win);}catch(e){}}}}catch(e){}"
                 + "  if(!window.__sfTapTarget){"
                 + "    var bestBox=doc.querySelector(boxSel);"
                 + "    if(bestBox){"
                 + "      try{if(bestBox.scrollIntoView)bestBox.scrollIntoView({block:'center',inline:'center'});var br=bestBox.getBoundingClientRect();if(br.width>120&&br.height>80){"
-                + "        var tx=Math.max(20,Math.min(window.innerWidth-20,offX+br.left+br.width/2));"
-                + "        var ty=Math.max(20,Math.min(window.innerHeight-20,offY+br.top+br.height/2));"
-                + "        window.__sfTapTarget={x:tx,y:ty};"
+                + "        window.__sfTapTarget=toNormTap(offX+br.left+br.width/2,offY+br.top+br.height/2,'player_box','');"
                 + "        if(clickedThisTick===0&&(!win.__sfCenterTapped||allowRetryClick)){win.__sfCenterTapped=true;fireClick(bestBox,win);}"
                 + "      }}catch(e){}"
                 + "    }"
                 + "  }"
                 + "}"
+                + "function resolveSavedGestureTap(){"
+                + "  var g=window.__sfSavedGesture;if(!g||cfDetected)return null;"
+                + "  var rx=(typeof g.relX==='number'&&g.relX>=0&&g.relX<=1)?g.relX:0.5;"
+                + "  var ry=(typeof g.relY==='number'&&g.relY>=0&&g.relY<=1)?g.relY:0.5;"
+                + "  if(g.kind==='selector'&&g.selector){"
+                + "    try{var el=document.querySelector(g.selector);if(el){var cs=window.getComputedStyle(el);if(cs.display!=='none'&&cs.visibility!=='hidden'){try{if(el.scrollIntoView)el.scrollIntoView({block:'center',inline:'center'});}catch(e){}var r=el.getBoundingClientRect();if(r.width>12&&r.height>12){fireClick(el,window);return toNormTap(r.left+r.width*rx,r.top+r.height*ry,'saved_selector',g.selector);}}}}catch(e){}"
+                + "  }"
+                + "  if(g.kind==='iframe'){"
+                + "    try{var vis=[];var ifs=document.querySelectorAll('iframe');for(var i=0;i<ifs.length;i++){var fr=ifs[i];var fsrc=fr.getAttribute('src')||'';if(embedSkip.test(fsrc))continue;var r=fr.getBoundingClientRect();if(r.width>=120&&r.height>=80)vis.push({el:fr,src:fsrc,area:r.width*r.height});}"
+                + "    var chosen=null;"
+                + "    if(g.srcHost){for(var j=0;j<vis.length;j++){try{var h=new URL(vis[j].src,location.href).host.toLowerCase();if(h===g.srcHost||h.indexOf(g.srcHost)>=0){chosen=vis[j].el;break;}}catch(e){}}}"
+                + "    if(!chosen&&typeof g.iframeIdx==='number'&&g.iframeIdx>=0&&g.iframeIdx<vis.length)chosen=vis[g.iframeIdx].el;"
+                + "    if(!chosen&&vis.length>0){vis.sort(function(a,b){return b.area-a.area;});chosen=vis[0].el;}"
+                + "    if(chosen){try{if(chosen.scrollIntoView)chosen.scrollIntoView({block:'center',inline:'center'});}catch(e){}var cr=chosen.getBoundingClientRect();if(cr.width>=100&&cr.height>=70){return toNormTap(cr.left+cr.width*rx,cr.top+cr.height*ry,'saved_iframe',g.srcHost||('iframe#'+(g.iframeIdx||0)));}}"
+                + "    }catch(e){}"
+                + "  }"
+                + "  if(window.__sfClickStage>=3&&typeof g.nx==='number'&&typeof g.ny==='number'&&g.nx>0.01&&g.nx<0.99&&g.ny>0.01&&g.ny<0.99){"
+                + "    return{nx:g.nx,ny:g.ny,kind:'saved_viewport',label:'viewport'};"
+                + "  }"
+                + "  return null;"
+                + "}"
                 + "if(!window.__sfClickStage)window.__sfClickStage=0;"
                 + "window.__sfClickStage++;"
                 + "var allowRetry=window.__sfClickStage===2||window.__sfClickStage===4||window.__sfClickStage===7||window.__sfClickStage===10;"
+                + "scanUrlParamsForStream(location.href,'WebView 页面参数直链',location.href);"
+                + "var savedTap=resolveSavedGestureTap();"
+                + "if(savedTap)window.__sfTapTarget=savedTap;"
                 + "probeDoc(document,window,location.href,0,0,allowRetry);"
-                + "try{var allIfrs=document.querySelectorAll('iframe');for(var fi=0;fi<allIfrs.length&&fi<8;fi++){var fr=allIfrs[fi];var fsrc=(fr.getAttribute('src')||'');if(embedSkip.test(fsrc))continue;try{if(fr.scrollIntoView)fr.scrollIntoView({block:'center',inline:'center'});}catch(e){}var frRect=fr.getBoundingClientRect();var handled=false;try{if(fr.contentDocument&&fr.contentWindow){var fUrl=fr.contentWindow.location.href||fsrc||location.href;if(fUrl!=='about:blank'){probeDoc(fr.contentDocument,fr.contentWindow,fUrl,frRect.left,frRect.top,allowRetry);handled=true;}}}catch(e){}if(!handled&&!window.__sfTapTarget&&frRect.width>160&&frRect.height>100){window.__sfTapTarget={x:Math.max(20,Math.min(window.innerWidth-20,frRect.left+frRect.width/2)),y:Math.max(20,Math.min(window.innerHeight-20,frRect.top+frRect.height/2))};}}}catch(e){}"
+                + "try{var allIfrs=document.querySelectorAll('iframe');var scoredIfrs=[];for(var fi=0;fi<allIfrs.length&&fi<12;fi++){var fr=allIfrs[fi];var fsrc=(fr.getAttribute('src')||fr.getAttribute('data-src')||'');if(embedSkip.test(fsrc))continue;var frRect=fr.getBoundingClientRect();var handled=false;try{if(fr.contentDocument&&fr.contentWindow){var fUrl=fr.contentWindow.location.href||fsrc||location.href;if(fUrl!=='about:blank'){probeDoc(fr.contentDocument,fr.contentWindow,fUrl,frRect.left,frRect.top,allowRetry);handled=true;}}}catch(e){}if(fsrc&&/^https?:\\/\\//i.test(fsrc))scanUrlParamsForStream(fsrc,'WebView Iframe 参数直链',location.href);if(!handled&&frRect.width>=120&&frRect.height>=80){scoredIfrs.push({el:fr,area:frRect.width*frRect.height,src:fsrc});}}if(scoredIfrs.length>0){scoredIfrs.sort(function(a,b){return b.area-a.area;});var bestFr=scoredIfrs[0];if(!window.__sfTapTarget){try{if(bestFr.el.scrollIntoView)bestFr.el.scrollIntoView({block:'center',inline:'center'});}catch(e){}var bfr=bestFr.el.getBoundingClientRect();if(bfr.width>=120&&bfr.height>=80){window.__sfTapTarget=toNormTap(bfr.left+bfr.width/2,bfr.top+bfr.height/2,'cross_origin_iframe','');}}for(var sfi=scoredIfrs.length-1;sfi>=0;sfi--){var su=scoredIfrs[sfi].src;if(su&&/^https?:\\/\\//i.test(su)){var eIdx=window.__sfCapturedEmbeds.indexOf(su);if(eIdx>0)window.__sfCapturedEmbeds.splice(eIdx,1);if(eIdx!==0)window.__sfCapturedEmbeds.unshift(su);}}}}catch(e){}"
                 + "}catch(e){}"
                 + "})()";
 
@@ -1580,9 +1744,14 @@ public class NativeBrowserPlugin extends Plugin {
                 final long[] firstChallengeAt = new long[]{0L};
                 final boolean[] challengeDetectedRef = new boolean[]{false};
                 final boolean[] embedAutoLoaded = new boolean[]{false};
+                final int[] embedDrillCountRef = new int[]{0};
+                final long[] lastEmbedDrillAtRef = new long[]{0L};
+                final Set<String> triedEmbeds = Collections.synchronizedSet(new LinkedHashSet<String>());
                 final String[] activeEmbedUrlRef = new String[]{""};
                 final int[] realTapCountRef = new int[]{0};
                 final long[] lastRealTapAtRef = new long[]{0L};
+                final boolean[] tapInFlightRef = new boolean[]{false};
+                final boolean[] savedGestureLoggedRef = new boolean[]{false};
 
                 final Map<String, JSONObject> capturedStreams = Collections.synchronizedMap(new LinkedHashMap<String, JSONObject>());
                 final List<JSONObject> capturedApis = Collections.synchronizedList(new ArrayList<JSONObject>());
@@ -1596,12 +1765,14 @@ public class NativeBrowserPlugin extends Plugin {
                 settings.setJavaScriptEnabled(true);
                 settings.setDomStorageEnabled(true);
                 settings.setDatabaseEnabled(true);
+                settings.setUseWideViewPort(true);
+                settings.setLoadWithOverviewMode(true);
                 settings.setMediaPlaybackRequiresUserGesture(false);
-                settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+                settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
                 settings.setAllowFileAccess(false);
                 settings.setAllowContentAccess(false);
                 settings.setSupportMultipleWindows(true);
-                settings.setJavaScriptCanOpenWindowsAutomatically(false);
+                settings.setJavaScriptCanOpenWindowsAutomatically(true);
                 settings.setUserAgentString(chosenUa);
 
                 CookieManager.getInstance().setAcceptCookie(true);
@@ -1639,6 +1810,13 @@ public class NativeBrowserPlugin extends Plugin {
                     public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                         String u = request.getUrl() != null ? request.getUrl().toString() : "";
                         if (!isAllowedHttpUrl(u)) return true;
+                        // Never block legitimate cross-origin video player iframes; only block known ad hosts
+                        if (!request.isForMainFrame()) {
+                            return SKIP_STREAM_PATTERN.matcher(u).find();
+                        }
+                        if (embedAutoLoaded[0] && !request.hasGesture() && !SKIP_STREAM_PATTERN.matcher(u).find()) {
+                            return false;
+                        }
                         // Keep hidden WebView locked on the video site (or active auto-drilled embed host); block cross-domain ad jumps
                         String allowedEmbed = activeEmbedUrlRef[0];
                         boolean sameSite = isSameRootDomainForSniff(targetUrl, u);
@@ -1935,39 +2113,44 @@ public class NativeBrowserPlugin extends Plugin {
                                                         if (isAllowedHttpUrl(em)) capturedEmbeds.add(em);
                                                     }
                                                 }
-                                                // Deliver staged real MotionEvent taps on hidden WebView for click-to-play lazy players
+                                                // Deliver staged real async MotionEvent taps on hidden WebView for click-to-play lazy players
                                                 long tapNow = System.currentTimeMillis();
                                                 if (capturedStreams.isEmpty()
                                                         && !pageCf
-                                                        && realTapCountRef[0] < 5
+                                                        && !tapInFlightRef[0]
+                                                        && realTapCountRef[0] < 6
                                                         && (tapNow - startedAt) >= 750L
-                                                        && (lastRealTapAtRef[0] == 0L || (tapNow - lastRealTapAtRef[0]) >= 1500L)) {
+                                                        && (lastRealTapAtRef[0] == 0L || (tapNow - lastRealTapAtRef[0]) >= 1400L)) {
+                                                    int curW = wv.getWidth() > 0 ? wv.getWidth() : wPx;
+                                                    int curH = wv.getHeight() > 0 ? wv.getHeight() : hPx;
                                                     JSONObject tapObj = obj.optJSONObject("tap");
                                                     float tapX = -1f;
                                                     float tapY = -1f;
+                                                    String tapKind = "";
+                                                    String tapLabel = "";
                                                     if (tapObj != null) {
-                                                        tapX = (float) tapObj.optDouble("x", -1.0) * density;
-                                                        tapY = (float) tapObj.optDouble("y", -1.0) * density;
+                                                        double nx = tapObj.optDouble("nx", -1.0);
+                                                        double ny = tapObj.optDouble("ny", -1.0);
+                                                        tapKind = tapObj.optString("kind", "");
+                                                        tapLabel = tapObj.optString("label", "");
+                                                        if (nx >= 0.01 && nx <= 0.99 && ny >= 0.01 && ny <= 0.99) {
+                                                            tapX = (float) (nx * curW);
+                                                            tapY = (float) (ny * curH);
+                                                        }
                                                     } else if (realTapCountRef[0] >= 1) {
-                                                        tapX = wPx * 0.5f;
-                                                        tapY = hPx * (realTapCountRef[0] % 2 == 1 ? 0.36f : 0.48f);
+                                                        tapX = curW * 0.5f;
+                                                        tapY = curH * (realTapCountRef[0] % 2 == 1 ? 0.36f : 0.48f);
+                                                        tapKind = "center_fallback";
                                                     }
-                                                    if (tapX > 10f && tapY > 10f && tapX < (wPx - 10f) && tapY < (hPx - 10f)) {
-                                                        try {
-                                                            long downTime = SystemClock.uptimeMillis();
-                                                            MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, tapX, tapY, 0);
-                                                            MotionEvent up = MotionEvent.obtain(downTime, downTime + 45L, MotionEvent.ACTION_UP, tapX, tapY, 0);
-                                                            wv.dispatchTouchEvent(down);
-                                                            wv.dispatchTouchEvent(up);
-                                                            down.recycle();
-                                                            up.recycle();
-                                                            realTapCountRef[0] += 1;
-                                                            lastRealTapAtRef[0] = tapNow;
-                                                            if (realTapCountRef[0] == 1) {
-                                                                logs.add("已向后台播放器发送真实触摸手势（模拟点击播放）");
-                                                            }
-                                                        } catch (Exception ignored) {
-                                                            // ignore synthetic touch dispatch issues
+                                                    if (tapX > 10f && tapY > 10f && tapX < (curW - 10f) && tapY < (curH - 10f)) {
+                                                        dispatchRealTap(wv, tapX, tapY, settled, tapInFlightRef);
+                                                        realTapCountRef[0] += 1;
+                                                        lastRealTapAtRef[0] = tapNow;
+                                                        if (tapKind.startsWith("saved_") && !savedGestureLoggedRef[0]) {
+                                                            savedGestureLoggedRef[0] = true;
+                                                            logs.add("已调用本站记忆播放手势（" + tapKind + (tapLabel.isEmpty() ? "" : ": " + tapLabel) + "）");
+                                                        } else if (realTapCountRef[0] == 1) {
+                                                            logs.add("已向后台播放器发送真实触摸手势（" + (tapKind.isEmpty() ? "auto" : tapKind) + " · " + Math.round(tapX * 100f / curW) + "%," + Math.round(tapY * 100f / curH) + "%）");
                                                         }
                                                     }
                                                 }
@@ -1981,24 +2164,27 @@ public class NativeBrowserPlugin extends Plugin {
                                             finishSniff.run();
                                             return;
                                         }
-                                        // One-shot universal iframe embed drill-in when page only wraps a lazy/third-party player iframe
+                                        // Multi-iframe universal embed drill-in (up to 2 candidate player iframes)
+                                        boolean canDrillNext = embedDrillCountRef[0] == 0
+                                                ? (now - startedAt) >= 1800L
+                                                : (embedDrillCountRef[0] < 2 && (now - lastEmbedDrillAtRef[0]) >= 4800L);
                                         if (capturedStreams.isEmpty()
-                                                && !embedAutoLoaded[0]
+                                                && canDrillNext
                                                 && firstChallengeAt[0] == 0L
-                                                && (now - startedAt) >= 1800L
                                                 && !capturedEmbeds.isEmpty()) {
                                             String chosenEmbed = "";
                                             synchronized (capturedEmbeds) {
                                                 for (String em : capturedEmbeds) {
                                                     if (isAllowedHttpUrl(em)
+                                                            && !triedEmbeds.contains(em)
                                                             && Pattern.compile("(?:yaplay|parse|jx|artplayer|dplayer|ckplayer|vid=|embed|player|/e/|/v/|/play|stream|video)", Pattern.CASE_INSENSITIVE).matcher(em).find()) {
                                                         chosenEmbed = em;
                                                         break;
                                                     }
                                                 }
-                                                if (chosenEmbed.isEmpty() && (now - startedAt) >= 3500L) {
+                                                if (chosenEmbed.isEmpty() && (now - startedAt) >= 3400L) {
                                                     for (String em : capturedEmbeds) {
-                                                        if (isAllowedHttpUrl(em)) {
+                                                        if (isAllowedHttpUrl(em) && !triedEmbeds.contains(em)) {
                                                             chosenEmbed = em;
                                                             break;
                                                         }
@@ -2007,10 +2193,13 @@ public class NativeBrowserPlugin extends Plugin {
                                             }
                                             if (!chosenEmbed.isEmpty()) {
                                                 embedAutoLoaded[0] = true;
+                                                embedDrillCountRef[0] += 1;
+                                                lastEmbedDrillAtRef[0] = now;
+                                                triedEmbeds.add(chosenEmbed);
                                                 activeEmbedUrlRef[0] = chosenEmbed;
                                                 realTapCountRef[0] = 0;
                                                 lastRealTapAtRef[0] = 0L;
-                                                // Ensure drilled-in player iframe always gets a fair grace window to init + click #start
+                                                // Ensure drilled-in player iframe always gets a fair grace window to init + click play
                                                 long extendedDeadline = Math.min(startedAt + 20000L, Math.max(deadlineAtRef[0], now + 6500L));
                                                 if (extendedDeadline > deadlineAtRef[0]) {
                                                     deadlineAtRef[0] = extendedDeadline;
@@ -2019,7 +2208,7 @@ public class NativeBrowserPlugin extends Plugin {
                                                         mainHandler.postDelayed(timeoutHolder[0], Math.max(500L, extendedDeadline - now));
                                                     }
                                                 }
-                                                logs.add("主页面未直出流，后台静默模板已自动下钻嵌入播放器：" + chosenEmbed);
+                                                logs.add("主页面未直出流，后台静默模板自动下钻播放器 #" + embedDrillCountRef[0] + "：" + chosenEmbed);
                                                 Map<String, String> embedHdrs = new HashMap<>();
                                                 embedHdrs.put("Referer", targetUrl);
                                                 wv.loadUrl(chosenEmbed, embedHdrs);
