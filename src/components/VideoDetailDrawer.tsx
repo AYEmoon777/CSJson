@@ -653,6 +653,16 @@ export function VideoDetailDrawer({
     }
   }
 
+  const activeEpisodeBadge = useMemo(() => {
+    const matchedLoc = seriesCatalog
+      ? matchEpisodeLocation(seriesCatalog, activeEpisodeUrl || seriesCatalog.activeEpisodeUrl)
+      : null;
+    const matchedEpLabel = matchedLoc
+      ? seriesCatalog!.sources[matchedLoc.sourceIdx]?.episodes[matchedLoc.episodeIdx]?.label
+      : undefined;
+    return formatEpisodeBadgeLabel(matchedEpLabel || activeItem?.episodeLabel);
+  }, [seriesCatalog, activeEpisodeUrl, activeItem?.episodeLabel]);
+
   if (!mounted || typeof document === 'undefined') return null;
 
   const currentTags = activeItem?.tags || [];
@@ -690,16 +700,6 @@ export function VideoDetailDrawer({
     if (activeItem.requiresChallenge) parts.push('需人机验证');
     return parts.join(' · ');
   })();
-
-  const activeEpisodeBadge = useMemo(() => {
-    const matchedLoc = seriesCatalog
-      ? matchEpisodeLocation(seriesCatalog, activeEpisodeUrl || seriesCatalog.activeEpisodeUrl)
-      : null;
-    const matchedEpLabel = matchedLoc
-      ? seriesCatalog!.sources[matchedLoc.sourceIdx]?.episodes[matchedLoc.episodeIdx]?.label
-      : undefined;
-    return formatEpisodeBadgeLabel(matchedEpLabel || activeItem?.episodeLabel);
-  }, [seriesCatalog, activeEpisodeUrl, activeItem?.episodeLabel]);
 
   const lineSummary = (() => {
     if (!activeItem) return '';
