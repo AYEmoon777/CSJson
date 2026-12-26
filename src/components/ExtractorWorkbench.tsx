@@ -369,6 +369,8 @@ export function ExtractorWorkbench({
 
   const sitesRef = useRef(sites);
   sitesRef.current = sites;
+  const memoryRecordsRef = useRef(memoryRecords);
+  memoryRecordsRef.current = memoryRecords;
   const activeSeriesCatalogRef = useRef<{ siteId: string; catalog: import('../types/cloudstream').SeriesCatalog } | null>(null);
 
   const selectedSiteProxyFlag = sites.find((s) => s.id === selectedSiteId)?.useProxy;
@@ -2737,35 +2739,57 @@ export function ExtractorWorkbench({
           return launchEntry(cached);
         }
 
-        // Step 1: Run full automatic HTTP decryption + silent background sniff without popping visible browser yet
+        const memHitForEpisode = findMatchingSiteMemory(memoryRecordsRef.current, site);
+        const epSiteMethods = [
+          ...(site.playbackVerification?.decryptionMethods || []),
+          ...(memHitForEpisode?.record.decryptionMethods || []),
+        ];
+        const epHasStaticMethod = epSiteMethods.some(
+          (m) => m && m !== 'browser-network-sniff'
+        );
+        const preferDirectSilentSniff =
+          isNativePlaybackSniffAvailable() &&
+          !epHasStaticMethod &&
+          Boolean(
+            shouldPreferDirectSilentSniff(site) ||
+              site.playbackVerification?.usedBrowserSniff ||
+              memHitForEpisode?.record.usedBrowserSniff
+          );
+
         let resolvedFromVerify: CachedVideoPlayback | null = null;
-        try {
-          await handleVerifyPlaybackRef.current({
-            detailUrl: episode.url,
-            query: baseTitle || undefined,
-            posterUrl: posterUrl || undefined,
-            focusOnClick: true,
-            siteOverride: site,
-            parentCatalogOverride: catalog,
-            skipAutoBrowserPrompt: true,
-            enableBrowserSniffOverride: true,
-            ...(cached ? { forceRefresh: true } : {}),
-            onResolved: (entry) => {
-              resolvedFromVerify = entry;
-            },
-          });
-        } catch {
-          // fall through to explicit silent sniff / browser capture
-        }
-        if (resolvedFromVerify && pickBestPlayableRoute((resolvedFromVerify as CachedVideoPlayback).verification)) {
-          return launchEntry(resolvedFromVerify as CachedVideoPlayback);
+        let challengeHit = false;
+        let alreadyRanSilentSniff = false;
+
+        // Step 1: For non-WebView-only sites, run automatic HTTP decryption (+ internal silent sniff fallback)
+        if (!preferDirectSilentSniff) {
+          try {
+            await handleVerifyPlaybackRef.current({
+              detailUrl: episode.url,
+              query: baseTitle || undefined,
+              posterUrl: posterUrl || undefined,
+              focusOnClick: true,
+              siteOverride: site,
+              parentCatalogOverride: catalog,
+              skipAutoBrowserPrompt: true,
+              enableBrowserSniffOverride: true,
+              ...(cached ? { forceRefresh: true } : {}),
+              onResolved: (entry) => {
+                resolvedFromVerify = entry;
+              },
+            });
+          } catch {
+            // fall through to silent sniff / browser capture
+          }
+          const resolvedEntry = resolvedFromVerify as CachedVideoPlayback | null;
+          if (resolvedEntry && pickBestPlayableRoute(resolvedEntry.verification)) {
+            return launchEntry(resolvedEntry);
+          }
+          challengeHit = Boolean(resolvedEntry?.verification?.challengeExpired);
+          alreadyRanSilentSniff = Boolean(resolvedEntry?.verification?.usedBrowserSniff);
         }
 
-        // Step 2: Explicit silent background WebView sniff retry with generous timeout (handles click-to-play / lazy iframe players)
-        let challengeHit = Boolean(
-          (resolvedFromVerify as CachedVideoPlayback | null)?.verification?.challengeExpired
-        );
-        if (!challengeHit && isNativePlaybackSniffAvailable()) {
+        // Step 2: Run a single direct silent background WebView sniff when not already attempted in Step 1
+        if (!challengeHit && !alreadyRanSilentSniff && isNativePlaybackSniffAvailable()) {
           try {
             const hostSession = getEphemeralHostSession(site.mainUrl);
             const sniffCookie =
@@ -2780,7 +2804,7 @@ export function ExtractorWorkbench({
               ua: sniffUaMode,
               cookie: sniffCookie,
               referer: resolveSiteHomeUrl(site),
-              timeoutMs: Math.max(SILENT_SNIFF_TEMPLATE_DEFAULTS.timeoutMs, 16000),
+              timeoutMs: SILENT_SNIFF_TEMPLATE_DEFAULTS.timeoutMs,
               useProxy: isSiteProxyEnabled(site),
             });
             if (sniffRes.challengeDetected) challengeHit = true;

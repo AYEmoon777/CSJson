@@ -3623,10 +3623,10 @@ export async function verifyPlayableStreamsForDetailPage(
         : '正在启动后台静默 WebView 渲染抓流模板...'
     );
     const sniff =
-      (await withSoftTimeout(options.onBrowserSniffFallback(detailUrl), 22000)) ?? {
+      (await withSoftTimeout(options.onBrowserSniffFallback(detailUrl), 19000)) ?? {
         used: true,
         available: true,
-        error: '后台静默抓流超时（22秒），已自动结束',
+        error: '后台静默抓流超时（19秒），已自动结束',
         capturedApis: [],
         streams: [],
         logs: ['后台静默抓流超时已跳过'],
@@ -3714,32 +3714,37 @@ export async function verifyPlayableStreamsForDetailPage(
       logs.push(`从 WebView 捕获到 ${sniffEmbeds.length} 个嵌入播放器，正在进行深度多方案解密...`);
       stopDiscovery = false;
       const beforeEmbedCandCount = candidates.length;
-      await Promise.all(
-        sniffEmbeds.map((embUrl, idx) =>
-          inspectEmbedAndCollect(embUrl, detailUrl, `WebView嵌入#${idx + 1}`, [
-            'WebView Iframe 捕获',
-          ]).catch(() => {})
-        )
-      );
-      if (inFlightVerifyPromises.length > 0) {
-        await Promise.all(inFlightVerifyPromises);
-      }
-      const pendingEmbedCands = candidates
-        .slice(beforeEmbedCandCount)
-        .filter((cand) => !verifiedRouteUrls.has(cand.streamUrl));
-      if (pendingEmbedCands.length > 0) {
-        const embedResults = await Promise.all(
-          pendingEmbedCands.map((cand) =>
-            verifyStreamPlayability(cand, session.request).catch(() => null)
-          )
-        );
-        for (const res of embedResults) {
-          if (res && !verifiedRouteUrls.has(res.streamUrl)) {
-            verifiedRouteUrls.add(res.streamUrl);
-            verifiedRoutes.push(res);
+      await withSoftTimeout(
+        (async () => {
+          await Promise.all(
+            sniffEmbeds.map((embUrl, idx) =>
+              inspectEmbedAndCollect(embUrl, detailUrl, `WebView嵌入#${idx + 1}`, [
+                'WebView Iframe 捕获',
+              ]).catch(() => {})
+            )
+          );
+          if (inFlightVerifyPromises.length > 0) {
+            await Promise.all(inFlightVerifyPromises);
           }
-        }
-      }
+          const pendingEmbedCands = candidates
+            .slice(beforeEmbedCandCount)
+            .filter((cand) => !verifiedRouteUrls.has(cand.streamUrl));
+          if (pendingEmbedCands.length > 0) {
+            const embedResults = await Promise.all(
+              pendingEmbedCands.map((cand) =>
+                verifyStreamPlayability(cand, session.request).catch(() => null)
+              )
+            );
+            for (const res of embedResults) {
+              if (res && !verifiedRouteUrls.has(res.streamUrl)) {
+                verifiedRouteUrls.add(res.streamUrl);
+                verifiedRoutes.push(res);
+              }
+            }
+          }
+        })(),
+        5000
+      );
     }
     playableCount = verifiedRoutes.filter((r) => r.playable).length;
   }
