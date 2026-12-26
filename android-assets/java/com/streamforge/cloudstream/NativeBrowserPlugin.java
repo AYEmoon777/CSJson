@@ -3139,8 +3139,55 @@ public class NativeBrowserPlugin extends Plugin {
         worker.start();
     }
 
+    private static void applyHttpRequestMethod(HttpURLConnection conn, String method) throws Exception {
+        String upper = method != null ? method.trim().toUpperCase(Locale.ROOT) : "GET";
+        try {
+            conn.setRequestMethod(upper);
+            return;
+        } catch (java.net.ProtocolException pe) {
+            if (!"PATCH".equals(upper)) {
+                throw pe;
+            }
+        }
+        // Android's HttpURLConnection rejects PATCH; mutate underlying method field (and delegate if wrapped)
+        boolean patched = setHttpMethodField(conn, "PATCH");
+        if (!patched) {
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("X-HTTP-Method-Override", "PATCH");
+        }
+    }
+
+    private static boolean setHttpMethodField(Object target, String method) {
+        if (target == null) return false;
+        boolean updated = false;
+        Class<?> cls = target.getClass();
+        while (cls != null && cls != Object.class) {
+            try {
+                java.lang.reflect.Field f = cls.getDeclaredField("method");
+                f.setAccessible(true);
+                if (f.getType() == String.class) {
+                    f.set(target, method);
+                    updated = true;
+                }
+            } catch (Throwable ignored) {}
+            cls = cls.getSuperclass();
+        }
+        try {
+            java.lang.reflect.Field df = target.getClass().getDeclaredField("delegate");
+            df.setAccessible(true);
+            Object delegate = df.get(target);
+            if (delegate != null && delegate != target) {
+                if (setHttpMethodField(delegate, method)) {
+                    updated = true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return updated;
+    }
+
     @PluginMethod
     public void proxyHttpRequest(final PluginCall call) {
+        ProxyRouter.init(getContext());
         final String targetUrl = call.getString("url", "").trim();
         if (!isAllowedHttpUrl(targetUrl)) {
             call.reject("Only http/https URLs are allowed");
@@ -3183,7 +3230,7 @@ public class NativeBrowserPlugin extends Plugin {
                         conn.setInstanceFollowRedirects(false);
                         conn.setConnectTimeout(connectTimeout);
                         conn.setReadTimeout(readTimeout);
-                        conn.setRequestMethod(currentMethod);
+                        applyHttpRequestMethod(conn, currentMethod);
                         conn.setRequestProperty("Accept-Encoding", "gzip, deflate");
 
                         String existingCookieKey = null;

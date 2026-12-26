@@ -100,7 +100,7 @@ export interface GitHubCloudSyncCardProps {
   connected: boolean;
   user: GitHubUserInfo | null;
   useDirectApi: boolean;
-  getDirectToken: () => Promise<string | null>;
+  getDirectToken: (options?: { forceRefresh?: boolean }) => Promise<string | null>;
   onAuthExpired?: () => void;
   workspaces: RepoWorkspace[];
   activeWorkspaceId: string;
@@ -213,11 +213,28 @@ export function GitHubCloudSyncCard({
           if (!token) {
             throw new GitHubAuthError('请先登录 GitHub 账号', 401);
           }
-          res = await inspectCloudSyncOnGitHubDirect({
-            token,
-            owner: user.login,
-            repoName: check.repoName,
-          });
+          try {
+            res = await inspectCloudSyncOnGitHubDirect({
+              token,
+              owner: user.login,
+              repoName: check.repoName,
+            });
+          } catch (directErr) {
+            if (directErr instanceof GitHubAuthError && directErr.status === 401) {
+              const refreshed = await getDirectToken({ forceRefresh: true });
+              if (refreshed && refreshed !== token) {
+                res = await inspectCloudSyncOnGitHubDirect({
+                  token: refreshed,
+                  owner: user.login,
+                  repoName: check.repoName,
+                });
+              } else {
+                throw directErr;
+              }
+            } else {
+              throw directErr;
+            }
+          }
         } else {
           const resp = await proxyAwareFetch(
             apiUrl(`/api/github/cloud-sync/inspect?repo=${encodeURIComponent(check.repoName)}`),
@@ -237,7 +254,7 @@ export function GitHubCloudSyncCard({
         }
         setInspectResult(res);
       } catch (err) {
-        if (err instanceof GitHubAuthError) {
+        if (err instanceof GitHubAuthError && err.status === 401) {
           onAuthExpired?.();
         }
         if (!silent) {
@@ -290,19 +307,35 @@ export function GitHubCloudSyncCard({
         if (!token) {
           throw new GitHubAuthError('请先登录 GitHub 账号后再推送', 401);
         }
-        res = await pushCloudSyncToGitHubDirect({
-          token,
-          owner: user.login,
-          repoName: check.repoName,
-          isPrivate: preferPrivate,
-          workspaces,
-          activeWorkspaceId,
-          memoryRecords,
-          watchHistory,
-          tagColorMap,
-          deviceLabel,
-          onProgress: (txt) => setProgressText(txt),
-        });
+        const validRepoName = check.repoName;
+        const runPush = (tk: string) =>
+          pushCloudSyncToGitHubDirect({
+            token: tk,
+            owner: user.login,
+            repoName: validRepoName,
+            isPrivate: preferPrivate,
+            workspaces,
+            activeWorkspaceId,
+            memoryRecords,
+            watchHistory,
+            tagColorMap,
+            deviceLabel,
+            onProgress: (txt) => setProgressText(txt),
+          });
+        try {
+          res = await runPush(token);
+        } catch (directErr) {
+          if (directErr instanceof GitHubAuthError && directErr.status === 401) {
+            const refreshed = await getDirectToken({ forceRefresh: true });
+            if (refreshed && refreshed !== token) {
+              res = await runPush(refreshed);
+            } else {
+              throw directErr;
+            }
+          } else {
+            throw directErr;
+          }
+        }
       } else {
         setProgressText('正在通过服务端推送到 GitHub 云同步库...');
         const resp = await proxyAwareFetch(
@@ -365,7 +398,7 @@ export function GitHubCloudSyncCard({
       setStatusMessage({ tone: res.skippedNoChanges ? 'info' : 'success', text: msg });
       onNotify?.(msg);
     } catch (err) {
-      if (err instanceof GitHubAuthError) {
+      if (err instanceof GitHubAuthError && err.status === 401) {
         onAuthExpired?.();
       }
       setStatusMessage({
@@ -401,12 +434,28 @@ export function GitHubCloudSyncCard({
         if (!token) {
           throw new GitHubAuthError('请先登录 GitHub 账号后再拉取', 401);
         }
-        pulled = await pullCloudSyncFromGitHubDirect({
-          token,
-          owner: user.login,
-          repoName: check.repoName,
-          onProgress: (txt) => setProgressText(txt),
-        });
+        const validRepoName = check.repoName;
+        const runPull = (tk: string) =>
+          pullCloudSyncFromGitHubDirect({
+            token: tk,
+            owner: user.login,
+            repoName: validRepoName,
+            onProgress: (txt) => setProgressText(txt),
+          });
+        try {
+          pulled = await runPull(token);
+        } catch (directErr) {
+          if (directErr instanceof GitHubAuthError && directErr.status === 401) {
+            const refreshed = await getDirectToken({ forceRefresh: true });
+            if (refreshed && refreshed !== token) {
+              pulled = await runPull(refreshed);
+            } else {
+              throw directErr;
+            }
+          } else {
+            throw directErr;
+          }
+        }
       } else {
         const resp = await proxyAwareFetch(
           apiUrl(`/api/github/cloud-sync/pull?repo=${encodeURIComponent(check.repoName)}`),
@@ -472,7 +521,7 @@ export function GitHubCloudSyncCard({
       setStatusMessage({ tone: 'success', text: msg });
       onNotify?.(msg);
     } catch (err) {
-      if (err instanceof GitHubAuthError) {
+      if (err instanceof GitHubAuthError && err.status === 401) {
         onAuthExpired?.();
       }
       setStatusMessage({

@@ -286,6 +286,7 @@ export function AndroidImportGuide({
   const mountedRef = useRef(true);
   const authStatusRef = useRef<GitHubAuthStatus | null>(null);
   authStatusRef.current = authStatus;
+  const refreshInFlightRef = useRef<Promise<string | null> | null>(null);
 
   // Quick Device Flow (8-character code login) state — works in both Web and APK
   const [deviceClientIdInput, setDeviceClientIdInput] = useState<string>(loadSavedClientId);
@@ -460,34 +461,45 @@ export function AndroidImportGuide({
 
   const attemptDirectTokenRefresh = useCallback(
     async (explicitRefreshToken?: string): Promise<string | null> => {
+      if (refreshInFlightRef.current) {
+        return refreshInFlightRef.current;
+      }
       const rt = (explicitRefreshToken ?? directRefreshToken) || loadSavedDirectRefreshToken();
       const clientId = loadSavedClientId() || deviceClientIdInput.trim();
       if (!rt || !clientId) return null;
 
-      const refreshed = await refreshGitHubOAuthToken({
-        clientId,
-        refreshToken: rt,
-      });
-      const nextExp =
-        typeof refreshed.expiresIn === 'number'
-          ? Date.now() + refreshed.expiresIn * 1000
-          : undefined;
-      const nextRt = refreshed.refreshToken || rt;
+      const task = (async (): Promise<string | null> => {
+        const refreshed = await refreshGitHubOAuthToken({
+          clientId,
+          refreshToken: rt,
+        });
+        const nextExp =
+          typeof refreshed.expiresIn === 'number'
+            ? Date.now() + refreshed.expiresIn * 1000
+            : undefined;
+        const nextRt = refreshed.refreshToken || rt;
 
-      if (mountedRef.current) {
-        setDirectToken(refreshed.accessToken);
-        setDirectRefreshToken(nextRt);
-        setDirectTokenExpiresAt(nextExp);
-      }
-      if (loadRememberTokenPref()) {
-        try {
-          localStorage.setItem(STORAGE_DIRECT_TOKEN_KEY, refreshed.accessToken);
-        } catch {
-          // ignore
+        if (mountedRef.current) {
+          setDirectToken(refreshed.accessToken);
+          setDirectRefreshToken(nextRt);
+          setDirectTokenExpiresAt(nextExp);
         }
-        saveDirectRefreshMeta(nextRt, nextExp);
-      }
-      return refreshed.accessToken;
+        if (loadRememberTokenPref()) {
+          try {
+            localStorage.setItem(STORAGE_DIRECT_TOKEN_KEY, refreshed.accessToken);
+          } catch {
+            // ignore
+          }
+          saveDirectRefreshMeta(nextRt, nextExp);
+        }
+        return refreshed.accessToken;
+      })().finally(() => {
+        if (refreshInFlightRef.current === task) {
+          refreshInFlightRef.current = null;
+        }
+      });
+      refreshInFlightRef.current = task;
+      return task;
     },
     [directRefreshToken, deviceClientIdInput]
   );
@@ -1046,12 +1058,16 @@ export function AndroidImportGuide({
 
     setIsSyncing(true);
     try {
-      // Standalone APK / offline direct mode: commit straight to api.github.com (no API_BASE_URL needed)
-      if (backendOffline && directToken && directUser) {
-        let tokenToUse = directToken;
-        if (directRefreshToken && isTokenExpiringSoon(directTokenExpiresAt)) {
+      // Standalone APK / direct-token mode: commit straight to api.github.com (no API_BASE_URL needed)
+      const useDirectSync =
+        (backendOffline || !authStatus?.connected) && Boolean(directToken && directUser);
+      if (useDirectSync && directUser) {
+        let tokenToUse = loadSavedDirectToken() || directToken;
+        const activeRefresh = loadSavedDirectRefreshToken() || directRefreshToken;
+        const activeExp = loadSavedDirectTokenExpiresAt() ?? directTokenExpiresAt;
+        if (activeRefresh && isTokenExpiringSoon(activeExp)) {
           try {
-            const refreshed = await attemptDirectTokenRefresh(directRefreshToken);
+            const refreshed = await attemptDirectTokenRefresh(activeRefresh);
             if (refreshed) tokenToUse = refreshed;
           } catch {
             // Fall through and let syncToGitHubDirect surface actual error or retry on 401
@@ -1073,8 +1089,8 @@ export function AndroidImportGuide({
           onGitHubSynced(result);
           return;
         } catch (directErr) {
-          if (directErr instanceof GitHubAuthError && directErr.status === 401 && directRefreshToken) {
-            const refreshed = await attemptDirectTokenRefresh(directRefreshToken);
+          if (directErr instanceof GitHubAuthError && directErr.status === 401 && activeRefresh) {
+            const refreshed = await attemptDirectTokenRefresh(activeRefresh);
             if (refreshed) {
               const result = await syncToGitHubDirect({
                 token: refreshed,
@@ -1123,7 +1139,11 @@ export function AndroidImportGuide({
       }
       onGitHubSynced(data);
     } catch (err) {
-      if (err instanceof GitHubAuthError && err.status === 401 && backendOffline) {
+      if (
+        err instanceof GitHubAuthError &&
+        err.status === 401 &&
+        (backendOffline || !authStatus?.connected)
+      ) {
         clearSavedDirectAuth();
         setDirectToken('');
         setDirectRefreshToken('');
@@ -1530,7 +1550,7 @@ export function AndroidImportGuide({
                         rel="noopener noreferrer"
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-white border border-slate-200 text-blue-700 font-medium hover:bg-blue-50 whitespace-nowrap"
                       >
-                        <span>去 GitHub 生成令牌（已预选 public_repo + workflow）</span>
+                        <span>去 GitHub 生成令牌（已预选 repo + workflow，支持私有/公开库）</span>
                         <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
                       </a>
                       <div className="flex flex-col sm:flex-row gap-2">
@@ -1844,7 +1864,7 @@ export function AndroidImportGuide({
                         rel="noopener noreferrer"
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-white border border-slate-200 text-blue-700 font-medium hover:bg-blue-50 whitespace-nowrap"
                       >
-                        <span>去 GitHub 生成令牌（已预选 public_repo + workflow）</span>
+                        <span>去 GitHub 生成令牌（已预选 repo + workflow，支持私有/公开库）</span>
                         <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
                       </a>
                       <div className="flex flex-col sm:flex-row gap-2">
@@ -2442,11 +2462,13 @@ export function AndroidImportGuide({
             connected={isConnected}
             user={activeUser || null}
             useDirectApi={useDirect}
-            getDirectToken={async () => {
-              let tokenToUse = directToken;
-              if (directRefreshToken && isTokenExpiringSoon(directTokenExpiresAt)) {
+            getDirectToken={async (options?: { forceRefresh?: boolean }) => {
+              let tokenToUse = loadSavedDirectToken() || directToken;
+              const activeRefresh = loadSavedDirectRefreshToken() || directRefreshToken;
+              const activeExp = loadSavedDirectTokenExpiresAt() ?? directTokenExpiresAt;
+              if (activeRefresh && (options?.forceRefresh || isTokenExpiringSoon(activeExp))) {
                 try {
-                  const refreshed = await attemptDirectTokenRefresh(directRefreshToken);
+                  const refreshed = await attemptDirectTokenRefresh(activeRefresh);
                   if (refreshed) tokenToUse = refreshed;
                 } catch {
                   // let caller handle 401

@@ -515,8 +515,9 @@ export async function pushCloudSyncToGitHubDirect(params: {
     if (!createResp.ok) {
       const errData = (await createResp.json().catch(() => ({}))) as { message?: string };
       if ((createResp.status === 403 || createResp.status === 404) && desiredPrivate) {
+        const detail = errData.message ? `（GitHub 返回：${errData.message}）` : '';
         throw new Error(
-          `创建私有同步库失败 (HTTP ${createResp.status})：当前 GitHub 令牌可能仅勾选了 public_repo 权限。请重新授权/生成勾选完整 repo 权限的令牌，或先取消勾选「私有库」以公开库模式测试。`
+          `创建私有同步库失败 (HTTP ${createResp.status})${detail}：经典令牌（ghp_）需勾选完整 repo 权限（仅 public_repo 不支持私有库）；精细令牌（github_pat_）需开启 Administration 与 Contents 读写权限。可重新授权/生成令牌，或先取消勾选「私有库」以公开库模式测试。`
         );
       }
       throw new Error(

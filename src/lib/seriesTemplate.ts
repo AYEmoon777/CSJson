@@ -4,7 +4,7 @@ import type {
   SeriesCatalog,
   SeriesEpisodeItem,
   SeriesSourceGroup,
-} from '../types/cloudstream';
+} from '../types/cloudstream.ts';
 
 const PREVIEW_RE = /预告|花絮|抢先|先导|pv|teaser|trailer|promo|preview|特辑/i;
 const SPECIAL_RE = /\b(?:ova|oad|sp|special|extra|nced|ncop|menu)\b|番外|特别篇|彩蛋|特典/i;
