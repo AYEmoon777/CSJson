@@ -1,4 +1,4 @@
-import type { RepoWorkspace, SiteMemoryRecord } from '../types/cloudstream';
+import type { RepoWorkspace, SiteMemoryRecord } from '../types/cloudstream.ts';
 import {
   applyFullBackupRestore,
   buildFullBackupPayload,
@@ -6,7 +6,7 @@ import {
   serializeFullBackup,
   type FullBackupWorkspaceEntry,
   type UnifiedRestoreMode,
-} from './fullBackup';
+} from './fullBackup.ts';
 import {
   GitHubAuthError,
   base64ToUtf8,
@@ -16,19 +16,19 @@ import {
   encodeRepoPath,
   upsertFileDirect,
   waitForBranchReady,
-} from './githubDirectSync';
-import { validateGitHubRepoName } from './githubSync';
+} from './githubDirectSync.ts';
+import { validateGitHubRepoName } from './githubSync.ts';
 import {
   exportSiteMemoryBundle,
   mergeSiteMemoryRecords,
   parseAndValidateMemoryImport,
-} from './siteMemory';
+} from './siteMemory.ts';
 import {
   mergeWatchHistoryItems,
   parseWatchHistoryImportText,
   serializeWatchHistoryExport,
   type WatchHistoryItem,
-} from './watchHistory';
+} from './watchHistory.ts';
 
 const GITHUB_API_BASE = 'https://api.github.com';
 

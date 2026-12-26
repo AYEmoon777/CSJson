@@ -8,9 +8,9 @@ import type {
   SiteMemoryRecord,
   StreamHints,
   TvType,
-} from '../types/cloudstream';
-import { stripEphemeralAntiBotCookies } from './nativeBrowser';
-import { extractNonUniversalIgnoredStreamHosts } from './autoDecrypt';
+} from '../types/cloudstream.ts';
+import { stripEphemeralAntiBotCookies } from './nativeBrowser.ts';
+import { extractNonUniversalIgnoredStreamHosts } from './autoDecrypt.ts';
 
 export const SITE_MEMORY_STORAGE_KEY = 'cloudstream_forge_site_memory_v1';
 

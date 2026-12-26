@@ -1,4 +1,4 @@
-import { isLikelyAdOrPreviewStreamUrl } from './autoDecrypt';
+import { isLikelyAdOrPreviewStreamUrl } from './autoDecrypt.ts';
 
 export type WatchHistoryFilter = 'all' | 'in_progress' | 'completed';
 export type WatchHistoryLayout = 'large' | 'grid';

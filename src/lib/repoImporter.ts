@@ -13,13 +13,13 @@ import type {
   SearchRuleConfig,
   StreamHints,
   TvType,
-} from '../types/cloudstream';
-import { sanitizeInternalName } from './cloudstream';
+} from '../types/cloudstream.ts';
+import { sanitizeInternalName } from './cloudstream.ts';
 import {
   DEFAULT_REPO_CONFIG,
   createWorkspace,
   suggestGithubRepoName,
-} from './workspaces';
+} from './workspaces.ts';
 
 export const MAX_REPO_ZIP_BYTES = 25 * 1024 * 1024;
 export const MAX_REPO_ZIP_ENTRIES = 250;

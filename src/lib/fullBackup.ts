@@ -3,7 +3,7 @@ import type {
   RepoConfig,
   RepoWorkspace,
   SiteMemoryRecord,
-} from '../types/cloudstream';
+} from '../types/cloudstream.ts';
 import {
   MAX_REPO_ZIP_BYTES,
   applyImportedRepoToWorkspaces,
@@ -16,18 +16,18 @@ import {
   stripDangerousKeys,
   type ParsedRepoImport,
   type RepoImportMode,
-} from './repoImporter';
+} from './repoImporter.ts';
 import {
   exportSiteMemoryBundle,
   mergeSiteMemoryRecords,
   parseAndValidateMemoryImport,
   sanitizeImportedRecord,
-} from './siteMemory';
+} from './siteMemory.ts';
 import {
   DEFAULT_REPO_CONFIG,
   createWorkspace,
   suggestGithubRepoName,
-} from './workspaces';
+} from './workspaces.ts';
 
 export const FULL_BACKUP_SCHEMA_VERSION = 2 as const;
 export const FULL_BACKUP_FORMAT = 'full-backup' as const;

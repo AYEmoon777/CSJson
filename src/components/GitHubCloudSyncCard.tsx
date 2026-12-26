@@ -18,7 +18,7 @@ import type { WatchHistoryItem } from '../lib/watchHistory';
 import { loadTagColorMap } from '../lib/watchHistory';
 import { apiUrl } from '../lib/api';
 import { proxyAwareFetch } from '../lib/nativeBrowser';
-import { GitHubAuthError } from '../lib/githubDirectSync';
+import { GITHUB_CREATE_TOKEN_URL, GitHubAuthError } from '../lib/githubDirectSync';
 import { validateGitHubRepoName } from '../lib/githubSync';
 import {
   DEFAULT_CLOUD_SYNC_REPO_NAME,
@@ -35,6 +35,15 @@ import {
 const STORAGE_CLOUD_SYNC_REPO_KEY = 'cloudstream_forge_cloud_sync_repo_v1';
 const STORAGE_CLOUD_SYNC_PRIVATE_KEY = 'cloudstream_forge_cloud_sync_private_v1';
 const STORAGE_CLOUD_SYNC_LAST_META_KEY = 'cloudstream_forge_cloud_sync_last_v1';
+const GITHUB_TOKENS_SETTINGS_URL = 'https://github.com/settings/tokens';
+
+function isPrivateRepoScopeError(text: string): boolean {
+  return /public_repo|私有同步库|repo\s*权限|HTTP\s*403/i.test(text);
+}
+
+function isTokenAuthOrScopeError(text: string): boolean {
+  return isPrivateRepoScopeError(text) || /令牌已失效|重新登录|重新授权|401/.test(text);
+}
 
 interface SavedSyncMeta {
   lastPushAt?: string;
@@ -782,7 +791,7 @@ export function GitHubCloudSyncCard({
 
           {statusMessage && (
             <div
-              className={`flex items-start gap-2 text-xs rounded-lg px-3 py-2 border ${
+              className={`text-xs rounded-lg px-3 py-2.5 border space-y-2 ${
                 statusMessage.tone === 'error'
                   ? 'bg-rose-50 text-rose-700 border-rose-200'
                   : statusMessage.tone === 'success'
@@ -790,12 +799,58 @@ export function GitHubCloudSyncCard({
                     : 'bg-slate-50 text-slate-700 border-slate-200'
               }`}
             >
-              {statusMessage.tone === 'error' ? (
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
-              ) : (
-                <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="flex items-start gap-2">
+                {statusMessage.tone === 'error' ? (
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                ) : (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                )}
+                <span className="leading-relaxed">{statusMessage.text}</span>
+              </div>
+
+              {statusMessage.tone === 'error' && isTokenAuthOrScopeError(statusMessage.text) && (
+                <div className="pl-5 space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <a
+                      href={GITHUB_CREATE_TOKEN_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 min-h-[32px] px-2.5 py-1 rounded-md bg-rose-600 hover:bg-rose-700 text-white text-[11.5px] font-medium whitespace-nowrap transition-colors"
+                    >
+                      <span>一键生成 repo 权限令牌</span>
+                      <ExternalLink className="w-3 h-3 opacity-85" aria-hidden="true" />
+                    </a>
+                    <a
+                      href={GITHUB_TOKENS_SETTINGS_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 min-h-[32px] px-2.5 py-1 rounded-md bg-white hover:bg-rose-100/60 border border-rose-200 text-rose-700 text-[11.5px] font-medium whitespace-nowrap transition-colors"
+                    >
+                      <span>前往修改已有令牌</span>
+                      <ExternalLink className="w-3 h-3 opacity-75" aria-hidden="true" />
+                    </a>
+                    {preferPrivate && isPrivateRepoScopeError(statusMessage.text) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPreferPrivate(false);
+                          setStatusMessage({
+                            tone: 'info',
+                            text: '已取消勾选「新建时设为私有仓库」，可再次点击「一键 Push 推送到云端」以公开库模式测试。',
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 min-h-[32px] px-2.5 py-1 rounded-md bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-[11.5px] font-medium whitespace-nowrap transition-colors"
+                      >
+                        <Globe className="w-3 h-3 text-emerald-600" aria-hidden="true" />
+                        <span>改为公开库模式</span>
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-rose-600/90 leading-relaxed">
+                    若通过上方 OAuth / 设备码授权登录，退出后重新授权即可获取完整 repo 权限。
+                  </p>
+                </div>
               )}
-              <span className="leading-relaxed">{statusMessage.text}</span>
             </div>
           )}
 
