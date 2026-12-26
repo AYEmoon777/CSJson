@@ -62,6 +62,7 @@ import {
   ensureMediaProxySession,
   extractHtmlLocally,
   extractUrlsSmart,
+  fastDecryptEpisodeSmart,
   probeStreamLatencySmart,
   sniffSearchDirectoriesSmart,
   testSiteSearchSmart,
@@ -462,6 +463,7 @@ export function ExtractorWorkbench({
   );
   const focusedVideoUrlRef = useRef<string | null>(null);
   const videoPlaybackCacheRef = useRef<Record<string, CachedVideoPlayback>>({});
+  const prefetchInFlightRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     return verifyPoolRef.current.subscribe(setVerifyQueueSnap);
   }, []);
@@ -1732,25 +1734,62 @@ export function ExtractorWorkbench({
 
     try {
       await verifyPoolRef.current.enqueue(taskKey, async () => {
-        const result = await withUiTimeout(
-          verifySitePlaybackSmart(
-            siteSnapshot,
-            {
-              query: effectiveQuery,
-              detailUrl: effectiveDetailUrl,
-              enableBrowserSniff: effectiveEnableBrowserSniff,
-              forceBrowserSniff: effectiveForceBrowserSniff,
-            },
-            {
-              customCookie,
-              customReferer,
-              customUserAgent,
-              useProxy: isSiteProxyEnabled(siteSnapshot),
+        let fastHitResult: {
+          verification: PlaybackVerificationSummary;
+          searchItems?: undefined;
+          mediaProxyToken?: string;
+          logs: string[];
+        } | null = null;
+        let fastBlockedByChallenge = false;
+        if (effectiveDetailUrl && !opts?.forceBrowserSniff) {
+          const fastRes = await fastDecryptEpisodeSmart(effectiveDetailUrl, {
+            site: siteSnapshot,
+            title: effectiveQuery || siteSnapshot.name,
+            cookie: customCookie.trim() || undefined,
+            referer: customReferer.trim() || resolveSiteHomeUrl(siteSnapshot),
+            userAgent: customUserAgent.trim() || undefined,
+            useProxy: isSiteProxyEnabled(siteSnapshot),
+            timeoutMs: 2800,
+          });
+          fastBlockedByChallenge = fastRes.blockedByChallenge;
+          if (fastRes.verification) {
+            fastHitResult = {
+              verification: fastRes.verification,
+              logs: fastRes.logs,
+            };
+            if (siteSnapshot.requiresWebView && !hasStaticMethod) {
+              onUpdateSite(siteId, (prev) => ({
+                ...prev,
+                requiresWebView: false,
+                playbackVerification: {
+                  ...fastRes.verification!,
+                  seriesCatalog: prev.playbackVerification?.seriesCatalog,
+                },
+              }));
             }
-          ),
-          50000,
-          '视频解密与分片检验超时（50秒），已自动停止'
-        );
+          }
+        }
+        const result =
+          fastHitResult ||
+          (await withUiTimeout(
+            verifySitePlaybackSmart(
+              siteSnapshot,
+              {
+                query: effectiveQuery,
+                detailUrl: effectiveDetailUrl,
+                enableBrowserSniff: effectiveEnableBrowserSniff || fastBlockedByChallenge,
+                forceBrowserSniff: effectiveForceBrowserSniff || fastBlockedByChallenge,
+              },
+              {
+                customCookie,
+                customReferer,
+                customUserAgent,
+                useProxy: isSiteProxyEnabled(siteSnapshot),
+              }
+            ),
+            50000,
+            '视频解密与分片检验超时（50秒），已自动停止'
+          ));
 
         const resolvedDetailUrl = result.verification.testedDetailUrl || effectiveDetailUrl || '';
         const meta = result.verification.testedMetadata;
@@ -2709,6 +2748,72 @@ export function ExtractorWorkbench({
           return fallbackRoutes[0] || null;
         };
 
+        const prefetchNextEpisode = (
+          currentEpisodeUrl: string,
+          mergedCat: import('../types/cloudstream').SeriesCatalog | undefined
+        ) => {
+          const sources = mergedCat?.sources || [];
+          if (sources.length === 0) return;
+          let nextEp: { url: string; label: string } | null = null;
+          for (const src of sources) {
+            const idx = src.episodes.findIndex((e) => e.url === currentEpisodeUrl);
+            if (idx >= 0 && idx + 1 < src.episodes.length) {
+              nextEp = src.episodes[idx + 1];
+              break;
+            }
+          }
+          if (!nextEp?.url) return;
+          const nextKey = cacheKeyFor(site.id, nextEp.url);
+          if (
+            videoPlaybackCacheRef.current[nextKey]?.verification?.routes?.some(
+              (r) => r.playable && !r.isAdSuspect
+            ) ||
+            prefetchInFlightRef.current.has(nextKey)
+          ) {
+            return;
+          }
+          prefetchInFlightRef.current.add(nextKey);
+          const hostSession = getEphemeralHostSession(site.mainUrl);
+          const pfCookie =
+            [customCookieRef.current.trim(), hostSession?.cookies].filter(Boolean).join('; ') ||
+            undefined;
+          void fastDecryptEpisodeSmart(nextEp.url, {
+            site,
+            title: baseTitle || site.name,
+            cookie: pfCookie,
+            referer: resolveSiteHomeUrl(site),
+            userAgent: customUserAgentRef.current.trim() || hostSession?.userAgent || undefined,
+            useProxy: isSiteProxyEnabled(site),
+            timeoutMs: 2800,
+          })
+            .then((pfRes) => {
+              if (!pfRes.verification || !pickBestPlayableRoute(pfRes.verification)) return;
+              const pfEntry: CachedVideoPlayback = {
+                siteId: site.id,
+                detailUrl: nextEp!.url,
+                title: baseTitle || site.name,
+                posterUrl: posterUrl || undefined,
+                verification: {
+                  ...pfRes.verification,
+                  seriesCatalog: mergedCat,
+                },
+                logs: pfRes.logs,
+                cachedAt: Date.now(),
+              };
+              videoPlaybackCacheRef.current = {
+                ...videoPlaybackCacheRef.current,
+                [nextKey]: pfEntry,
+              };
+              setVideoPlaybackCache((prev) => ({ ...prev, [nextKey]: pfEntry }));
+            })
+            .catch(() => {
+              // silent background prefetch
+            })
+            .finally(() => {
+              prefetchInFlightRef.current.delete(nextKey);
+            });
+        };
+
         const launchEntry = async (entry: CachedVideoPlayback) => {
           const picked = pickBestPlayableRoute(entry.verification);
           if (!picked) {
@@ -2730,6 +2835,7 @@ export function ExtractorWorkbench({
               posterUrl: posterUrl || entry.posterUrl,
             }
           );
+          prefetchNextEpisode(episode.url, mergedCatalog);
           return { ok: true };
         };
 
@@ -2759,9 +2865,66 @@ export function ExtractorWorkbench({
         let resolvedFromVerify: CachedVideoPlayback | null = null;
         let challengeHit = false;
         let alreadyRanSilentSniff = false;
+        let fastBlockedByChallenge = false;
 
-        // Step 1: For non-WebView-only sites, run automatic HTTP decryption (+ internal silent sniff fallback)
-        if (!preferDirectSilentSniff) {
+        // Step 1 (ultra-fast HTTP direct decrypt): ALWAYS try first (even if site was latched requiresWebView)
+        // Decodes MacCMS player_aaaa enc 0/1/2, MacPlayer, iframe params & parallel embed peek in ~200-800ms.
+        if (!cached) {
+          try {
+            const hostSession = getEphemeralHostSession(site.mainUrl);
+            const fastCookie =
+              [customCookieRef.current.trim(), hostSession?.cookies].filter(Boolean).join('; ') ||
+              undefined;
+            const fastRes = await fastDecryptEpisodeSmart(episode.url, {
+              site,
+              title: baseTitle || site.name,
+              cookie: fastCookie,
+              referer: resolveSiteHomeUrl(site),
+              userAgent: customUserAgentRef.current.trim() || hostSession?.userAgent || undefined,
+              useProxy: isSiteProxyEnabled(site),
+              timeoutMs: 2800,
+            });
+            fastBlockedByChallenge = fastRes.blockedByChallenge;
+            if (fastRes.verification && pickBestPlayableRoute(fastRes.verification)) {
+              const mergedPv: PlaybackVerificationSummary = {
+                ...fastRes.verification,
+                seriesCatalog:
+                  mergeSeriesCatalogs(catalog, fastRes.verification.seriesCatalog, episode.url) ||
+                  catalog,
+              };
+              const entry: CachedVideoPlayback = {
+                siteId: site.id,
+                detailUrl: episode.url,
+                title: baseTitle || site.name,
+                posterUrl: posterUrl || undefined,
+                verification: mergedPv,
+                logs: fastRes.logs,
+                cachedAt: Date.now(),
+              };
+              videoPlaybackCacheRef.current = {
+                ...videoPlaybackCacheRef.current,
+                [cacheKey]: entry,
+              };
+              setVideoPlaybackCache((prev) => ({ ...prev, [cacheKey]: entry }));
+              if (site.requiresWebView && !epHasStaticMethod) {
+                onUpdateSite(site.id, (prev) => ({
+                  ...prev,
+                  requiresWebView: false,
+                  playbackVerification: {
+                    ...mergedPv,
+                    seriesCatalog: prev.playbackVerification?.seriesCatalog || mergedPv.seriesCatalog,
+                  },
+                }));
+              }
+              return launchEntry(entry);
+            }
+          } catch {
+            // fall through cleanly to Step 2
+          }
+        }
+
+        // Step 2A: For non-WebView-only sites (unless blocked by challenge), run full HTTP decryption + silent sniff
+        if (!preferDirectSilentSniff && !fastBlockedByChallenge) {
           try {
             await handleVerifyPlaybackRef.current({
               detailUrl: episode.url,

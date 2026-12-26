@@ -122,6 +122,7 @@ public class InAppBrowserActivity extends Activity {
     private Runnable autoCloseStreamRunnable;
     private String initialUrl = "https://example.com";
     private final Map<String, JSONObject> capturedStreams = new LinkedHashMap<>();
+    private long pageStartedAtMs = 0L;
     private long challengeClearedAtMs = 0L;
     private float touchDownX = 0f;
     private float touchDownY = 0f;
@@ -505,6 +506,7 @@ public class InAppBrowserActivity extends Activity {
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
                 allowNextManualNav = false;
+                pageStartedAtMs = System.currentTimeMillis();
                 challengeCleared = false;
                 challengeClearedAtMs = 0L;
                 sawChallengeOnCurrentPage = false;
@@ -624,8 +626,10 @@ public class InAppBrowserActivity extends Activity {
                     float dy = Math.abs(event.getY() - touchDownY);
                     int w = v.getWidth();
                     int h = v.getHeight();
-                    if (challengeCleared
-                            && (now - challengeClearedAtMs) > 400L
+                    boolean readyForTapLearn = challengeCleared
+                            ? (now - challengeClearedAtMs) > 400L
+                            : (!sawChallengeOnCurrentPage && pageStartedAtMs > 0L && (now - pageStartedAtMs) > 300L);
+                    if (readyForTapLearn
                             && !hasFullMediaStreamCaptured()
                             && w > 60 && h > 60
                             && (now - touchDownAtMs) <= 500L

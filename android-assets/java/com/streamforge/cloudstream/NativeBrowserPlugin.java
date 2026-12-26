@@ -1611,7 +1611,9 @@ public class NativeBrowserPlugin extends Plugin {
                 + "    w.__sfHlsPatched=true;var origHlsLoad=w.Hls.prototype.loadSource;"
                 + "    w.Hls.prototype.loadSource=function(u){try{if(typeof u==='string')addStream(new URL(u,baseHref||w.location.href).href,'hls','WebView Hls.js 劫持','',baseHref);}catch(e){}return origHlsLoad.apply(this,arguments);};"
                 + "  }}catch(e){}"
-                + "  try{if(w.player_aaaa)scanObj(w.player_aaaa,0,baseHref);}catch(e){}"
+                + "  try{if(w.player_aaaa){window.__sfFoundPlayerAaaa=true;var pa=w.player_aaaa;if(typeof pa.url==='string'&&pa.url){var pu=pa.url,pe=Number(pa.encrypt||0);try{if(pe===1)pu=decodeURIComponent(pu);else if(pe===2)pu=decodeURIComponent(atob(pu));}catch(e){}pu=pu.replace(/\\\\\\//g,'/').trim();if(/^https?:\\/\\//i.test(pu)){if(pat.test(pu))addStream(pu,'','WebView player_aaaa 直解','',baseHref);else addEmbed(pu);}}scanObj(pa,0,baseHref);}}catch(e){}"
+                + "  try{if(w.MacPlayer){var mp=w.MacPlayer.PlayUrl||w.MacPlayer.Url||'';if(typeof mp==='string'&&/^https?:\\/\\//i.test(mp)){if(pat.test(mp))addStream(mp,'','WebView MacPlayer 直解','',baseHref);else addEmbed(mp);}}}catch(e){}"
+                + "  try{if(!w.__sfScriptScanned&&w.document){w.__sfScriptScanned=true;var scs=w.document.querySelectorAll('script:not([src])');for(var sci=0;sci<scs.length&&sci<24;sci++){var st=scs[sci].textContent||'';if(!st||st.length>65536)continue;if(st.indexOf('player_aaaa')>=0||st.indexOf('player_data')>=0){var pm=st.match(/(?:player_aaaa|player_data)\\s*=\\s*(\\{[\\s\\S]{0,4000}?\\})\\s*(?:;|$)/i);if(pm&&pm[1]){try{var po=JSON.parse(pm[1]);window.__sfFoundPlayerAaaa=true;var pu2=po.url||'',pe2=Number(po.encrypt||0);if(pu2){if(pe2===1)pu2=decodeURIComponent(pu2);else if(pe2===2)pu2=decodeURIComponent(atob(pu2));pu2=pu2.replace(/\\\\\\//g,'/').trim();if(/^https?:\\/\\//i.test(pu2)){if(pat.test(pu2))addStream(pu2,'','WebView script player_aaaa','',baseHref);else addEmbed(pu2);}}}catch(e){}}}var sm=st.match(/https?:\\\\?\\/\\\\?\\/[^\"'\\s<>]+?(?:\\.m3u8|\\.mpd)(?:[^\"'\\s<>]*)/gi);if(sm){for(var smi=0;smi<sm.length&&smi<8;smi++)addStream(sm[smi].replace(/\\\\\\//g,'/'),'','WebView script 直链','',baseHref);}}}}catch(e){}"
                 + "  try{if(w.dp&&w.dp.video&&w.dp.video.src&&!/^blob:/i.test(w.dp.video.src))addStream(w.dp.video.src,'','WebView DPlayer 运行时','',baseHref);if(w.dp&&w.dp.options)scanObj(w.dp.options,0,baseHref);}catch(e){}"
                 + "  try{if(w.art&&w.art.url&&!/^blob:/i.test(w.art.url))addStream(w.art.url,'','WebView ArtPlayer 运行时','',baseHref);}catch(e){}"
                 + "  try{if(w.player&&typeof w.player==='object'){if(typeof w.player.src==='string')addStream(w.player.src,'','WebView Player 运行时','',baseHref);if(w.player.options)scanObj(w.player.options,0,baseHref);}}catch(e){}"
@@ -1673,7 +1675,7 @@ public class NativeBrowserPlugin extends Plugin {
                 + "    if(!pe.__sfClicked||(allowRetryClick&&clickedThisTick===0)){"
                 + "      pe.__sfClicked=true;clickedThisTick++;"
                 + "      fireClick(pe,win);"
-                + "      try{var pr=pe.getBoundingClientRect();if(pr.width>14&&pr.height>14){window.__sfTapTarget=toNormTap(offX+pr.left+pr.width/2,offY+pr.top+pr.height/2,'dom_play','');}}catch(e){}"
+                + "      if(!window.__sfSavedLocked){try{var pr=pe.getBoundingClientRect();if(pr.width>14&&pr.height>14){window.__sfTapTarget=toNormTap(offX+pr.left+pr.width/2,offY+pr.top+pr.height/2,'dom_play','');}}catch(e){}}"
                 + "    }"
                 + "  }}catch(e){}"
                 + "  if(clickedThisTick===0&&window.__sfClickStage>=3){"
@@ -1725,7 +1727,9 @@ public class NativeBrowserPlugin extends Plugin {
                 + "window.__sfClickStage++;"
                 + "var allowRetry=window.__sfClickStage===2||window.__sfClickStage===4||window.__sfClickStage===7||window.__sfClickStage===10;"
                 + "scanUrlParamsForStream(location.href,'WebView 页面参数直链',location.href);"
+                + "window.__sfHasSavedGesture=Boolean(window.__sfSavedGesture);"
                 + "var savedTap=resolveSavedGestureTap();"
+                + "window.__sfSavedLocked=Boolean(savedTap&&(savedTap.kind==='saved_iframe'||savedTap.kind==='saved_selector'));"
                 + "if(savedTap)window.__sfTapTarget=savedTap;"
                 + "probeDoc(document,window,location.href,0,0,allowRetry);"
                 + "try{var allIfrs=document.querySelectorAll('iframe');var scoredIfrs=[];for(var fi=0;fi<allIfrs.length&&fi<12;fi++){var fr=allIfrs[fi];var fsrc=(fr.getAttribute('src')||fr.getAttribute('data-src')||'');if(embedSkip.test(fsrc))continue;var frRect=fr.getBoundingClientRect();var handled=false;try{if(fr.contentDocument&&fr.contentWindow){var fUrl=fr.contentWindow.location.href||fsrc||location.href;if(fUrl!=='about:blank'){probeDoc(fr.contentDocument,fr.contentWindow,fUrl,frRect.left,frRect.top,allowRetry);handled=true;}}}catch(e){}if(fsrc&&/^https?:\\/\\//i.test(fsrc))scanUrlParamsForStream(fsrc,'WebView Iframe 参数直链',location.href);if(!handled&&frRect.width>=120&&frRect.height>=80){scoredIfrs.push({el:fr,area:frRect.width*frRect.height,src:fsrc});}}if(scoredIfrs.length>0){scoredIfrs.sort(function(a,b){return b.area-a.area;});var bestFr=scoredIfrs[0];if(!window.__sfTapTarget){try{if(bestFr.el.scrollIntoView)bestFr.el.scrollIntoView({block:'center',inline:'center'});}catch(e){}var bfr=bestFr.el.getBoundingClientRect();if(bfr.width>=120&&bfr.height>=80){window.__sfTapTarget=toNormTap(bfr.left+bfr.width/2,bfr.top+bfr.height/2,'cross_origin_iframe','');}}for(var sfi=scoredIfrs.length-1;sfi>=0;sfi--){var su=scoredIfrs[sfi].src;if(su&&/^https?:\\/\\//i.test(su)){var eIdx=window.__sfCapturedEmbeds.indexOf(su);if(eIdx>0)window.__sfCapturedEmbeds.splice(eIdx,1);if(eIdx!==0)window.__sfCapturedEmbeds.unshift(su);}}}}catch(e){}"
@@ -1990,7 +1994,8 @@ public class NativeBrowserPlugin extends Plugin {
                         if (challengeDetectedRef[0] && sorted.isEmpty()) {
                             logs.add("后台抓流检测到交互式人机验证，已提前结束以便一键验证后继续");
                         } else {
-                            logs.add("Android WebView 后台抓流完成：捕获 " + sorted.size() + " 条流 / " + apisArr.length() + " 个动态接口 / " + embedsArr.length() + " 个嵌入播放器");
+                            String gestureTag = savedGestureHint != null ? "有记忆手势" : "无记忆手势";
+                            logs.add("Android WebView 后台抓流完成：捕获 " + sorted.size() + " 条流 / " + apisArr.length() + " 个动态接口 / " + embedsArr.length() + " 个嵌入（" + gestureTag + " · 点击 " + realTapCountRef[0] + " 次）");
                         }
                         JSArray logsArr = new JSArray();
                         for (String l : logs) {
@@ -2119,8 +2124,8 @@ public class NativeBrowserPlugin extends Plugin {
                                                         && !pageCf
                                                         && !tapInFlightRef[0]
                                                         && realTapCountRef[0] < 6
-                                                        && (tapNow - startedAt) >= 750L
-                                                        && (lastRealTapAtRef[0] == 0L || (tapNow - lastRealTapAtRef[0]) >= 1400L)) {
+                                                        && (tapNow - startedAt) >= 500L
+                                                        && (lastRealTapAtRef[0] == 0L || (tapNow - lastRealTapAtRef[0]) >= 1200L)) {
                                                     int curW = wv.getWidth() > 0 ? wv.getWidth() : wPx;
                                                     int curH = wv.getHeight() > 0 ? wv.getHeight() : hPx;
                                                     JSONObject tapObj = obj.optJSONObject("tap");
@@ -2160,14 +2165,17 @@ public class NativeBrowserPlugin extends Plugin {
                                         }
 
                                         long now = System.currentTimeMillis();
-                                        if (firstCleanStreamAt[0] > 0L && (now - firstCleanStreamAt[0]) >= 1200L) {
+                                        if (firstCleanStreamAt[0] > 0L && (now - firstCleanStreamAt[0]) >= 450L) {
                                             finishSniff.run();
                                             return;
                                         }
+                                        // Give saved gesture taps enough time to trigger iframe playback before drilling away
+                                        long initialDrillDelay = (savedGestureHint != null) ? 3600L : 2400L;
+                                        boolean savedTapGraceMet = (savedGestureHint == null) || realTapCountRef[0] >= 2 || (now - startedAt) >= 4200L;
                                         // Multi-iframe universal embed drill-in (up to 2 candidate player iframes)
                                         boolean canDrillNext = embedDrillCountRef[0] == 0
-                                                ? (now - startedAt) >= 1800L
-                                                : (embedDrillCountRef[0] < 2 && (now - lastEmbedDrillAtRef[0]) >= 4800L);
+                                                ? ((now - startedAt) >= initialDrillDelay && savedTapGraceMet)
+                                                : (embedDrillCountRef[0] < 2 && (now - lastEmbedDrillAtRef[0]) >= 4200L);
                                         if (capturedStreams.isEmpty()
                                                 && canDrillNext
                                                 && firstChallengeAt[0] == 0L
@@ -2227,7 +2235,7 @@ public class NativeBrowserPlugin extends Plugin {
                                             return;
                                         }
                                         if (pollHolder[0] != null && !settled.get()) {
-                                            mainHandler.postDelayed(pollHolder[0], 450L);
+                                            mainHandler.postDelayed(pollHolder[0], 280L);
                                         }
                                     }
                                 }
@@ -2242,7 +2250,7 @@ public class NativeBrowserPlugin extends Plugin {
                     }
                 };
 
-                mainHandler.postDelayed(pollHolder[0], 550L);
+                mainHandler.postDelayed(pollHolder[0], 300L);
                 mainHandler.postDelayed(timeoutHolder[0], timeoutMs);
             }
         });
