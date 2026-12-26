@@ -84,7 +84,7 @@ public class InAppBrowserActivity extends Activity {
             Pattern.CASE_INSENSITIVE
     );
     private static final Pattern SKIP_STREAM_PATTERN = Pattern.compile(
-            "(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|://(?:sample|preview|trailer|ads?)\\.|(?:^|[./])(?:(?:tencc|cc|awscc)\\d*\\.(?:dmm\\.co\\.jp|r18\\.com)|dmm\\.co\\.jp/(?:pv|litevideo|freepv)/|sample\\.mgstage\\.com|prestige-av\\.com/sample)|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop)\\.|/hls/\\d{6,}/master/|/thumb|/previews?|/samples?|/trailers?|/litevideo/|/freepv/|/pv/|/dmc/|/short/|/demo/|/clips?/|/sprite|/banner|/preroll|/pre-roll|/vast|/vpaid|/adserver|/ads?/|/teaser|/popunder|/commercial|/bumper|doubleclick|googlesyndication|analytics|_(?:sm|dm|mhb|dmb)_(?:w|s)\\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad)\\.(?:mp4|m3u8|webm))",
+            "(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|://(?:sample|preview|trailer|ads?)\\.|(?:^|[./])(?:(?:tencc|cc|awscc)\\d*\\.(?:dmm\\.co\\.jp|r18\\.com)|dmm\\.co\\.jp/(?:pv|litevideo|freepv)/|sample\\.mgstage\\.com|prestige-av\\.com/sample)|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop)\\.|/hls/\\d{6,}/master/|/thumb|/previews?|/samples?|/trailers?|/litevideo/|/freepv/|/pv/|/dmc/|/short/|/demo/|/clips?/|/sprite|/banners?|/preroll|/pre-roll|/vast|/vpaid|/adserver|/ad[-_]?video|/video[-_]?ad|/pop[-_]?video|/banner[-_]?video|/gif[-_]?video|/floating[-_]?ad|/autoplay[-_]?ad|/promo[-_]?video|/sponsors?/|/creatives?/|/campaigns?/|/floating/|/ads?/|/promo/|/teaser|/popunder|/commercial|/bumper|doubleclick|googlesyndication|analytics|_(?:sm|dm|mhb|dmb)_(?:w|s)\\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad\\d*|promo|banner)\\.(?:mp4|m3u8|webm|ts)(?:[?#]|$))",
             Pattern.CASE_INSENSITIVE
     );
 
@@ -114,6 +114,9 @@ public class InAppBrowserActivity extends Activity {
     private boolean verifyOnly = false;
     private boolean autoCloseOnStream = false;
     private boolean autoCloseStreamScheduled = false;
+    private boolean autoCloseIsFallbackMode = false;
+    private boolean showedAdFilterToast = false;
+    private int filteredAdCount = 0;
     private boolean autoCloseFinished = false;
     private final Handler challengeHandler = new Handler(Looper.getMainLooper());
     private Runnable challengePollRunnable;
@@ -1256,49 +1259,148 @@ public class InAppBrowserActivity extends Activity {
             // keep original headers if URI parsing fails
         }
 
+        final JSONObject capturedItem;
         final int count;
-        final boolean isFirst;
         synchronized (capturedStreams) {
             if (capturedStreams.containsKey(url) || capturedStreams.size() >= MAX_CAPTURED_STREAMS) {
                 return;
             }
             try {
-                JSONObject item = new JSONObject();
-                item.put("url", url);
-                if (!referer.isEmpty()) item.put("referer", referer);
-                if (!origin.isEmpty()) item.put("origin", origin);
-                item.put("streamType", detectStreamType(url));
-                capturedStreams.put(url, item);
+                capturedItem = new JSONObject();
+                capturedItem.put("url", url);
+                if (!referer.isEmpty()) capturedItem.put("referer", referer);
+                if (!origin.isEmpty()) capturedItem.put("origin", origin);
+                capturedItem.put("streamType", detectStreamType(url));
+                capturedItem.put("probeStatus", "pending");
+                capturedStreams.put(url, capturedItem);
             } catch (Exception ignored) {
                 return;
             }
             count = capturedStreams.size();
-            isFirst = count == 1;
         }
+
+        final String probeReferer = referer;
+        final String probeOrigin = origin;
+        final String probeUa = isDesktopMode ? DESKTOP_UA : MOBILE_UA;
+        final String probeCookie = readCookiesForUrl(url);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                JSONObject meta = NativeBrowserPlugin.probeStreamMetadata(
+                        url,
+                        capturedItem.optString("streamType", "mp4"),
+                        probeReferer,
+                        probeOrigin,
+                        probeUa,
+                        probeCookie,
+                        true
+                );
+                String status = meta.optString("probeStatus", "unknown");
+                synchronized (capturedStreams) {
+                    try {
+                        capturedItem.put("probeStatus", status);
+                        if (meta.has("contentLengthBytes")) {
+                            capturedItem.put("contentLengthBytes", meta.optLong("contentLengthBytes"));
+                        }
+                        if (meta.has("durationSec")) {
+                            capturedItem.put("durationSec", meta.optDouble("durationSec"));
+                        }
+                        if (meta.optBoolean("adSuspect", false)) {
+                            capturedItem.put("adSuspect", true);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+                final boolean isTinyAd = "tiny_ad_clip".equals(status) || meta.optBoolean("adSuspect", false);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (autoCloseFinished || isFinishing()) return;
+                        if (isTinyAd) {
+                            filteredAdCount += 1;
+                        }
+                        refreshStreamStatusUi();
+                        maybeScheduleAutoCloseOnStream();
+                        if (isTinyAd && !hasVerifiedRealStreamCaptured() && !showedAdFilterToast) {
+                            showedAdFilterToast = true;
+                            Toast.makeText(
+                                    InAppBrowserActivity.this,
+                                    "已自动过滤动态广告视频，请继续点击下方真实视频播放",
+                                    Toast.LENGTH_SHORT
+                            ).show();
+                        }
+                    }
+                });
+            }
+        }, "sf-inapp-probe").start();
 
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                if (streamBadgeView != null) {
-                    streamBadgeView.setText("已捕流 " + count);
-                    streamBadgeView.setVisibility(View.VISIBLE);
-                }
-                if (verifyDoneBtn != null && !autoCloseStreamScheduled) {
-                    verifyDoneBtn.setText("已捕流 " + count + " · 返回播放");
-                    verifyDoneBtn.setBackground(roundedBg(Color.parseColor("#047857"), Color.TRANSPARENT, 8));
-                }
-                boolean willAutoClose = maybeScheduleAutoCloseOnStream();
-                if (isFirst && !willAutoClose) {
+                if (autoCloseFinished || isFinishing()) return;
+                refreshStreamStatusUi();
+                if (count == 1 && !autoCloseOnStream) {
                     Toast.makeText(
                             InAppBrowserActivity.this,
                             verifyOnly
-                                    ? "已捕获播放流，点底部「返回播放」即可回填"
-                                    : "已捕获播放流，点底部按钮可一并回填",
+                                    ? "正在识别视频大小，确认正片后点底部「返回播放」"
+                                    : "正在识别视频大小，点底部按钮可一并回填",
                             Toast.LENGTH_SHORT
                     ).show();
                 }
             }
         });
+    }
+
+    private void refreshStreamStatusUi() {
+        int realCount = 0;
+        int unknownCount = 0;
+        int adCount = 0;
+        int pendingCount = 0;
+        synchronized (capturedStreams) {
+            for (JSONObject item : capturedStreams.values()) {
+                String ps = item.optString("probeStatus", "pending");
+                if (NativeBrowserPlugin.isStreamVerifiedReal(item)) {
+                    realCount++;
+                } else if (NativeBrowserPlugin.isStreamAdOrTinyClip(item)) {
+                    adCount++;
+                } else if ("pending".equals(ps)) {
+                    pendingCount++;
+                } else {
+                    unknownCount++;
+                }
+            }
+        }
+        if (streamBadgeView != null) {
+            if (realCount > 0) {
+                streamBadgeView.setText("正片 " + realCount + (adCount > 0 ? " · 滤广" + adCount : ""));
+                streamBadgeView.setVisibility(View.VISIBLE);
+            } else if (unknownCount > 0) {
+                streamBadgeView.setText("已捕流 " + unknownCount + (adCount > 0 ? " · 滤广" + adCount : ""));
+                streamBadgeView.setVisibility(View.VISIBLE);
+            } else if (pendingCount > 0) {
+                streamBadgeView.setText("识别中 " + pendingCount + (adCount > 0 ? " · 滤广" + adCount : ""));
+                streamBadgeView.setVisibility(View.VISIBLE);
+            } else if (adCount > 0) {
+                streamBadgeView.setText("已过滤广告 " + adCount);
+                streamBadgeView.setVisibility(View.VISIBLE);
+            }
+        }
+        if (verifyDoneBtn != null && !autoCloseStreamScheduled) {
+            if (realCount > 0) {
+                verifyDoneBtn.setText("已捕正片 " + realCount + " · 返回播放");
+                verifyDoneBtn.setBackground(roundedBg(Color.parseColor("#047857"), Color.TRANSPARENT, 8));
+            } else if (unknownCount > 0) {
+                verifyDoneBtn.setText("已捕流 " + unknownCount + " · 返回播放");
+                verifyDoneBtn.setBackground(roundedBg(Color.parseColor("#0F766E"), Color.TRANSPARENT, 8));
+            } else if (adCount > 0 && pendingCount == 0) {
+                verifyDoneBtn.setText("已过滤广告 " + adCount + " · 请点正片");
+                verifyDoneBtn.setBackground(roundedBg(Color.parseColor("#475569"), Color.TRANSPARENT, 8));
+            } else if (pendingCount > 0) {
+                verifyDoneBtn.setText("正在校验视频大小...");
+                verifyDoneBtn.setBackground(roundedBg(Color.parseColor("#0369A1"), Color.TRANSPARENT, 8));
+            }
+        }
     }
 
     private boolean hasAnyCapturedStream() {
@@ -1307,9 +1409,23 @@ public class InAppBrowserActivity extends Activity {
         }
     }
 
+    private boolean hasVerifiedRealStreamCaptured() {
+        synchronized (capturedStreams) {
+            for (JSONObject item : capturedStreams.values()) {
+                if (NativeBrowserPlugin.isStreamVerifiedReal(item)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private boolean hasFullMediaStreamCaptured() {
         synchronized (capturedStreams) {
             for (JSONObject item : capturedStreams.values()) {
+                if (NativeBrowserPlugin.isStreamAdOrTinyClip(item)) continue;
+                String ps = item.optString("probeStatus", "pending");
+                if ("pending".equals(ps) || "short_clip".equals(ps)) continue;
                 String t = item.optString("streamType", "");
                 if ("hls".equalsIgnoreCase(t)
                         || "dash".equalsIgnoreCase(t)
@@ -1321,37 +1437,74 @@ public class InAppBrowserActivity extends Activity {
         return false;
     }
 
+    private boolean hasNonAdHlsOrDashUnknown() {
+        synchronized (capturedStreams) {
+            for (JSONObject item : capturedStreams.values()) {
+                if (NativeBrowserPlugin.isStreamAdOrTinyClip(item)) continue;
+                String ps = item.optString("probeStatus", "pending");
+                if (!"unknown".equals(ps)) continue;
+                String t = item.optString("streamType", "");
+                if ("hls".equalsIgnoreCase(t) || "dash".equalsIgnoreCase(t)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private boolean maybeScheduleAutoCloseOnStream() {
-        if (!autoCloseOnStream || autoCloseFinished || autoCloseStreamScheduled) {
+        if (!autoCloseOnStream || autoCloseFinished) {
             return false;
         }
         if (!challengeCleared && sawChallengeOnCurrentPage) {
             return false;
         }
-        if (!hasFullMediaStreamCaptured()) {
+        boolean hasVerifiedReal = hasVerifiedRealStreamCaptured();
+        boolean hasFallbackNonAd = !hasVerifiedReal && hasFullMediaStreamCaptured();
+        if (!hasVerifiedReal && !hasFallbackNonAd) {
             return false;
         }
-        if (!gestureSavedForCurrentCapture && hasFullMediaStreamCaptured()) {
+        // If we were waiting on a slow fallback timer and a real large/long feature stream just arrived,
+        // upgrade immediately to the snappy 1.1s exit!
+        if (autoCloseStreamScheduled && !(autoCloseIsFallbackMode && hasVerifiedReal)) {
+            return false;
+        }
+        if (autoCloseStreamRunnable != null) {
+            challengeHandler.removeCallbacks(autoCloseStreamRunnable);
+            autoCloseStreamRunnable = null;
+        }
+        if (!gestureSavedForCurrentCapture && hasVerifiedReal) {
             maybePersistLearnedTapHint();
         }
         autoCloseStreamScheduled = true;
+        autoCloseIsFallbackMode = !hasVerifiedReal;
+        long delayMs = hasVerifiedReal ? 1100L : (hasNonAdHlsOrDashUnknown() ? 2800L : 4500L);
         if (verifyDoneBtn != null) {
-            verifyDoneBtn.setText("已捕流 · 即将返回播放...");
+            verifyDoneBtn.setText(hasVerifiedReal
+                    ? "已验证正片 · 即将返回播放..."
+                    : "已捕获流 · 等待确认正片...");
+            verifyDoneBtn.setBackground(roundedBg(
+                    Color.parseColor(hasVerifiedReal ? "#047857" : "#0F766E"),
+                    Color.TRANSPARENT,
+                    8
+            ));
         }
-        Toast.makeText(
-                InAppBrowserActivity.this,
-                gestureSavedForCurrentCapture
-                        ? "已捕获正片流并记住本站播放位置，即将返回播放"
-                        : "已捕获正片流，即将自动返回播放",
-                Toast.LENGTH_SHORT
-        ).show();
+        if (hasVerifiedReal) {
+            Toast.makeText(
+                    InAppBrowserActivity.this,
+                    gestureSavedForCurrentCapture
+                            ? "已验证正片流并记住播放位置，即将返回播放"
+                            : "已验证正片流，即将自动返回播放",
+                    Toast.LENGTH_SHORT
+            ).show();
+        }
         autoCloseStreamRunnable = new Runnable() {
             @Override
             public void run() {
                 finishWithVerifiedSession();
             }
         };
-        challengeHandler.postDelayed(autoCloseStreamRunnable, 1600L);
+        challengeHandler.postDelayed(autoCloseStreamRunnable, delayMs);
         return true;
     }
 
@@ -1500,23 +1653,46 @@ public class InAppBrowserActivity extends Activity {
     }
 
     private String serializeCapturedStreams() {
-        List<JSONObject> list = new ArrayList<>();
+        List<JSONObject> all = new ArrayList<>();
         synchronized (capturedStreams) {
-            list.addAll(capturedStreams.values());
+            all.addAll(capturedStreams.values());
         }
+        // Drop confirmed dynamic ad / tiny clips whenever at least one non-ad stream exists
+        List<JSONObject> nonAd = new ArrayList<>();
+        for (JSONObject item : all) {
+            if (!NativeBrowserPlugin.isStreamAdOrTinyClip(item)) {
+                nonAd.add(item);
+            }
+        }
+        List<JSONObject> list = nonAd.isEmpty() ? all : nonAd;
         // Reverse so later main-feature streams precede early pre-roll clips
         Collections.reverse(list);
-        // Prefer HLS/DASH playlists ahead of standalone MP4 clips
+        // Strictly rank verified large/long feature streams ahead of unverified/short/ad clips
         Collections.sort(list, new Comparator<JSONObject>() {
             private int rank(JSONObject item) {
+                int tier;
+                if (NativeBrowserPlugin.isStreamVerifiedReal(item)) {
+                    tier = -100;
+                } else if (NativeBrowserPlugin.isStreamAdOrTinyClip(item)) {
+                    tier = 1000;
+                } else if ("short_clip".equals(item.optString("probeStatus", ""))) {
+                    tier = 50;
+                } else {
+                    tier = 0;
+                }
                 String t = item.optString("streamType", "hls");
-                if ("hls".equalsIgnoreCase(t)) return 0;
-                if ("dash".equalsIgnoreCase(t)) return 1;
-                return 2;
+                int typeRank = "hls".equalsIgnoreCase(t) ? 0 : ("dash".equalsIgnoreCase(t) ? 1 : 2);
+                return tier + typeRank;
             }
             @Override
             public int compare(JSONObject a, JSONObject b) {
-                return Integer.compare(rank(a), rank(b));
+                int rc = Integer.compare(rank(a), rank(b));
+                if (rc != 0) return rc;
+                long sb = b.optLong("contentLengthBytes", 0L) - a.optLong("contentLengthBytes", 0L);
+                if (Math.abs(sb) > 524288L) return sb > 0 ? 1 : -1;
+                double dd = b.optDouble("durationSec", 0.0) - a.optDouble("durationSec", 0.0);
+                if (Math.abs(dd) > 20.0) return dd > 0 ? 1 : -1;
+                return 0;
             }
         });
         JSONArray arr = new JSONArray();

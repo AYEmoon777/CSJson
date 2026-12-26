@@ -23,6 +23,10 @@ export interface SilentSniffStreamInput {
   cookie?: string;
   contentType?: string;
   serverLabel?: string;
+  contentLengthBytes?: number;
+  durationSec?: number;
+  adSuspect?: boolean;
+  probeStatus?: 'verified_real' | 'tiny_ad_clip' | 'short_clip' | 'unknown' | 'pending';
 }
 
 export interface SilentSniffResultInput {
@@ -34,11 +38,61 @@ export interface SilentSniffResultInput {
 }
 
 export const SILENT_SNIFF_TEMPLATE_DEFAULTS = {
-  timeoutMs: 11000,
+  timeoutMs: 12000,
   embedDrillInDelayMs: 1800,
   maxRoutes: 6,
   maxBatchConcurrency: 2,
 } as const;
+
+const TINY_AD_MP4_BYTES = 1_572_864; // 1.5 MB
+const REAL_FEATURE_MP4_BYTES = 4 * 1024 * 1024; // 4 MB
+const TINY_AD_DURATION_SEC = 45;
+const REAL_FEATURE_DURATION_SEC = 120;
+
+function formatCompactBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${Math.round(bytes / (1024 * 1024))} MB`;
+  return `${Math.round(bytes / 1024)} KB`;
+}
+
+function isProbedAdOrTinyClip(s: SilentSniffStreamInput): boolean {
+  if (s.adSuspect || s.probeStatus === 'tiny_ad_clip') return true;
+  if (isLikelyAdOrPreviewStreamUrl(s.streamUrl)) return true;
+  if (
+    typeof s.contentLengthBytes === 'number' &&
+    s.contentLengthBytes > 0 &&
+    s.contentLengthBytes < TINY_AD_MP4_BYTES
+  ) {
+    return true;
+  }
+  if (
+    typeof s.durationSec === 'number' &&
+    s.durationSec > 0 &&
+    s.durationSec < TINY_AD_DURATION_SEC
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isProbedVerifiedReal(s: SilentSniffStreamInput): boolean {
+  if (isProbedAdOrTinyClip(s)) return false;
+  if (s.probeStatus === 'verified_real') return true;
+  if (
+    typeof s.contentLengthBytes === 'number' &&
+    s.contentLengthBytes >= REAL_FEATURE_MP4_BYTES
+  ) {
+    return true;
+  }
+  if (
+    typeof s.durationSec === 'number' &&
+    s.durationSec >= REAL_FEATURE_DURATION_SEC
+  ) {
+    return true;
+  }
+  return false;
+}
 
 /**
  * Returns true when a site is known (from SiteMemory or an earlier verified capture)
@@ -70,14 +124,44 @@ export function buildSilentSniffRoutes(
 
   const byUrl = new Map<string, SilentSniffStreamInput>();
   for (const s of streams) {
-    if (s?.streamUrl && /^https?:\/\//i.test(s.streamUrl) && !byUrl.has(s.streamUrl)) {
+    if (!s?.streamUrl || !/^https?:\/\//i.test(s.streamUrl)) continue;
+    const prev = byUrl.get(s.streamUrl);
+    if (!prev || (!isProbedVerifiedReal(prev) && isProbedVerifiedReal(s))) {
       byUrl.set(s.streamUrl, s);
     }
   }
   if (byUrl.size === 0) return [];
 
-  const orderedUrls = rankAndFilterExtractedStreams(Array.from(byUrl.keys()), pageUrl);
-  const hasNonAd = orderedUrls.some((u) => !isLikelyAdOrPreviewStreamUrl(u));
+  const allEntries = Array.from(byUrl.values());
+  const hasNonAd = allEntries.some((s) => !isProbedAdOrTinyClip(s));
+  const candidatePool = hasNonAd
+    ? allEntries.filter((s) => !isProbedAdOrTinyClip(s))
+    : allEntries;
+
+  // Preserve URL-based ranking within same probe tier, while strictly putting
+  // verified large/long feature streams ahead of unverified/short candidates.
+  const rankedUrlOrder = new Map<string, number>();
+  rankAndFilterExtractedStreams(
+    candidatePool.map((s) => s.streamUrl),
+    pageUrl
+  ).forEach((u, i) => rankedUrlOrder.set(u, i));
+
+  const orderedEntries = [...candidatePool].sort((a, b) => {
+    const tier = (s: SilentSniffStreamInput) => {
+      if (isProbedVerifiedReal(s)) return 0;
+      if (isProbedAdOrTinyClip(s)) return 3;
+      if (s.probeStatus === 'short_clip') return 2;
+      return 1;
+    };
+    const td = tier(a) - tier(b);
+    if (td !== 0) return td;
+    const sizeDiff = (b.contentLengthBytes || 0) - (a.contentLengthBytes || 0);
+    if (Math.abs(sizeDiff) > 512 * 1024) return sizeDiff;
+    const durDiff = (b.durationSec || 0) - (a.durationSec || 0);
+    if (Math.abs(durDiff) > 30) return durDiff;
+    return (rankedUrlOrder.get(a.streamUrl) ?? 999) - (rankedUrlOrder.get(b.streamUrl) ?? 999);
+  });
+
   const limit = Math.max(1, options?.maxRoutes ?? SILENT_SNIFF_TEMPLATE_DEFAULTS.maxRoutes);
   const prefix = options?.labelPrefix || '后台抓流';
   const elapsed =
@@ -85,37 +169,49 @@ export function buildSilentSniffRoutes(
       ? Math.max(1, Math.round(options.sniffElapsedMs))
       : undefined;
 
-  return orderedUrls
-    .filter((u) => !hasNonAd || !isLikelyAdOrPreviewStreamUrl(u))
-    .slice(0, limit)
-    .map((u, idx) => {
-      const s = byUrl.get(u)!;
-      const adSuspect = isLikelyAdOrPreviewStreamUrl(u);
-      const normalizedHeaders = resolveBestBrowserStreamHeaders(
-        { url: s.streamUrl, referer: s.referer, origin: s.origin },
-        pageUrl,
-        s.userAgent || sniff.userAgent || options?.fallbackUserAgent || undefined
-      );
-      const cookie = s.cookie || sniff.cookies || undefined;
-      return {
-        serverLabel: `${prefix} ${idx + 1}`,
-        ...(s.embedUrl ? { embedUrl: s.embedUrl } : {}),
-        streamUrl: s.streamUrl,
-        streamType: s.streamType || 'hls',
-        decryptionChain: ['后台静音 WebView 通用模板', s.embedUrl ? 'Iframe 自动下钻' : '直连捕流'],
-        capturedHeaders: {
-          ...normalizedHeaders,
-          ...(cookie ? { cookie } : {}),
-        },
-        playable: !adSuspect,
-        ...(adSuspect ? { isAdSuspect: true } : {}),
-        ...(elapsed !== undefined ? { decryptLatencyMs: elapsed } : {}),
-        statusText: adSuspect
-          ? '疑似广告/直播窗流（已自动过滤）'
-          : '后台静默抓流完成（正在校验可播性与延迟...）',
-        source: 'browser-sniff' as const,
-      };
-    });
+  return orderedEntries.slice(0, limit).map((s, idx) => {
+    const adSuspect = isProbedAdOrTinyClip(s);
+    const verifiedReal = isProbedVerifiedReal(s);
+    const shortClip = !adSuspect && s.probeStatus === 'short_clip';
+    const normalizedHeaders = resolveBestBrowserStreamHeaders(
+      { url: s.streamUrl, referer: s.referer, origin: s.origin },
+      pageUrl,
+      s.userAgent || sniff.userAgent || options?.fallbackUserAgent || undefined
+    );
+    const cookie = s.cookie || sniff.cookies || undefined;
+    const metaTag =
+      typeof s.contentLengthBytes === 'number' && s.contentLengthBytes > 0
+        ? formatCompactBytes(s.contentLengthBytes)
+        : typeof s.durationSec === 'number' && s.durationSec > 0
+          ? `${Math.floor(s.durationSec / 60)}:${String(Math.floor(s.durationSec % 60)).padStart(2, '0')}`
+          : '';
+    return {
+      serverLabel: `${prefix} ${idx + 1}`,
+      ...(s.embedUrl ? { embedUrl: s.embedUrl } : {}),
+      streamUrl: s.streamUrl,
+      streamType: s.streamType || 'hls',
+      decryptionChain: ['后台静音 WebView 通用模板', s.embedUrl ? 'Iframe 自动下钻' : '直连捕流'],
+      capturedHeaders: {
+        ...normalizedHeaders,
+        ...(cookie ? { cookie } : {}),
+      },
+      playable: !adSuspect,
+      ...(adSuspect ? { isAdSuspect: true } : {}),
+      ...(shortClip ? { isShortClip: true } : {}),
+      ...(typeof s.durationSec === 'number' && s.durationSec > 0
+        ? { durationSeconds: Math.round(s.durationSec) }
+        : {}),
+      ...(elapsed !== undefined ? { decryptLatencyMs: elapsed } : {}),
+      statusText: adSuspect
+        ? `疑似动态广告/短片${metaTag ? `（${metaTag}）` : ''}（已自动过滤）`
+        : verifiedReal
+          ? `已验证正片流${metaTag ? ` · ${metaTag}` : ''}（正在校验播放...）`
+          : shortClip
+            ? `疑似较短片段${metaTag ? `（${metaTag}）` : ''}，正在确认是否为正片...`
+            : '后台静默抓流完成（正在校验可播性与延迟...）',
+      source: 'browser-sniff' as const,
+    };
+  });
 }
 
 export function mergeSilentSniffProbeRoute(

@@ -8,6 +8,7 @@ import {
   summarizeSilentSniffVerification,
 } from './silentSniffTemplate.ts';
 import { verifySitePlaybackWorkflow } from './playbackVerifier.ts';
+import { isLikelyAdOrPreviewStreamUrl } from './autoDecrypt.ts';
 import type { ExtractedSiteProfile } from '../types/cloudstream.ts';
 
 function makeSite(overrides?: Partial<ExtractedSiteProfile>): ExtractedSiteProfile {
@@ -235,4 +236,48 @@ test('verifySitePlaybackWorkflow keeps clean silent WebView capture playable on 
   );
   assert.equal(cfRes.verification.challengeExpired, true);
   assert.equal(shouldPromptVisibleChallengeBrowser(cfRes.verification), true);
+});
+
+test('buildSilentSniffRoutes filters tiny dynamic ad clips and prioritizes verified large/long feature streams', () => {
+  assert.equal(isLikelyAdOrPreviewStreamUrl('https://cdn.example.com/ad-video/banner.mp4'), true);
+  assert.equal(isLikelyAdOrPreviewStreamUrl('https://cdn.example.com/promo/clip_ad1.mp4'), true);
+  assert.equal(isLikelyAdOrPreviewStreamUrl('https://cdn.example.com/floating/intro.mp4'), true);
+  assert.equal(isLikelyAdOrPreviewStreamUrl('https://cdn.example.com/download/?fid=abc'), false);
+  assert.equal(isLikelyAdOrPreviewStreamUrl('https://cdn.example.com/uploads/feature-1080p.mp4'), false);
+
+  const routes = buildSilentSniffRoutes(
+    {
+      streams: [
+        {
+          streamUrl: 'https://cdn.example.net/loop-top.mp4',
+          streamType: 'mp4',
+          contentLengthBytes: 420_000,
+          probeStatus: 'tiny_ad_clip',
+        },
+        {
+          streamUrl: 'https://cdn.example.net/pre-spot/playlist.m3u8',
+          streamType: 'hls',
+          durationSec: 18,
+          adSuspect: true,
+        },
+        {
+          streamUrl: 'https://media.example.net/full/movie.mp4',
+          streamType: 'mp4',
+          contentLengthBytes: 96 * 1024 * 1024,
+          probeStatus: 'verified_real',
+        },
+        {
+          streamUrl: 'https://media.example.net/unknown/alt.m3u8',
+          streamType: 'hls',
+          probeStatus: 'unknown',
+        },
+      ],
+    },
+    'https://javideo.net/watch/123'
+  );
+
+  assert.equal(routes.length, 2);
+  assert.equal(routes[0].streamUrl, 'https://media.example.net/full/movie.mp4');
+  assert.match(routes[0].statusText, /96 MB/);
+  assert.equal(routes[1].streamUrl, 'https://media.example.net/unknown/alt.m3u8');
 });

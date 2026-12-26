@@ -123,6 +123,10 @@ interface NativeBrowserPluginInterface {
       origin?: string;
       userAgent?: string;
       serverLabel?: string;
+      contentLengthBytes?: number;
+      durationSec?: number;
+      adSuspect?: boolean;
+      probeStatus?: 'verified_real' | 'tiny_ad_clip' | 'short_clip' | 'unknown' | 'pending';
     }>;
     embeds?: string[];
     logs?: string[];

@@ -98,9 +98,15 @@ public class NativeBrowserPlugin extends Plugin {
             Pattern.CASE_INSENSITIVE
     );
     private static final Pattern SKIP_STREAM_PATTERN = Pattern.compile(
-            "(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|://(?:sample|preview|trailer|ads?)\\.|(?:^|[./])(?:(?:tencc|cc|awscc)\\d*\\.(?:dmm\\.co\\.jp|r18\\.com)|dmm\\.co\\.jp/(?:pv|litevideo|freepv)/|sample\\.mgstage\\.com|prestige-av\\.com/sample)|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop)\\.|/hls/\\d{6,}/master/|/thumb|/previews?|/samples?|/trailers?|/litevideo/|/freepv/|/pv/|/dmc/|/short/|/demo/|/clips?/|/sprite|/banner|/preroll|/pre-roll|/vast|/vpaid|/adserver|/ads?/|/teaser|/popunder|/commercial|/bumper|doubleclick|googlesyndication|analytics|_(?:sm|dm|mhb|dmb)_(?:w|s)\\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad)\\.(?:mp4|m3u8|webm))",
+            "(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|://(?:sample|preview|trailer|ads?)\\.|(?:^|[./])(?:(?:tencc|cc|awscc)\\d*\\.(?:dmm\\.co\\.jp|r18\\.com)|dmm\\.co\\.jp/(?:pv|litevideo|freepv)/|sample\\.mgstage\\.com|prestige-av\\.com/sample)|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop)\\.|/hls/\\d{6,}/master/|/thumb|/previews?|/samples?|/trailers?|/litevideo/|/freepv/|/pv/|/dmc/|/short/|/demo/|/clips?/|/sprite|/banners?|/preroll|/pre-roll|/vast|/vpaid|/adserver|/ad[-_]?video|/video[-_]?ad|/pop[-_]?video|/banner[-_]?video|/gif[-_]?video|/floating[-_]?ad|/autoplay[-_]?ad|/promo[-_]?video|/sponsors?/|/creatives?/|/campaigns?/|/floating/|/ads?/|/promo/|/teaser|/popunder|/commercial|/bumper|doubleclick|googlesyndication|analytics|_(?:sm|dm|mhb|dmb)_(?:w|s)\\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad\\d*|promo|banner)\\.(?:mp4|m3u8|webm|ts)(?:[?#]|$))",
             Pattern.CASE_INSENSITIVE
     );
+    static final long REAL_FEATURE_MP4_MIN_BYTES = 4L * 1024L * 1024L;
+    static final long TINY_AD_MP4_MAX_BYTES = 1_572_864L;
+    static final double REAL_FEATURE_HLS_MIN_SEC = 120.0;
+    static final double TINY_AD_HLS_MAX_SEC = 45.0;
+    private static final Pattern EXTINF_DURATION_PATTERN = Pattern.compile("#EXTINF:([0-9]+(?:\\.[0-9]+)?)");
+    private static final Pattern CONTENT_RANGE_TOTAL_PATTERN = Pattern.compile("/(\\d+)\\s*$");
     private static final int MAX_CAPTURED_STREAMS = 25;
     private static final String UPDATE_PREFS_NAME = "sf_updater_prefs";
     private static final String KEY_COMPLETED_INSTALL_COUNT = "completed_install_count";
@@ -434,21 +440,205 @@ public class NativeBrowserPlugin extends Plugin {
         }
     }
 
+    static JSONObject probeStreamMetadata(
+            String rawUrl,
+            String streamType,
+            String referer,
+            String origin,
+            String userAgent,
+            String cookie,
+            boolean useProxy
+    ) {
+        JSONObject result = new JSONObject();
+        try {
+            result.put("probeStatus", "unknown");
+        } catch (Exception ignored) {
+        }
+        if (!isAllowedHttpUrl(rawUrl)) return result;
+        String currentUrl = rawUrl;
+        HttpURLConnection conn = null;
+        InputStream in = null;
+        boolean isHls = "hls".equalsIgnoreCase(streamType)
+                || rawUrl.toLowerCase(Locale.ROOT).contains(".m3u8")
+                || rawUrl.toLowerCase(Locale.ROOT).contains("/hls")
+                || rawUrl.toLowerCase(Locale.ROOT).contains("/v/eyj");
+        try {
+            int redirects = 0;
+            while (redirects <= 3) {
+                conn = ProxyRouter.openConnection(new URL(currentUrl), useProxy);
+                conn.setRequestMethod("GET");
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(1800);
+                conn.setReadTimeout(2000);
+                conn.setRequestProperty("Accept", "*/*");
+                conn.setRequestProperty("Accept-Encoding", "identity");
+                conn.setRequestProperty("Range", isHls ? "bytes=0-65535" : "bytes=0-0");
+                if (userAgent != null && !userAgent.isEmpty()) conn.setRequestProperty("User-Agent", userAgent);
+                if (referer != null && !referer.isEmpty()) conn.setRequestProperty("Referer", referer);
+                if (origin != null && !origin.isEmpty()) conn.setRequestProperty("Origin", origin);
+                if (cookie != null && !cookie.isEmpty()) conn.setRequestProperty("Cookie", cookie);
+                int code = conn.getResponseCode();
+                if (code == HttpURLConnection.HTTP_MOVED_PERM
+                        || code == HttpURLConnection.HTTP_MOVED_TEMP
+                        || code == HttpURLConnection.HTTP_SEE_OTHER
+                        || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    conn = null;
+                    if (loc == null || loc.trim().isEmpty()) break;
+                    currentUrl = new URL(new URL(currentUrl), loc.trim()).toString();
+                    redirects++;
+                    continue;
+                }
+                if (code < 200 || code >= 400) {
+                    return result;
+                }
+                String ct = conn.getHeaderField("Content-Type");
+                String lowCt = ct != null ? ct.toLowerCase(Locale.ROOT) : "";
+                long totalBytes = -1L;
+                String cr = conn.getHeaderField("Content-Range");
+                if (cr != null) {
+                    java.util.regex.Matcher m = CONTENT_RANGE_TOTAL_PATTERN.matcher(cr);
+                    if (m.find()) {
+                        try { totalBytes = Long.parseLong(m.group(1)); } catch (Exception ignored) {}
+                    }
+                }
+                if (totalBytes <= 0L) {
+                    String cl = conn.getHeaderField("Content-Length");
+                    if (cl != null && !cl.trim().isEmpty()) {
+                        try {
+                            long parsed = Long.parseLong(cl.trim());
+                            if (code != HttpURLConnection.HTTP_PARTIAL || parsed > 65536L) {
+                                totalBytes = parsed;
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                }
+                if (totalBytes > 0L) {
+                    result.put("contentLengthBytes", totalBytes);
+                }
+
+                // Reject fake HTML / image / JSON responses posing as video URLs
+                if (!isHls && (lowCt.startsWith("text/html") || lowCt.startsWith("image/") || lowCt.startsWith("application/json"))) {
+                    result.put("probeStatus", "tiny_ad_clip");
+                    result.put("adSuspect", true);
+                    return result;
+                }
+
+                if (isHls) {
+                    in = new BufferedInputStream(conn.getInputStream());
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    int n;
+                    int totalRead = 0;
+                    while (totalRead < 65536 && (n = in.read(buf, 0, Math.min(buf.length, 65536 - totalRead))) != -1) {
+                        bos.write(buf, 0, n);
+                        totalRead += n;
+                    }
+                    String body = bos.toString("UTF-8").replace("\uFEFF", "").trim();
+                    if (body.startsWith("#EXTM3U")) {
+                        if (body.contains("#EXT-X-STREAM-INF:")) {
+                            result.put("probeStatus", "verified_real");
+                            return result;
+                        }
+                        double sumSec = 0.0;
+                        java.util.regex.Matcher em = EXTINF_DURATION_PATTERN.matcher(body);
+                        while (em.find()) {
+                            try { sumSec += Double.parseDouble(em.group(1)); } catch (Exception ignored) {}
+                        }
+                        if (sumSec > 0.0) {
+                            result.put("durationSec", Math.round(sumSec * 10.0) / 10.0);
+                            if (sumSec >= REAL_FEATURE_HLS_MIN_SEC) {
+                                result.put("probeStatus", "verified_real");
+                            } else if (sumSec < TINY_AD_HLS_MAX_SEC && body.contains("#EXT-X-ENDLIST")) {
+                                result.put("probeStatus", "tiny_ad_clip");
+                                result.put("adSuspect", true);
+                            } else if (sumSec < REAL_FEATURE_HLS_MIN_SEC && body.contains("#EXT-X-ENDLIST")) {
+                                result.put("probeStatus", "short_clip");
+                            } else if (totalRead >= 65000 && sumSec >= 40.0) {
+                                // First 64KB already holds >40s of segments => almost certainly a long feature playlist
+                                result.put("probeStatus", "verified_real");
+                            }
+                        } else if (totalRead >= 16384 && !body.contains("#EXT-X-ENDLIST")) {
+                            result.put("probeStatus", "verified_real");
+                        }
+                    } else if (lowCt.startsWith("text/html") || lowCt.startsWith("image/")) {
+                        result.put("probeStatus", "tiny_ad_clip");
+                        result.put("adSuspect", true);
+                    }
+                    return result;
+                }
+
+                // Direct MP4 / DASH size classification
+                if (totalBytes >= REAL_FEATURE_MP4_MIN_BYTES) {
+                    result.put("probeStatus", "verified_real");
+                } else if (totalBytes > 0L && totalBytes < TINY_AD_MP4_MAX_BYTES) {
+                    result.put("probeStatus", "tiny_ad_clip");
+                    result.put("adSuspect", true);
+                } else if (totalBytes >= TINY_AD_MP4_MAX_BYTES && totalBytes < REAL_FEATURE_MP4_MIN_BYTES) {
+                    result.put("probeStatus", "short_clip");
+                }
+                return result;
+            }
+        } catch (Exception ignored) {
+            // Keep probeStatus = "unknown" so anti-hotlink streams are never discarded
+        } finally {
+            try { if (in != null) in.close(); } catch (Exception ignored) {}
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }
+        }
+        return result;
+    }
+
+    static boolean isStreamVerifiedReal(JSONObject item) {
+        if (item == null) return false;
+        if (item.optBoolean("adSuspect", false)) return false;
+        String ps = item.optString("probeStatus", "");
+        if ("verified_real".equals(ps)) return true;
+        if ("tiny_ad_clip".equals(ps)) return false;
+        long bytes = item.optLong("contentLengthBytes", 0L);
+        if (bytes >= REAL_FEATURE_MP4_MIN_BYTES) return true;
+        double dur = item.optDouble("durationSec", 0.0);
+        return dur >= REAL_FEATURE_HLS_MIN_SEC;
+    }
+
+    static boolean isStreamAdOrTinyClip(JSONObject item) {
+        if (item == null) return false;
+        if (item.optBoolean("adSuspect", false)) return true;
+        String ps = item.optString("probeStatus", "");
+        if ("tiny_ad_clip".equals(ps)) return true;
+        long bytes = item.optLong("contentLengthBytes", 0L);
+        if (bytes > 0L && bytes < TINY_AD_MP4_MAX_BYTES) return true;
+        double dur = item.optDouble("durationSec", 0.0);
+        return dur > 0.0 && dur < TINY_AD_HLS_MAX_SEC;
+    }
+
     private static int streamCandidateRank(JSONObject item) {
-        String u = item.optString("streamUrl", "").toLowerCase(Locale.ROOT);
+        String u = item.optString("streamUrl", item.optString("url", "")).toLowerCase(Locale.ROOT);
         String t = item.optString("streamType", "").toLowerCase(Locale.ROOT);
         boolean isTxt = Pattern.compile("\\.txt(?:[?#]|$)").matcher(u).find();
         int base;
         if ("hls".equals(t) || u.contains(".m3u8") || u.contains("/hls") || u.contains("/v/eyj")) {
             base = 0;
-        } else if ("mp4".equals(t) || u.contains(".mp4")) {
-            base = 1;
         } else if ("dash".equals(t) || u.contains(".mpd")) {
+            base = 1;
+        } else if ("mp4".equals(t) || u.contains(".mp4")) {
             base = 2;
         } else {
             base = 3;
         }
-        return base + (isTxt ? 10 : 0);
+        int tierPenalty;
+        if (isStreamVerifiedReal(item)) {
+            tierPenalty = -100;
+        } else if (isStreamAdOrTinyClip(item)) {
+            tierPenalty = 1000;
+        } else if ("short_clip".equals(item.optString("probeStatus", ""))) {
+            tierPenalty = 50;
+        } else {
+            tierPenalty = 0;
+        }
+        return tierPenalty + base + (isTxt ? 10 : 0);
     }
 
     @PluginMethod
@@ -1482,7 +1672,7 @@ public class NativeBrowserPlugin extends Plugin {
                 + "}"
                 + "var cfDetected=Boolean(window._cf_chl_opt||document.querySelector('script[src*=\"/cdn-cgi/challenge-platform/\"],iframe[src*=\"challenges.cloudflare.com\"],#challenge-error-text,#challenge-running,.cf-turnstile,input[name=\"cf-turnstile-response\"]'));"
                 + "var pat=/(?:\\.m3u8|\\.mp4|\\.mpd|\\/hls\\d*\\/|\\/v\\/eyJ|(?:playlist|master|index|chunklist)[^\\/?#]*\\.txt)(?:[\\/?#]|$)/i;"
-                + "var skip=/(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|:\\/\\/(?:sample|preview|trailer|ads?)\\.|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop)\\.|\\/hls\\/\\d{6,}\\/master\\/|preview|trailer|thumb|sample|banner|preroll|pre-roll|vast|vpaid|adserver|popunder|doubleclick|googlesyndication|analytics)/i;"
+                + "var skip=/(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|:\\/\\/(?:sample|preview|trailer|ads?)\\.|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop)\\.|\\/hls\\/\\d{6,}\\/master\\/|preview|trailer|thumb|sample|banner|preroll|pre-roll|vast|vpaid|adserver|ad[-_]?video|video[-_]?ad|pop[-_]?video|gif[-_]?video|floating[-_]?ad|autoplay[-_]?ad|promo[-_]?video|popunder|doubleclick|googlesyndication|analytics|\\/(?:ads?|promo|sponsors?|creatives?|campaigns?|floating)\\/|[_-](?:ad\\d*|promo|banner)\\.(?:mp4|m3u8|webm))/i;"
                 + "var embedSkip=/(?:google|doubleclick|facebook|twitter|disqus|ads|analytics|recaptcha|challenges\\.cloudflare|t\\.me\\/|telegram\\.|discord\\.|exoclick|tsyndicate|juicyads|trafficjunky|popads|adsterra|hilltopads|magsrv|realsrv)/i;"
                 + "var primaryPlaySel='#start,[id=\"start\"],[id*=\"start-btn\"],[class*=\"start-btn\"],[style*=\"play.png\"],[style*=\"play.svg\"],[style*=\"play.webp\"],[style*=\"play.gif\"],[data-plyr=\"play\"],.plyr__control--overlaid,.plyr__poster,.dplayer-play-icon,.dplayer-mobile-play,.art-icon-state,.art-layer-play,.clappr-play-button,.fp-play,.vjs-big-play-button,.jw-display-icon-container,.ec-play,.fed-play,.play-btn,.play-button,.btn-play,.video-play,.play-overlay,.player-cover,.video-cover,[class*=\"play-icon\"],[class*=\"play-btn\"],[class*=\"btn-play\"],[class*=\"video-play\"],[class*=\"big-play\"],[class*=\"playButton\"],[class*=\"play-layer\"],button[class*=\"play\"],a[class*=\"play\"],[data-action=\"play\"],#play,[role=\"button\"][aria-label*=\"play\" i],[role=\"button\"][aria-label*=\"播放\"],[title*=\"播放\"],button[aria-label*=\"Play\"],button[aria-label*=\"play\"],button[aria-label*=\"播放\"]';"
                 + "var fallbackSourceSel='.dooplay_player_option,ul#playeroptionsul li,[id^=\"option-\"],[data-post][data-nume],ul.tabs li a,.tab-btn,[onclick*=\"play(\" i],.switch-source,.server-item,.mirror-btn,.btn-server,[data-player],[data-embed],[data-server],[data-mirror]';"
@@ -1516,7 +1706,27 @@ public class NativeBrowserPlugin extends Plugin {
                 + "  scanUrlParamsForStream(u,'WebView Iframe 参数直链',location.href);"
                 + "  if(window.__sfCapturedEmbeds.indexOf(u)<0&&window.__sfCapturedEmbeds.length<12)window.__sfCapturedEmbeds.push(u);"
                 + "}"
-                + "function addStream(u,t,lbl,kind,baseHref){"
+                + "function isLikelyAdVideoEl(el,win){"
+                + "  if(!el)return false;"
+                + "  try{"
+                + "    var v=el.tagName==='VIDEO'?el:(el.closest&&el.closest('video'));"
+                + "    var target=v||el;"
+                + "    var ancLink=target.closest&&target.closest('a[href]');"
+                + "    if(ancLink){var al=ancLink.getAttribute('href')||'';if(ancLink.target==='_blank'||(/^https?:\\/\\//i.test(al)&&al.indexOf(location.host)<0))return true;}"
+                + "    var p=target,depth=0;"
+                + "    var adClsRe=/(?:^|[-_\\s])(?:ad|ads|adv|advert|banner|promo|sponsor|float|floating|pop|popup|overlay-ad|side-?bar|widget|casino|betting|app-?dl|tg-?ad|creative)(?:$|[-_\\s\\d])/i;"
+                + "    while(p&&depth<5){var idc=((p.id||'')+' '+(typeof p.className==='string'?p.className:''));if(adClsRe.test(idc))return true;p=p.parentElement;depth++;}"
+                + "    if(v){"
+                + "      var d=Number(v.duration);"
+                + "      if(isFinite(d)&&d>0&&d<60)return true;"
+                + "      var hasCtrl=v.hasAttribute('controls')||Boolean(v.closest&&v.closest('.plyr,.video-js,.dplayer,.artplayer-app,.jwplayer,.MacPlayer,.myui-player,.stui-player'));"
+                + "      if(!hasCtrl&&v.hasAttribute('loop')&&(v.hasAttribute('muted')||v.muted)&&v.hasAttribute('autoplay'))return true;"
+                + "      var r=v.getBoundingClientRect();if(r.width>0&&r.height>0&&(r.width<240||r.height<120)&&!hasCtrl)return true;"
+                + "    }"
+                + "  }catch(e){}"
+                + "  return false;"
+                + "}"
+                + "function addStream(u,t,lbl,kind,baseHref,extraMeta){"
                 + "  if(!u||typeof u!=='string')return;"
                 + "  u=u.trim();if(!/^https?:\\/\\//i.test(u))return;"
                 + "  if(kind!=='extm3u'&&skip.test(u))return;"
@@ -1527,6 +1737,8 @@ public class NativeBrowserPlugin extends Plugin {
                 + "  var refOrigin=location.origin;try{refOrigin=new URL(refBase).origin;}catch(e){}"
                 + "  var rec={streamUrl:u,streamType:st,referer:refOrigin+'/',origin:refOrigin,serverLabel:lbl||'WebView DOM/API 捕流'};"
                 + "  if(kind)rec.sniffKind=kind;"
+                + "  if(extraMeta&&extraMeta.adSuspect)rec.adSuspect=true;"
+                + "  if(extraMeta&&typeof extraMeta.durationSec==='number'&&isFinite(extraMeta.durationSec)&&extraMeta.durationSec>0)rec.durationSec=Math.round(extraMeta.durationSec*10)/10;"
                 + "  window.__sfCapturedStreams.push(rec);"
                 + "}"
                 + "function looksLikeExtM3u(txt){"
@@ -1655,10 +1867,13 @@ public class NativeBrowserPlugin extends Plugin {
                 + "  try{var mediaNodes=doc.querySelectorAll('video,video source,source,[data-setup],[data-file],[data-video],[data-src],[data-hls]');"
                 + "  for(var i=0;i<mediaNodes.length&&i<40;i++){"
                 + "    var el=mediaNodes[i];"
+                + "    var elAd=isLikelyAdVideoEl(el,win);"
+                + "    var elV=el.tagName==='VIDEO'?el:(el.closest&&el.closest('video'));"
+                + "    var elDur=(elV&&isFinite(Number(elV.duration))&&Number(elV.duration)>0)?Number(elV.duration):0;"
                 + "    ['src','data-src','data-file','data-video','data-hls','data-url'].forEach(function(a){"
                 + "      var v=el.getAttribute&&el.getAttribute(a);"
                 + "      if(v&&!/^blob:/i.test(v)){"
-                + "        try{var abs=new URL(v,baseHref).href;if(pat.test(abs)||el.tagName==='VIDEO'||el.tagName==='SOURCE')addStream(abs,el.getAttribute('type')&&el.getAttribute('type').indexOf('mpegurl')>=0?'hls':'','WebView <video>/<source>','',baseHref);}catch(e){}"
+                + "        try{var abs=new URL(v,baseHref).href;if(pat.test(abs)||el.tagName==='VIDEO'||el.tagName==='SOURCE')addStream(abs,el.getAttribute('type')&&el.getAttribute('type').indexOf('mpegurl')>=0?'hls':'','WebView <video>/<source>','',baseHref,{adSuspect:elAd,durationSec:elDur});}catch(e){}"
                 + "      }"
                 + "    });"
                 + "    var ds=el.getAttribute&&el.getAttribute('data-setup');"
@@ -1691,7 +1906,7 @@ public class NativeBrowserPlugin extends Plugin {
                 + "  if(clickedThisTick===0){"
                 + "    try{var bgDivs=doc.querySelectorAll('div,a,button,span');for(var bi=0;bi<bgDivs.length&&bi<160;bi++){var bd=bgDivs[bi];if(bd.__sfBgClicked&&!allowRetryClick)continue;var bcs=win.getComputedStyle(bd);if(bcs.display==='none'||bcs.visibility==='hidden')continue;if(!/play\\.(?:png|svg|webp|gif)/i.test(bcs.backgroundImage||''))continue;try{if(bd.scrollIntoView)bd.scrollIntoView({block:'center',inline:'center'});}catch(e){}var br2=bd.getBoundingClientRect();if(br2.width<36||br2.height<36)continue;bd.__sfBgClicked=true;clickedThisTick++;fireClick(bd,win);window.__sfTapTarget=toNormTap(offX+br2.left+br2.width/2,offY+br2.top+br2.height/2,'bg_play','');break;}}catch(e){}"
                 + "  }"
-                + "  try{var vids=doc.querySelectorAll('video');for(var vi=0;vi<vids.length&&vi<4;vi++){var vd=vids[vi];vd.muted=true;vd.volume=0;if(vd.paused&&typeof vd.play==='function'){var pr2=vd.play();if(pr2&&typeof pr2.catch==='function')pr2.catch(function(){});}if((!vd.__sfClicked||allowRetryClick)&&clickedThisTick<3){vd.__sfClicked=true;clickedThisTick++;try{if(vd.scrollIntoView)vd.scrollIntoView({block:'center',inline:'center'});var vr=vd.getBoundingClientRect();if(vr.width>80&&vr.height>60){window.__sfTapTarget=toNormTap(offX+vr.left+vr.width/2,offY+vr.top+vr.height/2,'video','');}fireClick(vd,win);}catch(e){}}}}catch(e){}"
+                + "  try{var rawVids=Array.prototype.slice.call(doc.querySelectorAll('video'));var realVids=[];for(var vi=0;vi<rawVids.length&&vi<12;vi++){var rv=rawVids[vi];if(isLikelyAdVideoEl(rv,win))continue;var rvr=rv.getBoundingClientRect();realVids.push({el:rv,area:Math.max(0,rvr.width)*Math.max(0,rvr.height)});}realVids.sort(function(a,b){return b.area-a.area;});for(var rvi=0;rvi<realVids.length&&rvi<3;rvi++){var vd=realVids[rvi].el;vd.muted=true;vd.volume=0;if(vd.paused&&typeof vd.play==='function'){var pr2=vd.play();if(pr2&&typeof pr2.catch==='function')pr2.catch(function(){});}if((!vd.__sfClicked||allowRetryClick)&&clickedThisTick<3){vd.__sfClicked=true;clickedThisTick++;try{if(vd.scrollIntoView)vd.scrollIntoView({block:'center',inline:'center'});var vr=vd.getBoundingClientRect();if(vr.width>120&&vr.height>80&&!window.__sfSavedLocked){window.__sfTapTarget=toNormTap(offX+vr.left+vr.width/2,offY+vr.top+vr.height/2,'video','');}fireClick(vd,win);}catch(e){}}}}catch(e){}"
                 + "  if(!window.__sfTapTarget){"
                 + "    var bestBox=doc.querySelector(boxSel);"
                 + "    if(bestBox){"
@@ -1744,13 +1959,18 @@ public class NativeBrowserPlugin extends Plugin {
                 final Runnable[] timeoutHolder = new Runnable[1];
                 final long startedAt = System.currentTimeMillis();
                 final long[] deadlineAtRef = new long[]{startedAt + timeoutMs};
-                final long[] firstCleanStreamAt = new long[]{0L};
+                final long[] verifiedRealStreamAt = new long[]{0L};
+                final long[] fallbackUnknownStreamAt = new long[]{0L};
+                final boolean[] fallbackIsMp4Ref = new boolean[]{false};
+                final boolean[] hasVerifiedRealRef = new boolean[]{false};
+                final int[] filteredAdClipCountRef = new int[]{0};
                 final long[] firstChallengeAt = new long[]{0L};
                 final boolean[] challengeDetectedRef = new boolean[]{false};
                 final boolean[] embedAutoLoaded = new boolean[]{false};
                 final int[] embedDrillCountRef = new int[]{0};
                 final long[] lastEmbedDrillAtRef = new long[]{0L};
                 final Set<String> triedEmbeds = Collections.synchronizedSet(new LinkedHashSet<String>());
+                final Set<String> probedUrls = Collections.synchronizedSet(new LinkedHashSet<String>());
                 final String[] activeEmbedUrlRef = new String[]{""};
                 final int[] realTapCountRef = new int[]{0};
                 final long[] lastRealTapAtRef = new long[]{0L};
@@ -1761,6 +1981,61 @@ public class NativeBrowserPlugin extends Plugin {
                 final List<JSONObject> capturedApis = Collections.synchronizedList(new ArrayList<JSONObject>());
                 final Set<String> capturedEmbeds = Collections.synchronizedSet(new LinkedHashSet<String>());
                 final List<String> logs = Collections.synchronizedList(new ArrayList<String>());
+
+                class StreamProbeRunner {
+                    void schedule(final JSONObject item) {
+                        if (item == null || settled.get()) return;
+                        final String sUrl = item.optString("streamUrl", "");
+                        if (sUrl.isEmpty() || !probedUrls.add(sUrl) || probedUrls.size() > 14) return;
+                        if (item.optBoolean("adSuspect", false)) {
+                            try { item.put("probeStatus", "tiny_ad_clip"); } catch (Exception ignored) {}
+                            filteredAdClipCountRef[0] += 1;
+                            return;
+                        }
+                        try { item.put("probeStatus", "pending"); } catch (Exception ignored) {}
+                        final String sType = item.optString("streamType", normalizeCapturedStreamType(sUrl));
+                        final String sRef = item.optString("referer", targetUrl);
+                        final String sOri = item.optString("origin", "");
+                        final String sUa = item.optString("userAgent", chosenUa);
+                        final String sCk = readCookiesForUrl(sUrl);
+                        new Thread(new Runnable() {
+                            @Override
+                            public void run() {
+                                JSONObject meta = probeStreamMetadata(sUrl, sType, sRef, sOri, sUa, sCk, useProxy);
+                                if (settled.get()) return;
+                                String pStatus = meta.optString("probeStatus", "unknown");
+                                try {
+                                    item.put("probeStatus", pStatus);
+                                    if (meta.has("contentLengthBytes")) item.put("contentLengthBytes", meta.optLong("contentLengthBytes"));
+                                    if (meta.has("durationSec")) item.put("durationSec", meta.optDouble("durationSec"));
+                                    if (meta.optBoolean("adSuspect", false)) item.put("adSuspect", true);
+                                } catch (Exception ignored) {}
+                                long now = System.currentTimeMillis();
+                                boolean isTxt = Pattern.compile("\\.txt(?:[?#]|$)").matcher(sUrl.toLowerCase(Locale.ROOT)).find();
+                                if ("verified_real".equals(pStatus)) {
+                                    hasVerifiedRealRef[0] = true;
+                                    if (!isTxt && verifiedRealStreamAt[0] == 0L) {
+                                        verifiedRealStreamAt[0] = now;
+                                    }
+                                    long cl = meta.optLong("contentLengthBytes", 0L);
+                                    double ds = meta.optDouble("durationSec", 0.0);
+                                    String info = cl > 0L ? (Math.round(cl / (1024f * 1024f)) + "MB") : (ds > 0 ? Math.round(ds) + "s" : "HLS主清单");
+                                    logs.add("已验证大文件/正片流（" + info + "）");
+                                } else if ("tiny_ad_clip".equals(pStatus)) {
+                                    filteredAdClipCountRef[0] += 1;
+                                    logs.add("已自动过滤动态广告/小文件短流");
+                                } else if (!isTxt && !"short_clip".equals(pStatus)) {
+                                    boolean isMp4 = "mp4".equalsIgnoreCase(sType) && !sUrl.toLowerCase(Locale.ROOT).contains(".m3u8");
+                                    if (fallbackUnknownStreamAt[0] == 0L || (fallbackIsMp4Ref[0] && !isMp4)) {
+                                        fallbackUnknownStreamAt[0] = now;
+                                        fallbackIsMp4Ref[0] = isMp4;
+                                    }
+                                }
+                            }
+                        }, "sf-stream-probe").start();
+                    }
+                }
+                final StreamProbeRunner scheduleProbe = new StreamProbeRunner();
 
                 final WebView wv = new WebView(activity);
                 activeHiddenWebViews.add(wv);
@@ -1931,11 +2206,10 @@ public class NativeBrowserPlugin extends Plugin {
                                     if (!reqOrigin.isEmpty()) item.put("origin", reqOrigin);
                                     item.put("userAgent", chosenUa);
                                     item.put("serverLabel", "Android WebView 后台抓流");
-                                    capturedStreams.put(reqUrl, item);
-                                    boolean isTxt = Pattern.compile("\\.txt(?:[?#]|$)").matcher(reqUrl.toLowerCase(Locale.ROOT)).find();
-                                    boolean isPlayableDirect = "hls".equals(sType) || "dash".equals(sType) || "mp4".equals(sType);
-                                    if (!isTxt && isPlayableDirect && firstCleanStreamAt[0] == 0L) {
-                                        firstCleanStreamAt[0] = System.currentTimeMillis();
+                                    JSONObject existing = capturedStreams.get(reqUrl);
+                                    if (existing == null) {
+                                        capturedStreams.put(reqUrl, item);
+                                        scheduleProbe.schedule(item);
                                     }
                                 } catch (Exception ignored) {
                                     // ignore JSON record errors
@@ -1965,14 +2239,25 @@ public class NativeBrowserPlugin extends Plugin {
                         if (cookies.isEmpty()) cookies = readCookiesForUrl(targetUrl);
                         destroyHiddenWebView(wv);
 
-                        List<JSONObject> sorted = new ArrayList<>();
+                        List<JSONObject> allCaptured = new ArrayList<>();
                         synchronized (capturedStreams) {
-                            sorted.addAll(capturedStreams.values());
+                            allCaptured.addAll(capturedStreams.values());
                         }
+                        List<JSONObject> nonAdOnly = new ArrayList<>();
+                        for (JSONObject s : allCaptured) {
+                            if (!isStreamAdOrTinyClip(s)) nonAdOnly.add(s);
+                        }
+                        List<JSONObject> sorted = nonAdOnly.isEmpty() ? allCaptured : nonAdOnly;
                         Collections.sort(sorted, new Comparator<JSONObject>() {
                             @Override
                             public int compare(JSONObject a, JSONObject b) {
-                                return Integer.compare(streamCandidateRank(a), streamCandidateRank(b));
+                                int rc = Integer.compare(streamCandidateRank(a), streamCandidateRank(b));
+                                if (rc != 0) return rc;
+                                long sb = b.optLong("contentLengthBytes", 0L) - a.optLong("contentLengthBytes", 0L);
+                                if (Math.abs(sb) > 524288L) return sb > 0 ? 1 : -1;
+                                double dd = b.optDouble("durationSec", 0.0) - a.optDouble("durationSec", 0.0);
+                                if (Math.abs(dd) > 20.0) return dd > 0 ? 1 : -1;
+                                return 0;
                             }
                         });
                         JSArray streamsArr = new JSArray();
@@ -1995,7 +2280,8 @@ public class NativeBrowserPlugin extends Plugin {
                             logs.add("后台抓流检测到交互式人机验证，已提前结束以便一键验证后继续");
                         } else {
                             String gestureTag = savedGestureHint != null ? "有记忆手势" : "无记忆手势";
-                            logs.add("Android WebView 后台抓流完成：捕获 " + sorted.size() + " 条流 / " + apisArr.length() + " 个动态接口 / " + embedsArr.length() + " 个嵌入（" + gestureTag + " · 点击 " + realTapCountRef[0] + " 次）");
+                            String adTag = filteredAdClipCountRef[0] > 0 ? (" · 已过滤广告 " + filteredAdClipCountRef[0]) : "";
+                            logs.add("Android WebView 后台抓流完成：捕获 " + sorted.size() + " 条流 / " + apisArr.length() + " 个动态接口 / " + embedsArr.length() + " 个嵌入（" + gestureTag + " · 点击 " + realTapCountRef[0] + " 次" + adTag + "）");
                         }
                         JSArray logsArr = new JSArray();
                         for (String l : logs) {
@@ -2095,12 +2381,13 @@ public class NativeBrowserPlugin extends Plugin {
                                                             }
                                                         } catch (Exception ignored) {
                                                         }
-                                                        String sType = it.optString("streamType", normalizeCapturedStreamType(u));
-                                                        capturedStreams.put(u, it);
-                                                        boolean isTxt = Pattern.compile("\\.txt(?:[?#]|$)").matcher(u.toLowerCase(Locale.ROOT)).find();
-                                                        boolean isPlayableDirect = "hls".equals(sType) || "dash".equals(sType) || "mp4".equals(sType);
-                                                        if (!isTxt && isPlayableDirect && firstCleanStreamAt[0] == 0L) {
-                                                            firstCleanStreamAt[0] = System.currentTimeMillis();
+                                                        JSONObject existing = capturedStreams.get(u);
+                                                        if (existing == null) {
+                                                            capturedStreams.put(u, it);
+                                                            scheduleProbe.accept(it);
+                                                        } else if (it.optBoolean("adSuspect", false) && !isStreamVerifiedReal(existing)) {
+                                                            existing.put("adSuspect", true);
+                                                            existing.put("probeStatus", "tiny_ad_clip");
                                                         }
                                                     }
                                                 }
@@ -2118,9 +2405,10 @@ public class NativeBrowserPlugin extends Plugin {
                                                         if (isAllowedHttpUrl(em)) capturedEmbeds.add(em);
                                                     }
                                                 }
-                                                // Deliver staged real async MotionEvent taps on hidden WebView for click-to-play lazy players
+                                                // Deliver staged real async MotionEvent taps until a VERIFIED real feature stream is captured
+                                                // (dynamic ad MP4 banners NEVER stop clicking the real player below!)
                                                 long tapNow = System.currentTimeMillis();
-                                                if (capturedStreams.isEmpty()
+                                                if (!hasVerifiedRealRef[0]
                                                         && !pageCf
                                                         && !tapInFlightRef[0]
                                                         && realTapCountRef[0] < 6
@@ -2165,18 +2453,26 @@ public class NativeBrowserPlugin extends Plugin {
                                         }
 
                                         long now = System.currentTimeMillis();
-                                        if (firstCleanStreamAt[0] > 0L && (now - firstCleanStreamAt[0]) >= 450L) {
+                                        if (verifiedRealStreamAt[0] > 0L && (now - verifiedRealStreamAt[0]) >= 650L) {
+                                            finishSniff.run();
+                                            return;
+                                        }
+                                        // Only fall back to an unverified stream after generous grace so real feature streams below still win
+                                        long unknownGraceMs = fallbackIsMp4Ref[0] ? 5500L : 3800L;
+                                        if (verifiedRealStreamAt[0] == 0L
+                                                && fallbackUnknownStreamAt[0] > 0L
+                                                && (now - fallbackUnknownStreamAt[0]) >= unknownGraceMs) {
                                             finishSniff.run();
                                             return;
                                         }
                                         // Give saved gesture taps enough time to trigger iframe playback before drilling away
                                         long initialDrillDelay = (savedGestureHint != null) ? 3600L : 2400L;
                                         boolean savedTapGraceMet = (savedGestureHint == null) || realTapCountRef[0] >= 2 || (now - startedAt) >= 4200L;
-                                        // Multi-iframe universal embed drill-in (up to 2 candidate player iframes)
+                                        // Multi-iframe universal embed drill-in continues even if only tiny ad clips appeared!
                                         boolean canDrillNext = embedDrillCountRef[0] == 0
                                                 ? ((now - startedAt) >= initialDrillDelay && savedTapGraceMet)
                                                 : (embedDrillCountRef[0] < 2 && (now - lastEmbedDrillAtRef[0]) >= 4200L);
-                                        if (capturedStreams.isEmpty()
+                                        if (!hasVerifiedRealRef[0]
                                                 && canDrillNext
                                                 && firstChallengeAt[0] == 0L
                                                 && !capturedEmbeds.isEmpty()) {
@@ -2222,8 +2518,8 @@ public class NativeBrowserPlugin extends Plugin {
                                                 wv.loadUrl(chosenEmbed, embedHdrs);
                                             }
                                         }
-                                        // Early exit if interactive CF challenge persists past 2.8s with no streams
-                                        if (capturedStreams.isEmpty()
+                                        // Early exit if interactive CF challenge persists past 2.8s with no verified streams
+                                        if (!hasVerifiedRealRef[0]
                                                 && firstChallengeAt[0] > 0L
                                                 && (now - firstChallengeAt[0]) >= 2800L) {
                                             challengeDetectedRef[0] = true;
