@@ -2035,7 +2035,7 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className="animate-sf-toast-in fixed bottom-4 left-4 right-4 sm:left-auto sm:right-5 sm:bottom-5 z-40 sm:max-w-md rounded-xl bg-slate-900/95 backdrop-blur-sm text-white text-xs sm:text-sm py-3 px-4 shadow-xl border border-slate-800 flex items-start justify-between gap-3"
+          className="animate-sf-toast-in fixed bottom-4 left-4 right-4 sm:left-auto sm:right-5 sm:bottom-5 z-[65] sm:max-w-md rounded-xl bg-slate-900/95 backdrop-blur-sm text-white text-xs sm:text-sm py-3 px-4 shadow-xl border border-slate-800 flex items-start justify-between gap-3"
         >
           <span className="leading-relaxed break-all">{notice}</span>
           <button

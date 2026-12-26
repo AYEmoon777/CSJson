@@ -6,6 +6,7 @@ import {
   extractItemsFromGenericJson,
   extractItemsFromXmlFeed,
   isAntiBotChallengeHtml,
+  isAutoPassableJsWafHtml,
   isSpaShellHtml,
   parseCurlCommand,
 } from './fallbackExtract.ts';
@@ -14,6 +15,23 @@ test('isAntiBotChallengeHtml detects Cloudflare and F5 TSPD challenges', () => {
   assert.equal(isAntiBotChallengeHtml('<html><title>Just a moment...</title></html>'), true);
   assert.equal(isAntiBotChallengeHtml('<script src="/TSPD/0823?type=11"></script>'), true);
   assert.equal(isAntiBotChallengeHtml('<html><body><h1>Normal Movies</h1></body></html>'), false);
+});
+
+test('isAutoPassableJsWafHtml distinguishes Baota /robot.php JS check from interactive Turnstile', () => {
+  const baotaHtml = `
+    <html><head><title>人机验证</title></head>
+    <body><h1>防火墙正在检查您的访问</h1><p id="bt-info">正在进行人机识别，请稍等……</p>
+    <script>fetch('/robot.php', { method: 'POST' }).then(() => location.reload());</script></body></html>
+  `;
+  assert.equal(isAutoPassableJsWafHtml(baotaHtml), true);
+  assert.equal(isAntiBotChallengeHtml(baotaHtml), true);
+
+  const turnstileHtml = `
+    <html><head><title>人机验证</title></head>
+    <body><p id="bt-info">正在进行人机识别</p><div class="cf-turnstile" data-sitekey="0x123"></div></body></html>
+  `;
+  assert.equal(isAutoPassableJsWafHtml(turnstileHtml), false);
+  assert.equal(isAntiBotChallengeHtml(turnstileHtml), true);
 });
 
 test('isSpaShellHtml detects empty React/Next mount shells', () => {

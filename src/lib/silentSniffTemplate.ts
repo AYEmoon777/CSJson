@@ -34,8 +34,8 @@ export interface SilentSniffResultInput {
 }
 
 export const SILENT_SNIFF_TEMPLATE_DEFAULTS = {
-  timeoutMs: 12500,
-  embedDrillInDelayMs: 3500,
+  timeoutMs: 16500,
+  embedDrillInDelayMs: 1800,
   maxRoutes: 6,
   maxBatchConcurrency: 2,
 } as const;

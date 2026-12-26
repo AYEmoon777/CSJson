@@ -1729,8 +1729,8 @@ export function ExtractorWorkbench({
               useProxy: isSiteProxyEnabled(siteSnapshot),
             }
           ),
-          45000,
-          '视频解密与分片检验超时（45秒），已自动停止'
+          50000,
+          '视频解密与分片检验超时（50秒），已自动停止'
         );
 
         const resolvedDetailUrl = result.verification.testedDetailUrl || effectiveDetailUrl || '';
@@ -1791,12 +1791,20 @@ export function ExtractorWorkbench({
             mediaProxyToken: result.mediaProxyToken,
             cachedAt: Date.now(),
           };
+          const resolvedKey = cacheKeyFor(siteId, resolvedDetailUrl);
+          const effectiveKey =
+            effectiveDetailUrl && effectiveDetailUrl !== resolvedDetailUrl
+              ? cacheKeyFor(siteId, effectiveDetailUrl)
+              : null;
+          videoPlaybackCacheRef.current = {
+            ...videoPlaybackCacheRef.current,
+            [resolvedKey]: entry,
+            ...(effectiveKey ? { [effectiveKey]: entry } : {}),
+          };
           setVideoPlaybackCache((prev) => ({
             ...prev,
-            [cacheKeyFor(siteId, resolvedDetailUrl)]: entry,
-            ...(effectiveDetailUrl && effectiveDetailUrl !== resolvedDetailUrl
-              ? { [cacheKeyFor(siteId, effectiveDetailUrl)]: entry }
-              : {}),
+            [resolvedKey]: entry,
+            ...(effectiveKey ? { [effectiveKey]: entry } : {}),
           }));
         }
 
@@ -1858,6 +1866,10 @@ export function ExtractorWorkbench({
               latestResolvedEntry = {
                 ...existing,
                 verification: result.verification,
+              };
+              videoPlaybackCacheRef.current = {
+                ...videoPlaybackCacheRef.current,
+                [key]: latestResolvedEntry,
               };
             }
             setVideoPlaybackCache((prev) => {
@@ -2653,6 +2665,9 @@ export function ExtractorWorkbench({
               focusOnClick: true,
               siteOverride: site,
               parentCatalogOverride: catalog,
+              ...(cached
+                ? { forceRefresh: true, enableBrowserSniffOverride: true }
+                : {}),
               onResolved: (entry) => {
                 void launchEntry(entry).then(finish);
               },
@@ -6956,6 +6971,12 @@ export function ExtractorWorkbench({
                                 cachedUrls={cachedEpUrls}
                                 busyUrls={busyEpUrls}
                                 onSelectEpisode={(ep) => {
+                                  const cachedEp = videoPlaybackCacheRef.current[cacheKeyFor(selectedSite.id, ep.url)];
+                                  const hasPlayableEp = Boolean(
+                                    cachedEp?.verification?.routes?.some(
+                                      (r) => r.playable && !r.isAdSuspect && !r.isShortClip
+                                    )
+                                  );
                                   void handleVerifyPlayback({
                                     detailUrl: ep.url,
                                     query:
@@ -6966,6 +6987,9 @@ export function ExtractorWorkbench({
                                       undefined,
                                     posterUrl: activePoster || undefined,
                                     focusOnClick: true,
+                                    ...(cachedEp && !hasPlayableEp
+                                      ? { forceRefresh: true, enableBrowserSniffOverride: true }
+                                      : {}),
                                   });
                                 }}
                               />

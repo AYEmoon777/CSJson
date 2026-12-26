@@ -23,8 +23,36 @@ export interface StructuredFallbackData {
   hasMp4?: boolean;
 }
 
+export function isAutoPassableJsWafHtml(html: string): boolean {
+  if (!html) return false;
+  // Never classify pages containing explicit interactive captcha widgets as auto-passable
+  const cleaned = html.replace(/cf-turnstile-lazy/gi, '');
+  if (
+    /(?:(?<![a-z0-9_-])(?:cf-turnstile|h-captcha|g-recaptcha)(?![a-z0-9_-])|challenges\.cloudflare\.com\/turnstile|js\.hcaptcha\.com|google\.com\/recaptcha)/i.test(
+      cleaned
+    )
+  ) {
+    return false;
+  }
+  const hasBaotaCheck =
+    /防火墙正在检查您的访问|正在进行人机识别|id=["']bt-info["']|action=["'][^"']*\/robot\.php|fetch\(\s*['"][^'"]*\/robot\.php/i.test(
+      html
+    ) ||
+    (/<title>[^<]*人机验证[^<]*<\/title>/i.test(html) && /\/robot\.php/i.test(html));
+  if (!hasBaotaCheck) return false;
+  const visibleTextLen = html
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\s+/g, '').length;
+  return visibleTextLen < 1200;
+}
+
 export function isAntiBotChallengeHtml(html: string): boolean {
   if (!html) return false;
+  if (isAutoPassableJsWafHtml(html)) {
+    return true;
+  }
   // Strong real challenge signatures (active interstitials, F5 TSPD, Akamai/Incapsula blocks)
   if (
     /cf-browser-verification|<title>[^<]*(?:just a moment|checking (?:your )?browser)|attention required!\s*\|\s*cloudflare|checking (?:your )?browser before accessing|please wait while we validate your connection|performing security verification|verify you are human|\/TSPD\/|bobcmn|__?cf_chl_opt|__cf_chl_tk|__cf_chl_rt_tk|_abck|incapsula|cf-error-details|enable javascript and cookies to continue/i.test(

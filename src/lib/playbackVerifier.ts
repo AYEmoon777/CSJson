@@ -3617,10 +3617,10 @@ export async function verifyPlayableStreamsForDetailPage(
         : '正在启动后台静默 WebView 渲染抓流模板...'
     );
     const sniff =
-      (await withSoftTimeout(options.onBrowserSniffFallback(detailUrl), 18000)) ?? {
+      (await withSoftTimeout(options.onBrowserSniffFallback(detailUrl), 22000)) ?? {
         used: true,
         available: true,
-        error: '后台静默抓流超时（18秒），已自动结束',
+        error: '后台静默抓流超时（22秒），已自动结束',
         capturedApis: [],
         streams: [],
         logs: ['后台静默抓流超时已跳过'],

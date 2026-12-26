@@ -1310,8 +1310,8 @@ export async function verifySitePlaybackSmart(
   if (isNativeAndroidApp() && !hasExplicitBackend) {
     return withClientTimeout(
       runOnDevice(),
-      38000,
-      '播放解密与分片检验超时（38秒），已自动停止'
+      44000,
+      '播放解密与分片检验超时（44秒），已自动停止'
     );
   }
 
@@ -1334,13 +1334,13 @@ export async function verifySitePlaybackSmart(
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       },
-      42000,
-      '播放解密与分片检验超时（42秒），已自动停止',
+      46000,
+      '播放解密与分片检验超时（46秒），已自动停止',
       effectiveUseProxy
     );
     const contentType = (resp.headers.get('content-type') || '').toLowerCase();
     if (!contentType.includes('application/json')) {
-      return withClientTimeout(runOnDevice(), 38000, '播放解密与分片检验超时（38秒），已自动停止');
+      return withClientTimeout(runOnDevice(), 44000, '播放解密与分片检验超时（44秒），已自动停止');
     }
     const data = (await resp.json()) as SmartVerifyPlaybackResult & { error?: string };
     if (!resp.ok) {
@@ -1351,7 +1351,7 @@ export async function verifySitePlaybackSmart(
     if (err instanceof Error && !/failed to fetch|networkerror|load failed|json/i.test(err.message)) {
       throw err;
     }
-    return withClientTimeout(runOnDevice(), 38000, '播放解密与分片检验超时（38秒），已自动停止');
+    return withClientTimeout(runOnDevice(), 44000, '播放解密与分片检验超时（44秒），已自动停止');
   }
 }
 

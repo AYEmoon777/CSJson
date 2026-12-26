@@ -2,7 +2,7 @@ import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { BrowserSniffCandidate, BrowserSniffResult } from '../src/lib/playbackVerifier.ts';
-import { isAntiBotChallengeHtml } from '../src/lib/fallbackExtract.ts';
+import { isAntiBotChallengeHtml, isAutoPassableJsWafHtml } from '../src/lib/fallbackExtract.ts';
 import { isPrivateIp, validatePublicUrl } from '../src/lib/ssrf.ts';
 
 const DEFAULT_SNIFF_UA =
@@ -48,6 +48,7 @@ const inFlightOriginHtml = new Map<string, Promise<HeadlessHtmlResult>>();
 
 function isExplicitInteractiveChallenge(html: string): boolean {
   if (!html) return false;
+  if (isAutoPassableJsWafHtml(html)) return false;
   const cleaned = html.replace(/cf-turnstile-lazy/gi, '');
   return /(?:(?<![a-z0-9_-])(?:cf-turnstile|h-captcha|g-recaptcha)(?![a-z0-9_-])|challenges\.cloudflare\.com\/turnstile|js\.hcaptcha\.com|google\.com\/recaptcha|performing security verification|verify you are human|just a moment|checking your browser)/i.test(
     cleaned
@@ -834,8 +835,8 @@ export async function sniffPlaybackInHeadlessBrowser(
     logs.push(`无头浏览器正在加载：${detailUrl}`);
     await page.goto(detailUrl, { waitUntil: 'domcontentloaded', timeout: Math.min(timeoutMs, 15000) });
 
-    // Wait out automatic Cloudflare JS browser checks before probing players
-    const chlDeadline = Date.now() + 7000;
+    // Wait out automatic Cloudflare / Baota JS browser checks before probing players
+    const chlDeadline = Date.now() + 8500;
     while (Date.now() < chlDeadline) {
       let currentHtml = '';
       try {
@@ -844,7 +845,11 @@ export async function sniffPlaybackInHeadlessBrowser(
         await page.waitForLoadState('domcontentloaded', { timeout: 2500 }).catch(() => {});
         currentHtml = await page.content().catch(() => '');
       }
-      if (currentHtml.length > 400 && !isAntiBotChallengeHtml(currentHtml)) {
+      if (
+        currentHtml.length > 400 &&
+        !isAntiBotChallengeHtml(currentHtml) &&
+        !isAutoPassableJsWafHtml(currentHtml)
+      ) {
         break;
       }
       await page.waitForTimeout(550);
@@ -874,9 +879,19 @@ export async function sniffPlaybackInHeadlessBrowser(
       for (const frame of page.frames()) {
         if (streams.length > 0) break;
         for (const selector of [
+          '#start',
+          '[id*="start-btn"]',
+          '[class*="start-btn"]',
+          '[style*="play.png"]',
+          '[style*="play.svg"]',
+          '[style*="play.webp"]',
+          '[style*="play.gif"]',
           '[data-plyr="play"]',
           '.plyr__control--overlaid',
           '.dplayer-play-icon',
+          '.dplayer-mobile-play',
+          '.art-video-player',
+          '.art-layer-play',
           '.art-icon-state',
           '.vjs-big-play-button',
           '.jw-display-icon-container',
@@ -898,6 +913,29 @@ export async function sniffPlaybackInHeadlessBrowser(
             }
           } catch {
             // ignore
+          }
+        }
+        if (streams.length === 0) {
+          try {
+            const clickedBg = await frame.evaluate(() => {
+              const els = document.querySelectorAll('div,a,button,span');
+              for (let i = 0; i < els.length && i < 200; i++) {
+                const el = els[i] as HTMLElement;
+                const cs = window.getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+                if (!/play\.(?:png|svg|webp|gif)/i.test(cs.backgroundImage || '')) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 40 || r.height < 40) continue;
+                el.click();
+                return true;
+              }
+              return false;
+            });
+            if (clickedBg) {
+              await page.waitForTimeout(1800);
+            }
+          } catch {
+            // ignore cross-origin or detached frame errors
           }
         }
       }
