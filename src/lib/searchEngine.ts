@@ -525,33 +525,51 @@ export function parseDetailPageAsSearchItem(
       .trim();
 
   const candidates = [
-    $('.stui-content__detail h1, .module-info-heading h1, .hl-dc-title, .detail-info h1, h1.title').first().text(),
+    $('.stui-content__detail h1, .module-info-heading h1, .hl-dc-title, .detail-info h1, h1.section__title, h1.title').first().text(),
     $('meta[property="og:title"]').attr('content') || '',
     $('main h1, article h1, h1').first().text(),
     pageTitleText,
   ]
     .map((s) => cleanDetailTitle(s || ''))
-    .filter((s) => s.length >= 1 && s.length <= 100 && !ACTION_TITLE_NOISE_RE.test(s));
+    .filter((s) => s.length >= 1 && s.length <= 320 && !ACTION_TITLE_NOISE_RE.test(s));
 
   const title = candidates[0];
   if (!title) return null;
 
   // Guard against soft-404 homepage fallback: detail page should have a player/episode link or detail metadata
   const hasDetailSignals =
-    $('a[href*="/player/"], a[href*="/vodplay/"], a[href*="/play/"], .stui-content__playlist, .module-play-list, .stui-content__detail, .module-info-heading').length > 0 ||
+    $('a[href*="/player/"], a[href*="/vodplay/"], a[href*="/play/"], .stui-content__playlist, .module-play-list, .stui-content__detail, .module-info-heading, .card__meta').length > 0 ||
     /详情介绍|主演|导演|立即播放|线路|选集|player_aaaa/i.test(trimmed);
   if (!hasDetailSignals) return null;
 
-  const posterEl = $(
-    '.stui-content__thumb img, .stui-content__thumb a[data-original], .module-info-poster img, .hl-item-thumb, .detail-pic img, img.lazyload, [data-original]'
-  ).first();
+  const isPlaceholderSingle = (val: string) =>
+    !val ||
+    /^data:image\//i.test(val) ||
+    /(?:blank|spacer|transparent|loading|placeholder|1x1|no[-_]?(?:image|cover|poster)|default[-_]?(?:cover|poster|thumb|image|img))\.(?:gif|png|jpe?g|webp|svg)(?:[?#]|$)/i.test(
+      val
+    ) ||
+    /\/(?:flag|flags|badge|badges|icon|icons|emoji|avatar|logo)\//i.test(val);
+
+  const singlePosterCandidates: Array<string | undefined> = [];
+  $(
+    'img.cover, img.poster, .card__cover img, .stui-content__thumb img, .stui-content__thumb a[data-original], .module-info-poster img, .hl-item-thumb, .detail-pic img, video[poster]'
+  ).each((_, el) => {
+    const node = $(el);
+    singlePosterCandidates.push(
+      node.attr('poster'),
+      node.attr('data-original'),
+      node.attr('data-src'),
+      node.attr('data-lazy-src'),
+      node.attr('src')
+    );
+  });
+  singlePosterCandidates.push(
+    $('meta[property="og:image:secure_url"]').attr('content'),
+    $('meta[property="og:image"]').attr('content'),
+    $('meta[name="twitter:image"]').attr('content')
+  );
   const posterRaw =
-    $('meta[property="og:image"]').attr('content') ||
-    posterEl.attr('data-original') ||
-    posterEl.attr('data-src') ||
-    posterEl.attr('data-lazy-src') ||
-    posterEl.attr('src') ||
-    '';
+    singlePosterCandidates.find((c) => c && !isPlaceholderSingle(c.trim()))?.trim() || '';
   const posterUrl = normalizeSafeUrl(posterRaw, baseUrl);
   const badge = $('.stui-content__thumb .pic-text, .module-item-note, .pic-text')
     .first()
@@ -2051,7 +2069,7 @@ function extractCardFromElement(
     }
   }
   const headingEl = node
-    .find('.module-card-item-title, .module-poster-item-title, .hl-item-title, .public-list-subtitle, .title, .name, h1, h2, h3, h4')
+    .find('.card__title, .module-card-item-title, .module-poster-item-title, .hl-item-title, .public-list-subtitle, .title, .name, h1, h2, h3, h4')
     .first();
   if (headingEl.length > 0) {
     titleCandidates.push(headingEl.attr('title'), headingEl.text());
@@ -2064,17 +2082,17 @@ function extractCardFromElement(
 
   const title = titleCandidates
     .map((t) => (t || '').replace(/\s+/g, ' ').trim())
-    .find((t) => t.length >= 1 && t.length <= 120 && !isAdOrNoiseTitle(t));
+    .find((t) => t.length >= 1 && t.length <= 360 && !isAdOrNoiseTitle(t));
 
   if (!title || isExternalSocialOrPromoUrl(fullUrl, title)) return null;
 
   const isPlaceholderPoster = (val: string) =>
     !val ||
     /^data:image\//i.test(val) ||
-    /(?:blank|spacer|transparent|loading|placeholder|1x1|no-?image|default-?thumb)\.(?:gif|png|jpe?g|webp|svg)(?:[?#]|$)/i.test(
+    /(?:blank|spacer|transparent|loading|placeholder|1x1|no[-_]?(?:image|cover|poster)|default[-_]?(?:cover|poster|thumb|image|img))\.(?:gif|png|jpe?g|webp|svg)(?:[?#]|$)/i.test(
       val
     ) ||
-    /\/(?:flag|flags|badge|badges|icon|icons|emoji|avatar)\//i.test(val);
+    /\/(?:flag|flags|badge|badges|icon|icons|emoji|avatar|logo)\//i.test(val);
   const firstFromSrcset = (raw: string | undefined): string => {
     if (!raw) return '';
     const entries = raw
@@ -2169,7 +2187,7 @@ function extractCardFromElement(
     .trim()
     .slice(0, 28);
 
-  return { title: title.slice(0, 100), url: fullUrl, posterUrl, badge };
+  return { title: title.slice(0, 140), url: fullUrl, posterUrl, badge };
 }
 
 /**
@@ -2304,6 +2322,12 @@ export function parseSearchResponse(
   if (bestDirectMatches <= 0) {
     const linkItems: SampleVideoItem[] = [];
     const seen = new Set<string>();
+    let baseHost = '';
+    try {
+      baseHost = new URL(baseUrl).hostname.toLowerCase().replace(/^www\./, '');
+    } catch {
+      baseHost = '';
+    }
     $('a[href]').each((_, el) => {
       if (linkItems.length >= 30) return;
       const a = $(el);
@@ -2313,18 +2337,30 @@ export function parseSearchResponse(
       if ((!DETAIL_LINK_HINT_RE.test(rawHref) && !isDynamicCodeSlugHref(rawHref)) || NON_DETAIL_LINK_RE.test(rawHref)) return;
       const fullUrl = normalizeSafeUrl(rawHref, baseUrl);
       if (!fullUrl || seen.has(fullUrl) || isExternalSocialOrPromoUrl(fullUrl)) return;
-      const img = a.find('img').first().length > 0 ? a.find('img').first() : a.parent().find('img').first();
+      let img = a.find('img').first();
+      if (img.length === 0) img = a.parent().find('img').first();
+      if (img.length === 0) {
+        const cardAncestor = a.closest(
+          'article, li, .card, [class*="card"], [class*="item"], [class*="movie"], [class*="video"]'
+        );
+        if (cardAncestor.length > 0 && cardAncestor.find('img').length <= 2) {
+          img = cardAncestor.find('img').first();
+        }
+      }
       const title = [a.attr('title'), img.attr('alt'), a.text()]
         .map((t) => (t || '').replace(/\s+/g, ' ').trim())
-        .find((t) => t.length >= 2 && t.length <= 120 && !isAdOrNoiseTitle(t));
+        .find((t) => t.length >= 2 && t.length <= 360 && !isAdOrNoiseTitle(t));
       if (!title || isExternalSocialOrPromoUrl(fullUrl, title)) return;
       seen.add(fullUrl);
       const fallbackPosterRaw = [
         img.attr('data-original'),
         img.attr('data-src'),
         img.attr('data-lazy-src'),
+        img.attr('data-lazy'),
         img.attr('data-echo'),
         img.attr('data-image'),
+        img.attr('data-poster'),
+        img.attr('data-cover'),
         img.attr('src'),
         a.attr('data-original'),
         a.attr('data-bg'),
@@ -2332,19 +2368,30 @@ export function parseSearchResponse(
         (c) =>
           c &&
           !/^data:image\//i.test(c.trim()) &&
-          !/(?:blank|spacer|transparent|loading|placeholder|1x1)\.(?:gif|png|jpe?g|webp|svg)(?:[?#]|$)/i.test(
+          !/(?:blank|spacer|transparent|loading|placeholder|1x1|no[-_]?(?:image|cover|poster)|default[-_]?(?:cover|poster|thumb|image|img))\.(?:gif|png|jpe?g|webp|svg)(?:[?#]|$)/i.test(
             c.trim()
           )
       );
       const posterUrl = normalizeSafeUrl((fallbackPosterRaw || '').trim(), baseUrl);
-      linkItems.push({ title: title.slice(0, 100), url: fullUrl, posterUrl, badge: '' });
+      linkItems.push({ title: title.slice(0, 140), url: fullUrl, posterUrl, badge: '' });
     });
-    const linkMatches = linkItems.filter(
+    const sameHostLinks = baseHost
+      ? linkItems.filter((item) => {
+          try {
+            const h = new URL(item.url).hostname.toLowerCase().replace(/^www\./, '');
+            return h === baseHost || h.endsWith(`.${baseHost}`) || baseHost.endsWith(`.${h}`);
+          } catch {
+            return false;
+          }
+        })
+      : linkItems;
+    const effectiveLinkItems = sameHostLinks.length > 0 ? sameHostLinks : linkItems;
+    const linkMatches = effectiveLinkItems.filter(
       (i) => matchesSearchQuery(i.title, query) || urlMatchesDetailQuery(i.url, query)
     ).length;
-    if (linkMatches > bestDirectMatches || (bestItems.length === 0 && linkItems.length > 0)) {
+    if (linkMatches > bestDirectMatches || (bestItems.length === 0 && effectiveLinkItems.length > 0)) {
       bestDirectMatches = linkMatches;
-      bestItems = linkItems;
+      bestItems = effectiveLinkItems;
       bestSelector = undefined;
     }
   }

@@ -5585,7 +5585,7 @@ export function ExtractorWorkbench({
                                 </div>
                               )}
 
-                              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 items-start gap-2.5">
+                              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 items-stretch gap-2.5">
                                 {pageItems.map((item, idx) => {
                                   const isDirect =
                                     matchesSearchQuery(item.title, searchTestResult.query) ||
@@ -5622,6 +5622,12 @@ export function ExtractorWorkbench({
                                     : 0;
                                   const bestLatencyMs = getCachedBestLatencyMs(cacheEntry);
                                   const latencyTone = getLatencyTone(bestLatencyMs);
+                                  const cardCode =
+                                    cacheEntry?.metadata?.code ||
+                                    item.title.match(/\b([A-Z]{2,6}-\d{2,6})\b/)?.[1] ||
+                                    '';
+                                  const cardDuration = cacheEntry?.metadata?.duration || '';
+                                  const cardBadge = (item.badge || '').trim();
 
                                   const triggerCardAction = () => {
                                     if (cacheEntry) {
@@ -5638,70 +5644,114 @@ export function ExtractorWorkbench({
                                   return (
                                     <div
                                       key={`${item.url}-${startIdx + idx}`}
-                                      className={`flex min-w-0 flex-col rounded-md border bg-white overflow-hidden transition-all ${
+                                      className={`flex h-full min-w-0 flex-col rounded-xl border bg-white overflow-hidden transition-all duration-150 ${
                                         isSelectedCard
-                                          ? 'border-blue-600 ring-2 ring-blue-100'
-                                          : 'border-slate-200 hover:border-slate-300'
+                                          ? 'border-blue-600 ring-2 ring-blue-100/90 shadow-sm'
+                                          : 'border-slate-200/90 shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:border-slate-300 hover:shadow-sm'
                                       }`}
                                     >
                                       <PannableCoverImage
                                         src={displayPoster}
+                                        fallbackSrcs={[
+                                          cacheEntry?.metadata?.posterUrl,
+                                          ...(cacheEntry?.metadata?.posterFallbacks || []),
+                                          item.posterUrl,
+                                        ].filter((u): u is string => Boolean(u && u !== displayPoster))}
+                                        detailUrl={item.url}
                                         alt={item.title}
                                         siteUrl={selectedSite?.mainUrl}
                                         useProxy={isSiteProxyEnabled(selectedSite)}
+                                        onUrlResolved={(workingUrl) => {
+                                          if (workingUrl && resolvedPosters[item.url] !== workingUrl) {
+                                            setResolvedPosters((prev) =>
+                                              prev[item.url] === workingUrl
+                                                ? prev
+                                                : { ...prev, [item.url]: workingUrl }
+                                            );
+                                          }
+                                        }}
                                         onTap={triggerCardAction}
                                         overlay={
                                           <>
                                             {isDirect && (
-                                              <span className="rounded bg-emerald-600/95 px-1.5 py-0.5 text-[10px] font-medium text-white shadow-sm">
+                                              <span className="rounded-md bg-emerald-600/95 px-1.5 py-0.5 text-[10px] font-semibold leading-tight text-white shadow-xs backdrop-blur-[2px]">
                                                 命中
                                               </span>
                                             )}
                                             {cacheEntry ? (
                                               <span
-                                                className={`rounded px-1.5 py-0.5 text-[10px] font-medium text-white shadow-sm ${
+                                                className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold leading-tight text-white shadow-xs backdrop-blur-[2px] ${
                                                   cachedFullCount > 0 ? 'bg-blue-600/95' : 'bg-amber-600/95'
                                                 }`}
                                               >
                                                 {cachedFullCount > 0 ? `${cachedFullCount}条正片` : '已查看'}
                                               </span>
                                             ) : itemError ? (
-                                              <span className="rounded bg-red-600/95 px-1.5 py-0.5 text-[10px] font-medium text-white shadow-sm">
+                                              <span className="rounded-md bg-rose-600/95 px-1.5 py-0.5 text-[10px] font-semibold leading-tight text-white shadow-xs backdrop-blur-[2px]">
                                                 失败
                                               </span>
                                             ) : null}
-                                            {bestLatencyMs !== undefined && (
-                                              <span
-                                                className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium shadow-sm ${
-                                                  latencyTone === 'fast'
-                                                    ? 'bg-emerald-50/95 text-emerald-800 border border-emerald-200'
-                                                    : latencyTone === 'medium'
-                                                      ? 'bg-amber-50/95 text-amber-800 border border-amber-200'
-                                                      : 'bg-rose-50/95 text-rose-800 border border-rose-200'
-                                                }`}
-                                              >
-                                                {formatLatencyLabel(bestLatencyMs)}
-                                              </span>
-                                            )}
                                           </>
+                                        }
+                                        topRightOverlay={
+                                          bestLatencyMs !== undefined ? (
+                                            <span
+                                              className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-tight tabular-nums shadow-xs backdrop-blur-[2px] ${
+                                                latencyTone === 'fast'
+                                                  ? 'bg-emerald-50/95 text-emerald-800 border border-emerald-200/90'
+                                                  : latencyTone === 'medium'
+                                                    ? 'bg-amber-50/95 text-amber-800 border border-amber-200/90'
+                                                    : 'bg-rose-50/95 text-rose-800 border border-rose-200/90'
+                                              }`}
+                                            >
+                                              {formatLatencyLabel(bestLatencyMs)}
+                                            </span>
+                                          ) : cardBadge ? (
+                                            <span className="max-w-[72px] truncate rounded-md bg-slate-900/75 px-1.5 py-0.5 text-[10px] font-medium leading-tight text-white shadow-xs backdrop-blur-[2px]">
+                                              {cardBadge}
+                                            </span>
+                                          ) : undefined
                                         }
                                       />
 
-                                      <div className="flex min-w-0 flex-1 flex-col justify-between gap-2 p-2">
-                                        <div
-                                          className="text-[11px] font-medium text-slate-800 leading-snug break-words"
+                                      <div className="flex min-w-0 flex-1 flex-col gap-1.5 p-2.5">
+                                        <button
+                                          type="button"
+                                          disabled={isItemBusy && !cacheEntry}
+                                          onClick={triggerCardAction}
                                           title={item.title}
+                                          className="text-left text-[12px] font-semibold text-slate-900 hover:text-blue-700 leading-[1.35] line-clamp-2 min-h-[2.05rem] break-words transition-colors disabled:cursor-wait"
                                         >
                                           {item.title}
-                                        </div>
+                                        </button>
 
-                                        <div className="flex items-center gap-1">
+                                        {(cardCode || cardDuration || itemError) && (
+                                          <div className="flex items-center gap-1.5 min-w-0 text-[10.5px] leading-tight">
+                                            {cardCode && (
+                                              <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-600">
+                                                {cardCode}
+                                              </span>
+                                            )}
+                                            {cardDuration && (
+                                              <span className="truncate text-slate-500 tabular-nums">
+                                                {cardDuration}
+                                              </span>
+                                            )}
+                                            {!cardCode && !cardDuration && itemError && (
+                                              <span className="truncate text-rose-600">
+                                                未获取到线路，可重试
+                                              </span>
+                                            )}
+                                          </div>
+                                        )}
+
+                                        <div className="mt-auto pt-1.5 border-t border-slate-100 flex items-center gap-1.5">
                                           <button
                                             type="button"
                                             disabled={isItemBusy && !cacheEntry}
                                             onClick={triggerCardAction}
                                             data-testid={`search-card-action-${startIdx + idx}`}
-                                            className={`flex-1 inline-flex items-center justify-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-white transition-colors whitespace-nowrap ${
+                                            className={`h-[30px] flex-1 min-w-0 inline-flex items-center justify-center gap-1 rounded-lg px-2 text-[11px] font-semibold text-white transition-colors whitespace-nowrap ${
                                               isItemRunning && !cacheEntry
                                                 ? 'bg-emerald-500 cursor-wait'
                                                 : isItemQueued && !cacheEntry
@@ -5709,30 +5759,30 @@ export function ExtractorWorkbench({
                                                   : cacheEntry
                                                     ? 'bg-blue-600 hover:bg-blue-700'
                                                     : itemError
-                                                      ? 'bg-red-600 hover:bg-red-700'
+                                                      ? 'bg-rose-600 hover:bg-rose-700'
                                                       : 'bg-emerald-600 hover:bg-emerald-700'
                                             }`}
                                           >
                                             {isItemRunning && !cacheEntry ? (
                                               <>
-                                                <Loader2 className="h-2.5 w-2.5 animate-spin shrink-0" />
+                                                <Loader2 className="h-3 w-3 animate-spin shrink-0" />
                                                 <span>解析中</span>
                                               </>
                                             ) : isItemQueued && !cacheEntry ? (
                                               <span>排队 #{taskState.queuePos}</span>
                                             ) : cacheEntry ? (
                                               <>
-                                                <Play className="h-2.5 w-2.5 shrink-0" />
+                                                <Play className="h-3 w-3 shrink-0" />
                                                 <span>查看线路</span>
                                               </>
                                             ) : itemError ? (
                                               <>
-                                                <RotateCcw className="h-2.5 w-2.5 shrink-0" />
+                                                <RotateCcw className="h-3 w-3 shrink-0" />
                                                 <span>重试</span>
                                               </>
                                             ) : (
                                               <>
-                                                <Play className="h-2.5 w-2.5 shrink-0" />
+                                                <Play className="h-3 w-3 shrink-0" />
                                                 <span>测播取线</span>
                                               </>
                                             )}
@@ -5750,10 +5800,10 @@ export function ExtractorWorkbench({
                                                   forceRefresh: true,
                                                 })
                                               }
-                                              className="shrink-0 inline-flex items-center justify-center rounded border border-slate-200 bg-white px-1.5 py-1 text-[10px] text-slate-600 hover:bg-slate-50 disabled:opacity-60"
+                                              className="h-[30px] shrink-0 inline-flex items-center justify-center rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2 text-[11px] font-medium text-slate-700 transition-colors disabled:opacity-60"
                                             >
                                               {isItemRunning ? (
-                                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                                <Loader2 className="h-3 w-3 animate-spin" />
                                               ) : isItemQueued ? (
                                                 `#${taskState.queuePos}`
                                               ) : (
@@ -6130,6 +6180,11 @@ export function ExtractorWorkbench({
                                 <div className="h-10 w-7.5 rounded overflow-hidden shrink-0 bg-slate-100 border border-slate-200">
                                   <SmartPosterImage
                                     src={thumbSrc}
+                                    fallbackSrcs={[
+                                      entry.metadata?.posterUrl,
+                                      ...(entry.metadata?.posterFallbacks || []),
+                                    ].filter((u): u is string => Boolean(u && u !== thumbSrc))}
+                                    detailUrl={entry.detailUrl}
                                     alt={entry.title}
                                     siteUrl={selectedSite.mainUrl}
                                     useProxy={isSiteProxyEnabled(selectedSite)}
@@ -6215,9 +6270,25 @@ export function ExtractorWorkbench({
                               <div className="w-28 sm:w-44 rounded-md overflow-hidden shrink-0 border border-slate-200 bg-slate-50 shadow-sm">
                                 <SmartPosterImage
                                   src={activePoster}
+                                  fallbackSrcs={[
+                                    activeMeta?.posterUrl,
+                                    ...(activeMeta?.posterFallbacks || []),
+                                    searchTestResult?.items.find((it) => it.url === pvDetailUrl)
+                                      ?.posterUrl,
+                                  ].filter((u): u is string => Boolean(u && u !== activePoster))}
+                                  detailUrl={pvDetailUrl || undefined}
                                   alt={pv.testedTitle || '影片封面'}
                                   siteUrl={selectedSite.mainUrl}
                                   useProxy={isSiteProxyEnabled(selectedSite)}
+                                  onUrlResolved={(workingUrl) => {
+                                    if (pvDetailUrl && workingUrl && resolvedPosters[pvDetailUrl] !== workingUrl) {
+                                      setResolvedPosters((prev) =>
+                                        prev[pvDetailUrl] === workingUrl
+                                          ? prev
+                                          : { ...prev, [pvDetailUrl]: workingUrl }
+                                      );
+                                    }
+                                  }}
                                   className="block w-full h-auto object-contain"
                                 />
                               </div>

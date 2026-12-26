@@ -9,6 +9,7 @@ import {
   getCachedPosterByUrlSync,
   setCachedPosterByUrl,
 } from '../lib/posterCache';
+import { recoverPosterFromDetailPage } from '../lib/posterResolver';
 import { shouldUseProxyForRequest } from '../lib/proxyConfig';
 
 interface CapacitorPosterBridge {
@@ -48,6 +49,9 @@ function shouldPreferNativeStage(
 
 interface SmartPosterImageProps {
   src?: string;
+  fallbackSrcs?: string[];
+  /** Optional video detail page URL for universal zero-config cover auto-recovery when src is missing or fails. */
+  detailUrl?: string;
   alt: string;
   siteUrl?: string;
   useProxy?: boolean;
@@ -57,17 +61,24 @@ interface SmartPosterImageProps {
   onGiveUp?: () => void;
   onImageLoad?: (naturalWidth: number, naturalHeight: number) => void;
   onDataUrlResolved?: (dataUrl: string) => void;
+  onUrlResolved?: (workingUrl: string) => void;
 }
 
 /**
- * Renders a remote video poster image with automatic proxy / hotlink / anti-bot handling:
+ * Renders a remote video poster image with automatic proxy / hotlink / anti-bot handling,
+ * multi-candidate URL fallback, and optional detail-page HTML auto-recovery:
  * 1) Instant L1 memory cache hit shared with watch history posterCache.
  * 2) On Android APK for proxy-routed or cookie-verified sites, fetches directly via native
  *    SOCKS5/HTTP with site Referer + ephemeral Cookie + no-Referer retry (never hangs blank!).
  * 3) Otherwise tries direct `no-referrer` load first, falling back to native HTTP or standard referrer.
+ * 4) If a candidate URL fails (e.g. stale 403 og:image CDN), seamlessly advances to fallbackSrcs.
+ * 5) If all known URLs fail or src is empty and `detailUrl` is provided, automatically invokes the
+ *    shared `recoverPosterFromDetailPage` engine once in view to fetch the live cover from the detail page.
  */
 export function SmartPosterImage({
   src,
+  fallbackSrcs,
+  detailUrl,
   alt,
   siteUrl,
   useProxy,
@@ -77,14 +88,58 @@ export function SmartPosterImage({
   onGiveUp,
   onImageLoad,
   onDataUrlResolved,
+  onUrlResolved,
 }: SmartPosterImageProps) {
-  const cleanSrc = (src || '').trim();
+  const cleanDetailUrl = (detailUrl || '').trim();
+  const [recoveredState, setRecoveredState] = useState<{
+    detailUrl: string;
+    urls: string[];
+    attempted: boolean;
+    loading: boolean;
+  }>({
+    detailUrl: cleanDetailUrl,
+    urls: [],
+    attempted: false,
+    loading: false,
+  });
+
+  const activeRecoveredUrls =
+    recoveredState.detailUrl === cleanDetailUrl ? recoveredState.urls : [];
+  const recoveryAttempted =
+    recoveredState.detailUrl === cleanDetailUrl && recoveredState.attempted;
+  const recoveryLoading =
+    recoveredState.detailUrl === cleanDetailUrl && recoveredState.loading;
+
+  const propCandidates: string[] = [];
+  for (const raw of [src, ...(fallbackSrcs || [])]) {
+    const trimmed = (raw || '').trim();
+    if (trimmed && !propCandidates.includes(trimmed)) {
+      propCandidates.push(trimmed);
+    }
+  }
+  const candidates: string[] = [...propCandidates];
+  for (const url of activeRecoveredUrls) {
+    if (url && !candidates.includes(url)) {
+      candidates.push(url);
+    }
+  }
+  const candidatesKey = candidates.join('\n');
+
+  const [candidateState, setCandidateState] = useState<{ key: string; idx: number }>({
+    key: candidatesKey,
+    idx: 0,
+  });
+  const candidateIdx = candidateState.key === candidatesKey ? candidateState.idx : 0;
+  const cleanSrc = candidates[candidateIdx] || '';
+
   const onGiveUpRef = useRef(onGiveUp);
   const onImageLoadRef = useRef(onImageLoad);
   const onDataUrlResolvedRef = useRef(onDataUrlResolved);
+  const onUrlResolvedRef = useRef(onUrlResolved);
   onGiveUpRef.current = onGiveUp;
   onImageLoadRef.current = onImageLoad;
   onDataUrlResolvedRef.current = onDataUrlResolved;
+  onUrlResolvedRef.current = onUrlResolved;
 
   const [stage, setStage] = useState<'direct' | 'alt-ref' | 'native' | 'failed'>(() => {
     if (!cleanSrc) return 'failed';
@@ -98,6 +153,25 @@ export function SmartPosterImage({
     Boolean(cleanSrc && getCachedPosterByUrlSync(cleanSrc))
   );
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const fallbackBoxRef = useRef<HTMLDivElement | null>(null);
+  const [fallbackInView, setFallbackInView] = useState(false);
+
+  const canAutoRecover = Boolean(
+    cleanDetailUrl && /^https?:\/\//i.test(cleanDetailUrl) && !recoveryAttempted
+  );
+
+  const advanceOrFail = useCallback(() => {
+    if (candidateIdx + 1 < candidates.length) {
+      setCandidateState({ key: candidatesKey, idx: candidateIdx + 1 });
+      setDataUrl(undefined);
+      setImgLoaded(false);
+    } else {
+      setStage('failed');
+      if (!canAutoRecover) {
+        onGiveUpRef.current?.();
+      }
+    }
+  }, [candidateIdx, candidates.length, candidatesKey, canAutoRecover]);
 
   useEffect(() => {
     if (!cleanSrc) {
@@ -112,6 +186,7 @@ export function SmartPosterImage({
       setStage('native');
       setImgLoaded(true);
       onDataUrlResolvedRef.current?.(cached);
+      onUrlResolvedRef.current?.(cleanSrc);
     } else {
       setDataUrl(undefined);
       setImgLoaded(false);
@@ -143,6 +218,7 @@ export function SmartPosterImage({
           setCachedPosterByUrl(cleanSrc, resolved);
           setDataUrl(resolved);
           onDataUrlResolvedRef.current?.(resolved);
+          onUrlResolvedRef.current?.(cleanSrc);
         } else {
           // Fall back once to WebView <img> load (uses Chromium TLS + WebView CookieManager)
           setStage('alt-ref');
@@ -167,6 +243,7 @@ export function SmartPosterImage({
     if (el && el.complete && el.naturalWidth > 0) {
       setImgLoaded(true);
       onImageLoadRef.current?.(el.naturalWidth, el.naturalHeight);
+      onUrlResolvedRef.current?.(cleanSrc);
       return;
     }
     const timer = window.setTimeout(() => {
@@ -175,18 +252,107 @@ export function SmartPosterImage({
       } else if (stage === 'direct') {
         setStage('alt-ref');
       } else {
-        setStage('failed');
-        onGiveUpRef.current?.();
+        advanceOrFail();
       }
     }, 10500);
     return () => window.clearTimeout(timer);
-  }, [stage, imgLoaded, cleanSrc]);
+  }, [stage, imgLoaded, cleanSrc, advanceOrFail]);
+
+  // Observe visibility of missing/failed cover slot before triggering polite detail-page cover recovery
+  const needsRecovery = (!cleanSrc || stage === 'failed') && canAutoRecover;
+  useEffect(() => {
+    if (!needsRecovery) {
+      setFallbackInView(false);
+      return;
+    }
+    const el = fallbackBoxRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setFallbackInView(true);
+      return;
+    }
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setFallbackInView(true);
+          obs.disconnect();
+        }
+      },
+      { rootMargin: '200px 0px' }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [needsRecovery, cleanDetailUrl]);
+
+  // Universal automatic detail-page HTML cover recovery (bounded concurrency + deduplicated + cached)
+  useEffect(() => {
+    if (!needsRecovery || !fallbackInView || !cleanDetailUrl) return;
+    let cancelled = false;
+    setRecoveredState({
+      detailUrl: cleanDetailUrl,
+      urls: [],
+      attempted: false,
+      loading: true,
+    });
+
+    void recoverPosterFromDetailPage({
+      detailUrl: cleanDetailUrl,
+      siteUrl,
+      useProxy,
+      failedUrls: propCandidates,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        const freshUrls = res ? [res.posterUrl, ...res.fallbackUrls] : [];
+        setRecoveredState({
+          detailUrl: cleanDetailUrl,
+          urls: freshUrls,
+          attempted: true,
+          loading: false,
+        });
+        if (freshUrls.length > 0) {
+          const nextCandidates = [...propCandidates];
+          for (const u of freshUrls) {
+            if (!nextCandidates.includes(u)) nextCandidates.push(u);
+          }
+          const firstFreshIdx = nextCandidates.indexOf(freshUrls[0]);
+          if (firstFreshIdx >= 0) {
+            setCandidateState({ key: nextCandidates.join('\n'), idx: firstFreshIdx });
+          }
+        } else {
+          onGiveUpRef.current?.();
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setRecoveredState({
+          detailUrl: cleanDetailUrl,
+          urls: [],
+          attempted: true,
+          loading: false,
+        });
+        onGiveUpRef.current?.();
+      });
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [needsRecovery, fallbackInView, cleanDetailUrl, siteUrl, useProxy]);
 
   if (!cleanSrc || stage === 'failed') {
     return (
-      <div className={fallbackClassName}>
-        <Film className="h-5 w-5 opacity-60" />
-        {showLabel && <span className="text-[10px]">暂无封面</span>}
+      <div ref={fallbackBoxRef} className={fallbackClassName}>
+        {recoveryLoading ? (
+          <>
+            <Loader2 className="h-4 w-4 animate-spin opacity-55" />
+            {showLabel && <span className="text-[10px] opacity-75">补抓封面中</span>}
+          </>
+        ) : (
+          <>
+            <Film className="h-5 w-5 opacity-55" />
+            {showLabel && <span className="text-[10px]">暂无封面</span>}
+          </>
+        )}
       </div>
     );
   }
@@ -220,6 +386,7 @@ export function SmartPosterImage({
           if (img.naturalWidth > 0 && img.naturalHeight > 0) {
             onImageLoadRef.current?.(img.naturalWidth, img.naturalHeight);
           }
+          onUrlResolvedRef.current?.(cleanSrc);
         }}
         onError={() => {
           setImgLoaded(false);
@@ -230,8 +397,7 @@ export function SmartPosterImage({
               setStage('alt-ref');
             }
           } else {
-            setStage('failed');
-            onGiveUpRef.current?.();
+            advanceOrFail();
           }
         }}
         className={`${className} transition-opacity duration-200 ${imgLoaded ? 'opacity-100' : 'opacity-0'}`}
@@ -242,12 +408,16 @@ export function SmartPosterImage({
 
 interface PannableCoverImageProps {
   src?: string;
+  fallbackSrcs?: string[];
+  detailUrl?: string;
   alt: string;
   siteUrl?: string;
   useProxy?: boolean;
   disabled?: boolean;
   onTap?: () => void;
+  onUrlResolved?: (workingUrl: string) => void;
   overlay?: ReactNode;
+  topRightOverlay?: ReactNode;
 }
 
 /**
@@ -257,12 +427,16 @@ interface PannableCoverImageProps {
  */
 export function PannableCoverImage({
   src,
+  fallbackSrcs,
+  detailUrl,
   alt,
   siteUrl,
   useProxy,
   disabled,
   onTap,
+  onUrlResolved,
   overlay,
+  topRightOverlay,
 }: PannableCoverImageProps) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
@@ -465,11 +639,14 @@ export function PannableCoverImage({
         >
           <SmartPosterImage
             src={src}
+            fallbackSrcs={fallbackSrcs}
+            detailUrl={detailUrl}
             alt={alt}
             siteUrl={siteUrl}
             useProxy={useProxy}
             className="block h-full w-auto max-w-none pointer-events-none select-none"
             fallbackClassName="flex h-full w-full flex-col items-center justify-center gap-1 px-2 text-slate-400 bg-slate-100"
+            onUrlResolved={onUrlResolved}
             onImageLoad={() => {
               requestAnimationFrame(measurePanState);
             }}
@@ -479,8 +656,13 @@ export function PannableCoverImage({
 
       {/* Pinned badges remain stationary while the wide cover pans underneath */}
       {overlay && (
-        <div className="pointer-events-none absolute top-1 left-1 z-10 flex flex-wrap gap-1">
+        <div className="pointer-events-none absolute top-1.5 left-1.5 z-10 flex max-w-[70%] flex-wrap items-center gap-1">
           {overlay}
+        </div>
+      )}
+      {topRightOverlay && (
+        <div className="pointer-events-none absolute top-1.5 right-1.5 z-10 flex items-center gap-1">
+          {topRightOverlay}
         </div>
       )}
 

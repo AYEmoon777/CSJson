@@ -270,4 +270,20 @@ test('export excludes cover images and video streams; import + merge restores cl
     extractPosterUrlFromHtml(html, 'https://demo.example.com/vod/42'),
     'https://demo.example.com/uploads/cover-42.jpg?v=1'
   );
+
+  const staleOgHtml = `
+    <html><head>
+      <meta property="og:image" content="https://cdna.sextb.net/thumb/11262026/a086eb6983.jpg" />
+    </head><body>
+      <img class="cover" src="https://cdn001.imggle.net/thumb/11262026/a086eb6983.jpg" />
+      <div class="card__cover">
+        <img src="https://cdn001.imggle.net/webp/poster/11262026/a086eb6983.webp" />
+      </div>
+    </body></html>
+  `;
+  assert.equal(
+    extractPosterUrlFromHtml(staleOgHtml, 'https://javct.net/v/crpd-357-rm'),
+    'https://cdn001.imggle.net/thumb/11262026/a086eb6983.jpg'
+  );
 });
+

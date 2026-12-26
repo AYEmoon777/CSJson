@@ -316,7 +316,14 @@ export function isGenericOrLanguageTitle(title?: string): boolean {
 function isPlaceholderMetaImage(val: string): boolean {
   const low = val.trim().toLowerCase();
   if (!low || low.startsWith('data:image/')) return true;
-  if (/(?:blank|spacer|transparent|loading|placeholder|1x1|no-?image|default[-_]?cover)\.(?:gif|png|jpe?g|webp|svg)(?:[?#]|$)/i.test(low)) {
+  if (
+    /(?:blank|spacer|transparent|loading|placeholder|1x1|no[-_]?(?:image|cover|poster)|default[-_]?(?:cover|poster|thumb|image|img)|favicon|site[-_]?logo)\.(?:gif|png|jpe?g|webp|svg|ico)(?:[?#]|$)/i.test(
+      low
+    )
+  ) {
+    return true;
+  }
+  if (/\/logo\.(?:png|jpe?g|webp|svg|gif)(?:[?#]|$)/i.test(low)) {
     return true;
   }
   return /\/(?:flag|flags|badge|badges|icon|icons|emoji|avatar|logo)\//i.test(low);
@@ -417,13 +424,18 @@ export function extractVideoDetailMetadata(
 ): VideoDetailMetadata {
   const meta: VideoDetailMetadata = {};
 
-  const setPoster = (raw?: string) => {
-    if (meta.posterUrl || !raw) return;
+  const primaryDomPosters: string[] = [];
+  const metaPosters: string[] = [];
+  const fallbackPosters: string[] = [];
+
+  const pushPosterTo = (bucket: string[], raw?: string) => {
+    if (!raw) return;
     const trimmed = raw.trim();
     if (isPlaceholderMetaImage(trimmed)) return;
     const norm = normalizeSafeUrl(trimmed, detailUrl);
-    if (norm) meta.posterUrl = norm;
+    if (norm && !bucket.includes(norm)) bucket.push(norm);
   };
+  const setPoster = (raw?: string) => pushPosterTo(metaPosters, raw);
 
   // 1) JSON-LD structured data (VideoObject / Movie)
   $('script[type="application/ld+json"]').each((_, el) => {
@@ -504,40 +516,85 @@ export function extractVideoDetailMetadata(
     }
   });
 
-  // 2) Meta tags & poster images
-  setPoster($('meta[property="og:image:secure_url"]').attr('content'));
-  setPoster($('meta[property="og:image"]').attr('content'));
-  setPoster($('meta[name="twitter:image"]').attr('content'));
-  setPoster($('video[poster]').first().attr('poster'));
+  // 2) Rendered DOM cover images + Meta tags (prefer real rendered detail covers over stale og:image CDNs)
+  const isInsideNoiseContainer = (el: cheerio.Cheerio<any>) =>
+    el.closest(
+      'header, nav, footer, aside, .related, .recommend, .similar, .sidebar, [class*="related"], [class*="recommend"], [class*="similar"]'
+    ).length > 0;
+
+  const readImgPosterAttr = (el: cheerio.Cheerio<any>): string | undefined => {
+    const candidates = [
+      el.attr('poster'),
+      el.attr('data-poster'),
+      el.attr('data-original'),
+      el.attr('data-src'),
+      el.attr('data-lazy-src'),
+      el.attr('data-lazy'),
+      el.attr('data-echo'),
+      el.attr('content'),
+      el.attr('src'),
+    ];
+    return candidates.find((c) => c && !isPlaceholderMetaImage(c.trim()));
+  };
+
+  // Tier 1: High-confidence rendered detail cover images (what browsers actually render on the page)
   $(
-    '.movie-poster img, .detail-poster img, .video-poster img, .stui-content__thumb img, .module-info-poster img, .module-item-pic img, .poster img, .cover img, .thumb img, [itemprop="image"]'
+    'img.cover, img.poster, video[poster], .movie-poster img, .detail-poster img, .video-poster img, .player-poster img, .stui-content__thumb img, .module-info-poster img, #tab-info .card__cover img, .card__cover img, [itemprop="image"]'
   ).each((_, el) => {
-    if (meta.posterUrl) return;
-    const img = $(el);
-    setPoster(
-      img.attr('data-original') ||
-        img.attr('data-src') ||
-        img.attr('data-lazy-src') ||
-        img.attr('content') ||
-        img.attr('src')
-    );
+    const node = $(el);
+    if (isInsideNoiseContainer(node)) return;
+    // Skip .card__cover inside a multi-card catalog/grid list
+    if (node.closest('.catalog, .row--grid').length > 0 && node.closest('#tab-info, .content').length === 0) {
+      return;
+    }
+    pushPosterTo(primaryDomPosters, readImgPosterAttr(node));
   });
+
+  // Tier 2: Meta tags (og:image / twitter:image)
+  pushPosterTo(metaPosters, $('meta[property="og:image:secure_url"]').attr('content'));
+  pushPosterTo(metaPosters, $('meta[property="og:image"]').attr('content'));
+  pushPosterTo(metaPosters, $('meta[name="twitter:image"]').attr('content'));
+  pushPosterTo(metaPosters, $('meta[name="twitter:image:src"]').attr('content'));
+
+  // Tier 3: Secondary cover / gallery / thumbnail fallbacks
+  $(
+    '.module-item-pic img, .poster img, .cover img, .thumb img, [data-poster], .gallery img, [itemprop="thumbnail"]'
+  ).each((_, el) => {
+    const node = $(el);
+    if (isInsideNoiseContainer(node)) return;
+    pushPosterTo(fallbackPosters, readImgPosterAttr(node));
+  });
+
+  // Deduplicate ordered candidates: rendered DOM covers -> meta/JSON-LD -> secondary/gallery fallbacks
+  const orderedPosters: string[] = [];
+  for (const url of [...primaryDomPosters, ...metaPosters, ...fallbackPosters]) {
+    if (!orderedPosters.includes(url)) orderedPosters.push(url);
+  }
+  if (orderedPosters.length > 0) {
+    meta.posterUrl = orderedPosters[0];
+    if (orderedPosters.length > 1) {
+      meta.posterFallbacks = orderedPosters.slice(1, 5);
+    }
+  }
 
   // 3) Labeled HTML metadata rows (table tr, dl dt/dd, li, p, div with "Label: Value")
   const assignField = (labelRaw: string, valueRaw: string) => {
     const label = labelRaw.replace(/[:：\s]+$/g, '').trim().toLowerCase();
-    const value = valueRaw.replace(/\s+/g, ' ').trim();
+    const value = valueRaw
+      .replace(/[♡♥☆★]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
     if (!label || !value || value.length > 260) return;
 
     if (!meta.code && /^(?:id|code|dvd id|product code|番号|编号|品番|影片编号|识别码)$/i.test(label)) {
       meta.code = value.slice(0, 32);
     } else if (!meta.releaseDate && /^(?:release(?: date)?|date|published|year|air date|发行(?:日期|时间)?|上映(?:日期|时间)?|配信開始日|配信日|年份|年代|更新(?:时间)?)$/i.test(label)) {
       meta.releaseDate = value.slice(0, 32);
-    } else if (!meta.duration && /^(?:duration|runtime|length|run time|时长|片长|収録時間|时间)$/i.test(label)) {
+    } else if (!meta.duration && /^(?:duration|runtime|running time|length|run time|时长|片长|収録時間|时间)$/i.test(label)) {
       meta.duration = formatIsoDuration(value);
     } else if (!meta.director && /^(?:director|directed by|导演|監督)$/i.test(label)) {
       meta.director = value.slice(0, 80);
-    } else if (!meta.actors?.length && /^(?:actress(?:es)?|actor(?:s)?|cast|star(?:s|ring)?|performer(?:s)?|演员|主演|出演(?:者)?|女优|艺人)$/i.test(label)) {
+    } else if (!meta.actors?.length && /^(?:actress(?:es)?|actor(?:s)?|model(?:\(s\)|s)?|cast|star(?:s|ring)?|performer(?:s)?|演员|主演|出演(?:者)?|女优|艺人)$/i.test(label)) {
       const list = splitCleanList(value, 16);
       if (list.length) meta.actors = list;
     } else if (!meta.studio && /^(?:maker|studio|producer|production|publisher|厂商|片商|制作(?:商|公司)?|出品(?:方)?|メーカー|制片)$/i.test(label)) {
@@ -580,7 +637,7 @@ export function extractVideoDetailMetadata(
     }
   });
   $(
-    '.movie-info li, .video-info-items, .module-info-item, .info-list li, .detail-info li, .meta-item, .data, .stui-content__detail p, .myui-content__detail p, .video-details li, .details-list li'
+    '.card__meta li, .video-meta li, .movie-meta li, .movie-info li, .video-info-items, .module-info-item, .info-list li, .detail-info li, .meta-item, .data, .stui-content__detail p, .myui-content__detail p, .video-details li, .details-list li'
   ).each((_, el) => {
     const node = $(el);
     const titleEl = node.find('.module-info-item-title, .label, .key, strong, b, span').first();
@@ -595,7 +652,7 @@ export function extractVideoDetailMetadata(
           .map((__, a) => $(a).text().trim())
           .get()
           .filter(Boolean);
-        assignField(lblClean, links.length > 1 ? links.join(', ') : rest);
+        assignField(lblClean, links.length > 0 ? links.join(', ') : rest);
         return;
       }
     }
@@ -617,6 +674,7 @@ export function extractVideoDetailMetadata(
   if (!meta.description) {
     const descCandidates = [
       $('[itemprop="description"]').first().text(),
+      $('.card__description').first().text(),
       $('.module-info-introduction-content').first().text(),
       $('.video-info-content').first().text(),
       $('.stui-content__desc').first().text(),

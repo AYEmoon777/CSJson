@@ -17,7 +17,7 @@ import {
 import {
   collectHistorySites,
   collectHistoryTags,
-  extractPosterUrlFromHtml,
+  extractPosterCandidatesFromHtml,
   filterWatchHistory,
   formatHistoryTime,
   formatRelativeWatchTime,
@@ -384,33 +384,54 @@ function HistoryLazyPoster({
           return;
         }
 
-        const extracted = extractPosterUrlFromHtml(html, targetPage);
-        if (!extracted) {
+        const rawCandidates = extractPosterCandidatesFromHtml(html, targetPage);
+        if (rawCandidates.length === 0) {
           lastFailedSyncKeyById.set(item.id, attemptKey);
           return;
         }
+        // Prioritize fresh candidates ahead of a URL that already failed loading
+        const orderedCandidates =
+          smartGiveUp && remoteUrl
+            ? [
+                ...rawCandidates.filter((u) => u !== remoteUrl),
+                ...rawCandidates.filter((u) => u === remoteUrl),
+              ]
+            : rawCandidates;
 
-        const isNewUrl = extracted !== remoteUrl;
-        onPosterResolvedRef.current?.(item.id, extracted);
-        const persisted = await fetchPosterDataUrl(extracted, {
-          siteUrl: siteBase || targetPage,
-          useProxy: item.useProxy,
-        });
-        if (persisted) {
-          await setCachedPoster(item.id, persisted, extracted);
+        let resolvedUrl: string | undefined;
+        let persistedDataUrl: string | null = null;
+        for (const cand of orderedCandidates.slice(0, 4)) {
+          const data = await fetchPosterDataUrl(cand, {
+            siteUrl: siteBase || targetPage,
+            useProxy: item.useProxy,
+          });
+          if (data) {
+            resolvedUrl = cand;
+            persistedDataUrl = data;
+            break;
+          }
+        }
+
+        if (persistedDataUrl && resolvedUrl) {
+          await setCachedPoster(item.id, persistedDataUrl, resolvedUrl);
+          onPosterResolvedRef.current?.(item.id, resolvedUrl);
           lastFailedSyncKeyById.delete(item.id);
           if (!cancelled) {
-            setRemoteUrl(extracted);
-            setCachedSrc(persisted);
+            setRemoteUrl(resolvedUrl);
+            setCachedSrc(persistedDataUrl);
             setSmartGiveUp(false);
           }
-        } else if (isNewUrl && !cancelled) {
-          // Even if Java HTTP couldn't decode the image, allow SmartPosterImage WebView <img> to display the fresh URL
-          lastFailedSyncKeyById.delete(item.id);
-          setRemoteUrl(extracted);
-          setSmartGiveUp(false);
         } else {
-          lastFailedSyncKeyById.set(item.id, attemptKey);
+          const freshFallback = orderedCandidates.find((u) => u !== remoteUrl);
+          if (freshFallback && !cancelled) {
+            // Allow SmartPosterImage WebView <img> to try the fresh DOM cover URL directly
+            onPosterResolvedRef.current?.(item.id, freshFallback);
+            lastFailedSyncKeyById.delete(item.id);
+            setRemoteUrl(freshFallback);
+            setSmartGiveUp(false);
+          } else {
+            lastFailedSyncKeyById.set(item.id, attemptKey);
+          }
         }
       } catch {
         lastFailedSyncKeyById.set(item.id, attemptKey);

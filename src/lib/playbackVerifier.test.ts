@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as cheerio from 'cheerio';
 import {
   autoDecryptPlayerPayloadAsync,
   extractNonUniversalIgnoredStreamHosts,
@@ -13,6 +14,7 @@ import {
   buildPlaylistHeaderVariants,
   classifySegmentBytes,
   clearLearnedSitePlayerMemory,
+  extractVideoDetailMetadata,
   formatDurationLabel,
   isGenericOrLanguageTitle,
   verifyPlayableStreamsForDetailPage,
@@ -2788,9 +2790,42 @@ test('cross-origin CDN playlists never leak site cookies, WAF 403 sets challenge
   assert.match(result.verification.summaryText, /打开详情页过验证/);
 });
 
-
-
-
-
-
-
+test('extractVideoDetailMetadata prioritizes live rendered DOM covers over stale og:image and parses .card__meta details', () => {
+  const html = `
+    <html>
+      <head>
+        <meta property="og:image" content="https://cdna.sextb.net/thumb/11262026/a086eb6983.jpg" />
+      </head>
+      <body>
+        <img class="cover" fetchpriority="high" src="https://cdn001.imggle.net/thumb/11262026/a086eb6983.jpg" />
+        <div id="tab-info">
+          <div class="card__cover">
+            <img src="https://cdn001.imggle.net/webp/poster/11262026/a086eb6983.webp" />
+          </div>
+          <ul class="card__meta">
+            <li><span>Label:</span> <a href="/label/cross"><strong>Cross</strong></a><button class="fav-heart">♡</button></li>
+            <li><span>Studio:</span> <a href="/studio/cross"><strong>Cross</strong></a></li>
+            <li><span>Model(s):</span> <a href="/model/megu"><strong>Megu Kamijou</strong></a></li>
+            <li><span>Categories:</span> <a href="/c/1"><strong>Big Tits</strong></a> <a href="/c/2"><strong>Creampie</strong></a></li>
+            <li><span>Running time:</span> 119 min</li>
+            <li><span>Release Date:</span> Jul. 16, 2010</li>
+          </ul>
+          <div class="card__description">CRPD-357-RM detailed movie synopsis text here.</div>
+        </div>
+      </body>
+    </html>
+  `;
+  const $ = cheerio.load(html);
+  const meta = extractVideoDetailMetadata($, 'https://javct.net/v/crpd-357-rm', 'CRPD-357-RM');
+  assert.equal(meta.posterUrl, 'https://cdn001.imggle.net/thumb/11262026/a086eb6983.jpg');
+  assert.ok(meta.posterFallbacks?.includes('https://cdn001.imggle.net/webp/poster/11262026/a086eb6983.webp'));
+  assert.ok(meta.posterFallbacks?.includes('https://cdna.sextb.net/thumb/11262026/a086eb6983.jpg'));
+  assert.equal(meta.label, 'Cross');
+  assert.equal(meta.studio, 'Cross');
+  assert.deepEqual(meta.actors, ['Megu Kamijou']);
+  assert.deepEqual(meta.genres, ['Big Tits', 'Creampie']);
+  assert.equal(meta.duration, '119 min');
+  assert.equal(meta.releaseDate, 'Jul. 16, 2010');
+  assert.equal(meta.code, 'CRPD-357');
+  assert.equal(meta.description, 'CRPD-357-RM detailed movie synopsis text here.');
+});

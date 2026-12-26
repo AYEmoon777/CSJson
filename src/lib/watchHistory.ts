@@ -1,4 +1,7 @@
 import { isLikelyAdOrPreviewStreamUrl } from './autoDecrypt.ts';
+import { extractPosterCandidatesFromHtml } from './posterResolver.ts';
+
+export { extractPosterCandidatesFromHtml };
 
 export type WatchHistoryFilter = 'all' | 'in_progress' | 'completed';
 export type WatchHistoryLayout = 'large' | 'grid';
@@ -1016,61 +1019,5 @@ export function mergeWatchHistoryItems(
  * image-free watch history records can lazily restore covers when scrolled into view.
  */
 export function extractPosterUrlFromHtml(html: string, baseUrl: string): string | null {
-  if (!html) return null;
-  const resolve = (raw?: string): string | null => {
-    const cleaned = (raw || '').trim().replace(/&amp;/g, '&');
-    if (!cleaned || cleaned.startsWith('data:') || cleaned.startsWith('javascript:')) return null;
-    if (/logo|icon|avatar|favicon|placeholder|loading|spinner|blank\./i.test(cleaned)) return null;
-    try {
-      const abs = new URL(cleaned, baseUrl).toString();
-      return /^https?:\/\//i.test(abs) ? abs : null;
-    } catch {
-      return null;
-    }
-  };
-
-  const metaPatterns = [
-    /<meta[^>]+(?:property|name)=["'](?:og:image|og:image:secure_url|twitter:image|twitter:image:src)["'][^>]+content=["']([^"']+)["']/i,
-    /<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["'](?:og:image|og:image:secure_url|twitter:image|twitter:image:src)["']/i,
-  ];
-  for (const re of metaPatterns) {
-    const m = html.match(re);
-    const url = resolve(m?.[1]);
-    if (url) return url;
-  }
-
-  // Fallback: <video poster="..."> or data-poster="..."
-  const videoPoster = html.match(/<(?:video|div|section)[^>]+(?:data-poster|poster)=["']([^"']+)["']/i);
-  if (videoPoster?.[1]) {
-    const url = resolve(videoPoster[1]);
-    if (url) return url;
-  }
-
-  // Fallback: JSON-LD thumbnailUrl / image
-  const jsonThumb = html.match(/"(?:thumbnailUrl|poster|image)"\s*:\s*"(https?:[^"]+)"/i);
-  if (jsonThumb?.[1]) {
-    const url = resolve(jsonThumb[1].replace(/\\\//g, '/'));
-    if (url) return url;
-  }
-
-  // Fallback: CSS background-image cover on player/poster containers
-  const bgMatches = html.matchAll(/background-image\s*:\s*url\(\s*["']?([^"')]+)["']?\s*\)/gi);
-  for (const m of bgMatches) {
-    const url = resolve(m[1]);
-    if (url && /\.(?:jpe?g|png|webp|avif)(?:[?#]|$)/i.test(url)) {
-      return url;
-    }
-  }
-
-  // Fallback: first plausible poster/cover <img>
-  const imgMatches = html.matchAll(
-    /<img[^>]+(?:data-src|data-original|data-lazy-src|src)=["']([^"']+)["'][^>]*>/gi
-  );
-  for (const m of imgMatches) {
-    const url = resolve(m[1]);
-    if (url && /\.(?:jpe?g|png|webp|avif)(?:[?#]|$)/i.test(url)) {
-      return url;
-    }
-  }
-  return null;
+  return extractPosterCandidatesFromHtml(html, baseUrl)[0] ?? null;
 }

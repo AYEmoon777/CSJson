@@ -179,6 +179,7 @@ export interface VerifiedStreamRoute {
 
 export interface VideoDetailMetadata {
   posterUrl?: string;
+  posterFallbacks?: string[];
   code?: string;
   releaseDate?: string;
   duration?: string;

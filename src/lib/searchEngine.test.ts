@@ -1529,8 +1529,43 @@ test('liveSearchSite returns loginRequired and loginUrl immediately when search 
   assert.equal(calls, 1, 'should short-circuit fallback probing when primary endpoint requires login');
 });
 
+test('parseSearchResponse preserves cards with titles > 120 chars and extracts lazy data-src over default-cover placeholder', () => {
+  const longTitle =
+    '[LTX] Very Long Video Title Exceeding One Hundred Twenty Characters So Card Extraction Never Drops Into Bare Link Fallback - Actress Name [Uncensored]';
+  assert.ok(longTitle.length > 120);
 
+  const html = `
+    <html><body>
+      <div class="catalog"><div class="row row--grid">
+        <div class="col-6">
+          <div class="card">
+            <div class="card__cover">
+              <img class="lazy" src="https://javct.net/images/default-cover.jpg" data-src="https://cdn001.imggle.net/webp/poster/11262026/a086eb6983.webp" alt="${longTitle}" />
+              <a href="https://javct.net/v/crpd-357-rm" class="card__play"><i class="icon"></i></a>
+            </div>
+            <div class="card__content">
+              <h3 class="card__title"><a href="https://javct.net/v/crpd-357-rm">${longTitle}</a></h3>
+              <span class="card__category"><a href="https://javct.net/v/crpd-357-rm">CRPD-357-RM</a></span>
+            </div>
+          </div>
+        </div>
+      </div></div>
+      <div class="promo"><a href="https://partner.example.xyz/home/movies.html">PARTNER</a></div>
+    </body></html>
+  `;
 
-
-
-
+  const parsed = parseSearchResponse(
+    html,
+    'https://javct.net/search/CRPD-357-RM',
+    'https://javct.net',
+    'CRPD-357-RM'
+  );
+  assert.equal(parsed.matchedSelector, '.card');
+  assert.equal(parsed.items.length, 1);
+  assert.equal(parsed.items[0].url, 'https://javct.net/v/crpd-357-rm');
+  assert.equal(
+    parsed.items[0].posterUrl,
+    'https://cdn001.imggle.net/webp/poster/11262026/a086eb6983.webp'
+  );
+  assert.ok(parsed.items[0].title.startsWith('[LTX] Very Long Video Title'));
+});
