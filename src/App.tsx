@@ -100,6 +100,7 @@ import {
   type Socks5ProxyConfig,
 } from './lib/proxyConfig';
 import {
+  findMatchingSiteMemory,
   hydrateSiteProfileFromMemory,
   isSitePlayableVerified,
   loadSiteMemoryRecords,
@@ -1320,12 +1321,19 @@ export default function App() {
     const seekSec = options?.fromStart || item.completed ? 0 : Math.max(0, item.currentTimeSeconds);
     const useProxyFlag = item.useProxy !== undefined ? item.useProxy : true;
     const pageUrl = getResumeTargetPageUrl(item);
+    const siteIgnoredHosts =
+      findMatchingSiteMemory(siteMemoryRecords, item.siteUrl || pageUrl || '')?.record
+        .ignoredStreamHosts;
 
-    // Fast direct play when we have a fresh stream URL and caller didn't force refresh
+    // Fast direct play when we have a fresh, non-preview stream URL and caller didn't force refresh
     const shouldTryDirect =
       !options?.forceRefresh &&
       !options?.skipDirect &&
-      Boolean(item.streamUrl && /^https?:\/\//i.test(item.streamUrl)) &&
+      Boolean(
+        item.streamUrl &&
+          /^https?:\/\//i.test(item.streamUrl) &&
+          !isLikelyAdOrPreviewStreamUrl(item.streamUrl, siteIgnoredHosts)
+      ) &&
       !shouldAutoResumeViaSniff(item);
 
     if (shouldTryDirect && item.streamUrl) {
@@ -1362,9 +1370,16 @@ export default function App() {
       streams: T[]
     ): T | null => {
       const clean = streams.filter(
-        (s) => Boolean(s?.streamUrl) && !isLikelyAdOrPreviewStreamUrl(s.streamUrl)
+        (s) => Boolean(s?.streamUrl) && !isLikelyAdOrPreviewStreamUrl(s.streamUrl, siteIgnoredHosts)
       );
-      return clean[0] || streams[0] || null;
+      if (clean.length === 0) return null;
+      const hlsOrDash = clean.find(
+        (s) =>
+          s.streamType === 'hls' ||
+          s.streamType === 'dash' ||
+          /\.m3u8|\.mpd|\/hls\d*\//i.test(s.streamUrl)
+      );
+      return hlsOrDash || clean[0];
     };
 
     const canSilentSniff = isNativePlaybackSniffAvailable();
@@ -2119,14 +2134,33 @@ export default function App() {
                   if (!historyPlayerState.attemptedFallback && historyPlayerState.item) {
                     const targetItem = historyPlayerState.item;
                     const savedSeek = historyPlayerState.initialSeekSeconds;
+                    const wasPreview = isLikelyAdOrPreviewStreamUrl(historyPlayerState.rawUrl);
                     setHistoryPlayerState(null);
-                    showNotice('直链已失效或需过验证，正在自动静默抓流/弹框验证...');
+                    showNotice(
+                      wasPreview
+                        ? '检测到预告片段地址，正在自动重新抓取正片流...'
+                        : '直链已失效或需过验证，正在自动静默抓流/弹框验证...'
+                    );
                     void handleResumeWatchHistory(
                       { ...targetItem, currentTimeSeconds: savedSeek },
                       { skipDirect: true, forceRefresh: true }
                     );
                   }
                 }}
+                onReSniff={
+                  historyPlayerState.item
+                    ? () => {
+                        const targetItem = historyPlayerState.item!;
+                        const savedSeek = historyPlayerState.initialSeekSeconds;
+                        setHistoryPlayerState(null);
+                        showNotice('正在重新抓取最新正片视频流...');
+                        void handleResumeWatchHistory(
+                          { ...targetItem, currentTimeSeconds: savedSeek },
+                          { skipDirect: true, forceRefresh: true }
+                        );
+                      }
+                    : undefined
+                }
                 onOpenEmbed={() => {
                   const targetUrl =
                     historyPlayerState.pageUrl ||

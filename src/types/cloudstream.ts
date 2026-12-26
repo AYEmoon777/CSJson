@@ -537,6 +537,8 @@ export interface SiteMemoryRecord {
   dynamicPlayer?: DynamicPlayerConfig;
   decryptionMethods: string[];
   learnedScripts?: string[];
+  /** Site-specific non-universal bad/preview stream hosts learned during verification */
+  ignoredStreamHosts?: string[];
   bestStreamType?: 'hls' | 'mp4' | 'dash';
   requiresReferer?: boolean;
   /** Concise plain-language summary of the winning tool/method combination */

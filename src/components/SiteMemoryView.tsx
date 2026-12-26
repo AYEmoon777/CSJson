@@ -283,6 +283,7 @@ export function SiteMemoryView({
                     {(rec.searchUrlTemplate ||
                       rec.dynamicPlayer?.endpoint ||
                       rec.decryptionMethods.length > 0 ||
+                      (rec.ignoredStreamHosts && rec.ignoredStreamHosts.length > 0) ||
                       rec.testedTitle) && (
                       <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-2.5 sm:p-3 grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1.5 text-[11px] sm:text-xs text-slate-600 min-w-0">
                         {rec.searchUrlTemplate && (
@@ -314,6 +315,16 @@ export function SiteMemoryView({
                             >
                               <span className="text-slate-700 pr-3">
                                 {rec.decryptionMethods.join(' → ')}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+                        {rec.ignoredStreamHosts && rec.ignoredStreamHosts.length > 0 && (
+                          <div className="flex items-center min-w-0 sm:col-span-2">
+                            <span className="text-slate-400 shrink-0">过滤干扰源：</span>
+                            <div className="flex-1 min-w-0 overflow-x-auto whitespace-nowrap touch-auto overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                              <span className="font-mono text-amber-700/90 pr-3">
+                                {rec.ignoredStreamHosts.join(' · ')}
                               </span>
                             </div>
                           </div>

@@ -139,6 +139,8 @@ function HistoryLazyPoster({
   const [smartGiveUp, setSmartGiveUp] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
   const prevSyncTokenRef = useRef(syncToken);
+  const forceHtmlRefreshRef = useRef(false);
+  const htmlAutoTriedRef = useRef(false);
 
   // Subscribe to global posterCache updates so background prefetches or another mounted view
   // immediately hydrate this card without waiting for a remount or re-fetch.
@@ -157,6 +159,7 @@ function HistoryLazyPoster({
     if (prevSyncTokenRef.current === syncToken) return;
     prevSyncTokenRef.current = syncToken;
     lastFailedSyncKeyById.delete(item.id);
+    htmlAutoTriedRef.current = false;
     setSmartGiveUp(false);
     if (!cachedSrc) {
       setRetryNonce((n) => n + 1);
@@ -257,7 +260,8 @@ function HistoryLazyPoster({
     }
 
     const siteBase = item.siteUrl || item.detailUrl || item.pageUrl;
-    const forceHtmlRefresh = retryNonce > 0 && smartGiveUp;
+    const forceHtmlRefresh = forceHtmlRefreshRef.current;
+    forceHtmlRefreshRef.current = false;
 
     const task = (async () => {
       try {
@@ -279,7 +283,8 @@ function HistoryLazyPoster({
           // Fall through to refresh detail page HTML when remote posterUrl failed or expired
         }
 
-        // Path 2: Missing or expired poster — fetch detail HTML reusing ephemeral site cookies to recover og:image
+        // Path 2: Missing or expired poster — fetch detail HTML reusing ephemeral site cookies to recover cover
+        htmlAutoTriedRef.current = true;
         const targetPage = getResumeTargetPageUrl(item);
         if (!targetPage) {
           lastFailedSyncKeyById.set(item.id, attemptKey);
@@ -314,6 +319,22 @@ function HistoryLazyPoster({
         }
 
         if (!html) {
+          // If forced HTML refresh failed to load HTML, fall back once to retrying remoteUrl directly
+          if (forceHtmlRefresh && remoteUrl && /^https?:\/\//i.test(remoteUrl)) {
+            const retryDirect = await fetchPosterDataUrl(remoteUrl, {
+              siteUrl: siteBase,
+              useProxy: item.useProxy,
+            });
+            if (retryDirect) {
+              await setCachedPoster(item.id, retryDirect, remoteUrl);
+              lastFailedSyncKeyById.delete(item.id);
+              if (!cancelled) {
+                setCachedSrc(retryDirect);
+                setSmartGiveUp(false);
+              }
+              return;
+            }
+          }
           lastFailedSyncKeyById.set(item.id, attemptKey);
           return;
         }
@@ -358,6 +379,8 @@ function HistoryLazyPoster({
   function handleManualRetryPoster(e: React.MouseEvent | React.TouchEvent) {
     e.stopPropagation();
     lastFailedSyncKeyById.delete(item.id);
+    forceHtmlRefreshRef.current = Boolean(remoteUrl || smartGiveUp);
+    htmlAutoTriedRef.current = false;
     setSmartGiveUp(false);
     setInView(true);
     setRetryNonce((n) => n + 1);
@@ -397,6 +420,11 @@ function HistoryLazyPoster({
           }}
           onGiveUp={() => {
             setSmartGiveUp(true);
+            if (!htmlAutoTriedRef.current && getResumeTargetPageUrl(item)) {
+              forceHtmlRefreshRef.current = true;
+              lastFailedSyncKeyById.delete(item.id);
+              setRetryNonce((n) => n + 1);
+            }
           }}
         />
       ) : (

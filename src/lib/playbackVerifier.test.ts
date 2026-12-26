@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   autoDecryptPlayerPayloadAsync,
+  extractNonUniversalIgnoredStreamHosts,
   extractPlayerAaaaUrl,
   extractStreamTapeUrl,
   isLikelyAdOrPreviewStreamUrl,
@@ -811,6 +812,49 @@ test('isLikelyAdOrPreviewStreamUrl catches sample subdomains and preview/litevid
   assert.equal(
     isLikelyAdOrPreviewStreamUrl('https://cdn.example.com/trailers/item.m3u8'),
     true
+  );
+  assert.equal(
+    isLikelyAdOrPreviewStreamUrl('https://tencc3001.dmm.co.jp/pv/LQweRjcsTKW3dHtQlYT6IWieD2tQ'),
+    true
+  );
+  assert.equal(
+    isLikelyAdOrPreviewStreamUrl('https://cc3001.dmm.co.jp/pv/abw252_mhb_w.mp4'),
+    true
+  );
+  assert.equal(
+    isLikelyAdOrPreviewStreamUrl('https://cdn.example.com/pv/promo-01.mp4'),
+    true
+  );
+  assert.equal(
+    isLikelyAdOrPreviewStreamUrl('https://awscc3001.r18.com/clip/foo.mp4'),
+    true
+  );
+  assert.equal(
+    isLikelyAdOrPreviewStreamUrl('https://sample.mgstage.com/clip/bar.mp4'),
+    true
+  );
+  assert.equal(
+    isLikelyAdOrPreviewStreamUrl('https://mirror-cdn.example.net/files/abw252_mhb_w.mp4'),
+    true
+  );
+  assert.equal(
+    isLikelyAdOrPreviewStreamUrl('https://cdn.example.net/demo/intro.m3u8'),
+    true
+  );
+  assert.equal(
+    isLikelyAdOrPreviewStreamUrl('https://custom-bad.example.xyz/v/123.mp4', ['custom-bad.example.xyz']),
+    true
+  );
+  assert.deepEqual(
+    extractNonUniversalIgnoredStreamHosts(
+      [
+        'https://tencc3001.dmm.co.jp/pv/LQweRjcsTKW3dHtQlYT6IWieD2tQ',
+        'https://custom-bad.example.xyz/v/123.mp4',
+        'https://media.example.net/hls2/bad.m3u8',
+      ],
+      ['https://media.example.net/hls2/feature-master.m3u8']
+    ),
+    ['custom-bad.example.xyz']
   );
   assert.equal(
     isLikelyAdOrPreviewStreamUrl('https://media.example.net/hls2/feature-master.m3u8'),

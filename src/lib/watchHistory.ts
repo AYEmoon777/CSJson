@@ -1,3 +1,5 @@
+import { isLikelyAdOrPreviewStreamUrl } from './autoDecrypt';
+
 export type WatchHistoryFilter = 'all' | 'in_progress' | 'completed';
 export type WatchHistoryLayout = 'large' | 'grid';
 export type WatchHistoryTagMatchMode = 'all' | 'any';
@@ -720,6 +722,9 @@ export function shouldAutoResumeViaSniff(item: WatchHistoryItem): boolean {
   if (!item.streamUrl || !/^https?:\/\//i.test(item.streamUrl)) {
     return true;
   }
+  if (isLikelyAdOrPreviewStreamUrl(item.streamUrl)) {
+    return true;
+  }
   if (item.requiresChallenge) {
     return true;
   }
@@ -1034,11 +1039,27 @@ export function extractPosterUrlFromHtml(html: string, baseUrl: string): string 
     if (url) return url;
   }
 
+  // Fallback: <video poster="..."> or data-poster="..."
+  const videoPoster = html.match(/<(?:video|div|section)[^>]+(?:data-poster|poster)=["']([^"']+)["']/i);
+  if (videoPoster?.[1]) {
+    const url = resolve(videoPoster[1]);
+    if (url) return url;
+  }
+
   // Fallback: JSON-LD thumbnailUrl / image
   const jsonThumb = html.match(/"(?:thumbnailUrl|poster|image)"\s*:\s*"(https?:[^"]+)"/i);
   if (jsonThumb?.[1]) {
     const url = resolve(jsonThumb[1].replace(/\\\//g, '/'));
     if (url) return url;
+  }
+
+  // Fallback: CSS background-image cover on player/poster containers
+  const bgMatches = html.matchAll(/background-image\s*:\s*url\(\s*["']?([^"')]+)["']?\s*\)/gi);
+  for (const m of bgMatches) {
+    const url = resolve(m[1]);
+    if (url && /\.(?:jpe?g|png|webp|avif)(?:[?#]|$)/i.test(url)) {
+      return url;
+    }
   }
 
   // Fallback: first plausible poster/cover <img>

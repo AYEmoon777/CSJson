@@ -10,6 +10,7 @@ import type {
   TvType,
 } from '../types/cloudstream';
 import { stripEphemeralAntiBotCookies } from './nativeBrowser';
+import { extractNonUniversalIgnoredStreamHosts } from './autoDecrypt';
 
 export const SITE_MEMORY_STORAGE_KEY = 'cloudstream_forge_site_memory_v1';
 
@@ -312,6 +313,36 @@ export function buildMemoryRecordFromSite(
   ).slice(0, 8);
 
   const playableRoutes = (pv.routes || []).filter((r) => r.playable);
+  const fullFeatureUrls = playableRoutes
+    .filter((r) => !r.isAdSuspect && !r.isShortClip)
+    .map((r) => r.streamUrl)
+    .filter(Boolean);
+  const badOrPreviewUrls = (pv.routes || [])
+    .filter((r) => r.isAdSuspect || r.isShortClip || !r.playable)
+    .map((r) => r.streamUrl)
+    .filter(Boolean);
+  const newlyIgnoredHosts = extractNonUniversalIgnoredStreamHosts(
+    badOrPreviewUrls,
+    fullFeatureUrls,
+    6
+  );
+  const fullFeatureHosts = new Set(
+    fullFeatureUrls
+      .map((u) => {
+        try {
+          return new URL(u).hostname.toLowerCase();
+        } catch {
+          return '';
+        }
+      })
+      .filter(Boolean)
+  );
+  const ignoredStreamHosts = Array.from(
+    new Set([...(existing?.ignoredStreamHosts || []), ...newlyIgnoredHosts])
+  )
+    .filter((h) => h && !fullFeatureHosts.has(h))
+    .slice(0, 6);
+
   const requiresReferer =
     playableRoutes.some((r) => r.requiresReferer || Boolean(r.capturedHeaders?.referer)) ||
     Boolean(pv.bestHeaders?.referer);
@@ -369,6 +400,7 @@ export function buildMemoryRecordFromSite(
     dynamicPlayer: mergedDynamicPlayer,
     decryptionMethods,
     ...(learnedScripts.length > 0 ? { learnedScripts } : {}),
+    ...(ignoredStreamHosts.length > 0 ? { ignoredStreamHosts } : {}),
     bestStreamType: pv.bestStreamType,
     requiresReferer,
     solutionSummary,
@@ -783,6 +815,16 @@ export function sanitizeImportedRecord(raw: unknown): SiteMemoryRecord | null {
         .slice(0, 8)
     : [];
 
+  const ignoredStreamHosts = Array.isArray(obj.ignoredStreamHosts)
+    ? Array.from(
+        new Set(
+          obj.ignoredStreamHosts
+            .filter((h): h is string => typeof h === 'string' && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(h.trim()))
+            .map((h) => h.trim().toLowerCase())
+        )
+      ).slice(0, 6)
+    : [];
+
   const bestStreamType =
     obj.bestStreamType === 'hls' || obj.bestStreamType === 'mp4' || obj.bestStreamType === 'dash'
       ? obj.bestStreamType
@@ -861,6 +903,7 @@ export function sanitizeImportedRecord(raw: unknown): SiteMemoryRecord | null {
     ...(dynamicPlayer ? { dynamicPlayer } : {}),
     decryptionMethods,
     ...(learnedScripts.length > 0 ? { learnedScripts } : {}),
+    ...(ignoredStreamHosts.length > 0 ? { ignoredStreamHosts } : {}),
     ...(bestStreamType ? { bestStreamType } : {}),
     ...(typeof obj.requiresReferer === 'boolean' ? { requiresReferer: obj.requiresReferer } : {}),
     solutionSummary,
@@ -985,9 +1028,13 @@ export function mergeSiteMemoryRecords(
       prev.searchVerified || inc.searchVerified || prev.searchConfig?.verified || inc.searchConfig?.verified
     );
     const mergedPlaybackVerified = Boolean(prev.playbackVerified || inc.playbackVerified);
+    const mergedIgnoredHosts = Array.from(
+      new Set([...(prev.ignoredStreamHosts || []), ...(inc.ignoredStreamHosts || [])])
+    ).slice(0, 6);
     byDomain.set(inc.domain, {
       ...older,
       ...newer,
+      ...(mergedIgnoredHosts.length > 0 ? { ignoredStreamHosts: mergedIgnoredHosts } : {}),
       searchVerified: mergedSearchVerified,
       playbackVerified: mergedPlaybackVerified,
       firstMemorizedAt:

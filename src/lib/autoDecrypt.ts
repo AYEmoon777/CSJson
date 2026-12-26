@@ -676,14 +676,61 @@ export async function decryptCryptoJsJsonEnvelopeAsync(html: string): Promise<st
 }
 
 const AD_OR_PREVIEW_STREAM_RE =
-  /(?:https?:\/\/(?:sample|preview|trailer|ads?)\.|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop)\.|\/hls\/\d{6,}\/master\/|preroll|pre-roll|midroll|postroll|vast|vpaid|adbreak|adserver|popunder|commercial|bumper|teaser|sample[-_]?(?:video|clip|mhb)|preview[-_]?video|short[-_]?clip|litevideo|freepv|\/(?:ads?|promo|samples?|previews?|trailers?|litevideo|freepv|dmc|short|teaser|clips?)\/|[_-](?:preview|trailer|sample|ad|promo)\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)/i;
+  /(?:https?:\/\/(?:sample|preview|trailer|ads?)\.|(?:^|[./])(?:(?:tencc|cc|awscc)\d*\.(?:dmm\.co\.jp|r18\.com)|dmm\.co\.jp\/(?:pv|litevideo|freepv)\/|sample\.mgstage\.com|prestige-av\.com\/sample)|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop)\.|\/hls\/\d{6,}\/master\/|preroll|pre-roll|midroll|postroll|vast|vpaid|adbreak|adserver|popunder|commercial|bumper|teaser|sample[-_]?(?:video|clip|mhb)|preview[-_]?video|short[-_]?clip|litevideo|freepv|\/(?:ads?|promo|samples?|previews?|trailers?|litevideo|freepv|pv|dmc|short|teaser|demo|clips?)\/|_(?:sm|dm|mhb|dmb)_(?:w|s)\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad|promo)\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)/i;
 
 /**
- * Returns true if a media URL strongly resembles an ad, pre-roll, bumper, teaser, sample, live-cam banner, or short preview clip.
+ * Returns true if a media URL strongly resembles an ad, pre-roll, bumper, teaser, sample, live-cam banner,
+ * short preview clip, or matches a site-specific learned ignored host.
  */
-export function isLikelyAdOrPreviewStreamUrl(url: string): boolean {
+export function isLikelyAdOrPreviewStreamUrl(
+  url: string,
+  extraIgnoredHosts?: readonly string[]
+): boolean {
   if (!url) return false;
-  return AD_OR_PREVIEW_STREAM_RE.test(url);
+  if (AD_OR_PREVIEW_STREAM_RE.test(url)) return true;
+  if (extraIgnoredHosts && extraIgnoredHosts.length > 0) {
+    try {
+      const host = new URL(url).hostname.toLowerCase();
+      for (const raw of extraIgnoredHosts) {
+        const ignored = (raw || '').trim().toLowerCase();
+        if (!ignored) continue;
+        if (host === ignored || host.endsWith(`.${ignored}`)) {
+          return true;
+        }
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return false;
+}
+
+/**
+ * Extracts site-specific bad/preview stream hostnames that are NOT already covered by the
+ * universal built-in preview filter and do NOT overlap with verified playable feature hosts.
+ */
+export function extractNonUniversalIgnoredStreamHosts(
+  badUrls: readonly string[],
+  goodUrls: readonly string[],
+  maxHosts = 6
+): string[] {
+  const safeHost = (u: string): string => {
+    try {
+      return new URL(u).hostname.toLowerCase();
+    } catch {
+      return '';
+    }
+  };
+  const goodHosts = new Set(goodUrls.map(safeHost).filter(Boolean));
+  const out = new Set<string>();
+  for (const url of badUrls) {
+    if (!url || AD_OR_PREVIEW_STREAM_RE.test(url)) continue;
+    const host = safeHost(url);
+    if (!host || goodHosts.has(host)) continue;
+    out.add(host);
+    if (out.size >= maxHosts) break;
+  }
+  return Array.from(out);
 }
 
 /**

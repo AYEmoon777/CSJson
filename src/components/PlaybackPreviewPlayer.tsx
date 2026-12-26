@@ -165,6 +165,7 @@ interface PlaybackPreviewPlayerProps {
     videoHeight?: number;
   }) => void;
   onPlaybackError?: (errorMessage: string) => void;
+  onReSniff?: () => void;
   onOpenEmbed?: () => void;
   onClose: () => void;
 }
@@ -238,6 +239,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     onPlaybackProgress,
     onPlaybackReady,
     onPlaybackError,
+    onReSniff,
     onOpenEmbed,
     onClose,
   },
@@ -4420,10 +4422,25 @@ export const PlaybackPreviewPlayer = forwardRef<
 
         {/* Body: error panel or aspect-ratio-locked video */}
         {errorMsg ? (
-          <div className="p-3 sm:p-4 flex items-start gap-2.5 text-xs text-amber-200 bg-slate-900/95">
+          <div
+            className={`${
+              youtubeMode || isFullscreen ? 'h-full w-full overflow-y-auto' : 'w-full'
+            } p-3 sm:p-4 flex items-start gap-2.5 text-xs text-amber-200 bg-slate-900/95`}
+          >
             <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
             <div className="space-y-2 min-w-0 flex-1">
-              <div className="font-medium leading-snug">{errorMsg}</div>
+              <div className="flex items-start justify-between gap-2">
+                <div className="font-medium leading-snug">{errorMsg}</div>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  aria-label="关闭播放器"
+                  title="关闭播放器"
+                  className="shrink-0 -mt-1 -mr-1 h-7 w-7 inline-flex items-center justify-center rounded-full bg-white/10 hover:bg-white/20 active:bg-white/25 text-slate-200 transition-colors"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
               {/403|cloudflare/i.test(errorMsg) && (
                 <div className="text-[11px] text-amber-200/80 leading-snug">
                   提示：部分 CDN 会校验浏览器内核或 TLS 指纹，若重试仍被拦截，请点「用内置浏览器直开播放页」在真实内核观看。
@@ -4438,7 +4455,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                 <div className="space-y-1">
                   <div
                     title="左右滑动查看完整直链"
-                    className="w-full min-w-0 overflow-x-auto whitespace-nowrap rounded border border-white/10 bg-slate-950/70 px-2 py-1 font-mono text-[10.5px] text-slate-300 select-all"
+                    className="w-full min-w-0 overflow-x-auto overscroll-x-contain whitespace-nowrap rounded border border-white/10 bg-slate-950/70 px-2 py-1 font-mono text-[10.5px] text-slate-300 select-all"
                   >
                     {displayStreamUrl}
                   </div>
@@ -4455,7 +4472,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                     )}
                 </div>
               )}
-              <div className="flex flex-wrap items-center gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
                 <button
                   type="button"
                   onClick={() => {
@@ -4470,6 +4487,16 @@ export const PlaybackPreviewPlayer = forwardRef<
                     ? `从 ${formatDurationMs(lastPlayedPosMsRef.current)} 继续重试`
                     : '重试播放'}
                 </button>
+                {onReSniff && (
+                  <button
+                    type="button"
+                    onClick={onReSniff}
+                    className="inline-flex items-center gap-1 rounded bg-indigo-600 hover:bg-indigo-700 px-2.5 py-1 text-[11px] font-medium text-white"
+                  >
+                    <RotateCw className="h-3 w-3" />
+                    重新抓流
+                  </button>
+                )}
                 {onOpenEmbed && (embedUrl || pageUrl || displayStreamUrl) && (
                   <button
                     type="button"
