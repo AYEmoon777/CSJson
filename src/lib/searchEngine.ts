@@ -6,6 +6,12 @@ import {
   isUiOrAccountNoiseTitle,
   normalizeSafeUrl,
 } from './extractor.ts';
+import {
+  extractHydratedCatalogFromHtml,
+  filterHydratedCatalogItems,
+  isBrowseAllCatalogQuery,
+  shouldSearchPageCatalog,
+} from './ssrHydrationCatalog.ts';
 import type {
   ExtractedSelectors,
   ExtractedSiteProfile,
@@ -73,6 +79,10 @@ export interface LiveSearchTestResult {
   captchaDetected?: boolean;
   loginRequired?: boolean;
   loginUrl?: string;
+  catalogMode?: boolean;
+  catalogTotalParsed?: number;
+  catalogTotalCount?: number;
+  previewLimitSeconds?: number;
   trace: string[];
 }
 
@@ -3321,6 +3331,47 @@ export async function probeWorkingSearchRule(
     };
   }
 
+  // Universal fallback: if no site-wide search endpoint matched and the root URL is a
+  // sub-path SSR/SPA directory (e.g. a shared folder link), keep the exact path as a searchable catalog.
+  if (shouldSearchPageCatalog(profile.homePageUrl, profile.mainUrl)) {
+    const pageUrl = profile.homePageUrl || profile.mainUrl;
+    const htmlSource = options?.html || '';
+    const catalog = htmlSource
+      ? extractHydratedCatalogFromHtml(htmlSource, pageUrl)
+      : { items: [], sourceKind: null, hasEmbeddedVideoFile: false };
+    if (catalog.items.length > 0) {
+      let tpl = pageUrl;
+      try {
+        const u = new URL(pageUrl);
+        tpl = `${u.pathname || '/'}${u.search}`;
+      } catch {
+        // keep pageUrl
+      }
+      const totalHint =
+        catalog.totalCount && catalog.totalCount > catalog.items.length
+          ? `（原目录共约 ${catalog.totalCount} 条）`
+          : '';
+      trace.push(
+        `未探测到站内搜索接口，已切换为通用页面目录检索：从当前页解析出 ${catalog.items.length} 条条目${totalHint}，支持本地关键词筛选或输入「全部」浏览`
+      );
+      return {
+        searchUrlTemplate: tpl,
+        apiEndpoint: profile.apiEndpoint,
+        searchConfig: {
+          method: 'GET',
+          responseType: 'json',
+          verified: true,
+          verifiedCount: catalog.items.length,
+          detailUrlPattern: samplePattern,
+          slugDetailPattern,
+          mode: 'page-catalog',
+          fallbackTemplates: candidates.map((c) => c.template).slice(0, 6),
+        },
+        trace,
+      };
+    }
+  }
+
   trace.push(
     captchaBlockedAny
       ? '检测到该站搜索页开启了验证码，已内置拼音直达详情页、RSS 订阅源与多级兜底链'
@@ -3396,6 +3447,85 @@ export async function liveSearchSite(
   let primaryCaptchaDetected = false;
   let htmlCaptchaDetected = false;
   let htmlRespondedOk = false;
+
+  const tryPageCatalogSearch = async (reasonPrefix: string): Promise<LiveSearchTestResult | null> => {
+    const targetPageUrl = profile.homePageUrl || profile.mainUrl;
+    if (!targetPageUrl) return null;
+    try {
+      const remaining = Math.max(2000, Math.min(timeoutMs + 3000, deadline - Date.now()));
+      const res = await fetcher(targetPageUrl, {
+        method: 'GET',
+        timeoutMs: remaining,
+        referer: `${profile.mainUrl}/`,
+      });
+      const catalog = extractHydratedCatalogFromHtml(res.body, res.finalUrl || targetPageUrl);
+      if (catalog.items.length === 0) return null;
+
+      const browseAll = isBrowseAllCatalogQuery(query);
+      const matched = filterHydratedCatalogItems(catalog.items, query, 100);
+      const directMatchCount = browseAll ? matched.length : matched.length;
+      const itemsToShow = matched.length > 0 ? matched : catalog.items.slice(0, 60);
+
+      let tpl = targetPageUrl;
+      try {
+        const u = new URL(res.finalUrl || targetPageUrl);
+        tpl = `${u.pathname || '/'}${u.search}`;
+      } catch {
+        // keep full URL
+      }
+
+      const countNote =
+        catalog.totalCount && catalog.totalCount > catalog.items.length
+          ? `（原目录共约 ${catalog.totalCount} 条，当前页索引前 ${catalog.items.length} 条）`
+          : `（当前页共 ${catalog.items.length} 条）`;
+      const previewNote = catalog.previewLimitSeconds
+        ? `；原页标注未登录试看上限约 ${catalog.previewLimitSeconds} 秒`
+        : '';
+
+      trace.push(
+        matched.length > 0
+          ? `${reasonPrefix}：${browseAll ? '已展开当前页全部目录条目' : `关键词「${query}」本地筛选命中 ${matched.length} 条`}${countNote}${previewNote}`
+          : `${reasonPrefix}：未在当前页匹配到「${query}」${countNote}，已展示当前页前 ${itemsToShow.length} 条供浏览${previewNote}`
+      );
+
+      return {
+        query,
+        items: itemsToShow,
+        usedTemplate: tpl,
+        usedMethod: 'GET',
+        responseType: 'json',
+        detailUrlPattern: samplePattern,
+        directMatchCount,
+        catalogMode: true,
+        catalogTotalParsed: catalog.items.length,
+        ...(catalog.totalCount ? { catalogTotalCount: catalog.totalCount } : {}),
+        ...(catalog.previewLimitSeconds ? { previewLimitSeconds: catalog.previewLimitSeconds } : {}),
+        discoveredConfig: {
+          method: 'GET',
+          responseType: 'json',
+          verified: true,
+          verifiedQuery: query,
+          verifiedCount: directMatchCount,
+          detailUrlPattern: samplePattern,
+          slugDetailPattern,
+          mode: 'page-catalog',
+          fallbackTemplates: candidates.map((c) => c.template).slice(0, 6),
+        },
+        trace,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  // Priority path: sites already identified as SSR/SPA page-catalog directories skip dead /search probes
+  if (
+    profile.searchConfig?.mode === 'page-catalog' &&
+    (!isLocked || !profile.searchUrlTemplate.includes('{query}'))
+  ) {
+    const catalogResult = await tryPageCatalogSearch('通用页面目录检索');
+    if (catalogResult) return catalogResult;
+  }
 
   // Priority path: if site is already configured for direct pinyin/slug detail search, run it immediately
   if (
@@ -3734,6 +3864,19 @@ export async function liveSearchSite(
       },
       trace,
     };
+  }
+
+  // Universal SSR/hydration page-catalog fallback for sub-path SPA / share-directory URLs
+  // when normal site-wide search probes returned 0 direct hits and no login wall blocked us.
+  if (
+    !isLocked &&
+    !loginRequiredDetected &&
+    !timedOut &&
+    shouldSearchPageCatalog(profile.homePageUrl, profile.mainUrl) &&
+    deadline - Date.now() > 1500
+  ) {
+    const catalogFallback = await tryPageCatalogSearch('已自动回退到当前页面目录检索');
+    if (catalogFallback) return catalogFallback;
   }
 
   if (bestFallback) {

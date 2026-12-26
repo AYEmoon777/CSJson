@@ -5505,7 +5505,7 @@ export function ExtractorWorkbench({
                     {searchTestResult && (
                       <div className="rounded border border-slate-200 bg-white p-2.5 space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                          <div className="flex flex-wrap items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
                             <span
                               className={
                                 searchTestResult.directMatchCount > 0
@@ -5515,17 +5515,21 @@ export function ExtractorWorkbench({
                                     : 'font-semibold text-red-700'
                               }
                             >
-                              {searchTestResult.directMatchCount > 0
-                                ? `实测通过：命中 ${searchTestResult.directMatchCount} 条匹配结果（共 ${searchTestResult.items.length} 条）`
-                                : searchTestResult.items.length > 0
-                                  ? `返回 ${searchTestResult.items.length} 条候选，但未包含关键词「${searchTestResult.query}」`
-                                  : searchTestResult.loginRequired
-                                    ? `该站点搜索需先登录账号${searchTestResult.captchaDetected ? '（且开启了 Cloudflare 验证）' : ''}，请登录捕获会话后自动重试`
-                                    : searchTestResult.captchaDetected
-                                      ? `搜索「${searchTestResult.query}」暂未通过 Cloudflare 自动检测（可能无需勾选），点下方用内置浏览器直接查看并抓回`
-                                      : `未搜到「${searchTestResult.query}」相关影片，可点“自动嗅探目录”或用内置浏览器直接查看`}
+                              {searchTestResult.catalogMode
+                                ? searchTestResult.directMatchCount > 0
+                                  ? `目录筛选命中 ${searchTestResult.directMatchCount} 条（当前页共 ${searchTestResult.catalogTotalParsed ?? searchTestResult.items.length} 条）`
+                                  : `当前页共 ${searchTestResult.catalogTotalParsed ?? searchTestResult.items.length} 条目录条目，未含「${searchTestResult.query}」，已列出供浏览`
+                                : searchTestResult.directMatchCount > 0
+                                  ? `实测通过：命中 ${searchTestResult.directMatchCount} 条匹配结果（共 ${searchTestResult.items.length} 条）`
+                                  : searchTestResult.items.length > 0
+                                    ? `返回 ${searchTestResult.items.length} 条候选，但未包含关键词「${searchTestResult.query}」`
+                                    : searchTestResult.loginRequired
+                                      ? `该站点搜索需先登录账号${searchTestResult.captchaDetected ? '（且开启了 Cloudflare 验证）' : ''}，请登录捕获会话后自动重试`
+                                      : searchTestResult.captchaDetected
+                                        ? `搜索「${searchTestResult.query}」暂未通过 Cloudflare 自动检测（可能无需勾选），点下方用内置浏览器直接查看并抓回`
+                                        : `未搜到「${searchTestResult.query}」相关影片，可点“自动嗅探目录”或用内置浏览器直接查看`}
                             </span>
-                            <span className="font-mono text-[11px] text-slate-500">
+                            <span className="font-mono text-[11px] text-slate-500 break-all max-w-full">
                               {searchTestResult.usedMethod} · {searchTestResult.responseType.toUpperCase()} ·{' '}
                               {searchTestResult.usedTemplate}
                             </span>
@@ -5533,10 +5537,48 @@ export function ExtractorWorkbench({
 
                           {searchTestResult.items.length > 0 && (
                             <span className="text-[10px] text-slate-400">
-                              已自动沿用上方选定的搜索规则（无需重复写入 JSON）
+                              {searchTestResult.catalogMode
+                                ? '通用前端目录模式 · 支持关键词筛选或输入「全部」'
+                                : '已自动沿用上方选定的搜索规则（无需重复写入 JSON）'}
                             </span>
                           )}
                         </div>
+
+                        {searchTestResult.catalogMode && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-sky-200/80 bg-sky-50/70 px-2.5 py-1.5 text-[11px] text-sky-900">
+                            <span className="leading-snug">
+                              {searchTestResult.catalogTotalCount &&
+                              searchTestResult.catalogTotalParsed &&
+                              searchTestResult.catalogTotalCount > searchTestResult.catalogTotalParsed
+                                ? `原目录共约 ${searchTestResult.catalogTotalCount} 条，当前页已索引前 ${searchTestResult.catalogTotalParsed} 条`
+                                : `已从当前页面解析出 ${searchTestResult.catalogTotalParsed ?? searchTestResult.items.length} 条目录条目`}
+                              {searchTestResult.previewLimitSeconds
+                                ? ` · 原页标注未登录试看上限约 ${searchTestResult.previewLimitSeconds} 秒（无需登录可直接浏览）`
+                                : ''}
+                            </span>
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => void handleTestSiteSearch('全部')}
+                                className="rounded border border-sky-300 bg-white hover:bg-sky-100 px-2 py-0.5 text-[10px] font-medium text-sky-800 transition-colors"
+                              >
+                                展开本页全部
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const pageUrl = selectedSite.homePageUrl || selectedSite.mainUrl;
+                                  void handleOpenSearchInBrowser(pageUrl, searchTestResult.query, {
+                                    allowManualLogin: true,
+                                  });
+                                }}
+                                className="rounded border border-sky-300 bg-white hover:bg-sky-100 px-2 py-0.5 text-[10px] font-medium text-sky-800 transition-colors"
+                              >
+                                打开原目录页
+                              </button>
+                            </div>
+                          </div>
+                        )}
 
                         {searchTestResult.items.length === 0 && (
                           <div className="space-y-2 pt-1 border-t border-slate-100">

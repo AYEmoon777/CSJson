@@ -9,6 +9,10 @@ import type {
   TvType,
 } from '../types/cloudstream.ts';
 import { sanitizeInternalName } from './cloudstream.ts';
+import {
+  extractHydratedCatalogFromHtml,
+  shouldSearchPageCatalog,
+} from './ssrHydrationCatalog.ts';
 
 interface CandidatePattern {
   cmsHint: string;
@@ -1542,8 +1546,37 @@ export function analyzeHtmlDocument(
     domainSlug,
   });
   const searchInfo = detectSearchInfo($, mainUrl);
-  const searchUrlTemplate = searchInfo.template;
+  let searchUrlTemplate = searchInfo.template;
+  let searchMode: 'standard' | 'page-catalog' = 'standard';
   const cardResult = detectCardsAndSelectors($, mainUrl);
+  const hydratedCatalog =
+    cardResult.matchedCardCount === 0
+      ? extractHydratedCatalogFromHtml(html, homePageUrl || safeBase)
+      : null;
+  const hasRealSearchForm =
+    $('form input[type="search"], form input[name="wd"], form input[name="q"], form input[name="s"], form input[name="keyword"], form input[name="searchword"], form input[name="search"]').length > 0;
+  if (hydratedCatalog && hydratedCatalog.items.length > 0) {
+    cardResult.sampleItems = hydratedCatalog.items.slice(0, 24);
+    cardResult.matchedCardCount = hydratedCatalog.items.length;
+    if (!hasRealSearchForm && shouldSearchPageCatalog(homePageUrl, mainUrl)) {
+      searchUrlTemplate = `${parsedUrl.pathname || '/'}${parsedUrl.search}`;
+      searchMode = 'page-catalog';
+    }
+    if (
+      cardResult.cmsType === 'Generic HTML' ||
+      cardResult.cmsType === '通用视频站' ||
+      !cardResult.cmsType
+    ) {
+      cardResult.cmsType =
+        hydratedCatalog.sourceKind === 'nuxt-data'
+          ? 'Nuxt SSR / SPA 目录页'
+          : hydratedCatalog.sourceKind === 'next-data'
+            ? 'Next.js SSR / SPA 目录页'
+            : hydratedCatalog.sourceKind === 'json-ld'
+              ? 'JSON-LD 结构化目录页'
+              : 'SPA / 前端数据目录页';
+    }
+  }
   const combinedHtml = options?.detailHtml ? `${html}\n${options.detailHtml}` : html;
   const streamHints = detectStreamHints(
     options?.detailHtml ? cheerio.load(combinedHtml) : $,
@@ -1608,7 +1641,18 @@ export function analyzeHtmlDocument(
       '检测到目标站点启用了反爬虫人机验证（如 Cloudflare / F5 TSPD），直接抓取无法拿到真实影视列表。请在浏览器打开该网站后复制渲染后的完整 HTML，改用“源码提取”模式粘贴提取。'
     );
   }
-  if (cardResult.matchedCardCount === 0) {
+  if (hydratedCatalog && hydratedCatalog.items.length > 0) {
+    const countHint =
+      hydratedCatalog.totalCount && hydratedCatalog.totalCount > hydratedCatalog.items.length
+        ? `（原目录共约 ${hydratedCatalog.totalCount} 条，当前页索引前 ${hydratedCatalog.items.length} 条）`
+        : '';
+    const previewHint = hydratedCatalog.previewLimitSeconds
+      ? ` 原页标注未登录试看上限约 ${hydratedCatalog.previewLimitSeconds} 秒，无需登录可直接浏览/试看。`
+      : '';
+    warnings.push(
+      `已通过通用前端数据解析从当前页面提取 ${hydratedCatalog.items.length} 条目录条目${countHint}；搜索框支持关键词筛选或输入「全部」浏览本页。${previewHint}`
+    );
+  } else if (cardResult.matchedCardCount === 0) {
     warnings.push('未能自动匹配到重复视频卡片，该站点可能依赖前端 JS 动态渲染，请手动微调 CSS 选择器。');
   }
 
@@ -1685,12 +1729,20 @@ export function analyzeHtmlDocument(
     ...(detectedApiEndpoint ? { apiEndpoint: detectedApiEndpoint } : {}),
     ...(dynamicPlayer ? { dynamicPlayer } : {}),
     searchConfig: {
-      method: searchInfo.method,
-      paramName: searchInfo.paramName,
-      responseType: /api\.php\/provide\/vod|ajax\/suggest|wp-json/i.test(searchUrlTemplate)
-        ? 'json'
-        : 'html',
-      verified: false,
+      method: searchMode === 'page-catalog' ? 'GET' : searchInfo.method,
+      paramName: searchMode === 'page-catalog' ? undefined : searchInfo.paramName,
+      responseType:
+        searchMode === 'page-catalog' ||
+        /api\.php\/provide\/vod|ajax\/suggest|wp-json/i.test(searchUrlTemplate)
+          ? 'json'
+          : 'html',
+      verified: searchMode === 'page-catalog',
+      ...(searchMode === 'page-catalog'
+        ? {
+            mode: 'page-catalog' as const,
+            verifiedCount: hydratedCatalog?.items.length || 0,
+          }
+        : {}),
       ...(detailUrlPattern ? { detailUrlPattern } : {}),
     },
   };
